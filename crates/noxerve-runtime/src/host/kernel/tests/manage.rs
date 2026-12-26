@@ -80,6 +80,9 @@ fn deployment(hello: &[Worker]) -> contract::Deployment {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn manage_calls_the_service_manager() {
+    if crate::testdata::skip() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let host = Arc::new(Host::new(None).unwrap());
     let hello = hellos(&host, &dir.path().join("hello")).await;
@@ -172,6 +175,9 @@ async fn manage_calls_the_service_manager() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_directory_names_the_service_manager() {
+    if crate::testdata::skip() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let calls = Arc::new(Mutex::new(Vec::new()));
     let m = manager(deployment(&[]), calls).await;

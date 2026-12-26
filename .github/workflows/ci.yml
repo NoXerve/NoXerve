@@ -206,6 +206,10 @@ jobs:
         with:
           shared-key: host
           save-if: ${{ github.ref == 'refs/heads/master' }}
+      # The components the tests run, built from source (.github/testdata.sh).
+      - name: Test components
+        shell: bash
+        run: .github/testdata.sh
       # Clippy first: it shares the dependency build with the tests.
       - name: Clippy
         run: cargo clippy ${{ needs.pick.outputs.packages || '--workspace' }} --all-targets --locked -- -D warnings
@@ -298,6 +302,10 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Build
         run: cargo build ${{ needs.pick.outputs.packages || '--workspace' }} --all-targets --locked
+      # The components the tests run, built from source (.github/testdata.sh).
+      - name: Test components
+        shell: bash
+        run: .github/testdata.sh
       - name: Tests
         run: >
           cargo test --no-fail-fast --locked
@@ -326,6 +334,10 @@ jobs:
       # The tests of the check job. The programs that the end-to-end tests
       # start and the test harnesses of crates/noxerve-check and
       # crates/noxerve-sim are not counted.
+      # The components the tests run, built from source (.github/testdata.sh).
+      - name: Test components
+        shell: bash
+        run: .github/testdata.sh
       - name: Tests under coverage
         run: >
           cargo llvm-cov --no-report --no-fail-fast --workspace --locked
@@ -427,8 +439,8 @@ jobs:
       # Builds the component, then packs and inspects it with `cargo noxerve`,
       # which checks the component against its manifest.
       - run: make example
-      # The component the runtime's storage tests run: it must build, pack,
-      # and match the copy checked in under testdata.
+      # The component the runtime's storage tests run: it must build and
+      # pack, and its manifest match the copy kept under testdata.
       - run: cargo clippy --locked --release --target wasm32-wasip2 --manifest-path examples/files/Cargo.toml -- -D warnings
       - run: make files
       - run: cmp examples/files/manifest.toml crates/noxerve-runtime/testdata/files.toml
@@ -449,12 +461,15 @@ jobs:
           NOXERVE_ASYNC_SPIKE="$PWD/crates/noxerve-runtime/tests/async-spike/target/wasm32-wasip2/release/noxerve_async_spike.wasm" \
             cargo test --locked -p noxerve-runtime --test async_spike -- --ignored --nocapture
       # The `call` interface: a guest whose async exports call each other
-      # through NoXerve, built by the pinned release, in the host's tests.
+      # through NoXerve, and the same calls from a guest built with the SDK,
+      # both built by the pinned release, in the host's tests.
       - name: Calls from async exports
         run: |
           release="$(cat crates/noxerve-sdk/tests/ui/rustc-version)"
           cargo "+$release" build --locked --release --target wasm32-wasip2 --manifest-path crates/noxerve-runtime/tests/calls-guest/Cargo.toml
+          cargo "+$release" build --locked --release --target wasm32-wasip2 --manifest-path crates/noxerve-runtime/tests/sdk-guest/Cargo.toml
           NOXERVE_CALLS_GUEST="$PWD/crates/noxerve-runtime/tests/calls-guest/target/wasm32-wasip2/release/noxerve_calls_guest.wasm" \
+          NOXERVE_SDK_GUEST="$PWD/crates/noxerve-runtime/tests/sdk-guest/target/wasm32-wasip2/release/noxerve_sdk_guest.wasm" \
             cargo test --locked -p noxerve-runtime --lib host::tests::calls -- --ignored --nocapture
       - uses: actions/upload-artifact@v4
         with:

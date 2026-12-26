@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use noxerve_pkg::Manifest;
 use wasmtime::component::Resource;
 
-use super::super::tests::{HELLO_MANIFEST, HELLO_WASM, spawn_with};
+use super::super::tests::{HELLO_MANIFEST, spawn_with};
 use super::super::{Host, HostError, Hosted, check_mode, types};
 use super::*;
 use crate::kernel::{Kernel, ServiceEntry, Services};
@@ -47,7 +47,7 @@ async fn hellos(host: &Arc<Host>, root: &Path) -> Vec<Worker> {
         let manifest = Manifest::parse(HELLO_MANIFEST).unwrap();
         let wasm = Wasm::new(
             host.clone(),
-            HELLO_WASM,
+            crate::testdata::hello(),
             manifest,
             "test",
             root.join(i.to_string()),
@@ -108,6 +108,9 @@ fn borrow(r: &Resource<SessionRef>) -> Resource<SessionRef> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn describes_and_calls_another_service() {
+    if crate::testdata::skip() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let host = Arc::new(Host::new(None).unwrap());
     let hello = hellos(&host, &dir.path().join("hello")).await;
@@ -193,6 +196,9 @@ async fn describes_and_calls_another_service() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sessions_stay_on_their_worker() {
+    if crate::testdata::skip() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let host = Arc::new(Host::new(None).unwrap());
     let hello = hellos(&host, &dir.path().join("hello")).await;
@@ -311,6 +317,9 @@ async fn flaky_worker(runs: &Arc<Runs>, join: Option<String>) -> Worker {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_callee_law_decides_resends() {
+    if crate::testdata::skip() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let runs = Arc::new(Runs::default());
     let a = flaky_worker(&runs, None).await;
@@ -363,6 +372,9 @@ async fn the_callee_law_decides_resends() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_kernel_call_acts_as_its_caller_with_a_narrowed_credential() {
+    if crate::testdata::skip() {
+        return;
+    }
     use crate::credentials::{Credentials, checked};
     use noxerve_credential::{Claims, IssuerKey, TrustSet};
     use noxerve_pkg::Who;
@@ -547,11 +559,14 @@ fn a_copy_allows_its_callee_its_worker_and_nothing_else() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_package_describes_its_service() {
+    if crate::testdata::skip() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("manifest.toml"), HELLO_MANIFEST).unwrap();
-    std::fs::write(src.join("service.wasm"), HELLO_WASM).unwrap();
+    std::fs::write(src.join("service.wasm"), crate::testdata::hello()).unwrap();
     let package = noxerve_pkg::pack(&src, &dir.path().join("out")).unwrap();
     let store = crate::packages::PackageStore::new(
         dir.path(),

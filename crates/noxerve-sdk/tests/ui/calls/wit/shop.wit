@@ -3,7 +3,7 @@
 package example:calls@0.1.0;
 
 interface shop {
-    use noxerve:platform/types@0.1.0.{error};
+    use noxerve:platform/call@1.2.0.{failure};
 
     /// Law: read-only.
     price: func(item: string) -> u64;
@@ -12,10 +12,10 @@ interface shop {
     charge: func(order: string) -> u64;
 
     /// Law: idempotent.
-    restock: func(item: string) -> result<u64, error>;
+    restock: async func(item: string) -> result<u64, failure>;
 }
 
 world service {
-    include noxerve:platform/service-worker@0.1.0;
+    include noxerve:platform/service-worker@1.2.0;
     export shop;
 }

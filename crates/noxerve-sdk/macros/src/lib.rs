@@ -7,16 +7,31 @@ use std::path::{Path, PathBuf};
 
 use proc_macro::{Delimiter, TokenStream, TokenTree};
 
-/// The platform interfaces a service may import: those of the user world,
-/// `service-worker`, and the kernel interfaces of `kernel-worker`. The
-/// service's bindings use the SDK's types for those its world imports, so
-/// values pass between the two without conversion.
-const PLATFORM_IMPORTS: [&str; 8] = [
-    "types", "group", "peer", "state", "hold", "log", "dynamic", "manage",
+/// The platform interfaces a service may import, with their versions:
+/// those of level 2's user world, `service-worker@1.2.0`, which keeps
+/// level 1's, and the kernel interfaces of `kernel-worker`. The service's
+/// bindings use the SDK's types for those its world imports, so values
+/// pass between the two without conversion.
+const PLATFORM_IMPORTS: [(&str, &str); 10] = [
+    ("types", PLATFORM_VERSION),
+    ("group", PLATFORM_VERSION),
+    ("peer", PLATFORM_VERSION),
+    ("state", PLATFORM_VERSION),
+    ("hold", PLATFORM_VERSION),
+    ("log", PLATFORM_VERSION),
+    ("dynamic", PLATFORM_VERSION),
+    ("manage", PLATFORM_VERSION),
+    ("values", LEVEL_TWO),
+    ("call", LEVEL_TWO),
 ];
 
-/// The version of `noxerve:platform` this SDK is built for.
+/// The version of level 1's `noxerve:platform` interfaces, which level 2
+/// keeps.
 const PLATFORM_VERSION: &str = "0.1.0";
+
+/// The version of level 2's `noxerve:platform`, whose world a service
+/// built with this SDK includes: the SDK builds level 2 only.
+const LEVEL_TWO: &str = "1.2.0";
 
 mod interface;
 mod service;
@@ -40,8 +55,10 @@ mod wit;
 /// **On the struct**, the attribute:
 ///
 /// 1. generates bindings for the service's world, which must include
-///    `noxerve:platform/service-worker`, from the platform WIT shipped with
-///    the SDK and the service's own `wit/` directory. The platform imports
+///    level 2's `noxerve:platform/service-worker@1.2.0`, from the platform
+///    WIT shipped with the SDK and the service's own `wit/` directory; the
+///    manifest declares `min-level = 2`, since the SDK builds level 2
+///    only. The platform imports
 ///    map to the SDK's types (`noxerve::Payload`, `noxerve::Callable`, ...);
 ///    the service's own interfaces are generated under `exports::...` and
 ///    in the crate root, as `wit_bindgen::generate!` does;
@@ -64,8 +81,12 @@ mod wit;
 /// <parameter>)]`. A `pub` function without a law does not compile. The
 /// laws go into the component, in a custom section that `cargo noxerve
 /// pack` reads into the package's manifest; the manifest then has no
-/// `[laws]` table. A function may be `async`. Functions marked `#[start]`
-/// and `#[stop]` are the `lifecycle` hooks.
+/// `[laws]` table. A function may be `async`: it is then an `async func`
+/// of the interface, which may wait on the calls it makes, and one
+/// instance runs several of its calls at once. Functions marked `#[start]`
+/// and `#[stop]` are the `lifecycle` hooks: `start` may wait, and the calls
+/// it makes, which have no deadline to inherit, each give `.within(d)`;
+/// `stop` does not wait.
 ///
 /// The interface is the service's own, written from the `impl`: its
 /// functions, parameters, results and doc comments, in the package of the
@@ -158,10 +179,39 @@ fn manifest_and_world(
     Ok((crate_dir, manifest_path, manifest, world))
 }
 
-/// The platform WIT shipped with the SDK.
+/// The platform WIT shipped with the SDK: level 1's package, and level
+/// 2's in `level-2/`.
 fn platform_wit() -> PathBuf {
     let platform_wit = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../wit");
     platform_wit.canonicalize().unwrap_or(platform_wit)
+}
+
+/// The packages of the platform WIT, level 1's and level 2's, in a
+/// `Resolve` that a service's own WIT is then pushed onto.
+fn platform_resolve(platform: &Path) -> Result<wit_parser::Resolve, String> {
+    let mut resolve = wit_parser::Resolve::default();
+    for dir in [platform.to_path_buf(), platform.join("level-2")] {
+        resolve
+            .push_dir(&dir)
+            .map_err(|e| format!("{}: {e:#}", dir.display()))?;
+    }
+    Ok(resolve)
+}
+
+/// The refusal of a manifest that does not declare level 2 or above, if
+/// it does not: the SDK builds level 2 only.
+fn level_two(manifest: &toml::Table) -> Option<String> {
+    let level = manifest
+        .get("service")
+        .and_then(|s| s.get("min-level"))
+        .and_then(|l| l.as_integer());
+    (!level.is_some_and(|l| l >= 2)).then(|| {
+        format!(
+            "the service's manifest.toml declares no `min-level` of 2 or more: this SDK builds \
+             components of platform level 2 only; declare `min-level = 2` in [service], and \
+             include `noxerve:platform/service-worker@{LEVEL_TWO}` in the world"
+        )
+    })
 }
 
 /// Reads the crate's manifest and the world it names, or `world`.
@@ -203,41 +253,40 @@ fn bindings(ty: &str, sw: &ServiceWorld) -> String {
     } = sw;
     let with: String = PLATFORM_IMPORTS
         .iter()
-        .filter(|i| imported.iter().any(|m| m == *i))
-        .map(|i| {
-            format!(
-                "\"noxerve:platform/{i}@{PLATFORM_VERSION}\": ::noxerve::__private::platform::{i},"
-            )
+        .filter(|(i, _)| imported.iter().any(|m| m == i))
+        .map(|(i, version)| {
+            format!("\"noxerve:platform/{i}@{version}\": ::noxerve::__private::platform::{i},")
         })
         .collect();
     let rt = "::noxerve::__private::wit_bindgen";
-    let platform = "self::exports::noxerve::platform";
+    let one = "self::exports::noxerve::platform0_1_0";
+    let two = "self::exports::noxerve::platform1_2_0";
     let mut out = format!(
         r#"
 ::noxerve::__private::wit_bindgen::generate!({{
     world: {world:?},
-    path: [{platform_wit:?}, {own_wit:?}],
+    path: [{platform_wit:?}, {level_two:?}, {own_wit:?}],
     with: {{ {with} }},
     generate_all,
     runtime_path: "{rt}::rt",
     bitflags_path: "{rt}::rt::bitflags",
 }});
 
-impl {platform}::lifecycle::Guest for {ty} {{
-    fn start() -> ::core::result::Result<(), ::noxerve::Error> {{
-        <{ty} as ::noxerve::Service>::start()
+impl {two}::lifecycle::Guest for {ty} {{
+    async fn start() -> ::core::result::Result<(), ::noxerve::Error> {{
+        <{ty} as ::noxerve::Service>::start().await
     }}
     fn stop() {{
         <{ty} as ::noxerve::Service>::stop()
     }}
 }}
 
-impl {platform}::callables::Guest for {ty} {{
+impl {one}::callables::Guest for {ty} {{
     fn invoke(
         local_id: u64,
         args: ::noxerve::Payload,
-    ) -> ::core::result::Result<::noxerve::Payload, ::noxerve::Error> {{
-        ::noxerve::callables::invoke(local_id, args)
+    ) -> ::core::result::Result<::noxerve::Payload, ::noxerve::__private::platform::types::Error> {{
+        ::noxerve::callables::invoke(local_id, args).map_err(::core::convert::Into::into)
     }}
     fn drop(local_id: u64) {{
         ::noxerve::callables::drop(local_id)
@@ -247,12 +296,16 @@ impl {platform}::callables::Guest for {ty} {{
 export!({ty});
 "#,
         platform_wit = platform_wit.display().to_string(),
+        level_two = platform_wit.join("level-2").display().to_string(),
         own_wit = dir.join("wit").display().to_string(),
     );
+    if let Some(msg) = level_two(manifest) {
+        out.push_str(&format!("::core::compile_error!({msg:?});\n"));
+    }
     if platform_exports.iter().any(|e| e == "holds") {
         out.push_str(&format!(
             r#"
-impl {platform}::holds::Guest for {ty} {{
+impl {one}::holds::Guest for {ty} {{
     fn held(
         name: ::std::string::String,
         key: ::core::option::Option<::std::vec::Vec<u8>>,
@@ -330,10 +383,7 @@ struct WorldItems {
 /// The items of `world`, from the platform WIT and the service's own
 /// `wit/` directory.
 fn world_items(platform: &Path, own: &Path, world: &str) -> Result<WorldItems, String> {
-    let mut resolve = wit_parser::Resolve::default();
-    resolve
-        .push_dir(platform)
-        .map_err(|e| format!("{}: {e:#}", platform.display()))?;
+    let mut resolve = platform_resolve(platform)?;
     let (pkg, _) = resolve
         .push_dir(own)
         .map_err(|e| format!("{}: {e:#}", own.display()))?;
@@ -753,6 +803,15 @@ world = "nope"
         assert_eq!(manifest_world(&other), None);
     }
 
+    #[test]
+    fn builds_level_two_and_above_only() {
+        let at = |text: &str| level_two(&text.parse().unwrap());
+        assert!(at("[service]\nid = \"x\"").is_some());
+        assert!(at("[service]\nmin-level = 1").is_some());
+        assert!(at("[service]\nmin-level = 2").is_none());
+        assert!(at("[service]\nmin-level = 3").is_none());
+    }
+
     fn hello_world() -> WorldItems {
         let wit = Path::new(env!("CARGO_MANIFEST_DIR"));
         world_items(
@@ -769,14 +828,16 @@ world = "nope"
 
     #[test]
     fn maps_only_the_platform_interfaces_the_world_imports() {
-        // The hello service is in user mode: its world imports the user
-        // world, and no kernel interface.
+        // The hello service is in user mode: its world imports level 2's
+        // user world, and no kernel interface.
         let WorldItems {
             imported,
             platform_exports: exported,
             ..
         } = hello_world();
-        for i in ["types", "group", "peer", "state", "hold", "log"] {
+        for i in [
+            "types", "group", "peer", "state", "hold", "log", "values", "call",
+        ] {
             assert!(imported.iter().any(|m| m == i), "{i}: {imported:?}");
         }
         assert!(!imported.iter().any(|m| m == "dynamic" || m == "manage"));

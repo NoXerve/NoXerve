@@ -190,7 +190,7 @@ fn on_struct(arguments: TokenStream, item: syn::ItemStruct) -> TokenStream {
     let vis = &item.vis;
     let law = quote!(::noxerve::law::Law);
     let scope = quote!(::noxerve::__private::CallScope);
-    let once = quote!(::noxerve::law::Once);
+    let start = quote!(::noxerve::law::Start);
     quote! {
         #(#attrs)*
         #vis struct #ty<'call, G: #law = ::noxerve::law::ReadOnly> {
@@ -217,14 +217,6 @@ fn on_struct(arguments: TokenStream, item: syn::ItemStruct) -> TokenStream {
             pub fn __noxerve_view(scope: &'call #scope) -> Self {
                 Self { __scope: scope, __law: ::core::marker::PhantomData }
             }
-
-            #[doc(hidden)]
-            pub fn __noxerve_as<L: #law>(&self) -> #ty<'call, L>
-            where
-                L: ::noxerve::law::CallableFrom<G> + ::noxerve::law::RunsHere,
-            {
-                #ty { __scope: self.__scope, __law: ::core::marker::PhantomData }
-            }
         }
 
         #[doc(hidden)]
@@ -233,27 +225,32 @@ fn on_struct(arguments: TokenStream, item: syn::ItemStruct) -> TokenStream {
 
         // The hooks' defaults; an `impl` with `#[start]` or `#[stop]`
         // gives the view methods of the same names, which come first.
+        // Both run on the view of the grade `Start`, whose calls have no
+        // deadline to inherit.
         #[doc(hidden)]
         #[allow(dead_code)]
         trait #hooks {
-            fn __noxerve_start(&self) -> ::core::result::Result<(), ::noxerve::Error> {
-                ::core::result::Result::Ok(())
+            fn __noxerve_start(
+                &self,
+            ) -> impl ::core::future::Future<Output = ::core::result::Result<(), ::noxerve::Error>>
+            {
+                async { ::core::result::Result::Ok(()) }
             }
             fn __noxerve_stop(&self) {}
         }
 
-        impl<'call> #hooks for #ty<'call, #once> {}
+        impl<'call> #hooks for #ty<'call, #start> {}
 
         impl ::noxerve::Service for #exports {
-            fn start() -> ::core::result::Result<(), ::noxerve::Error> {
+            async fn start() -> ::core::result::Result<(), ::noxerve::Error> {
                 let scope = #scope::new();
-                let view = <#ty<'_, #once>>::__noxerve_view(&scope);
-                view.__noxerve_start()
+                let view = <#ty<'_, #start>>::__noxerve_view(&scope);
+                view.__noxerve_start().await
             }
 
             fn stop() {
                 let scope = #scope::new();
-                let view = <#ty<'_, #once>>::__noxerve_view(&scope);
+                let view = <#ty<'_, #start>>::__noxerve_view(&scope);
                 view.__noxerve_stop()
             }
         }
@@ -359,14 +356,13 @@ pub(crate) struct Function {
 
 impl Function {
     /// The call of the function from its export: on a view of its law,
-    /// which borrows a scope that ends with the call.
+    /// which borrows a scope that ends with the call. An `async` function
+    /// is an async export, which may wait on the calls it makes.
     fn call(&self, ty: &syn::Ident, law_ty: &TokenStream, args: &[syn::Ident]) -> TokenStream {
         let name = &self.ident;
         let body = body_name(name);
-        let mut call = quote!(__view.#body(#(#args),*));
-        if self.asyncness {
-            call = quote!(::noxerve::__private::block_on(#call));
-        }
+        let wait = self.asyncness.then(|| quote!(.await));
+        let call = quote!(__view.#body(#(#args),*) #wait);
         quote! {
             let __scope = ::noxerve::__private::CallScope::new();
             let __view = <#ty<'_, #law_ty>>::__noxerve_view(&__scope);
@@ -622,10 +618,26 @@ fn on_impl(arguments: TokenStream, item: syn::ItemImpl) -> TokenStream {
                     continue;
                 }
                 let mut f = f;
+                match hook {
+                    // `start` may wait on the calls it makes: it is async,
+                    // whether it is written so or not.
+                    "start" => f.sig.asyncness = Some(Default::default()),
+                    _ if function.asyncness => {
+                        push(
+                            &mut errors,
+                            syn::Error::new_spanned(
+                                &ident,
+                                format!("`{ident}` does not wait: `#[stop]` is a plain `fn`"),
+                            ),
+                        );
+                        continue;
+                    }
+                    _ => {}
+                }
                 f.sig.ident = format_ident!("__noxerve_{hook}");
                 f.vis = syn::Visibility::Inherited;
                 on_own_view.push(quote! {
-                    impl<'call> #ty<'call, ::noxerve::law::Once> {
+                    impl<'call> #ty<'call, ::noxerve::law::Start> {
                         #f
                     }
                 });
@@ -679,12 +691,12 @@ fn on_impl(arguments: TokenStream, item: syn::ItemImpl) -> TokenStream {
 
 /// The call of an exported function: on every view whose law may call
 /// it, the method of its name gives a `Call` of the function, which runs
-/// it on a worker the runtime library chooses, or in place.
+/// it on a worker NoXerve chooses, this one among them. A call from
+/// `start`'s view has no deadline until `.within(d)` gives it one.
 fn stub(f: &syn::ImplItemFn, function: &Function, law: &Law, interface: &str) -> TokenStream {
     let docs = f.attrs.iter().filter(|a| a.path().is_ident("doc"));
     let vis = &f.vis;
     let name = &f.sig.ident;
-    let body = body_name(name);
     let law_ty = law_type(law);
     let args: Vec<syn::Ident> = (0..function.params.len())
         .map(|i| format_ident!("__arg{i}"))
@@ -697,40 +709,19 @@ fn stub(f: &syn::ImplItemFn, function: &Function, law: &Law, interface: &str) ->
     } else {
         quote!(::noxerve::calls::decode::<#result>)
     };
-    // The body, for a call that runs on this worker: alone in its group,
-    // or this worker's own share of `on_all`.
-    let wait = function.asyncness.then(|| quote!(.await));
-    let run = quote!(__view.#body(#(#args),*) #wait);
-    let run = if flat {
-        run
-    } else {
-        quote!(::core::result::Result::Ok(#run))
-    };
-    let here = quote! {
-        ::std::boxed::Box::new(move || -> ::noxerve::calls::Task<'call, #result> {
-            ::std::boxed::Box::pin(async move { #run })
-        })
-    };
-    // A keyed `once` function runs only through its effect record: its
-    // call has no body to run on this worker.
-    let make = if matches!(law, Law::Once(Some(_))) {
-        quote!(::noxerve::calls::Call::__keyed(self, #call_name, __args, #decode))
-    } else {
-        quote! {
-            let __view = self.__noxerve_as::<#law_ty>();
-            ::noxerve::calls::Call::__new(self, #call_name, __args, #here, #decode)
-        }
-    };
     quote! {
         #(#docs)*
-        #vis fn #name(&self, #(#args: #params),*) -> ::noxerve::calls::Call<'call, #law_ty, #result>
+        #vis fn #name(
+            &self,
+            #(#args: #params),*
+        ) -> ::noxerve::calls::Call<'call, #law_ty, #result, <G as ::noxerve::law::Law>::Bound>
         where
             #law_ty: ::noxerve::law::CallableFrom<G>,
         {
             let __args = ::noxerve::calls::args([
                 #(::noxerve::value::ToValue::to_value(&#args)),*
             ]);
-            #make
+            ::noxerve::calls::Call::__new(self, #call_name, __args, #decode)
         }
     }
 }
@@ -812,8 +803,9 @@ fn generate(
         let params = &f.params;
         let output = &f.output;
         let call = f.call(ty, &law_type(law), &args);
+        let asyncness = f.asyncness.then(|| quote!(async));
         quote! {
-            fn #name(#(#args: #params),*) #output {
+            #asyncness fn #name(#(#args: #params),*) #output {
                 #call
             }
         }

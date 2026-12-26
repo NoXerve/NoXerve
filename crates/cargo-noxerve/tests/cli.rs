@@ -1,6 +1,9 @@
 //! `cargo noxerve pack`, `inspect`, `keygen`, `sign`, `verify`, `revoke` and
 //! `place`, as cargo runs them.
 
+mod common;
+
+use common::{hello_wasm, skip};
 use std::path::Path;
 use std::process::Command;
 
@@ -29,11 +32,7 @@ fn cargo_noxerve(dir: &Path, args: &[&str]) -> String {
 /// prints.
 fn pack_refused(manifest: &str) -> String {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::copy(
-        testdata().join("hello.wasm"),
-        dir.path().join("service.wasm"),
-    )
-    .unwrap();
+    std::fs::copy(hello_wasm(), dir.path().join("service.wasm")).unwrap();
     std::fs::write(dir.path().join("manifest.toml"), manifest).unwrap();
     let out = run(dir.path(), &["pack", ".", "-o", "dist"]);
     assert!(!out.status.success(), "packed:\n{manifest}");
@@ -57,6 +56,9 @@ const ECHO: &str = "\"example:hello/greet@0.1.0#echo\" = \"read-only\"\n";
 
 #[test]
 fn pack_refuses_a_function_without_a_law() {
+    if skip() {
+        return;
+    }
     let manifest = hello_manifest();
     assert!(manifest.contains(ECHO));
     let err = pack_refused(&manifest.replace(ECHO, ""));
@@ -86,6 +88,9 @@ fn pack_refuses_a_function_without_a_law() {
 
 #[test]
 fn pack_refuses_a_law_for_an_unknown_function() {
+    if skip() {
+        return;
+    }
     let manifest = hello_manifest().replace(
         ECHO,
         &format!("{ECHO}\"example:hello/greet@0.1.0#shout\" = \"once\"\n"),
@@ -101,6 +106,9 @@ fn pack_refuses_a_law_for_an_unknown_function() {
 
 #[test]
 fn pack_refuses_an_unknown_law() {
+    if skip() {
+        return;
+    }
     let manifest = hello_manifest().replace(
         ECHO,
         "\"example:hello/greet@0.1.0#echo\" = \"usually-safe\"\n",
@@ -111,11 +119,14 @@ fn pack_refuses_an_unknown_law() {
 
 #[test]
 fn packs_inspects_and_places() {
+    if skip() {
+        return;
+    }
     let testdata = testdata();
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("hello");
     std::fs::create_dir(&src).unwrap();
-    std::fs::copy(testdata.join("hello.wasm"), src.join("service.wasm")).unwrap();
+    std::fs::copy(hello_wasm(), src.join("service.wasm")).unwrap();
     std::fs::copy(testdata.join("hello.toml"), src.join("manifest.toml")).unwrap();
 
     let package = cargo_noxerve(dir.path(), &["pack", "hello", "-o", "dist"]);
@@ -178,11 +189,14 @@ fn public_key(keygen_output: &str) -> String {
 
 #[test]
 fn signs_verifies_and_revokes() {
+    if skip() {
+        return;
+    }
     let testdata = testdata();
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("hello");
     std::fs::create_dir(&src).unwrap();
-    std::fs::copy(testdata.join("hello.wasm"), src.join("service.wasm")).unwrap();
+    std::fs::copy(hello_wasm(), src.join("service.wasm")).unwrap();
     std::fs::copy(testdata.join("hello.toml"), src.join("manifest.toml")).unwrap();
 
     let publisher = public_key(&cargo_noxerve(dir.path(), &["keygen", "publisher.key"]));
@@ -415,12 +429,15 @@ fn threshold_sign(
 
 #[test]
 fn threshold_keys_sign_packages_lists_and_credentials() {
+    if skip() {
+        return;
+    }
     let testdata = testdata();
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let src = d.join("hello");
     std::fs::create_dir(&src).unwrap();
-    std::fs::copy(testdata.join("hello.wasm"), src.join("service.wasm")).unwrap();
+    std::fs::copy(hello_wasm(), src.join("service.wasm")).unwrap();
     std::fs::copy(testdata.join("hello.toml"), src.join("manifest.toml")).unwrap();
     let package = cargo_noxerve(d, &["pack", "hello", "-o", "dist"])
         .trim()
@@ -869,12 +886,14 @@ fn threshold_keys_sign_packages_lists_and_credentials() {
 /// API or the declared state needs a version high enough for the change.
 #[test]
 fn pack_checks_the_previous_version() {
-    let testdata = testdata();
+    if skip() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let source = |name: &str, manifest: &str| {
         let src = dir.path().join(name);
         std::fs::create_dir(&src).unwrap();
-        std::fs::copy(testdata.join("hello.wasm"), src.join("service.wasm")).unwrap();
+        std::fs::copy(hello_wasm(), src.join("service.wasm")).unwrap();
         std::fs::write(src.join("manifest.toml"), manifest).unwrap();
     };
     let manifest = hello_manifest();

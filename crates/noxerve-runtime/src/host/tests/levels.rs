@@ -110,6 +110,9 @@ fn a_component_of_a_level_one_package_cannot_use_level_two() {
 
 #[tokio::test]
 async fn sends_outside_any_call_leave_no_count_behind() {
+    if crate::testdata::skip() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let mut w = hello(dir.path()).await;
     let state = w.store.data_mut();

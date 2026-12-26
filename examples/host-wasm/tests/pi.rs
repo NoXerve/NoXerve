@@ -28,7 +28,7 @@ fn package(dir: &Path) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/noxerve-runtime/testdata");
     let src = dir.join("pi");
     std::fs::create_dir(&src).unwrap();
-    std::fs::copy(testdata.join("pi.wasm"), src.join("service.wasm")).unwrap();
+    std::fs::copy(pi_wasm(), src.join("service.wasm")).unwrap();
     std::fs::copy(testdata.join("pi.toml"), src.join("manifest.toml")).unwrap();
     noxerve_pkg::pack(&src, &dir.join("dist")).unwrap()
 }
@@ -84,6 +84,9 @@ fn counters(before: &BTreeMap<u64, usize>, after: &BTreeMap<u64, usize>) -> Vec<
 
 #[tokio::test(flavor = "multi_thread")]
 async fn pi_says_the_same_digits_on_one_three_and_five_workers() {
+    if skip() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let package = package(dir.path());
     let data = |i: usize| dir.path().join(format!("h{i}"));
@@ -136,4 +139,26 @@ async fn pi_says_the_same_digits_on_one_three_and_five_workers() {
     for w in &workers {
         assert_eq!(hello(&w.addr).await, said, "after {gone} was killed");
     }
+}
+
+/// The π component, which CI builds from source and names in
+/// `NOXERVE_PI_WASM`; `make testdata` builds it for a local run.
+fn pi_wasm() -> std::path::PathBuf {
+    std::env::var_os("NOXERVE_PI_WASM")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| panic!("NOXERVE_PI_WASM names no component: `make testdata` builds it"))
+}
+
+/// Whether a test of the π component is skipped: it was not built,
+/// and the test does not run in CI, where a missing component fails it.
+fn skip() -> bool {
+    if std::env::var_os("NOXERVE_PI_WASM").is_some() {
+        return false;
+    }
+    assert!(
+        std::env::var_os("CI").is_none(),
+        "NOXERVE_PI_WASM names no component: CI builds it first"
+    );
+    eprintln!("skipped: NOXERVE_PI_WASM not set; `make testdata` builds the component");
+    true
 }

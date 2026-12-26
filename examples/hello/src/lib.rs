@@ -18,13 +18,14 @@
 //!
 //! Every function declares its law in `[laws]` of `manifest.toml`. The
 //! `#[noxerve::service]` attribute on `Hello` refuses to compile the
-//! service if one is missing, and
-//! generates `functions::greet::*`, a handle per function typed by its
-//! law: `relay` may retry `GREETER`, which is `idempotent`, but could not
-//! retry a `once` function.
+//! service if one is missing, and generates `functions::greet::*`, a
+//! handle per function typed by its law. NoXerve sends `relay`'s call of
+//! `GREETER` again, to another worker, only because `greeter` is
+//! `idempotent`; no call sets a retry or a time. `relay` is an `async`
+//! export: it waits on its call without holding the instance, and its call
+//! ends by the deadline of the call `relay` runs for.
 
 use std::cell::{Cell, RefCell};
-use std::time::Duration;
 
 use exports::example::hello::greet::{Guest, GuestSession, Tenure, WhoamiInfo};
 use noxerve::hold::{Holding, Token};
@@ -34,7 +35,7 @@ use noxerve::{Callable, Error, Payload, State, Value, WorkerId, info, my_id};
 struct Hello;
 
 impl noxerve::Service for Hello {
-    fn start() -> Result<(), Error> {
+    async fn start() -> Result<(), Error> {
         info!("hello: worker {} started", my_id());
         Ok(())
     }
@@ -124,14 +125,10 @@ impl Guest for Hello {
         }
     }
 
-    fn relay(key: String) -> Result<String, String> {
+    async fn relay(key: String) -> Result<String, String> {
         // A call's arguments are a list, one value per parameter.
         let none = Payload::encode(&Value::List(Vec::new()))?;
-        let reply = functions::greet::GREETER
-            .call_key(&key, none)
-            .within(Duration::from_secs(5))
-            .retry(1)
-            .send()?;
+        let reply = functions::greet::GREETER.call_key(&key, none).await?;
         let Some(greeter) = reply.callables.first() else {
             return Err(format!("the worker for {key} returned no callable"));
         };

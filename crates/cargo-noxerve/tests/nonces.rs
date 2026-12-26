@@ -1,6 +1,9 @@
 //! `cargo noxerve threshold sign` never signs twice with one pair of
 //! nonces, even when their file comes back after it removed it.
 
+mod common;
+
+use common::{hello_wasm, skip};
 use std::path::Path;
 use std::process::Command;
 
@@ -31,7 +34,7 @@ fn package(dir: &Path, name: &str, description: &str) -> String {
     let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("../noxerve-runtime/testdata");
     let src = dir.join(name);
     std::fs::create_dir(&src).unwrap();
-    std::fs::copy(testdata.join("hello.wasm"), src.join("service.wasm")).unwrap();
+    std::fs::copy(hello_wasm(), src.join("service.wasm")).unwrap();
     let manifest = std::fs::read_to_string(testdata.join("hello.toml"))
         .unwrap()
         .replace("\r\n", "\n");
@@ -73,6 +76,9 @@ fn sign(dir: &Path, share: &str, nonces: &str, request: &str, out: &str) -> std:
 /// only what is on disk, refuses to sign it.
 #[test]
 fn nonces_that_come_back_are_refused_after_a_restart() {
+    if skip() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let first = package(d, "first", "The first package.");
@@ -192,6 +198,9 @@ fn nonces_that_come_back_are_refused_after_a_restart() {
 /// on a line of its own.
 #[test]
 fn a_line_cut_short_is_ignored() {
+    if skip() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let first = package(d, "first", "The first package.");

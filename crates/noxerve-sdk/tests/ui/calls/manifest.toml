@@ -5,6 +5,7 @@
 id = "org.noxerve.test.calls"
 name = "Calls cases"
 version = "0.1.0"
+min-level = 2
 world = "example:calls/service@0.1.0"
 
 [interfaces]

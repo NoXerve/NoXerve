@@ -16,7 +16,7 @@
 //! | `Option<T>` | `Null`, or the value itself |
 //! | `Result<T, E>` | `Map` `{"ok": T}` or `{"err": E}`, `Null` without a payload |
 //! | `()` | `Null` |
-//! | [`Error`] | `Text` (`"timeout"`) or `Map` `{case: text}` |
+//! | [`Error`] | `Text` (`"cancelled"`) or `Map` `{case: payload}` |
 //! | [`Value`] | itself |
 
 use std::collections::BTreeMap;
@@ -443,44 +443,50 @@ impl FromValue for crate::Callable {
     }
 }
 
-/// The cases of the platform's `error` variant, by WIT name.
-fn error_case(e: &Error) -> (&'static str, Option<&str>) {
-    match e {
-        Error::NotFound(m) => ("not-found", Some(m)),
-        Error::Unavailable(m) => ("unavailable", Some(m)),
-        Error::Denied(m) => ("denied", Some(m)),
-        Error::Invalid(m) => ("invalid", Some(m)),
-        Error::Timeout => ("timeout", None),
-        Error::Remote(m) => ("remote", Some(m)),
-    }
-}
-
 impl ToValue for Error {
     fn to_value(&self) -> Result<Value, Error> {
-        Ok(match error_case(self) {
-            (case, None) => Value::Text(case.into()),
-            (case, Some(m)) => Value::Map(BTreeMap::from([(case.into(), Value::Text(m.into()))])),
+        let text = |case: &str, m: &str| {
+            Value::Map(BTreeMap::from([(case.into(), Value::Text(m.into()))]))
+        };
+        Ok(match self {
+            Error::NotFound(m) => text("not-found", m),
+            Error::Unavailable(m) => text("unavailable", m),
+            Error::Denied(m) => text("denied", m),
+            Error::Invalid(m) => text("invalid", m),
+            Error::Remote(m) => text("remote", m),
+            Error::Cancelled => Value::Text("cancelled".into()),
+            Error::Refused(m) => text("refused", m),
+            Error::Cycle(path) => Value::Map(BTreeMap::from([("cycle".into(), path.to_value()?)])),
+            Error::Fenced(token) => {
+                Value::Map(BTreeMap::from([("fenced".into(), token.to_value()?)]))
+            }
         })
     }
 }
 
 impl FromValue for Error {
     fn from_value(value: Value) -> Result<Self, Error> {
-        let (case, message) = match value {
-            Value::Text(case) => (case, String::new()),
+        let (case, payload) = match value {
+            Value::Text(case) => (case, None),
             Value::Map(mut m) if m.len() == 1 => match m.pop_first() {
-                Some((case, v)) => (case, String::from_value(v)?),
+                Some((case, v)) => (case, Some(v)),
                 None => unreachable!("a map of one entry"),
             },
             other => return Err(mismatch("an error", &other)),
         };
+        let text = |payload: Option<Value>| payload.map_or(Ok(String::new()), String::from_value);
         Ok(match case.as_str() {
-            "not-found" => Error::NotFound(message),
-            "unavailable" => Error::Unavailable(message),
-            "denied" => Error::Denied(message),
-            "invalid" => Error::Invalid(message),
-            "timeout" => Error::Timeout,
-            "remote" => Error::Remote(message),
+            "not-found" => Error::NotFound(text(payload)?),
+            "unavailable" => Error::Unavailable(text(payload)?),
+            "denied" => Error::Denied(text(payload)?),
+            "invalid" => Error::Invalid(text(payload)?),
+            "remote" => Error::Remote(text(payload)?),
+            // Level 1's `timeout`, as values a level-1 package stored or
+            // wrote carry it: the call ended by its deadline.
+            "cancelled" | "timeout" => Error::Cancelled,
+            "refused" => Error::Refused(text(payload)?),
+            "cycle" => Error::Cycle(payload.map_or(Ok(Vec::new()), Vec::from_value)?),
+            "fenced" => Error::Fenced(payload.map_or(Ok(0), u64::from_value)?),
             other => return Err(Error::Invalid(format!("no error case `{other}`"))),
         })
     }
@@ -522,10 +528,18 @@ mod tests {
         ));
         round(Ok::<u64, String>(4));
         round(Err::<u64, String>("no".into()));
-        for e in [Error::Timeout, Error::Remote("busy".into())] {
+        for e in [
+            Error::Cancelled,
+            Error::Remote("busy".into()),
+            Error::Cycle(vec!["a.f".into(), "a.g".into()]),
+            Error::Fenced(9),
+        ] {
             let back = Error::from_value(e.to_value().unwrap()).unwrap();
             assert_eq!(format!("{back:?}"), format!("{e:?}"));
         }
+        // A level-1 package's `timeout` reads as `Cancelled`.
+        let old = Error::from_value(Value::Text("timeout".into())).unwrap();
+        assert!(matches!(old, Error::Cancelled), "{old:?}");
         let unit = Result::<(), Error>::from_value(Ok::<(), Error>(()).to_value().unwrap());
         assert!(matches!(unit, Ok(Ok(()))));
     }

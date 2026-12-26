@@ -4,7 +4,7 @@ package example:pi@0.1.0;
 
 /// Hello, world: π by Monte Carlo.
 interface pi {
-    use noxerve:platform/types@0.1.0.{error};
+    use noxerve:platform/call@1.2.0.{failure};
 
     /// Law: read-only.
     ///
@@ -14,10 +14,10 @@ interface pi {
     /// Law: read-only.
     ///
     /// Hello, world, with π estimated from `chunks` chunks.
-    hello: func(chunks: u64) -> result<string, error>;
+    hello: async func(chunks: u64) -> result<string, failure>;
 }
 
 world service {
-    include noxerve:platform/service-worker@0.1.0;
+    include noxerve:platform/service-worker@1.2.0;
     export pi;
 }

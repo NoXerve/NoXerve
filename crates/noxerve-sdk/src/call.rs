@@ -1,119 +1,39 @@
-//! Calls to the service's own functions on other workers, each with a
-//! deadline, repeated only where the function's law allows it.
+//! Calls to the service's own functions on other workers through
+//! [`Function`] handles, for a service whose laws are in `[laws]` and whose
+//! `Guest` is written by hand.
 //!
 //! [`#[noxerve::service]`](crate::service) generates a [`Function`] handle for every
 //! function the service exports, typed by the law that `[laws]` declares for
 //! it, under `functions::<interface>::<FUNCTION>`. A call is built from a
-//! handle, given a deadline, and sent:
+//! handle and awaited, in an `async` export:
 //!
 //! ```ignore
-//! use std::time::Duration;
+//! // Any worker will do: NoXerve picks one by load, and sends the call
+//! // again elsewhere only as the callee's law allows.
+//! let who = functions::greet::WHOAMI.call_any(args).await?;
 //!
-//! // `read-only`: may be retried and hedged. Any worker will do: the
-//! // runtime library picks one by load.
-//! let who = functions::greet::WHOAMI
-//!     .call_any(args)
-//!     .within(Duration::from_millis(200))
-//!     .retry(2)
-//!     .send()?;
-//!
-//! // `once`: sent once; `.retry(..)` here does not compile. The
-//! // worker responsible for the order's key runs it.
-//! let receipt = functions::billing::CHARGE
-//!     .call_key(order_id, order)
-//!     .within(Duration::from_secs(2))
-//!     .send()?;
+//! // The worker responsible for the order's key runs it.
+//! let receipt = functions::billing::CHARGE.call_key(order_id, order).await?;
 //! ```
 //!
-//! No call names its worker. The runtime library chooses it, by key or by
-//! load (rule G1).
-//!
-//! There is no call without a deadline: `send` exists only once `within` or
-//! `by` has set one (rule S3). Each attempt hands the host the time left
-//! until it, and the host ends the attempt by it.
+//! No call names its worker, sets a retry or sets a time. NoXerve chooses
+//! the worker, by key or by load (rule G1), and repeats a call only as the
+//! callee's law allows. A call ends by the deadline of the call it runs
+//! for, which the host carries; `.within(d)` only ends it sooner. A call
+//! made in `start`, which runs for no call, has no deadline to inherit, so
+//! it gives `.within(d)`, and the host refuses it with `invalid` without
+//! one.
 
+use std::future::{Future, IntoFuture};
 use std::marker::PhantomData;
-use std::time::{Duration, Instant};
+use std::pin::Pin;
+use std::time::Duration;
 
+use crate::__private::platform::call::{self as host, Route};
 use crate::gather::{Gather, Unordered};
-use crate::law::{Law, MayRepeat};
+use crate::law::Law;
+use crate::payload::{payload_from_wit, payload_to_wit};
 use crate::{Error, Payload};
-
-/// The time by which a call returns a result or fails.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Deadline {
-    at: Instant,
-}
-
-impl Deadline {
-    /// The deadline `within` from now.
-    pub fn after(within: Duration) -> Deadline {
-        let now = Instant::now();
-        Deadline {
-            at: now.checked_add(within).unwrap_or(now),
-        }
-    }
-
-    /// The time left, zero once it has passed.
-    pub fn remaining(&self) -> Duration {
-        self.at.saturating_duration_since(Instant::now())
-    }
-
-    /// The time left in nanoseconds, as the host's `-within` calls take
-    /// it.
-    pub(crate) fn nanos_left(&self) -> u64 {
-        u64::try_from(self.remaining().as_nanos()).unwrap_or(u64::MAX)
-    }
-
-    /// Whether it has passed.
-    pub fn has_passed(&self) -> bool {
-        Instant::now() >= self.at
-    }
-
-    /// The earlier of the two: a call inside a task group ends by both.
-    pub fn min(self, other: Deadline) -> Deadline {
-        if other.at < self.at { other } else { self }
-    }
-}
-
-/// The state of a call that has no deadline yet. It cannot be sent.
-#[derive(Clone, Copy, Debug)]
-pub struct NoDeadline;
-
-/// Whether a call has a deadline: [`Deadline`] does, [`NoDeadline`] does
-/// not. `send` needs one.
-#[diagnostic::on_unimplemented(
-    message = "this call has no deadline",
-    label = "add `.within(duration)` or `.by(deadline)` before sending it",
-    note = "rule S3: every call has a deadline, including the calls a service makes"
-)]
-pub trait HasDeadline: DeadlineState {}
-
-impl HasDeadline for Deadline {}
-
-/// [`Deadline`] or [`NoDeadline`]: the deadline a call has, if any.
-pub trait DeadlineState: sealed::Sealed {
-    /// The deadline, if the call has one.
-    fn deadline(&self) -> Option<Deadline>;
-}
-
-impl DeadlineState for Deadline {
-    fn deadline(&self) -> Option<Deadline> {
-        Some(*self)
-    }
-}
-
-impl DeadlineState for NoDeadline {
-    fn deadline(&self) -> Option<Deadline> {
-        None
-    }
-}
-
-mod sealed {
-    pub trait Sealed {}
-    impl Sealed for super::Deadline {}
-    impl Sealed for super::NoDeadline {}
-}
 
 /// One of the service's exported functions, typed by its law. Generated by
 /// [`#[noxerve::service]`](crate::service) from `[laws]`, under
@@ -160,418 +80,145 @@ impl<L: Law> Function<L> {
         L::NAME
     }
 
-    /// A call of this function on any other worker of the service, with
-    /// `args`, whose value is the list of arguments, one per parameter. The
-    /// runtime library chooses the worker by load for each attempt: the
-    /// cheaper of two workers drawn from the view, by calls in flight and
-    /// latency. A
-    /// worker that failed costs more afterwards, so a retry or a hedge
-    /// usually goes elsewhere. The host goes on to others as for
-    /// [`call_key`](Self::call_key).
+    /// A call of this function on any worker of the service, with `args`,
+    /// whose value is the list of arguments, one per parameter. NoXerve
+    /// chooses the worker by load. It may be this one: then the call runs
+    /// in place, as another task of this instance.
     pub fn call_any(&self, args: Payload) -> Call<L> {
-        self.to(None, args)
+        self.to(Route::Any, args)
     }
 
-    /// A call of this function on the other worker responsible for `key`:
-    /// the first worker placement ranks for it, unless the runtime library
-    /// sees that one overloaded (bounded loads), then the next in rank.
-    /// If that worker fails or is lost, the host goes on to others, up to
-    /// three in all, where the function's law lets it run more than once.
-    /// Each retry or hedge begins with the next worker of that order. This
-    /// worker is left out: it cannot call its own exports through the host.
+    /// A call of this function on the worker responsible for `key`: the
+    /// first worker placement ranks for it, unless NoXerve sees that one
+    /// overloaded, then the next in rank. If that worker fails or is lost,
+    /// NoXerve goes on to others where the function's law lets it run more
+    /// than once.
     pub fn call_key(&self, key: impl AsRef<[u8]>, args: Payload) -> Call<L> {
-        self.to(Some(key.as_ref().to_vec()), args)
+        self.to(Route::Key(key.as_ref().to_vec()), args)
     }
 
-    /// A call by `key`, or to any worker by load without one. No call
-    /// names a worker (rule G1).
-    fn to(&self, key: Option<Vec<u8>>, args: Payload) -> Call<L> {
+    /// A call by `route`. No call names a worker (rule G1).
+    fn to(&self, route: Route, args: Payload) -> Call<L> {
         Call {
             function: self.name,
-            key,
+            route,
             args,
-            deadline: NoDeadline,
-            retries: 0,
-            hedge: None,
+            shorten: None,
             law: PhantomData,
         }
     }
 
-    /// A call of this function on every other worker in the current view,
-    /// all at once. Each worker gets the call once, whatever the law.
+    /// A call of this function on every worker in the current view, this
+    /// one included, all at once. Each worker gets the call once, whatever
+    /// the law.
     pub fn broadcast(&self, args: Payload) -> Broadcast {
         Broadcast {
             function: self.name,
             args,
-            deadline: NoDeadline,
+            shorten: None,
         }
     }
 }
 
-/// A call being built. It is sent by [`Call::send`], which exists only once
-/// the call has a deadline.
-#[must_use = "a call does nothing until it is sent"]
-pub struct Call<L, D = NoDeadline> {
+/// The nanoseconds of `d`, as the host takes a bound: at most `u64::MAX`.
+fn nanos(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// A call being built. Awaiting it sends it, and gives its reply.
+#[must_use = "a call does nothing until it is awaited"]
+pub struct Call<L> {
     function: &'static str,
-    /// The key, for `peer.call-key`; none for `peer.call-any`.
-    key: Option<Vec<u8>>,
+    route: Route,
     args: Payload,
-    deadline: D,
-    retries: u32,
-    hedge: Option<Duration>,
+    /// The bound `within` gave, in nanoseconds from when the call goes
+    /// out.
+    shorten: Option<u64>,
     law: PhantomData<fn() -> L>,
 }
 
-impl<L: Law> Call<L, NoDeadline> {
-    /// Ends the call `within` from now.
-    pub fn within(self, within: Duration) -> Call<L, Deadline> {
-        self.by(Deadline::after(within))
-    }
-
-    /// Ends the call by `deadline`.
-    pub fn by(self, deadline: Deadline) -> Call<L, Deadline> {
-        Call {
-            function: self.function,
-            key: self.key,
-            args: self.args,
-            deadline,
-            retries: self.retries,
-            hedge: self.hedge,
-            law: PhantomData,
-        }
-    }
-}
-
-impl<L: Law, D: DeadlineState> Call<L, D> {
-    /// After a failure that may be passing (`unavailable` or `timeout`),
-    /// sends it again up to `times` more times while the deadline allows.
-    /// For `call_any` and `call_key`, the host has tried up to three
-    /// workers by then, so this is for a failure that passes, such as a
-    /// group that is just starting. Only for `read-only` and `idempotent` functions.
-    pub fn retry(mut self, times: u32) -> Self
-    where
-        L: MayRepeat,
-    {
-        self.retries = times;
+impl<L: Law> Call<L> {
+    /// Ends the call `within` from when it goes out, if the deadline it
+    /// inherits is later. It never ends a call later than that deadline.
+    /// A call made in `start` has no deadline to inherit, and needs it.
+    pub fn within(mut self, within: Duration) -> Self {
+        self.shorten = Some(nanos(within));
         self
     }
-
-    /// Sends a second copy to another worker if the first has not
-    /// answered `after` the call started, and takes the first answer. Only
-    /// for `read-only` and `idempotent` functions.
-    ///
-    /// A hosted component runs one call at a time, so in this version the
-    /// second copy goes out when the first attempt fails, as one more
-    /// retry; sending it while the first is still running is planned.
-    pub fn hedge_after(mut self, after: Duration) -> Self
-    where
-        L: MayRepeat,
-    {
-        self.hedge = Some(after);
-        self
-    }
-
-    /// The call, ending by the earlier of its own deadline and `bound`.
-    pub(crate) fn bounded(self, bound: Deadline) -> Outgoing {
-        Outgoing {
-            deadline: self.deadline.deadline().map_or(bound, |d| d.min(bound)),
-            function: self.function,
-            key: self.key,
-            args: self.args,
-            retries: self.retries,
-            hedge: self.hedge,
-        }
-    }
-
-    /// Sends the call and waits for its result, until the deadline at
-    /// most: the host ends each attempt by it. A result that comes back
-    /// after the deadline is dropped, and the call fails with `timeout`; a
-    /// call that fails may or may not have run. A deadline more than a day
-    /// away is refused with [`Error::Invalid`], which names the host's
-    /// limit.
-    pub fn send(self) -> Result<Payload, Error>
-    where
-        D: HasDeadline,
-    {
-        let deadline = self.deadline.deadline().expect("HasDeadline");
-        self.bounded(deadline).send()
-    }
 }
 
-/// A call ready to go: its law was checked when it was built, and it has
-/// its deadline.
-pub(crate) struct Outgoing {
-    pub(crate) function: &'static str,
-    pub(crate) deadline: Deadline,
-    key: Option<Vec<u8>>,
-    args: Payload,
-    retries: u32,
-    hedge: Option<Duration>,
-}
+/// Awaiting a call sends it through level 2's `call.call`, and gives the
+/// reply. A call that ends by its deadline, or whose own caller's call is
+/// cancelled, fails with [`Error::Cancelled`]; one that fails may or may
+/// not have run, as the callee's law says. Dropping the future stops the
+/// waiting for it.
+impl<L: Law> IntoFuture for Call<L> {
+    type Output = Result<Payload, Error>;
+    type IntoFuture = Pin<Box<dyn Future<Output = Result<Payload, Error>>>>;
 
-impl Outgoing {
-    /// Sends the call through the host's `peer.call-any-within` or
-    /// `peer.call-key-within`, with the time left until the deadline. The
-    /// host refuses a call with no other worker to run on.
-    pub(crate) fn send(self) -> Result<Payload, Error> {
-        use crate::__private::platform::peer;
-        self.send_through(|key, n, function, args, within| match key {
-            Some(key) => peer::call_key_within(key, n, function, args, within),
-            None => peer::call_any_within(function, args, within),
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(async move {
+            let args = payload_to_wit(self.args)?;
+            let reply =
+                host::call(self.route, self.function.to_string(), args, self.shorten).await?;
+            payload_from_wit(reply)
         })
     }
-
-    /// [`Outgoing::send`], with `host` as the host's calls to other
-    /// workers (the `peer` interface): it gets the key, if any, the
-    /// attempt's number, with which attempt n of a call by key begins at
-    /// the n-th worker of the runtime library's order, and the nanoseconds
-    /// left.
-    pub(crate) fn send_through(
-        self,
-        mut host: impl FnMut(Option<&[u8]>, u32, &str, Payload, u64) -> Result<Payload, Error>,
-    ) -> Result<Payload, Error> {
-        // Arguments that carry callables cannot be copied, so such a call
-        // is sent once.
-        let copies = self.args.callables.is_empty();
-        let extra = self.retries + u32::from(self.hedge.is_some());
-        let attempts = if copies { 1 + extra } else { 1 };
-        let data = self.args.data.clone();
-        let mut args = Some(self.args);
-        let mut last = Error::Timeout;
-        for attempt in 0..attempts {
-            if self.deadline.has_passed() {
-                return Err(last);
-            }
-            let payload = args.take().unwrap_or_else(|| Payload {
-                data: data.clone(),
-                callables: Vec::new(),
-            });
-            match host(
-                self.key.as_deref(),
-                attempt,
-                self.function,
-                payload,
-                self.deadline.nanos_left(),
-            ) {
-                Ok(_) if self.deadline.has_passed() => return Err(Error::Timeout),
-                Ok(reply) => return Ok(reply),
-                Err(e @ (Error::Unavailable(_) | Error::Timeout)) => last = e,
-                Err(e) => return Err(e),
-            }
-        }
-        Err(last)
-    }
 }
 
-/// A call to every other worker, being built. Sent by
-/// [`Broadcast::send`], which exists only once it has a deadline.
-#[must_use = "a broadcast does nothing until it is sent"]
-pub struct Broadcast<D = NoDeadline> {
+/// A call to every worker, being built. Awaiting it sends it, and gathers
+/// the replies.
+#[must_use = "a broadcast does nothing until it is awaited"]
+pub struct Broadcast {
     function: &'static str,
     args: Payload,
-    deadline: D,
+    shorten: Option<u64>,
 }
 
-impl Broadcast<NoDeadline> {
-    /// Ends the broadcast `within` from now.
-    pub fn within(self, within: Duration) -> Broadcast<Deadline> {
-        self.by(Deadline::after(within))
-    }
-
-    /// Ends the broadcast by `deadline`.
-    pub fn by(self, deadline: Deadline) -> Broadcast<Deadline> {
-        Broadcast {
-            function: self.function,
-            args: self.args,
-            deadline,
-        }
+impl Broadcast {
+    /// Ends the broadcast `within` from when it goes out, if the deadline
+    /// it inherits is later.
+    pub fn within(mut self, within: Duration) -> Self {
+        self.shorten = Some(nanos(within));
+        self
     }
 }
 
-impl<D: DeadlineState> Broadcast<D> {
-    /// Sends the call to every other worker, all at once, and gathers the
-    /// replies, in no order. The host ends the broadcast by the deadline;
-    /// a worker that has not answered by then counts as a `timeout`
-    /// failure, as does a reply that comes back after it.
-    pub fn send(self) -> Gather<Payload, Unordered>
-    where
-        D: HasDeadline,
-    {
-        use crate::__private::platform::peer;
-        let deadline = self.deadline.deadline().expect("HasDeadline");
-        let replies = peer::broadcast_within(self.function, self.args, deadline.nanos_left());
-        let late = deadline.has_passed();
-        Gather::from_results(replies.into_iter().map(|(_, reply)| match reply {
-            Ok(_) if late => Err(Error::Timeout),
-            other => other,
-        }))
+/// Awaiting a broadcast sends the call to every worker at once, through
+/// one `call.gather`, and gathers the replies, in no order. A worker that
+/// has not answered by the deadline counts as a [`Error::Cancelled`]
+/// failure.
+impl IntoFuture for Broadcast {
+    type Output = Gather<Payload, Unordered>;
+    type IntoFuture = Pin<Box<dyn Future<Output = Gather<Payload, Unordered>>>>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(async move {
+            let args = match payload_to_wit(self.args) {
+                Ok(args) => args,
+                Err(e) => return Gather::from_results([Err(e)]),
+            };
+            let gather = host::Gather::new();
+            if let Err(e) = gather.add_all(self.function, args, self.shorten) {
+                return Gather::from_results([Err(e)]);
+            }
+            let mut replies = Vec::new();
+            while let Some((_, reply)) = gather.next().await {
+                replies.push(reply.and_then(payload_from_wit));
+            }
+            Gather::from_results(replies)
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Value;
-    use crate::law::{Idempotent, Once, ReadOnly};
+    use crate::law::{Once, ReadOnly};
+    use crate::{Value, law::Idempotent};
 
     fn args() -> Payload {
         Payload::encode(&Value::List(vec![Value::Text("ada".into())])).unwrap()
-    }
-
-    impl<L: Law> Call<L, Deadline> {
-        fn send_through(
-            self,
-            host: impl FnMut(Option<&[u8]>, u32, &str, Payload, u64) -> Result<Payload, Error>,
-        ) -> Result<Payload, Error> {
-            let deadline = self.deadline;
-            self.bounded(deadline).send_through(host)
-        }
-    }
-
-    fn ok() -> Result<Payload, Error> {
-        Payload::encode(&Value::Text("done".into()))
-    }
-
-    #[test]
-    fn deadlines_meet() {
-        let soon = Deadline::after(Duration::from_millis(10));
-        let later = Deadline::after(Duration::from_secs(10));
-        assert_eq!(soon.min(later), soon);
-        assert_eq!(later.min(soon), soon);
-        assert!(!later.has_passed());
-        assert!(later.remaining() > Duration::from_secs(9));
-        let passed = Deadline::after(Duration::ZERO);
-        assert!(passed.has_passed());
-        assert_eq!(passed.remaining(), Duration::ZERO);
-    }
-
-    #[test]
-    fn a_once_call_is_sent_once() {
-        const CHARGE: Function<Once> = Function::new("billing.charge");
-        let mut sent = Vec::new();
-        for call in [CHARGE.call_any(args()), CHARGE.call_key("order-7", args())] {
-            sent.clear();
-            let err = call
-                .within(Duration::from_secs(5))
-                .send_through(|key, _, f, _, _| {
-                    sent.push((format!("{key:?}"), f.to_string()));
-                    Err(Error::Unavailable("down".into()))
-                })
-                .unwrap_err();
-            assert!(matches!(err, Error::Unavailable(_)));
-            assert_eq!(sent.len(), 1, "{sent:?}");
-            assert_eq!(sent[0].1, "billing.charge");
-        }
-    }
-
-    #[test]
-    fn a_repeatable_call_is_retried_on_the_next_worker() {
-        const PUT: Function<Idempotent> = Function::new("notes.put");
-        let mut sent = Vec::new();
-        let reply = PUT
-            .call_key("ada", args())
-            .within(Duration::from_secs(5))
-            .retry(2)
-            .send_through(|key, n, _, payload, _| {
-                assert_eq!(payload.decode().unwrap(), args().decode().unwrap());
-                assert_eq!(key, Some(&b"ada"[..]));
-                sent.push(n);
-                if sent.len() < 3 {
-                    Err(Error::Timeout)
-                } else {
-                    ok()
-                }
-            })
-            .unwrap();
-        assert_eq!(reply.decode().unwrap(), Value::Text("done".into()));
-        // Each attempt asks for the next worker of the host's order.
-        assert_eq!(sent, vec![0, 1, 2]);
-
-        // Without a key, the host chooses again for every attempt.
-        let mut any = 0;
-        PUT.call_any(args())
-            .within(Duration::from_secs(5))
-            .retry(1)
-            .send_through(|key, _, _, _, _| {
-                assert_eq!(key, None);
-                any += 1;
-                if any < 2 {
-                    Err(Error::Unavailable("gone".into()))
-                } else {
-                    ok()
-                }
-            })
-            .unwrap();
-        assert_eq!(any, 2);
-    }
-
-    #[test]
-    fn only_passing_failures_are_retried() {
-        const GET: Function<ReadOnly> = Function::new("notes.get");
-        let mut sent = 0;
-        let err = GET
-            .call_any(args())
-            .within(Duration::from_secs(5))
-            .retry(3)
-            .hedge_after(Duration::from_millis(5))
-            .send_through(|_, _, _, _, _| {
-                sent += 1;
-                Err(Error::Invalid("bad arguments".into()))
-            })
-            .unwrap_err();
-        assert!(matches!(err, Error::Invalid(_)));
-        assert_eq!(sent, 1);
-    }
-
-    #[test]
-    fn nothing_is_sent_after_the_deadline() {
-        const GET: Function<ReadOnly> = Function::new("notes.get");
-        let mut sent = 0;
-        let err = GET
-            .call_any(args())
-            .by(Deadline::after(Duration::ZERO))
-            .retry(3)
-            .send_through(|_, _, _, _, _| {
-                sent += 1;
-                ok()
-            })
-            .unwrap_err();
-        assert!(matches!(err, Error::Timeout));
-        assert_eq!(sent, 0);
-
-        // A reply after the deadline is dropped.
-        let err = GET
-            .call_any(args())
-            .within(Duration::from_millis(20))
-            .send_through(|_, _, _, _, _| {
-                std::thread::sleep(Duration::from_millis(30));
-                ok()
-            })
-            .unwrap_err();
-        assert!(matches!(err, Error::Timeout));
-    }
-
-    #[test]
-    fn each_attempt_hands_the_host_the_time_left() {
-        const GET: Function<ReadOnly> = Function::new("notes.get");
-        let mut left = Vec::new();
-        let err = GET
-            .call_any(args())
-            .within(Duration::from_secs(30))
-            .retry(1)
-            .send_through(|_, _, _, _, within| {
-                left.push(Duration::from_nanos(within));
-                std::thread::sleep(Duration::from_millis(20));
-                Err(Error::Timeout)
-            })
-            .unwrap_err();
-        assert!(matches!(err, Error::Timeout));
-        // Each attempt gets what is left then: neither more than the
-        // deadline, nor a fixed span of the host's.
-        assert_eq!(left.len(), 2);
-        assert!(left[0] <= Duration::from_secs(30), "{left:?}");
-        assert!(left[0] > Duration::from_secs(29), "{left:?}");
-        assert!(left[1] + Duration::from_millis(20) <= left[0], "{left:?}");
     }
 
     #[test]
@@ -582,15 +229,16 @@ mod tests {
     }
 
     #[test]
-    fn a_scope_bounds_its_calls() {
-        const GET: Function<ReadOnly> = Function::new("notes.get");
-        let scope = Deadline::after(Duration::from_millis(5));
-        let own = GET.call_any(args()).within(Duration::from_secs(5));
-        assert_eq!(own.bounded(scope).deadline, scope);
-        let sooner = Deadline::after(Duration::from_millis(1));
-        let own = GET.call_any(args()).by(sooner);
-        assert_eq!(own.bounded(scope).deadline, sooner);
-        let none = GET.call_any(args());
-        assert_eq!(none.bounded(scope).deadline, scope);
+    fn within_only_states_a_bound() {
+        const PUT: Function<Idempotent> = Function::new("notes.put");
+        const CHARGE: Function<Once> = Function::new("billing.charge");
+        assert_eq!(PUT.call_any(args()).shorten, None);
+        let call = CHARGE
+            .call_key("order-7", args())
+            .within(Duration::from_millis(5));
+        assert_eq!(call.shorten, Some(5_000_000));
+        assert!(matches!(call.route, Route::Key(ref k) if k == b"order-7"));
+        let all = PUT.broadcast(args()).within(Duration::MAX);
+        assert_eq!(all.shorten, Some(u64::MAX));
     }
 }

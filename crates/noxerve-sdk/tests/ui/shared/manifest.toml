@@ -6,6 +6,7 @@
 id = "org.noxerve.test.shared"
 name = "Shared WIT cases"
 version = "0.1.0"
+min-level = 2
 world = "example:shared/service@0.1.0"
 
 [interfaces]

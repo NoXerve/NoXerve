@@ -149,9 +149,13 @@ impl WorkerState {
     /// The deadline of a call the component makes now. It is that of the
     /// call the component runs, or `shorten` from now if that is sooner,
     /// and never later. Outside any call there is nothing to inherit, and
-    /// the call must give `shorten`.
+    /// the call must give `shorten`. A `shorten` past the host's limit
+    /// leaves the inherited deadline, which no deadline the host takes is
+    /// past; outside any call it is refused.
     fn call_deadline(&self, shorten: Option<u64>) -> Result<Deadline, CallFailure> {
+        let inherited = self.context().deadline;
         let stated = match shorten.map(Duration::from_nanos) {
+            Some(d) if d > MAX_WITHIN && inherited.is_some() => None,
             Some(d) if d > MAX_WITHIN => {
                 return Err(CallFailure::Invalid(format!(
                     "a deadline {d:?} away is past the host's limit of a day, {MAX_WITHIN:?}"
@@ -160,7 +164,7 @@ impl WorkerState {
             Some(d) => Some(self.mesh.driver.deadline(d)),
             None => None,
         };
-        match (self.context().deadline, stated) {
+        match (inherited, stated) {
             (Some(inherited), Some(stated)) => Ok(inherited.min(stated)),
             (Some(inherited), None) => Ok(inherited),
             (None, Some(stated)) => Ok(stated),

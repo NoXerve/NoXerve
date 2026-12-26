@@ -1,6 +1,6 @@
 # The next Rust SDK
 
-Status: planned. This is a design for review, and none of it is built. [sdk.md](sdk.md) describes the SDK that exists. This document replaces it once the steps in [Order of work](#order-of-work) are done.
+Status: in progress. This is a design for review, built step by step; [Built so far](#built-so-far) says which of the steps below are built. [sdk.md](sdk.md) describes the SDK that exists. This document replaces it once the steps in [Order of work](#order-of-work) are done.
 
 A NoXerve program should read like the problem it solves, with nothing about the network in it. The next SDK has one goal for the code a person writes and five rules for what it refuses.
 
@@ -420,7 +420,7 @@ let total: Sum<u64> = self.count(&query).on_all().all().await?;
 - the link to its worker closes;
 - the deadline of the call it runs for passes. The host carries that deadline.
 
-**Every call ends by its parent's remaining deadline, or by one the caller states, never later.** A caller may state a shorter bound for one call, `.within(d)`, which the `call` import takes as `shorten`. It can only end the call sooner. A call made outside any call, from `start`, has no deadline to inherit, so it must state its own. The host refuses such a call without one with `invalid`, naming the rule (`a_call_outside_any_call_without_a_bound_is_refused`). The SDK is to require `.within(d)` there at compile time too, with the compile-fail test `start_call_without_within`, in the step that adds `.within`; neither is built yet. A nested call has the deadline of its call, or the sooner one it states (`a_nested_call_has_the_deadline_of_its_call_or_a_sooner_one`). When a call's deadline passes, or its caller goes away, the host cancels it where it runs, and its waits on the host end, which frees its slot (`a_running_call_is_dropped_when_its_deadline_passes`). Level 1's `peer` interface is released and keeps its own rule in a component of level 1: a call without `within` ends by the host's deadline. In a component of level 2, its calls and the callables it invokes end by the deadline of the call they are made for too, or sooner, and end with that call when it is cancelled (`a_level_one_call_from_level_two_ends_by_the_deadline_of_its_call`).
+**Every call ends by its parent's remaining deadline, or by one the caller states, never later.** A caller may state a shorter bound for one call, `.within(d)`, which the `call` import takes as `shorten`. It can only end the call sooner. A call made outside any call, from `start`, has no deadline to inherit, so it must state its own. The host refuses such a call without one with `invalid`, naming the rule (`a_call_outside_any_call_without_a_bound_is_refused`). The SDK requires `.within(d)` there at compile time too: a call made in `start` without one does not compile (`start_call_without_within`). A nested call has the deadline of its call, or the sooner one it states (`a_nested_call_has_the_deadline_of_its_call_or_a_sooner_one`). When a call's deadline passes, or its caller goes away, the host cancels it where it runs, and its waits on the host end, which frees its slot (`a_running_call_is_dropped_when_its_deadline_passes`). Level 1's `peer` interface is released and keeps its own rule in a component of level 1: a call without `within` ends by the host's deadline. In a component of level 2, its calls and the callables it invokes end by the deadline of the call they are made for too, or sooner, and end with that call when it is cancelled (`a_level_one_call_from_level_two_ends_by_the_deadline_of_its_call`).
 
 **Calls that come back.** A hosted component runs one call at a time, until the asynchronous platform interface lets it run several. Two rules cover calls that come back to a worker:
 
@@ -434,7 +434,7 @@ let total: Sum<u64> = self.count(&query).on_all().all().await?;
 |---|---|---|
 | a call naming a worker; asking which workers placement gives a key | compile | ``no method named `on_worker` ``, ``cannot find function `place` `` (G1) |
 | `.retry(n)`, `.hedge_after(d)`, `.by(t)` | compile | ``no method named `retry` found``. The note says NoXerve repeats calls by the callee's law. |
-| a call from `start` without `.within(d)` | compile, once the SDK has `.within` | `start_call_without_within` (not built yet); the host refuses it with `invalid` now |
+| a call from `start` without `.within(d)` | compile | `start_call_without_within`; the host refuses it with `invalid` too |
 | a call value that is never awaited or spread | compile, as a warning that CI denies | ``unused `Call` that must be used`` |
 | a function of a service the struct does not import | compile | ``no field `billing` on `Shop` `` |
 | an import whose exporter's law is weaker than the one the stub was generated with | host, at link time | the package does not start, naming the function and both laws |
@@ -1275,7 +1275,7 @@ Every choice above, against the [design principles](README.md#design-principles)
 |---|---|---|
 | No target, hold operation or query names a worker, and `peers()` leaves | 1 (placement transparency), 11 (zero center) | compile-fail `call_a_worker`, `place_a_key`, `peers_removed`; WIT test `the_user_world_names_no_worker` |
 | No duration in services and no clock import | 7 (event-based), [zero time](decisions.md#what-noxerve-does-not-build) | compile-fail `no_duration`; WIT test `the_user_world_takes_no_duration`; pack refusal `clock_import` |
-| Deadlines set at the edge and carried by the host, shortened and never extended | 1 (failure stays visible), G4 | compile-fail `client_without_deadline`, `start_call_without_within` (planned, not built yet); host tests `a_call_ends_by_the_deadline_of_the_call_it_runs_for`, `shortening_ends_a_call_sooner_and_never_extends_it`, `a_nested_call_has_the_deadline_of_its_call_or_a_sooner_one`, `a_level_one_call_from_level_two_ends_by_the_deadline_of_its_call` and `a_call_outside_any_call_without_a_bound_is_refused` |
+| Deadlines set at the edge and carried by the host, shortened and never extended | 1 (failure stays visible), G4 | compile-fail `start_call_without_within`, and `client_without_deadline` (planned, with the client-call change); host tests `a_call_ends_by_the_deadline_of_the_call_it_runs_for`, `shortening_ends_a_call_sooner_and_never_extends_it`, `a_nested_call_has_the_deadline_of_its_call_or_a_sooner_one`, `a_level_one_call_from_level_two_ends_by_the_deadline_of_its_call` and `a_call_outside_any_call_without_a_bound_is_refused` |
 | Repetition chosen by NoXerve from the callee's law | 2 (freedom and restraint), G3, G11 | compile-fail `retry_removed`, `hedge_removed`; `the_callee_law_decides_retries` |
 | Laws as attributes, grades as types | 2 (code that relies on a law it was not given does not compile), checklist question 4 (one declaration per name) | compile-fail `missing_law`, `write_in_read_only`, `once_from_idempotent`, `linearizable_from_idempotent`, `view_escapes`; pack refusal `declared_twice`; host tests of the grade monitor |
 | Typed calls generated from the interface | 14 (the WIT stays the contract), 16 (shallow nesting) | compile-fail `stale_wit`, `wit_mismatch`; `hot_paths_are_shallow` |
@@ -1305,8 +1305,8 @@ Every refusal is a test:
 | `stale_wit`, `wit_mismatch` (new) | a checked-in WIT that differs from the code; an `impl` that differs from a given WIT | compile |
 | `write_in_read_only`, `once_from_idempotent`, `linearizable_from_idempotent` (new) | grades | compile |
 | `view_escapes` (new) | `self`, or a handle, kept past the call | compile |
-| `retry_removed`, `hedge_removed`, `no_duration` (new; they replace `retry_once`, `hedge_once`, `call_without_deadline` and `broadcast_without_deadline`) | `.retry(..)`, `.hedge_after(..)`, `.within(..)`, `.by(..)`, `Deadline` | compile |
-| `client_without_deadline` (new) | awaiting a call from a client with no deadline | compile |
+| `retry_removed`, `hedge_removed`, `no_duration` (new; they replace `retry_once`, `hedge_once`, `call_without_deadline` and `broadcast_without_deadline`) | `.retry(..)`, `.hedge_after(..)`, `.by(..)`, `Deadline`, `scope(..)`; `.within(d)` stays, and only shortens | compile |
+| `client_without_deadline` (new; planned, with the client-call change) | awaiting a call from a client with no deadline | compile |
 | `call_a_worker`, `place_a_key` (kept), `peers_removed` (new) | a worker as a target; `place`; `peers` | compile |
 | `fabricated_key`, `string_for_key` (new) | building an `EffectKey`; a `String` as a callee's effect key | compile |
 | `cas_on_merge`, `merge_on_linearizable`, `cas_with_value`, `cas_twice` (new) | the wrong method for the kind; a value instead of a read; a read spent twice | compile |
@@ -1461,3 +1461,11 @@ It also names other runtime work that has not started. A step that waits on noth
 | 26 | `sdk.md`, `primitives.md` and `contract.md` describe what each step built. Rule S3 reads: "every call ends by its caller's deadline or a cancel, and service code sets no duration". | the docs CI checks | each step, as it lands |
 
 Steps 1 to 13 wait on nothing that is in flight, except the parts marked. Services can be written against them now. A service written at step 13 changes only by deletions when steps 14 to 16 land, and π gains its speedup at step 14 without a change to its code.
+
+### Built so far
+
+- **Step 6.** `.retry(n)` and `.hedge_after(d)` are gone, and so is any other repetition setting: NoXerve sends a call again only as the callee's law allows (`retry_removed`, `hedge_removed`, `the_callee_law_decides_retries`).
+- **Step 14, the SDK side.** A spread polls all its calls at once, and so does `join!`: a spread from an SDK component has several calls in flight at once (`a_spread_has_its_calls_in_flight_at_once`). An error ends the gather and drops the calls still running, and a satisfied `first` or `at_least` drops the rest; dropping a call cancels it where it runs (`an_error_cancels_the_siblings`, `a_gather_cancels_what_it_no_longer_needs`, each with the calls guest and with a guest built with the SDK). The π speedup check still waits on the deterministic runtime core, and `on_held` hooks that wait come with step 9's hold fields.
+- **Step 15, but for clients.** `by`, `Deadline` and `scope(within, ..)` are gone, `.within(d)` only shortens, and `Error` is level 2's `failure`, with `Cancelled` in place of `Timeout` (`no_duration`, `start_call_without_within`, and the deadline tests of the calls guest and of the SDK guest). The client rule (`client_without_deadline`) is settled with the planned client-call change, in which a client's call ends by its answer, by its link closing or by membership's verdict; until then a client's `Options.deadline` stays as it is.
+
+The SDK of this release builds components of level 2 only: a service's manifest declares `min-level = 2`, and its world includes `service-worker@1.2.0`, or the service does not compile. The host still runs components of level 1, linked beside level 2 for one release, so a package built with the previous SDK keeps running, and a guest of level 1 built without the SDK keeps that tested (`tests/level-one-guest`); NoxShell stays on the previous SDK until it moves. The components NoXerve's own tests run are built from source in CI, and `make testdata` builds them locally; none is checked in.

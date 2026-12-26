@@ -464,8 +464,6 @@ pub(crate) fn too_new(manifest: &Manifest) -> Option<String> {
 mod tests {
     use super::*;
     use noxerve_pkg::signing::SigningKey;
-
-    const HELLO_WASM: &[u8] = include_bytes!("../testdata/hello.wasm");
     const HELLO_MANIFEST: &str = include_str!("../testdata/hello.toml");
 
     /// The hello package, packed into `dir`, with `version`.
@@ -475,7 +473,7 @@ mod tests {
         let manifest =
             HELLO_MANIFEST.replace("version = \"0.1.0\"", &format!("version = \"{version}\""));
         std::fs::write(src.join("manifest.toml"), manifest).unwrap();
-        std::fs::write(src.join("service.wasm"), HELLO_WASM).unwrap();
+        std::fs::write(src.join("service.wasm"), crate::testdata::hello()).unwrap();
         noxerve_pkg::pack(&src, &dir.join("dist")).unwrap()
     }
 
@@ -515,17 +513,17 @@ mod tests {
     /// refused at install, and nothing of it is stored.
     #[test]
     fn a_package_above_the_nodes_level_is_not_stored() {
+        if crate::testdata::skip() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src");
         std::fs::create_dir_all(&src).unwrap();
         let newer = ApiLevel::NEWEST.get() + 1;
-        let manifest = HELLO_MANIFEST.replace(
-            "version = \"0.1.0\"",
-            &format!("version = \"0.1.0\"\nmin-level = {newer}"),
-        );
+        let manifest = HELLO_MANIFEST.replace("min-level = 2", &format!("min-level = {newer}"));
         assert_ne!(manifest, HELLO_MANIFEST);
         std::fs::write(src.join("manifest.toml"), manifest).unwrap();
-        std::fs::write(src.join("service.wasm"), HELLO_WASM).unwrap();
+        std::fs::write(src.join("service.wasm"), crate::testdata::hello()).unwrap();
         let package = noxerve_pkg::pack(&src, &dir.path().join("dist")).unwrap();
         let store = PackageStore::new(&dir.path().join("host"), InstallPolicy::AllowUnsigned);
         let r = store.install(&package);
@@ -538,6 +536,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_store_is_this_accounts_alone() {
+        if crate::testdata::skip() {
+            return;
+        }
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let package = pack(dir.path(), "0.1.0");
@@ -569,6 +570,9 @@ mod tests {
 
     #[test]
     fn a_trust_set_admits_only_its_publishers_packages() {
+        if crate::testdata::skip() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let k = keys();
         let store = signed_store(dir.path(), &k);
@@ -632,6 +636,9 @@ mod tests {
 
     #[test]
     fn development_stores_take_unsigned_packages_but_not_broken_signatures() {
+        if crate::testdata::skip() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let k = keys();
         let store = PackageStore::new(&dir.path().join("host"), InstallPolicy::AllowUnsigned);
@@ -663,6 +670,9 @@ mod tests {
 
     #[test]
     fn a_package_installed_unsigned_takes_a_signature_later() {
+        if crate::testdata::skip() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let k = keys();
         let package = pack(dir.path(), "0.1.0");
@@ -682,6 +692,9 @@ mod tests {
 
     #[test]
     fn revocation_lists_revoke_packages_and_publishers_and_only_go_forward() {
+        if crate::testdata::skip() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let k = keys();
         let store = signed_store(dir.path(), &k);

@@ -1,0 +1,20 @@
+// What the tests give the guest: the `park` interface of the calls guest
+// (../../../../calls-guest/wit/guest.wit), which the tests' host links.
+package test:calls@0.1.0;
+
+interface park {
+    /// Waits until the test releases `tag`, and gives what it released
+    /// it with.
+    park: async func(tag: string) -> string;
+    /// Tells the test that `what` ran.
+    note: func(what: string);
+    /// Whether `lifecycle.start` calls the group: when the test asks, it
+    /// waits on the tag `start`, then calls.
+    starting: func() -> bool;
+    /// Whether `lifecycle.start` notes `start-spin`, then runs on and
+    /// never waits on the host.
+    spinning: func() -> bool;
+    /// The deadline of the call the guest runs now, in ticks of its
+    /// worker's pacer, if it runs for one.
+    deadline: func() -> option<u64>;
+}

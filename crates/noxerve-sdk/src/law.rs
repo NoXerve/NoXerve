@@ -5,20 +5,28 @@
 //! reads it and gives each of the service's functions a
 //! [`Function`](crate::Function) handle typed by its law: [`ReadOnly`],
 //! [`Idempotent`], [`Once`], or [`Keyed`] for a `once` function that names
-//! an effect key. Only handles to functions that [`MayRepeat`] have `retry`
-//! and `hedge_after`, so code that would send a `once` call twice does not
-//! compile, unless the callee takes each of its effect keys once.
+//! an effect key. No call sets a retry: NoXerve repeats a call only as its
+//! callee's law allows.
 //!
 //! In a service written with `#[noxerve::service]` on its `impl`, a
 //! function's law is also the grade of its `self`: the view of the service
 //! that the function runs with. [`MayMerge`], [`MayAct`] and
 //! [`CallableFrom`] bound what each grade may do, so a `read-only` function
 //! that writes, or that calls a function that may write, does not compile.
+//! `start` runs with the grade [`Start`], which may do what a `once`
+//! function may, and whose calls have no deadline to inherit.
 
-/// A function law: [`ReadOnly`], [`Idempotent`], [`Once`] or [`Keyed`].
+/// A function law: [`ReadOnly`], [`Idempotent`], [`Once`] or [`Keyed`];
+/// or [`Start`], the grade of `start`.
 pub trait Law: sealed::Sealed {
     /// The law's name in `[laws]`.
     const NAME: &'static str;
+
+    /// Whether the calls made under this grade have a deadline to inherit:
+    /// [`Inherits`](crate::calls::Inherits), or
+    /// [`Unbounded`](crate::calls::Unbounded) in `start`.
+    #[doc(hidden)]
+    type Bound;
 }
 
 /// `read-only`: the function changes nothing, so a call may be retried,
@@ -42,31 +50,34 @@ pub struct Once;
 #[derive(Clone, Copy, Debug)]
 pub struct Keyed;
 
+/// The grade of `start`: it may do what a `once` function may, and it
+/// runs for no call, so the calls it makes have no deadline to inherit,
+/// and each states one with `.within(d)`.
+#[derive(Clone, Copy, Debug)]
+pub struct Start;
+
+use crate::calls::{Inherits, Unbounded};
+
 impl Law for ReadOnly {
     const NAME: &'static str = "read-only";
+    type Bound = Inherits;
 }
 impl Law for Idempotent {
     const NAME: &'static str = "idempotent";
+    type Bound = Inherits;
 }
 impl Law for Once {
     const NAME: &'static str = "once";
+    type Bound = Inherits;
 }
 impl Law for Keyed {
     const NAME: &'static str = "once";
+    type Bound = Inherits;
 }
-
-/// The laws under which a call may be sent more than once: [`ReadOnly`],
-/// [`Idempotent`] and [`Keyed`]. `retry` and `hedge_after` need it.
-#[diagnostic::on_unimplemented(
-    message = "a `once` function is never sent twice: `retry` and `hedge_after` need a `read-only` or `idempotent` function, or a `once` function with an effect key",
-    label = "this function's law is `{Self}`",
-    note = "rule S2: a function that is not idempotent is declared so, and nothing repeats it; declare it `idempotent` in [laws] only if running it twice has the effect of running it once, or name its effect key (`{{ law = \"once\", effect-key = \"..\" }}`) so that the callee takes each key once"
-)]
-pub trait MayRepeat: Law {}
-
-impl MayRepeat for ReadOnly {}
-impl MayRepeat for Idempotent {}
-impl MayRepeat for Keyed {}
+impl Law for Start {
+    const NAME: &'static str = "start";
+    type Bound = Unbounded;
+}
 
 /// The laws whose functions may write merge state and call functions that
 /// may write: [`Idempotent`], [`Keyed`] and [`Once`]. A function's law is
@@ -82,6 +93,7 @@ pub trait MayMerge: Law {}
 impl MayMerge for Idempotent {}
 impl MayMerge for Keyed {}
 impl MayMerge for Once {}
+impl MayMerge for Start {}
 
 /// The laws whose functions may act once: write linearizable state,
 /// compare-and-set, use a hold, and call unkeyed `once` functions:
@@ -95,6 +107,7 @@ pub trait MayAct: MayMerge {}
 
 impl MayAct for Keyed {}
 impl MayAct for Once {}
+impl MayAct for Start {}
 
 /// `Self`, a callee's law, may be called from a function whose law is `G`:
 /// `read-only` from every function; `idempotent` and keyed `once` from
@@ -110,13 +123,12 @@ impl<G: MayMerge> CallableFrom<G> for Idempotent {}
 impl<G: MayMerge> CallableFrom<G> for Keyed {}
 impl<G: MayAct> CallableFrom<G> for Once {}
 
-/// The laws under which this worker may run a call of the function itself,
-/// in place, rather than send it: [`ReadOnly`], [`Idempotent`] and
-/// unkeyed [`Once`]. A keyed `once` function runs only through its effect
-/// record, which takes each key once whichever worker a copy reaches, and
-/// a body run in place writes none. So a call of a keyed function has no
-/// body to run here, and [`Call::on_all`](crate::calls::Call::on_all)
-/// does not compile for it.
+/// The laws whose calls may go to every worker at once:
+/// [`ReadOnly`], [`Idempotent`] and unkeyed [`Once`]. A keyed `once`
+/// function runs only through its effect record, which takes each key
+/// once whichever worker a copy reaches, so
+/// [`Call::on_all`](crate::calls::Call::on_all), which sends the same
+/// key to every worker, does not compile for it.
 #[diagnostic::on_unimplemented(
     message = "a `once` function with an effect key runs only through its effect record, never in place on the calling worker",
     label = "a keyed `once` function",
@@ -134,4 +146,5 @@ mod sealed {
     impl Sealed for super::Idempotent {}
     impl Sealed for super::Once {}
     impl Sealed for super::Keyed {}
+    impl Sealed for super::Start {}
 }

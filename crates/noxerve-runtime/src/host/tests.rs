@@ -11,11 +11,11 @@ use noxerve_pkg::Law;
 use wasmtime::StoreLimitsBuilder;
 use wasmtime::component::Val;
 
-pub(super) const HELLO_WASM: &[u8] = include_bytes!("../../testdata/hello.wasm");
+/// The hello component's manifest; the component itself is built from
+/// source (crate::testdata).
 pub(super) const HELLO_MANIFEST: &str = include_str!("../../testdata/hello.toml");
 /// A service that writes to its storage spaces (examples/files), with
 /// a `/data` of 1 MiB.
-const FILES_WASM: &[u8] = include_bytes!("../../testdata/files.wasm");
 const FILES_MANIFEST: &str = include_str!("../../testdata/files.toml");
 
 /// The state of a component that runs on the worker of `mesh`.
@@ -207,7 +207,7 @@ pub(super) async fn spawn_with(
     manifest: Manifest,
     kernel: Option<crate::kernel::Kernel>,
 ) -> Result<Hosted, HostError> {
-    spawn_component(root, HELLO_WASM, manifest, kernel, None).await
+    spawn_component(root, crate::testdata::hello(), manifest, kernel, None).await
 }
 
 /// Hosts `wasm` as the service `manifest` describes, with the grant
@@ -282,6 +282,9 @@ async fn hello(root: &Path) -> Hosted {
 
 #[tokio::test]
 async fn the_manifest_says_who_may_call_and_the_guest_sees_its_caller() {
+    if crate::testdata::skip() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let text = format!(
         "{HELLO_MANIFEST}\n[access]\n\"*\" = [\"authenticated\"]\n\
@@ -354,6 +357,9 @@ async fn the_manifest_says_who_may_call_and_the_guest_sees_its_caller() {
 /// the SDK leaves that to the host.
 #[tokio::test]
 async fn a_component_cannot_call_its_own_worker() {
+    if crate::testdata::skip() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let w = hello(dir.path()).await;
     let mut c = Component::on(w.mesh(), &[]);
@@ -370,16 +376,12 @@ async fn a_component_cannot_call_its_own_worker() {
     }
 }
 
-/// The SDK knows the host's refusal of a call with no other worker by
-/// the same words: a change to one is a change to both.
+/// The host's refusal of a level-1 call with no other worker keeps the
+/// words the SDK of level 1 reads, for the packages built with it. The
+/// SDK of level 2 reads none: the host runs such a call in place.
 #[test]
-fn the_sdk_reads_the_refusal_of_a_call_with_no_other_worker_as_the_host_writes_it() {
-    let sdk = include_str!("../../../noxerve-sdk/src/calls.rs");
-    let constant = format!("const NO_OTHER_WORKER: &str = \"{NO_OTHER_WORKER}\";");
-    assert!(
-        sdk.contains(&constant),
-        "the SDK's calls.rs has no `{constant}`"
-    );
+fn the_refusal_of_a_call_with_no_other_worker_keeps_its_words() {
+    assert_eq!(NO_OTHER_WORKER, "no-other-worker:");
 }
 
 #[test]
@@ -391,6 +393,9 @@ fn short_names() {
 
 #[tokio::test]
 async fn hosts_the_hello_service() {
+    if crate::testdata::skip() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let mut w = hello(dir.path()).await;
     let me = w.id();
@@ -505,14 +510,15 @@ async fn hosts_the_hello_service() {
             .unwrap(),
         vec![Val::Option(None)]
     );
-    // A call by key has no other worker to run on: there is nobody else
-    // in its view.
+    // Called here, `relay` runs for no call, so its call by key has no
+    // deadline to inherit, and the host refuses it.
     let relayed = w
         .call("greet.relay", &[Val::String("ada".into())])
         .await
         .unwrap();
     assert!(
-        matches!(&relayed[..], [Val::Result(Err(Some(_)))]),
+        matches!(&relayed[..], [Val::Result(Err(Some(e)))]
+            if matches!(&**e, Val::String(m) if m.contains("no deadline to inherit"))),
         "{relayed:?}"
     );
 
@@ -561,6 +567,9 @@ async fn hosts_the_hello_service() {
 
 #[tokio::test]
 async fn calls_with_noxdatatype_values() {
+    if crate::testdata::skip() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let mut w = hello(dir.path()).await;
     let me = w.id();
@@ -622,6 +631,9 @@ async fn calls_with_noxdatatype_values() {
 
 #[tokio::test]
 async fn own_callables_are_handed_back_to_the_sdk() {
+    if crate::testdata::skip() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let mut w = hello(dir.path()).await;
     let state = w.store.data_mut();
@@ -673,9 +685,15 @@ async fn own_callables_are_handed_back_to_the_sdk() {
 /// The files service, as a worker whose directory is `root`.
 async fn files(root: &Path, assets: &Path) -> Hosted {
     let manifest = Manifest::parse(FILES_MANIFEST).unwrap();
-    let mut w = spawn_component(root, FILES_WASM, manifest, None, Some(assets.into()))
-        .await
-        .unwrap();
+    let mut w = spawn_component(
+        root,
+        crate::testdata::files(),
+        manifest,
+        None,
+        Some(assets.into()),
+    )
+    .await
+    .unwrap();
     w.start(&mut None).await.unwrap().unwrap();
     w
 }
@@ -749,6 +767,9 @@ async fn write_raw(
 
 #[tokio::test]
 async fn a_component_cannot_pass_the_size_of_its_space() {
+    if crate::testdata::skip() {
+        return;
+    }
     const KIB: u64 = 1024;
     const MIB: u64 = 1024 * KIB;
     let dir = tempfile::tempdir().unwrap();
@@ -792,12 +813,16 @@ async fn a_component_cannot_pass_the_size_of_its_space() {
     // The standard library's own writes stop there too. It writes
     // through the preview 1 adapter that Rust's wasm32-wasip2 target
     // embeds, which reports a failed stream write as an I/O error
-    // without asking for its code.
+    // without asking for its code; newer releases of the standard library
+    // name that kind `InputOutputError`.
     let Err((kind, written)) = fill(&mut w, "/data/a", MIB).await else {
         panic!("more than 1 MiB went into a space of 1 MiB");
     };
     assert!(
-        matches!(kind.as_str(), "StorageFull" | "Uncategorized"),
+        matches!(
+            kind.as_str(),
+            "StorageFull" | "Uncategorized" | "InputOutputError"
+        ),
         "{kind}"
     );
     assert_eq!(written, 0, "{written}");
@@ -944,6 +969,9 @@ fn the_user_world_names_no_worker() {
 /// when it loads.
 #[tokio::test]
 async fn a_package_above_the_nodes_level_is_refused() {
+    if crate::testdata::skip() {
+        return;
+    }
     use noxerve_version::ApiLevel;
     let dir = tempfile::tempdir().unwrap();
     let newer = ApiLevel::new(ApiLevel::NEWEST.get() + 1).unwrap();

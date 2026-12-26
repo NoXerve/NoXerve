@@ -2,7 +2,6 @@
 **/target
 *.wasm
 *.nox
-!**/testdata/*.wasm
 .DS_Store
 *.pem
 *.key

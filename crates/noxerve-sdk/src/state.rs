@@ -44,12 +44,12 @@ impl State {
 
     /// Writes `value` under `key`.
     pub fn put(&self, key: impl AsRef<[u8]>, value: &Value) -> Result<(), Error> {
-        self.store.put(key.as_ref(), Payload::encode(value)?)
+        Ok(self.store.put(key.as_ref(), Payload::encode(value)?)?)
     }
 
     /// Removes `key`.
     pub fn remove(&self, key: impl AsRef<[u8]>) -> Result<(), Error> {
-        self.store.remove(key.as_ref())
+        Ok(self.store.remove(key.as_ref())?)
     }
 
     /// Refused at compile time: declared state has no read-modify-write.

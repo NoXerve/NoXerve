@@ -2,6 +2,8 @@
 id = "org.noxerve.example.files"
 name = "Files"
 version = "0.1.0"
+# Level 2: built with the SDK, which builds level 2 only.
+min-level = 2
 description = "Writes, reads and removes files in its storage spaces."
 world = "example:files/service@0.1.0"
 

@@ -1,0 +1,19 @@
+# A guest of the host's tests of the `call` interface built with the SDK
+# (src/host/tests/calls/sdk.rs): its spreads, joins and gathers, and the
+# deadlines of its calls, as a service writes them. It waits on the test
+# through `park`, as the calls guest does. Build with:
+# cargo build --release --target wasm32-wasip2
+[package]
+name = "noxerve-sdk-guest"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+noxerve-sdk = { path = "../../../noxerve-sdk" }
+
+[workspace]
