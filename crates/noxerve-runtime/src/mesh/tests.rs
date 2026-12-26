@@ -72,8 +72,6 @@ async fn bulk_frames_give_way_to_other_frames() {
     drop((out, bulk));
     writer.await.unwrap();
 }
-
-const HELLO_WASM: &[u8] = include_bytes!("../../testdata/hello.wasm");
 const HELLO_MANIFEST: &str = include_str!("../../testdata/hello.toml");
 
 /// Starts a worker that hosts the hello component on QUIC, joining
@@ -84,7 +82,14 @@ async fn worker(
     join: Option<&str>,
 ) -> (Arc<Mesh>, Worker, String) {
     let manifest = Manifest::parse(HELLO_MANIFEST).unwrap();
-    let wasm = Wasm::new(host.clone(), HELLO_WASM, manifest, "test", root).unwrap();
+    let wasm = Wasm::new(
+        host.clone(),
+        crate::testdata::hello(),
+        manifest,
+        "test",
+        root,
+    )
+    .unwrap();
     let mut builder = Worker::builder("").admit_any().wasm(wasm);
     if let Some(addr) = join {
         builder = builder.join(addr);
@@ -663,6 +668,9 @@ async fn calls_are_refused_until_access_is_set() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn two_workers_route_calls_lend_callables_and_replicate_state() {
+    if crate::testdata::skip() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let host = Arc::new(Host::new(None).unwrap());
     let (a, worker_a, at_a) = worker(&host, &dir.path().join("a"), None).await;

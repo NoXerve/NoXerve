@@ -66,15 +66,16 @@ pi:
 	grep -q 'example:pi/pi@0.1.0#hello: read-only' $(DIST)/pi.inspect
 	grep -q 'example:pi/pi@0.1.0#hits: read-only' $(DIST)/pi.inspect
 
-# Refresh the components the runtime's tests run (checked in, so tests need
-# no WebAssembly toolchain).
+# Build the components the tests run, from source: none is checked in. Each
+# test reads its component from the variable printed here, and is skipped
+# without it outside CI.
 testdata: example files pi
-	cp $(HELLO)/service.wasm crates/noxerve-runtime/testdata/hello.wasm
 	cp $(HELLO)/manifest.toml crates/noxerve-runtime/testdata/hello.toml
-	cp $(FILES)/service.wasm crates/noxerve-runtime/testdata/files.wasm
 	cp $(FILES)/manifest.toml crates/noxerve-runtime/testdata/files.toml
-	cp $(PI)/service.wasm crates/noxerve-runtime/testdata/pi.wasm
 	cp $(PI)/manifest.toml crates/noxerve-runtime/testdata/pi.toml
+	@echo "export NOXERVE_HELLO_WASM=$(abspath $(HELLO)/service.wasm)"
+	@echo "export NOXERVE_FILES_WASM=$(abspath $(FILES)/service.wasm)"
+	@echo "export NOXERVE_PI_WASM=$(abspath $(PI)/service.wasm)"
 
 clean-dist:
 	rm -rf $(DIST) $(HELLO)/service.wasm $(FILES)/service.wasm $(PI)/service.wasm

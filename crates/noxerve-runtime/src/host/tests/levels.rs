@@ -60,6 +60,9 @@ fn platform_imports(host: &Host, component: &wasmtime::component::Component) -> 
 
 #[test]
 fn a_component_at_level_two_links_every_interface_of_level_two() {
+    if crate::testdata::skip() {
+        return;
+    }
     let host = Host::new(None).unwrap();
     let user = host
         .compile(&component(LEVEL_TWO, "user"), ApiLevel::SECOND)
@@ -94,6 +97,9 @@ fn a_component_at_level_two_links_every_interface_of_level_two() {
 
 #[test]
 fn a_component_of_a_level_one_package_cannot_use_level_two() {
+    if crate::testdata::skip() {
+        return;
+    }
     let host = Host::new(None).unwrap();
     let wasm = component(LEVEL_TWO, "user");
     // Refused at load, naming the interface and the level it needs.
@@ -110,6 +116,9 @@ fn a_component_of_a_level_one_package_cannot_use_level_two() {
 
 #[tokio::test]
 async fn sends_outside_any_call_leave_no_count_behind() {
+    if crate::testdata::skip() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let mut w = hello(dir.path()).await;
     let state = w.store.data_mut();

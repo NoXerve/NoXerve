@@ -209,6 +209,10 @@ jobs:
       # Clippy first: it shares the dependency build with the tests.
       - name: Clippy
         run: cargo clippy ${{ needs.pick.outputs.packages || '--workspace' }} --all-targets --locked -- -D warnings
+      # The components the tests run, built from source (.github/testdata.sh).
+      - name: Test components
+        shell: bash
+        run: .github/testdata.sh
       # The protocol checks of crates/noxerve-check run on Linux only: they
       # drive the state machines in memory, with no network or clock, and
       # the same seed gives the same run on every OS.
@@ -298,6 +302,10 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Build
         run: cargo build ${{ needs.pick.outputs.packages || '--workspace' }} --all-targets --locked
+      # The components the tests run, built from source (.github/testdata.sh).
+      - name: Test components
+        shell: bash
+        run: .github/testdata.sh
       - name: Tests
         run: >
           cargo test --no-fail-fast --locked
@@ -326,6 +334,10 @@ jobs:
       # The tests of the check job. The programs that the end-to-end tests
       # start and the test harnesses of crates/noxerve-check and
       # crates/noxerve-sim are not counted.
+      # The components the tests run, built from source (.github/testdata.sh).
+      - name: Test components
+        shell: bash
+        run: .github/testdata.sh
       - name: Tests under coverage
         run: >
           cargo llvm-cov --no-report --no-fail-fast --workspace --locked
@@ -427,8 +439,8 @@ jobs:
       # Builds the component, then packs and inspects it with `cargo noxerve`,
       # which checks the component against its manifest.
       - run: make example
-      # The component the runtime's storage tests run: it must build, pack,
-      # and match the copy checked in under testdata.
+      # The component the runtime's storage tests run: it must build and
+      # pack, and its manifest match the copy kept under testdata.
       - run: cargo clippy --locked --release --target wasm32-wasip2 --manifest-path examples/files/Cargo.toml -- -D warnings
       - run: make files
       - run: cmp examples/files/manifest.toml crates/noxerve-runtime/testdata/files.toml
