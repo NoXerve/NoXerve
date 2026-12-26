@@ -149,8 +149,14 @@ impl HoldRt {
     ) {
         let end = chain.last().map(|m| &m.to);
         if end.is_some_and(|set| st.moves.iter().any(|m| m.from == *set)) {
-            let chain = st.moves.clone();
-            self.send_move(mesh, from, MoveRequest::Install { chain });
+            // Behind, it put aside what the candidate asked of it, if
+            // anything: that is asked again once it is installed (see the
+            // module `installs`).
+            if let Some(c) = st.candidate_mut() {
+                let out = c.abstains(from);
+                self.run(mesh, st, out);
+            }
+            self.install_behind(mesh, st, from);
             return;
         }
         // Pinned to a first set the moves do not start from, this worker's

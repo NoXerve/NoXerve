@@ -624,6 +624,110 @@ fn an_attempt_ends_when_its_program_stops_waiting() {
     }
 }
 
+/// A contender's grant round is refused as behind: it releases the epoch it
+/// asked for, and the voters that take the release name it, as it still
+/// waits for the hold. Then its program stops waiting. Its next round lets
+/// go of the naming, as its wish changed, and a worker that ranks after it,
+/// which the naming kept from the hold, gets it.
+#[test]
+fn a_contender_that_stops_waiting_is_named_no_more() {
+    let mut named = 0;
+    for seed in seeds().0 {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        named += usize::from(world.run(group.named_then_gone(seed)));
+    }
+    assert!(named > 0, "on no seed did the voters name the contender");
+}
+
+impl Group {
+    /// The test above on one seed; returns whether the voters named the
+    /// contender, which the seed may not give: it may ask again first.
+    async fn named_then_gone(self, seed: u64) -> bool {
+        for machine in 1..=3 {
+            self.start(machine).await;
+        }
+        self.whole().await;
+        self.caught_up().await;
+        let one = self.worker(1).unwrap();
+        let order = succession(one.mesh().salt(), &one.view(), b"lead");
+        let (first, last) = (self.machine_of(order[0]), self.machine_of(order[2]));
+        let others: Vec<u64> = (1..=3).filter(|&m| m != first).collect();
+        let lead = |m: u64| self.worker(m).unwrap().hold("lead").unwrap();
+        let names = |m: u64| self.worker(m).unwrap().mesh().holds["lead"].voter_names();
+        let naming = || (1..=3).filter(|&m| names(m) == Some(order[0])).count();
+        lead(first).acquire().await.unwrap();
+        lead(first).release().await.unwrap();
+
+        // Its grants to the others wait, and one of them refuses the round.
+        let asked = Arc::new(Mutex::new(None));
+        let (seen, to) = (asked.clone(), others.clone());
+        self.world.hold(move |from, at, frame| {
+            let Frame::Hold(HoldFrame {
+                message:
+                    HoldMessage::Request {
+                        request: HoldRequest::Grant { round, .. },
+                        ..
+                    },
+                ..
+            }) = frame
+            else {
+                return false;
+            };
+            let held = from == first && to.contains(&at);
+            if held {
+                *seen.lock().unwrap() = Some(*round);
+            }
+            held
+        });
+        let (hold, stop) = (lead(first), Arc::new(tokio::sync::Notify::new()));
+        let mut news = hold.watch();
+        let stops = stop.clone();
+        self.world.spawn(async move {
+            tokio::select! {
+                _ = hold.acquire() => {}
+                () = stops.notified() => {}
+            }
+        });
+        self.until("the contender asks for a grant", || {
+            asked.lock().unwrap().is_some()
+        })
+        .await;
+        let round = asked.lock().unwrap().unwrap();
+        let round = RoundId {
+            incarnation: round.incarnation,
+            seq: round.seq,
+        };
+        self.refuse_round(others[0], first, round, Refusal::Behind { version: 9 });
+        self.until("the attempt ends", || !lead(first).attempts())
+            .await;
+        self.world.hold(|_, _, _| false);
+        for &m in &others {
+            self.world.pass(first, m);
+        }
+        let mut named = false;
+        for _ in 0..4000 {
+            named = naming() >= 2;
+            if named || lead(first).attempts() {
+                break;
+            }
+            self.world.sleep(millis(1)).await;
+        }
+        stop.notify_one();
+        if !named {
+            return false;
+        }
+        let gone = || naming() == 0;
+        self.until("no voter names the contender", gone).await;
+        while let Ok(e) = news.try_recv() {
+            assert!(!matches!(e, HoldEvent::Held(_)), "seed {seed}: {e:?}");
+        }
+        let got = lead(last).try_acquire().await;
+        assert!(got.is_ok(), "seed {seed}: {got:?}");
+        true
+    }
+}
+
 /// While every worker contends, the hold ends with the one that ranks
 /// first, and each epoch has one holder. On quick disks it moves only to
 /// workers that rank earlier. On slow ones a handover may find too few
@@ -690,17 +794,25 @@ impl Group {
     /// Worker 2 sends worker 1 a refusal of the first round of its
     /// candidate, as a voter whose answer was held up.
     fn refuse_first_round(&self, refusal: Refusal) {
-        let [one, two] = [1, 2].map(|m| self.worker(m).unwrap());
+        let incarnation = self.worker(1).unwrap().mesh().incarnation;
+        let round = RoundId {
+            incarnation,
+            seq: 1,
+        };
+        self.refuse_round(2, 1, round, refusal);
+    }
+
+    /// The voter of `voter` sends the candidate of `to` a refusal of
+    /// `round`, signed.
+    fn refuse_round(&self, voter: u64, to: u64, round: RoundId, refusal: Refusal) {
+        let [one, two] = [to, voter].map(|m| self.worker(m).unwrap());
         let reply = HoldReply::Refused {
-            round: RoundId {
-                incarnation: one.mesh().incarnation,
-                seq: 1,
-            },
+            round,
             refusal,
             highest: Token::default(),
         };
         let instance = Instance::new(SERVICE, "lead", "group", None);
-        let key = World::key(2);
+        let key = World::key(voter);
         let signed = SignedReply::sign(reply, one.id(), &instance, 0, &PeerSigner(&key));
         let frame = HoldFrame {
             name: "lead".into(),

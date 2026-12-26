@@ -54,11 +54,14 @@
 //! - **Changes of wish.** With [`HoldModel::wishes`], a member that does
 //!   not hold may give the hold up before calm, and want it again, that
 //!   many times in all: giving up, it abandons what it asks for
-//!   ([`HoldCandidate::abandon`]), as the runtime does; wanting again, it
-//!   resumes ([`HoldCandidate::resume`]). Otherwise every member wants the
-//!   hold throughout. Once calm, a candidate holds if one that wants the
-//!   hold is not behind the newest state version written: one behind waits
-//!   for its state to catch up, which the hold does not bring.
+//!   ([`HoldCandidate::abandon`]), as the runtime does, and again at each
+//!   of its rounds while it wants the hold no more, as the runtime's
+//!   rounds do; one that starts again takes its program's wish at once;
+//!   wanting again, it resumes ([`HoldCandidate::resume`]). Otherwise
+//!   every member wants the hold throughout. Once calm, a candidate holds
+//!   if one that wants the hold is not behind the newest state version
+//!   written: one behind waits for its state to catch up, which the hold
+//!   does not bring.
 //! - **Allowance.** With [`HoldModel::allowance`], the messages handled
 //!   in each round are counted against the allowance of protocol section
 //!   7.5 (attempts per event): `(1 + e) × c × a` with `e` the events of the
@@ -642,6 +645,14 @@ impl HoldModel {
 
     fn candidate_index(&self, id: WorkerId) -> Option<usize> {
         self.candidates.iter().position(|&c| c == id)
+    }
+
+    /// What candidate `c`'s program wants: the hold, unless it gave it up.
+    fn wish(w: &World, c: usize) -> Wish {
+        match w.unwanted & (1 << c) {
+            0 => Wish::Hold,
+            _ => Wish::Nothing,
+        }
     }
 
     fn new_candidate(&self, i: usize, incarnation: u64) -> CandidateNode {
@@ -1309,13 +1320,19 @@ impl Model for HoldModel {
                 // Every candidate's program wants the hold, also after it
                 // handed it over, as a program says at each step, unless
                 // it gave the hold up.
-                let wish = match w.unwanted & (1 << c) {
-                    0 => Wish::Hold,
-                    _ => Wish::Nothing,
-                };
-                w.candidates[c].candidate.set_wish(wish);
-                let mut out = w.candidates[c].candidate.heartbeat();
-                out.extend(w.candidates[c].candidate.resume());
+                let wish = Self::wish(&w, c);
+                let node = &mut w.candidates[c].candidate;
+                node.set_wish(wish);
+                let mut out = node.heartbeat();
+                // As the runtime's round does (`let_go_unwanted`): a
+                // program that wants the hold no more lets go of what it
+                // holds or asks for, and of the naming that a release with
+                // `waits` left at the voters.
+                out.extend(match wish {
+                    Wish::Hold => node.resume(),
+                    _ if node.holding().is_some() => node.release(),
+                    _ => node.abandon(),
+                });
                 self.outputs(&mut w, c, out);
             }
             Action::Stall(id) => {
@@ -1415,6 +1432,10 @@ impl Model for HoldModel {
                         ..self.new_candidate(c, incarnation)
                     };
                     w.candidates[c].candidate.set_version(version);
+                    // It takes its program's wish at once, as the runtime's
+                    // candidate does before each of its steps.
+                    let wish = Self::wish(&w, c);
+                    w.candidates[c].candidate.set_wish(wish);
                     // It starts again with the view it had.
                     if w.split && c < 2 {
                         let out = w.candidates[c].candidate.set_rank(1 - c as u32);

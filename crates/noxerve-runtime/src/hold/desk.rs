@@ -524,6 +524,12 @@ impl Desk {
         d.holder.into_iter().chain(open).collect()
     }
 
+    /// The member the voter names, if any ([`HoldVoter::named`]).
+    #[cfg(test)]
+    pub(crate) fn names(&self) -> Option<WorkerId> {
+        self.lock().voter.named()
+    }
+
     /// The set whose moves the voter awaits, with the set it grew from.
     pub(crate) fn awaits(&self) -> Option<NamedSet> {
         self.lock().awaits.clone()

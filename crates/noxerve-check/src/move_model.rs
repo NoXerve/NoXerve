@@ -91,6 +91,7 @@ use stateright::{Model, Property};
 use crate::{MODEL, ModelKey, Mutant, answer};
 
 mod due;
+mod installs;
 mod losses;
 mod names;
 mod search;
@@ -272,6 +273,9 @@ struct CandidateNode {
     /// The epochs and sets it sent an effect under, with its
     /// certificate's moves or without them.
     acted: BTreeSet<(Stamp, Vec<WorkerId>, bool)>,
+    /// The voters it installed as they put its request aside, with the
+    /// number of moves sent and whether each counted as back since.
+    installs: BTreeMap<WorkerId, (usize, bool)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -686,6 +690,11 @@ impl MoveModel {
                 self.told(w, from, to, chain);
             }
             Msg::MoveReply(reply, life, recorded) => {
+                if reply == MoveReply::Installed
+                    && let Some(c) = self.candidate_index(to)
+                {
+                    self.installed(w, c, from);
+                }
                 if let Some(m) = self.mover_index(to)
                     && let Some(mover) = w.movers[m].mover.as_mut()
                 {
@@ -756,11 +765,7 @@ impl MoveModel {
             let behind = pinned.is_empty() || *pinned == self.from;
             let chain = w.candidates[c].candidate.moves().to_vec();
             if behind && !chain.is_empty() {
-                w.net.insert(Envelope {
-                    from,
-                    to,
-                    msg: Msg::Move(MoveRequest::Install { chain }),
-                });
+                self.install_behind(w, c, to, chain);
             }
             return;
         }
@@ -886,7 +891,10 @@ impl MoveModel {
                 w.targets.insert(m.to.clone());
             }
         }
-        if self.mover_index(from).is_some() || asks {
+        // A candidate hears from the voters it installs, as the runtime's
+        // do.
+        let installs = matches!(request, MoveRequest::Install { .. });
+        if self.mover_index(from).is_some() || asks || installs {
             w.net.insert(Envelope {
                 from: to,
                 to: from,
