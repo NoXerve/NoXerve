@@ -7,6 +7,9 @@
 # bus over fresh seeds, in shards. Every change already runs the models at a
 # smaller budget and a fixed set of seeds in the tests of ci.yml; these checks
 # have a workflow of their own so that their status badge shows them alone.
+# The seeds come from the day number; a run on demand that names the day
+# (`day`) draws that day's seeds again, so a check that passed on a commit
+# passes on it again, and a fresh day is a search for new failures.
 # A failing seed reproduces with NOXERVE_SIM_SEEDS=<seed>..<seed + 1>. Once
 # its bug is fixed, write a test that finds it for sure, and name both in
 # crates/noxerve-check/plants.py: one job plants each bug again and checks
@@ -64,6 +67,9 @@ on:
       waits_old:
         description: With waits_commits, add seeded walks cut at 2,000 messages to each commit's model first (.github/waits-old.py); run them as waits_checks=old_walks
         default: ""
+      day:
+        description: "The day number whose seeds the checks draw, such as 20813: by default today's. A run that names it draws the same seeds again"
+        default: ""
 
 concurrency:
   group: protocol-${{ github.ref }}-${{ inputs.only }}
@@ -73,6 +79,8 @@ permissions:
   contents: read
 
 env:
+  # The day the seeds of this run are drawn from: the input, or today.
+  DAY: ${{ inputs.day }}
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   CARGO_NET_RETRY: "10"
@@ -346,13 +354,13 @@ jobs:
             --nocapture --test-threads 1 $tests
       - name: First sets, every order of three workers, and walks of four with cut links or a worker down
         if: ${{ matrix.check == 'first set' }}
-        # About 1.5 times the longest run, 14.5 minutes, build included.
-        timeout-minutes: 22
+        # About 1.5 times the longest run, 19.2 minutes, build included.
+        timeout-minutes: 29
         # A seed of this night, and the states of each walk. One walk at a
         # time: several of ten million states at once take more memory than
         # the runner has.
         run: |
-          NOXERVE_SIM_FIRST=$(( $(date -u +%s) / 86400 )) NOXERVE_WALK_STATES=10000000 \
+          NOXERVE_SIM_FIRST=$(( ${DAY:-$(( $(date -u +%s) / 86400 ))} )) NOXERVE_WALK_STATES=10000000 \
             cargo test --release --locked -p noxerve-runtime --lib first_set:: -- \
             --nocapture --include-ignored --skip no_worker_down --test-threads 1
       - name: First sets, every order with workers that go down
@@ -361,7 +369,7 @@ jobs:
         timeout-minutes: 10
         # A seed of this night, and the states of each walk, one at a time.
         run: |
-          NOXERVE_SIM_FIRST=$(( $(date -u +%s) / 86400 )) NOXERVE_WALK_STATES=10000000 \
+          NOXERVE_SIM_FIRST=$(( ${DAY:-$(( $(date -u +%s) / 86400 ))} )) NOXERVE_WALK_STATES=10000000 \
             cargo test --release --locked -p noxerve-runtime --lib no_worker_down -- \
             --nocapture --ignored --test-threads 1
       - name: One key with a loss of state after a worker joined, or as its set grows, every order
@@ -393,9 +401,9 @@ jobs:
               peak "$test" --exact "$test"
             done
           }
-          NOXERVE_SIM_FIRST=$(( $(date -u +%s) / 86400 * 10000 )) NOXERVE_SIM_SEEDS=10000 \
+          NOXERVE_SIM_FIRST=$(( ${DAY:-$(( $(date -u +%s) / 86400 ))} * 10000 )) NOXERVE_SIM_SEEDS=10000 \
             peak "the cores of groups" machines::sim::growth::a_group_that_grows
-          NOXERVE_SIM_FIRST=$(( $(date -u +%s) / 86400 * 1000 )) NOXERVE_SIM_SEEDS=40 \
+          NOXERVE_SIM_FIRST=$(( ${DAY:-$(( $(date -u +%s) / 86400 ))} * 1000 )) NOXERVE_SIM_SEEDS=40 \
             each sim::growths
       - name: Bursts of up to 1,000 joining workers, and what reconciliation sends
         if: ${{ matrix.check == 'reconcile model' }}
@@ -431,7 +439,7 @@ jobs:
       - name: Calls bus, 20,000 seeds
         if: ${{ matrix.check == 'calls' }}
         run: |
-          start=$(( $(date -u +%s) / 86400 * 1000000 ))
+          start=$(( ${DAY:-$(( $(date -u +%s) / 86400 ))} * 1000000 ))
           echo "seeds $start..$(( start + 20000 ))"
           NOXERVE_SIM_SEEDS="$start..$(( start + 20000 ))" \
             cargo test --no-fail-fast --release --locked -p noxerve-check --test calls seeds_pass -- --nocapture
@@ -507,7 +515,7 @@ jobs:
         # Seeds of this night and shard: day number × 10⁶ + shard × 50,000.
         run: |
           shard="${{ matrix.check }}"; shard="${shard#seeds }"
-          start=$(( $(date -u +%s) / 86400 * 1000000 + shard * 50000 ))
+          start=$(( ${DAY:-$(( $(date -u +%s) / 86400 ))} * 1000000 + shard * 50000 ))
           echo "seeds $start..$(( start + 50000 ))"
           NOXERVE_SIM_SEEDS="$start..$(( start + 50000 ))" NOXERVE_SIM_FAILED="$PWD/failed-seeds.txt" \
             cargo test --no-fail-fast --release --locked -p noxerve-check --test bus seeds_pass -- --nocapture
@@ -555,10 +563,11 @@ jobs:
       - run: test "${{ needs.lost-set-shares.result }}" = success
 
   # Every order of one key with a loss of state while another worker is
-  # down, in six shares: the losses of workers 4, 2 and 3, and those of
+  # down, in eight shares: the losses of workers 4, 2 and 3, and those of
   # worker 1, which are the most, through worker 4, 2 and 3 (the shares of
-  # the search say how). About 1.5 times the longest share; it ran 18.7
-  # minutes with the losses of worker 4, build included.
+  # the search say how); those through 4 and 3 in two parts each, as each
+  # ran past 27 minutes whole. About 1.5 times the longest share; it ran
+  # 18.7 minutes with the losses of worker 4, build included.
   lost-set-down-shares:
     needs: pick
     if: ${{ !inputs.repeat && needs.pick.outputs.down == 'true' }}
@@ -568,7 +577,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        share: ["0/4", "2/4", "3/4", "1/16", "9/16", "13/16"]
+        share: ["0/4", "2/4", "3/4", "1/16 0/2", "1/16 1/2", "9/16", "13/16 0/2", "13/16 1/2"]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -614,7 +623,7 @@ jobs:
           shared-key: protocol
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - run: |
-          export NOXERVE_SIM_FIRST=$(( $(date -u +%s) / 86400 * 10000 + ${{ matrix.shard }} * 250 ))
+          export NOXERVE_SIM_FIRST=$(( ${DAY:-$(( $(date -u +%s) / 86400 ))} * 10000 + ${{ matrix.shard }} * 250 ))
           export NOXERVE_SIM_SEEDS=250
           export NOXERVE_SIM_ITEM_26_TO=$PWD/item-26.txt
           echo "seeds $NOXERVE_SIM_FIRST..$(( NOXERVE_SIM_FIRST + 250 ))"

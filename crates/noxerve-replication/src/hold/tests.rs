@@ -349,6 +349,20 @@ fn the_preferred_candidate_wins_without_a_race() {
     assert_eq!(acquired, 1);
 }
 
+/// Two candidates that both rank first, as two workers whose views differ
+/// can, wait alike after a failed attempt and may refuse each other's
+/// epochs in turn. Once a view ranks them apart, the one ranked first asks
+/// alone for a step's rounds, and exactly one holds.
+#[test]
+fn two_candidates_of_one_rank_duel_until_a_view_ranks_them() {
+    let mut w = World::new(&[(10, 0), (20, 0)]);
+    w.rounds(40);
+    assert!(w.holders().len() <= 1, "{:?}", w.holders());
+    w.cands.get_mut(&20).unwrap().set_rank(1);
+    w.rounds(20);
+    assert_eq!(w.holders().len(), 1, "{:?}", w.holders());
+}
+
 #[test]
 fn the_next_epoch_follows_any_stored_token() {
     assert_eq!(next_token(Stamp::default()), token(1));

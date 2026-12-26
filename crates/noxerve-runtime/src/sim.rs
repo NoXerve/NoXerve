@@ -124,6 +124,10 @@ struct Pipe {
     silent: bool,
     /// Woken at every change.
     moved: Arc<Notify>,
+    /// The link ends left that read or write it, of the two: once neither
+    /// is, it is dropped, so that a run that links often keeps no more
+    /// pipes than links.
+    users: u8,
 }
 
 /// A listener of the world.
@@ -718,6 +722,7 @@ impl Link for Home {
                                         broken: false,
                                         silent: false,
                                         moved: Arc::new(Notify::new()),
+                                        users: 2,
                                     },
                                 );
                             }
