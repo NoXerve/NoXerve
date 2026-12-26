@@ -343,7 +343,7 @@ How many frames the hold costs once the loss is known depends on the draws of th
 | 30 workers, seeds 1 to 5 | 15, 15, 17, 47, 44 | 17 | 27.6 |
 | 300 workers, seeds 1 to 3 | 20, 40, 32 | 32 | 30.7 |
 
-So that count is held as a known excess, as after a crash: a change to holds shows as a shift of this spread, not as one draw.
+Those runs are of 2026-12-21, before a replacement's pre-vote waited at the voters. Now a power loss asks a median of 4.5 frames once the loss is known at 30 workers over ten seeds and 5.5 at 300 over three, and from 2 to 7 at 1,000 workers on each of seeds 1 to 6, within the promise of 17, so no row of a hold replaced is held as a known excess.
 
 The loss is known once a majority of the hold's voters has dropped the holder from its view, since only then may they grant the hold to another worker. The frames of the hold are those of its voters and of the workers that wait for it. The announcement tells every worker who holds now, so it grows with the group and stands apart. Membership's own messages are not in the table but in what an idle worker sends.
 
