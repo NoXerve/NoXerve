@@ -6,7 +6,9 @@
 //! enough for both to move and the hold to change holders on the new set;
 //! and the same for a hold used by three voters, which moves to five.
 //! The fault budget is 1, and none in the two largest runs;
-//! `NOXERVE_MODEL_FAULTS` sets it for all (1 in the nightly run).
+//! `NOXERVE_MODEL_FAULTS` sets it for all (1 in the nightly run). The
+//! random walks of the worlds where workers join take 400 seeds each;
+//! `NOXERVE_MOVE_SEEDS` sets how many (100,000 in the nightly run).
 
 use std::time::Instant;
 
@@ -447,15 +449,26 @@ fn joining() -> [MoveModel; 3] {
     [of_one, of_two, of_three]
 }
 
+/// The walks of each world: 400, unless the nightly run asks for more.
+fn seeds() -> u64 {
+    std::env::var("NOXERVE_MOVE_SEEDS")
+        .ok()
+        .map(|v| v.parse().expect("NOXERVE_MOVE_SEEDS is a number"))
+        .unwrap_or(400)
+}
+
 /// A voter that learns the moved set by name waits for the moves, a
 /// candidate that starts again has them or asks for them, and from wherever
 /// a walk ends, the one that wants the hold gets it.
 #[test]
 fn a_hold_moves_while_its_workers_join_and_start_again() {
-    for m in joining() {
-        if let Some((seed, broken, at)) = walks(&m, 400) {
+    let seeds = seeds();
+    for (i, m) in joining().into_iter().enumerate() {
+        let start = Instant::now();
+        if let Some((seed, broken, at)) = walks(&m, seeds) {
             panic!("{:?}, seed {seed}: {broken}\n{at}", m.movers);
         }
+        eprintln!("world {i}: {seeds} walks, {:.1?}", start.elapsed());
     }
 }
 
