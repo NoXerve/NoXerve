@@ -433,7 +433,7 @@ fn a_start_that_holds_its_groups_state_resumes_it_and_nobody_starts_a_second() {
             (3, WAIT, false),
             Rule::Closed,
         );
-        holds(&run(&[three.clone()], "three hold the state"));
+        holds(&run(std::slice::from_ref(&three), "three hold the state"));
         let crash = Setting {
             crashes: 1,
             ..three
