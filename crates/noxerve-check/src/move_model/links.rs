@@ -11,11 +11,12 @@
 //! not caught up) answers nothing, keeps the newest request of each
 //! candidate, and decides it once it can vote, against what it holds then.
 //!
-//! Two workers may be cut off from each other for good. A link between them
-//! closes once, as the runtime's does when it loses what it sends: a
-//! request sent over the cut then finds no way, as one to a voter that is
-//! down, and anything else sent over it is lost, without a fault. A voter
-//! takes in no set named by one cut off from it.
+//! Two workers may be cut off from each other until the cut heals. A link
+//! between them closes once, as the runtime's does when it loses what it
+//! sends: a request sent over the cut then finds no way, as one to a voter
+//! that is down, and anything else sent over it is lost, without a fault.
+//! A voter takes in no set named by one cut off from it. As the cut heals,
+//! the link opens again.
 
 use super::*;
 
@@ -104,7 +105,7 @@ impl MoveModel {
         w.cut.contains(&(a.min(b), a.max(b)))
     }
 
-    /// Cuts `a` and `b` off from each other for good: what is in flight
+    /// Cuts `a` and `b` off from each other: what is in flight
     /// between them is lost, and a link between them closes.
     pub fn cut(&self, w: &mut World, a: WorkerId, b: WorkerId) {
         let pair = (a.min(b), a.max(b));
@@ -113,6 +114,20 @@ impl MoveModel {
             .0
             .retain(|(_, e, _)| (e.from.min(e.to), e.from.max(e.to)) != pair);
         self.closed(w, a, b);
+    }
+
+    /// Ends the cut between `a` and `b`: a link between a candidate and a
+    /// voter opens again, and the candidate takes the voter as back.
+    pub fn heal(&self, w: &mut World, a: WorkerId, b: WorkerId) {
+        w.cut.remove(&(a.min(b), a.max(b)));
+        let (candidate, voter) = match self.candidate_index(a) {
+            Some(_) => (a, b),
+            None => (b, a),
+        };
+        if let (Some(c), Some(_)) = (self.candidate_index(candidate), self.voter_index(voter)) {
+            let out = w.candidates[c].candidate.voter_back(voter);
+            self.outputs(w, c, out);
+        }
     }
 
     /// `e` was lost: if it went between a candidate and a voter, their link

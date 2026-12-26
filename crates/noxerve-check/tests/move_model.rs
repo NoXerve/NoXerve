@@ -308,9 +308,9 @@ fn loses_its_state_next_to_a_seal(mutant: Mutant) -> bool {
     };
     let mut w = m.init_states().remove(0);
     let mut between = [
-        Action::Release(10),
         Action::Start(20),
         Action::Crash(1),
+        Action::Release(10),
         Action::Forget(2),
         Action::Restart(1),
     ]
@@ -489,11 +489,11 @@ fn a_set_taken_without_its_moves_and_a_tenure_dropped_are_found() {
 }
 
 /// Seed 3844's walk of the three-voter world, by script. Voter 2 grants
-/// epoch 2 to candidate 11, whose grants to 1 and 3 are lost; 11 starts
-/// again, and 2 comes back without its state. It recovers from 1 and 3,
-/// which never voted in epoch 2, and grants it again, to 11's new
-/// lifetime. Returns whether that reads as a lie, with the lifetimes that
-/// 2 signed a vote in epoch 2 for.
+/// epoch 2 to candidate 11, which is cut off from 1 and 3 as its grants
+/// go out; 11 starts again, the cut heals, and 2 comes back without its
+/// state. It recovers from 1 and 3, which never voted in epoch 2, and
+/// grants it again, to 11's new lifetime. Returns whether that reads as a
+/// lie, with the lifetimes that 2 signed a vote in epoch 2 for.
 fn votes_again_in_a_forgotten_epoch(mutant: Mutant) -> (bool, Vec<Holder>) {
     let m = MoveModel {
         mutant,
@@ -509,35 +509,44 @@ fn votes_again_in_a_forgotten_epoch(mutant: Mutant) -> (bool, Vec<Holder>) {
     let mut between = [Action::Release(10), Action::Again(11), Action::Forget(2)]
         .into_iter()
         .peekable();
+    let mut cut = false;
     loop {
         let mut actions = Vec::new();
         m.actions(&w, &mut actions);
-        let lost = |a: &Action| match a {
-            Action::Lose(Envelope {
+        let grants = |a: &Action| match a {
+            Action::Deliver(Envelope {
                 from: 11,
                 to,
                 msg: Msg::Request(_, HoldRequest::Grant { round, .. }),
             }) => *to != 2 && round.incarnation == 1,
             _ => false,
         };
+        if !cut && actions.iter().any(grants) {
+            m.cut(&mut w, 11, 1);
+            m.cut(&mut w, 11, 3);
+            cut = true;
+            continue;
+        }
         let due = match between.peek() {
             Some(Action::Release(_)) => true,
             Some(_) => w.signed_for(2, e2).len() == 1,
             None => false,
         };
-        let next = match actions.iter().find(|a| lost(a)) {
-            Some(lost) => lost.clone(),
-            None if due && actions.contains(between.peek().expect("an action")) => {
-                between.next().expect("an action")
-            }
+        let next = match between.peek() {
+            Some(a) if due && actions.contains(a) => between.next().expect("an action"),
             // What comes by itself is offered first, but for a release.
-            None => match (actions.into_iter()).find(|a| !matches!(a, Action::Release(_))) {
+            _ => match (actions.into_iter()).find(|a| !matches!(a, Action::Release(_))) {
                 Some(next) => next,
                 None => break,
             },
         };
         eprintln!("  {next:?}");
+        let again = next == Action::Again(11);
         w = m.next_state(&w, next).expect("an action that was offered");
+        if again {
+            m.heal(&mut w, 11, 1);
+            m.heal(&mut w, 11, 3);
+        }
     }
     eprintln!("{}", m.describe(&w));
     assert!(between.next().is_none(), "the order ran to its end");
