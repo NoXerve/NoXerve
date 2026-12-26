@@ -1822,6 +1822,8 @@ impl HoldRt {
                         st.told.asks(round);
                     }
                     let voters = st.voters.clone().unwrap_or_default();
+                    let first = st.moves.is_empty();
+                    st.firsts.sent(request.round(), &voters, first);
                     if to == self.me {
                         self.ask_self(mesh, voters, request);
                     } else {
