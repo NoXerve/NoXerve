@@ -29,7 +29,9 @@ noxerve-pkg.workspace = true
 noxerve-placement.workspace = true
 noxerve-replication.workspace = true
 noxerve-version.workspace = true
-wasmtime = { version = "51", default-features = false, features = ["runtime", "cranelift", "component-model", "component-model-async", "task-group-hook", "std", "async", "cache", "parallel-compilation"] }
+# `reexport-wasmparser`: the validator that says why a component was
+# refused is wasmtime's own, so it reads features exactly as the engine does.
+wasmtime = { version = "51", default-features = false, features = ["runtime", "cranelift", "component-model", "component-model-async", "task-group-hook", "std", "async", "cache", "parallel-compilation", "reexport-wasmparser"] }
 wasmtime-wasi = "51"
 wasmtime-wasi-io = "51"
 ring = "0.17"
@@ -50,6 +52,8 @@ tar = "0.4.47"
 tempfile = "3"
 # A paused clock: the pacer's ticks come at once, the same in every run.
 tokio = { version = "1", features = ["test-util"] }
+# Components in the text format, for tests of what the engine refuses.
+wat = "1.264.0"
 wit-component = { version = "0.264.0", features = ["dummy-module"] }
 wit-parser = "0.264.0"
 zstd = "0.14.5"
