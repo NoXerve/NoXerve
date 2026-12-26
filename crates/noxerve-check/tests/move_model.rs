@@ -560,7 +560,11 @@ fn replays_a_stray_epoch(mutant: Mutant) -> (usize, Option<&'static str>) {
     for (i, line) in path.lines().enumerate() {
         let mut actions = Vec::new();
         m.actions(&w, &mut actions);
-        let Some(a) = actions.into_iter().find(|a| format!("{a:?}") == line) else {
+        let Some(a) = actions.iter().find(|a| format!("{a:?}") == line).cloned() else {
+            eprintln!(
+                "{}\nnot offered: {line}\noffered: {actions:?}",
+                m.describe(&w)
+            );
             return (i, None);
         };
         w = m.next_state(&w, a).expect("an action that was offered");
