@@ -233,7 +233,7 @@ impl HoldVoter {
     /// The newest open tenure of another worker than `candidate` whose
     /// lifetime is not over. Each is named in turn: a candidate refused for
     /// it tells that worker, which holds the epoch or releases it.
-    fn blocks(&self, candidate: WorkerId) -> Option<Tenure> {
+    pub(super) fn blocks(&self, candidate: WorkerId) -> Option<Tenure> {
         let open = self.durable.open.iter().map(|o| o.tenure);
         let mut alive = open.filter(|t| t.holder.worker != candidate && !self.over(t.holder));
         alive.next()

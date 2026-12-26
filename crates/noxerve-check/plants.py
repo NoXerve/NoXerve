@@ -746,6 +746,7 @@ TESTS = {
     "tells-a-holder-once": "hold::tests::told::a_waiter_hears_of_a_holder_again_under_each_epoch",
     "tells-a-holder-to-the-best-alone": "hold::tests::told::each_waiter_that_ranks_before_a_new_holder_hears_of_it",
     "tells-waiters-no-holder": "hold::tests::told::each_waiter_that_ranks_before_a_new_holder_hears_of_it",
+    "tells-no-open-tenure": "hold::tests::moves::a_contender_gets_past_every_open_tenure_that_nobody_holds",
     "names-past-a-better-waiter": "hold::tests::waits::a_free_voter_names_a_waiter_refused_while_the_holder_held_in_its_place",
     "reach-forgets-a-voter-back": "hold::tests::stall::a_voter_back_during_a_release_counts_for_the_next_attempt",
     "late-no-way-counts": "hold::tests::stall::a_voter_that_answered_counts_in_reach_after_the_attempt",
