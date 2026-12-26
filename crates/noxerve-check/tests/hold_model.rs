@@ -601,7 +601,9 @@ fn a_voter_that_votes_after_losing_its_state_is_found() {
         amnesia: true,
         mutant: Mutant::AmnesicVoter,
         liveness: false,
-        ..HoldModel::new(CALM_BY, 2)
+        // Three faults: with two, delivered in the order the net keeps,
+        // no run has the amnesic voter grant an epoch a second time.
+        ..HoldModel::new(CALM_BY, 3)
     };
     let name = "each epoch has one holder";
     let start = Instant::now();
