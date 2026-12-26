@@ -10,7 +10,7 @@ interface probe {
     /// Waits until the test releases `tag`, and gives this worker's id
     /// and what it was released with.
     wait: async func(tag: string) -> string;
-    /// Fails.
+    /// Waits until the test releases the tag `gate`, then fails.
     fail: async func() -> result<string, failure>;
     /// `wait` for each tag, by load, all at once in one spread: the
     /// answers, in the order of the tags.
@@ -24,6 +24,10 @@ interface probe {
     /// `wait(tag)` on the worker for `key`, ending `shorten` nanoseconds
     /// from now at the latest.
     within: async func(key: list<u8>, tag: string, shorten: u64) -> result<string, failure>;
+    /// `wait(tag)` on the worker for `key`, with a bound longer than the
+    /// host takes, `.within(Duration::MAX)`: the deadline it inherits
+    /// stands.
+    forever: async func(key: list<u8>, tag: string) -> result<string, failure>;
     /// The deadline of the call it runs for, as `park.deadline` gives it.
     inherited: func() -> option<u64>;
     /// The deadline of the call it runs for, then that of `inherited()`,

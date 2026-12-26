@@ -302,7 +302,7 @@ impl noxerve::Service for Hello {
 }
 ```
 
-Both methods default to doing nothing, so `impl noxerve::Service for Hello {}` is enough. `start` may wait on calls, each with `.within(d)`, since it runs for no call; `stop` does not wait, so it makes no call.
+Both methods default to doing nothing, so `impl noxerve::Service for Hello {}` is enough. `start` may wait on calls, each with `.within(d)`, since it runs for no call: a typed call without one does not compile, and a call through a `functions::` handle without one is refused when it runs. `stop` does not wait, so it makes no call.
 
 ### Calls
 
@@ -334,7 +334,7 @@ let receipt = functions::billing::CHARGE.call_any(order).await?;
 
 No call names its worker. NoXerve picks it, by key or by load, and a service cannot pick it instead (rule G1). No call sets a retry or a hedge: NoXerve sends a call again, to another worker, only as the callee's law allows (rule S2).
 
-A call ends by the deadline of the call it runs for, which the host carries into every call a component makes, or by the sooner one `.within(d)` states (rule S3). A call made in `start` runs for no call: it needs `.within(d)`, and the host refuses one without it with `invalid`. When the deadline passes, the call fails with `cancelled`, and a call that fails may or may not have run. Dropping a call that is in flight cancels it where it runs. A call whose arguments carry callables is sent once, because a handle cannot be copied.
+A call ends by the deadline of the call it runs for, which the host carries into every call a component makes, or by the sooner one `.within(d)` states (rule S3). A call made in `start` runs for no call: it needs `.within(d)`. For these handles, `F.call_any`, `F.call_key` and `F.broadcast`, that is checked when the call runs, not when it compiles: the host refuses one without a bound with `invalid`. Typed calls check it at compile time ([Typed calls](#typed-calls)). A `.within(d)` past the host's limit of a day leaves the inherited deadline as it is; in `start`, where there is none, the host refuses it with `invalid`. When the deadline passes, the call fails with `cancelled`, and a call that fails may or may not have run. Dropping a call that is in flight cancels it where it runs. A call whose arguments carry callables is sent once, because a handle cannot be copied.
 
 ### Gathers
 

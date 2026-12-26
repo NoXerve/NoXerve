@@ -70,12 +70,14 @@ pi:
 # test reads its component from the variable printed here, and is skipped
 # without it outside CI.
 testdata: example files pi
+	cargo build --release --target $(WASM_TARGET) --manifest-path crates/noxerve-runtime/tests/level-one-guest/Cargo.toml
 	cp $(HELLO)/manifest.toml crates/noxerve-runtime/testdata/hello.toml
 	cp $(FILES)/manifest.toml crates/noxerve-runtime/testdata/files.toml
 	cp $(PI)/manifest.toml crates/noxerve-runtime/testdata/pi.toml
 	@echo "export NOXERVE_HELLO_WASM=$(abspath $(HELLO)/service.wasm)"
 	@echo "export NOXERVE_FILES_WASM=$(abspath $(FILES)/service.wasm)"
 	@echo "export NOXERVE_PI_WASM=$(abspath $(PI)/service.wasm)"
+	@echo "export NOXERVE_LEVEL_ONE_WASM=$(abspath crates/noxerve-runtime/tests/level-one-guest/target/$(WASM_TARGET)/release/noxerve_level_one_guest.wasm)"
 
 clean-dist:
 	rm -rf $(DIST) $(HELLO)/service.wasm $(FILES)/service.wasm $(PI)/service.wasm

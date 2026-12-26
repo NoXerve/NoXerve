@@ -19,6 +19,7 @@ impl Probe {
 
     #[read_only]
     pub async fn fail(&self) -> Result<String> {
+        test::calls::park::park("gate".into()).await;
         bail!("failed on purpose")
     }
 
@@ -50,6 +51,11 @@ impl Probe {
             .by_key(key)
             .within(Duration::from_nanos(shorten))
             .await
+    }
+
+    #[read_only]
+    pub async fn forever(&self, key: Vec<u8>, tag: String) -> Result<String> {
+        self.wait(tag).by_key(key).within(Duration::MAX).await
     }
 
     #[read_only]

@@ -198,19 +198,18 @@ fn platform_resolve(platform: &Path) -> Result<wit_parser::Resolve, String> {
     Ok(resolve)
 }
 
-/// The refusal of a manifest that does not declare level 2, if it does
-/// not: the SDK builds level 2 only.
-fn level_two(manifest_path: &Path, manifest: &toml::Table) -> Option<String> {
+/// The refusal of a manifest that does not declare level 2 or above, if
+/// it does not: the SDK builds level 2 only.
+fn level_two(manifest: &toml::Table) -> Option<String> {
     let level = manifest
         .get("service")
         .and_then(|s| s.get("min-level"))
         .and_then(|l| l.as_integer());
-    (level != Some(2)).then(|| {
+    (!level.is_some_and(|l| l >= 2)).then(|| {
         format!(
-            "{}: this SDK builds components of platform level 2 only; declare \
-             `min-level = 2` in [service], and include \
-             `noxerve:platform/service-worker@{LEVEL_TWO}` in the world",
-            manifest_path.display()
+            "the service's manifest.toml declares no `min-level` of 2 or more: this SDK builds \
+             components of platform level 2 only; declare `min-level = 2` in [service], and \
+             include `noxerve:platform/service-worker@{LEVEL_TWO}` in the world"
         )
     })
 }
@@ -300,7 +299,7 @@ export!({ty});
         level_two = platform_wit.join("level-2").display().to_string(),
         own_wit = dir.join("wit").display().to_string(),
     );
-    if let Some(msg) = level_two(manifest_path, manifest) {
+    if let Some(msg) = level_two(manifest) {
         out.push_str(&format!("::core::compile_error!({msg:?});\n"));
     }
     if platform_exports.iter().any(|e| e == "holds") {
@@ -802,6 +801,15 @@ world = "nope"
         );
         let other: toml::Table = "[other]\nworld = \"a:b/c\"".parse().unwrap();
         assert_eq!(manifest_world(&other), None);
+    }
+
+    #[test]
+    fn builds_level_two_and_above_only() {
+        let at = |text: &str| level_two(&text.parse().unwrap());
+        assert!(at("[service]\nid = \"x\"").is_some());
+        assert!(at("[service]\nmin-level = 1").is_some());
+        assert!(at("[service]\nmin-level = 2").is_none());
+        assert!(at("[service]\nmin-level = 3").is_none());
     }
 
     fn hello_world() -> WorldItems {

@@ -1,0 +1,7 @@
+error: the service's manifest.toml declares no `min-level` of 2 or more: this SDK builds components of platform level 2 only; declare `min-level = 2` in [service], and include `noxerve:platform/service-worker@1.2.0` in the world
+ --> tests/ui/level_one/below_level_two.rs:3:1
+  |
+3 | #[noxerve::service]
+  | ^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the attribute macro `noxerve::service` (in Nightly builds, run with -Z macro-backtrace for more info)

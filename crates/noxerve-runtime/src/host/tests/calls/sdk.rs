@@ -31,6 +31,7 @@ imports = []
 "test:sdk/probe@0.1.0#failfast" = "read-only"
 "test:sdk/probe@0.1.0#ask" = "read-only"
 "test:sdk/probe@0.1.0#within" = "read-only"
+"test:sdk/probe@0.1.0#forever" = "read-only"
 "test:sdk/probe@0.1.0#inherited" = "read-only"
 "test:sdk/probe@0.1.0#nests" = "read-only"
 "#;
@@ -95,12 +96,19 @@ async fn an_error_cancels_the_siblings() {
     let park = Arc::new(Park::default());
     let dir = tempfile::tempdir().unwrap();
     let workers = sdk_group(&park, dir.path(), 1).await;
+    let a = workers[0].clone();
     let tags = Value::List(vec![Value::Text("slow".into())]);
-    // The wait is never released: the failure ends the join all the same,
+    let failfast = tokio::spawn(async move { call(&a, "probe.failfast", vec![tags]).await });
+    // `fail` fails only once `slow` waits, so both are in flight.
+    park.until(|s| s.parked.contains_key("gate") && s.parked.contains_key("slow"))
+        .await;
+    park.release("gate", "go");
+    // `slow` is never released: the failure ends the join all the same,
     // and the join drops the wait, which runs in place and so hears it.
-    let failed = answer(call(&workers[0], "probe.failfast", vec![tags]).await).unwrap_err();
+    let failed = answer(failfast.await.unwrap()).unwrap_err();
     assert!(failed.contains("failed on purpose"), "{failed}");
-    park.until(|s| s.parked.is_empty()).await;
+    park.until(|s| s.dropped.contains("slow")).await;
+    assert!(park.parked().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -205,6 +213,38 @@ async fn within_ends_a_call_sooner_and_never_extends_it() {
         }
     }
     park.until(|s| s.dropped.contains("later")).await;
+    assert!(park.parked().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the SDK guest, named by NOXERVE_SDK_GUEST"]
+async fn a_bound_past_the_hosts_limit_leaves_the_inherited_deadline() {
+    let park = Arc::new(Park::default());
+    let dir = tempfile::tempdir().unwrap();
+    let workers = sdk_group(&park, dir.path(), 2).await;
+    let (a, b) = (&workers[0], &workers[1]);
+    let to_b = key_of(&workers, b.id());
+    // `.within(Duration::MAX)` is longer than the host takes, and says
+    // nothing the call it runs for does not: the call goes out, and ends
+    // by the deadline it inherits, which passes only once `b` waits.
+    hold(&workers, true);
+    let args = vec![Value::Bytes(to_b), Value::Text("forever".into())];
+    let forever = {
+        let a = a.clone();
+        tokio::spawn(async move {
+            call_within(&a, "probe.forever", args, Duration::from_millis(300)).await
+        })
+    };
+    park.until(|s| s.parked.contains_key("forever")).await;
+    hold(&workers, false);
+    match forever.await.unwrap() {
+        Err(late) => assert_eq!(late.kind, FailureKind::Timeout, "{late}"),
+        Ok(got) => {
+            let failed = answer(Ok(got)).unwrap_err();
+            assert!(failed.contains("ancelled"), "{failed}");
+        }
+    }
+    park.until(|s| s.dropped.contains("forever")).await;
     assert!(park.parked().is_empty());
 }
 

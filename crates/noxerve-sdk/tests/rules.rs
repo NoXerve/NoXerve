@@ -53,6 +53,8 @@ fn rule_breaking_code_does_not_compile() {
     t.compile_fail("tests/ui/calls/*.rs");
     // A `once` function with an effect key, in tests/ui/keyed.
     t.compile_fail("tests/ui/keyed/*.rs");
+    // A manifest below platform level 2, in tests/ui/level_one.
+    t.compile_fail("tests/ui/level_one/*.rs");
     t.pass("tests/pass/*.rs");
     t.pass("tests/ui/calls/pass/*.rs");
     t.pass("tests/ui/keyed/pass/*.rs");

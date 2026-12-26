@@ -481,7 +481,9 @@ impl FromValue for Error {
             "denied" => Error::Denied(text(payload)?),
             "invalid" => Error::Invalid(text(payload)?),
             "remote" => Error::Remote(text(payload)?),
-            "cancelled" => Error::Cancelled,
+            // Level 1's `timeout`, as values a level-1 package stored or
+            // wrote carry it: the call ended by its deadline.
+            "cancelled" | "timeout" => Error::Cancelled,
             "refused" => Error::Refused(text(payload)?),
             "cycle" => Error::Cycle(payload.map_or(Ok(Vec::new()), Vec::from_value)?),
             "fenced" => Error::Fenced(payload.map_or(Ok(0), u64::from_value)?),
@@ -535,6 +537,9 @@ mod tests {
             let back = Error::from_value(e.to_value().unwrap()).unwrap();
             assert_eq!(format!("{back:?}"), format!("{e:?}"));
         }
+        // A level-1 package's `timeout` reads as `Cancelled`.
+        let old = Error::from_value(Value::Text("timeout".into())).unwrap();
+        assert!(matches!(old, Error::Cancelled), "{old:?}");
         let unit = Result::<(), Error>::from_value(Ok::<(), Error>(()).to_value().unwrap());
         assert!(matches!(unit, Ok(Ok(()))));
     }

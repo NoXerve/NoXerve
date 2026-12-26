@@ -20,6 +20,7 @@ use crate::worker::{Wasm, Worker};
 
 mod deadlines;
 mod ending;
+mod one;
 mod sdk;
 
 /// The guest's manifest: its laws, as its WIT states them.
