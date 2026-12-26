@@ -58,22 +58,28 @@ env:
 
 jobs:
   count:
-    name: Count ${{ matrix.size.members }} workers, ${{ matrix.part }}
+    name: Count ${{ matrix.size.members }} workers, ${{ matrix.part }}${{ matrix.size.members == '1000' && format(', seed {0}', matrix.size.seeds) || '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:
       fail-fast: false
       # Each part of the count runs in a world of its own
       # (crates/noxerve-runtime/src/sim/tests/costs.rs), so each counts in a
-      # job of its own, and the check merges their runs. Ten seeds at 3 and
-      # 30 workers, so that no one seed's draws decide a median; 1,000
-      # workers need most of a runner's 16 GB, so one seed counts them.
+      # job of its own, and the check merges their runs, taking the median
+      # of the seeds. Ten seeds at 3 and 30 workers, so that no one seed's
+      # draws decide a median; 1,000 workers need most of a runner's 16 GB,
+      # so a job counts one seed of them: seed 1 of each part, and seeds 2
+      # to 5 of the losses, whose draws vary most, in jobs of their own.
       matrix:
         part: [forms, idle, contested, operations, maps, losses]
         size: >-
           ${{ fromJSON((github.event_name == 'schedule' || inputs.nightly)
           && '[{"members":"3,30","seeds":"1,2,3,4,5,6,7,8,9,10"},{"members":"300","seeds":"1,2,3"},{"members":"1000","seeds":"1"}]'
           || '[{"members":"3,30","seeds":"1,2,3,4,5,6,7,8,9,10"},{"members":"300","seeds":"1,2,3"}]') }}
+        include: >-
+          ${{ fromJSON((github.event_name == 'schedule' || inputs.nightly)
+          && '[{"part":"losses","size":{"members":"1000","seeds":"2"}},{"part":"losses","size":{"members":"1000","seeds":"3"}},{"part":"losses","size":{"members":"1000","seeds":"4"}},{"part":"losses","size":{"members":"1000","seeds":"5"}}]'
+          || '[]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
