@@ -51,7 +51,7 @@ Each service is fully distributed by itself: its workers speak the protocol to e
 
 **A worker** is one running copy of a service's component on a node, in a sandbox with only what its manifest declares, running in its own WebAssembly VM instance with NoXerve linked in. It has its own peer ID, its own place in its service's group and its own view, so every worker is a full peer, even next to other workers on the same node. Several workers of one service may run on one node, in one process or in several, and each runs in parallel with the others.
 
-**The host** is the thin, multi-threaded layer of machine code that a program embeds, part of that program and not a process of its own. It holds the WebAssembly virtual machine (wasmtime) and its compiler, verifies a package's signatures before it loads any code, runs the links (QUIC and TLS) on many threads, keeps secret keys by handle, and gives NoXerve the network, files, clock and entropy as capabilities. It holds mechanism and no policy: what runs, where, when and with which rights is decided inside WebAssembly, by NoXerve and by the services (such as a service manager), and the host carries it out. Which processes it runs, and which workers share one, is the one policy that belongs to the program that embeds it.
+**The host** is the thin, multi-threaded layer of machine code that a program embeds, part of that program and not a process of its own. It holds the WebAssembly virtual machine (wasmtime) and its compiler, verifies a package's signatures before it loads any code, runs the links (QUIC and TLS) on many threads, keeps secret keys by reference, and gives NoXerve the network, files, clock and entropy through its imports. It holds mechanism and no policy: what runs, where, when and with which rights is decided inside WebAssembly, by NoXerve and by the services (such as a service manager), and the host carries it out. Which processes it runs, and which workers share one, is the one policy that belongs to the program that embeds it.
 
 <p align="center"><img width="640" src="../imgs/worker-process.svg" alt="One node. Three workers of services X and Y, each a card of two layers, its service over one amber layer for NoXerve and the WebAssembly VM, one for each worker. Below them, the operating system, through which the workers share only files: the compiled NoXerve, the packages and the node's folders. Links to other nodes run over QUIC with mutual TLS."/></p>
 
@@ -71,19 +71,19 @@ Each part of a node holds what the [WebAssembly-or-host rule](decisions.md#one-m
 |---|---|
 | a service, a WebAssembly component | its own logic, with the SDK's generated stubs and law types |
 | NoXerve, the WebAssembly library, linked into each worker | membership, links, admission and the view, in each worker's service group; routing, placement, holds, replicated state, effect records, relays; and what services once carried: calls, retries by law, deadlines, the encoding of NoxDataType values, the caching of state |
-| the host, machine code | wasmtime and its compiler; QUIC and TLS; the capabilities NoXerve calls through (the network, files, the clock, entropy, and for kernel mode processes and devices); verifying signatures before loading code, and secret keys, used by handle and kept in hardware where there is some; the processes, grouped by its policy |
+| the host, machine code | wasmtime and its compiler; QUIC and TLS; the imports NoXerve calls through (the network, files, the clock, entropy, and for kernel mode processes and devices); verifying signatures before loading code, and secret keys, used by reference and kept in hardware where there is some; the processes, grouped by its policy |
 
 The rules that place each piece, with their reasons and their checks, are owned by [decisions.md](decisions.md#one-method-noxerve-as-a-webassembly-library). In short:
 
 - **W1**: everything is WebAssembly unless H1 to H4 forces it out, and each module of the host names the rule that keeps it there.
 - **H1**: what cannot be WebAssembly, which is the virtual machine, its compiler and the cache of compiled code.
-- **H2**: every system call (sockets, files, the clock, entropy, processes, devices), which the host grants to one component as a capability; the host gives mechanism, and NoXerve makes every NoXerve decision ([platform.md](platform.md#what-crosses-the-host-interface)).
-- **H3**: the root of trust, which verifies the signatures and digests of code before it loads, NoXerve's own package included, and uses secret keys only by handle.
+- **H2**: every system call (sockets, files, the clock, entropy, processes, devices), which the host grants to one component as an import; the host gives mechanism, and NoXerve makes every NoXerve decision ([platform.md](platform.md#what-crosses-the-host-interface)).
+- **H3**: the root of trust, which verifies the signatures and digests of code before it loads, NoXerve's own package included, and uses secret keys only by reference.
 - **H4**: a primitive with a measured need, such as instructions WebAssembly lacks or constant time, each with a benchmark in CI; NoXerve's own protocol is never one.
 - **D1**: everything inside WebAssembly is deterministic given its imports, so the simulator, standing in for the host, tests the artifact that ships; it runs the WebAssembly build only.
 - **S1**: untrusted bytes are parsed only in WebAssembly, or in the host by memory-safe code with no `unsafe` in the parser, fuzzed in CI.
 - **S2**: components share nothing; each worker's service and the NoXerve linked into it each have their own memory.
-- **M1**: NoXerve's state is in its own memory or in host storage at keys NoXerve names; the host keeps only handles, transport state and caches it can rebuild.
+- **M1**: NoXerve's state is in its own memory or in host storage at keys NoXerve names; the host keeps only tables of resources, transport state and caches it can rebuild.
 - **U1**: what changes often lives in WebAssembly and updates as a package; the host is small and changes rarely.
 - **C1**: every crossing between NoXerve and the host is batched, events in and actions out.
 
@@ -105,6 +105,8 @@ The owners in short are in [model.md](model.md#one-owner-per-mechanism); this ta
 | encoding between services' values, NoxDataType and frames | NoXerve | W1, S1 |
 | replicated state, holds, what to do with blobs, effect records | each worker's NoXerve, for the replicas that worker holds | W1, M1 |
 | law monitoring, access lists, callers' credentials, checking signatures and BLAKE3 digests over public data | NoXerve, unless the `crypto-placement` benchmark shows a need for the host | W1, H4 |
+| the handle mechanism, which holds, passes, narrows and checks handles and revokes them by floors, ids and credential floors ([handles.md](handles.md)) | each worker's NoXerve, checking at the worker that hosts the object; the host keeps each store's table of resources | W1, S2 |
+| who gets a handle, by the credentials that prove accounts, each service's `[access]` lists, the grants of kernel interfaces and the handles a service gives to its own objects | the services: an identity service, the service manager, and each owning service and its owning account | W1 |
 | the deployment, and the policy of rollouts | a service manager's component | W1 |
 | the service's code, combiners, merges of declared lattices | the service | W1 |
 | typed stubs, law types, level types | the SDK, compiled into each service | W1 |
@@ -117,7 +119,7 @@ Each service is linked against NoXerve when it loads, as a program is linked aga
 
 - **Limits per service.** Each worker's store has its own memory limit, fuel and interruption, so a service that spins holds up only itself and its own NoXerve, never another worker.
 - **No choke point.** Nothing runs for a whole node that every worker waits on; each worker's heartbeats and calls go through its own NoXerve and the host's threads.
-- **Handles that survive an update.** Every handle is the host's, mapped to NoXerve's ids, so NoXerve can be replaced under them ([updates.md](updates.md)).
+- **Handles that survive an update.** Every handle is an entry of the host's table of resources, mapped to NoXerve's ids, so NoXerve can be replaced under them ([updates.md](updates.md)).
 - **No confused deputy.** The tag comes from the store, never from an argument (S2; [security.md](security.md#no-confused-deputy)).
 
 Today a component imports the same `noxerve:platform` interfaces, and `noxerve-runtime` serves them from the same process as machine code.
@@ -240,9 +242,9 @@ Who does what:
 - **The package** asks: its manifest declares `[service] mode = "kernel"`. A package that imports a kernel interface without it does not pack or install.
 - **The protocol** defines the kernel interfaces as standard WIT interfaces, in a `kernel-worker` world next to the `service-worker` world ([protocol.md, sections 8.5, 9.9 and 9.10](protocol.md#85-the-component)).
 - **NoXerve and the host** provide the mechanism: the host links the kernel world only into a component that was granted kernel mode (`Wasm::kernel` in today's code), and whose manifest declares it. Without both the component does not start.
-- **The service manager** decides which services get kernel mode, for example those that root granted in the deployment, and the program that embeds the host passes the grant on. The grant also says where the root cluster's services are: the service manager's addresses, or a list the program keeps.
+- **The service manager** decides which services get kernel mode, for example those that the deployment grants it to, and the program that embeds the host passes the grant on. The grant also says where the root cluster's services are: the service manager's addresses, or a list the program keeps.
 
-Kernel mode is a mode of a service, not a user: the root user (planned, see [concepts.md](concepts.md)) is who may grant it, just as in Linux, where processes run by root still run in user mode. Code outside WebAssembly, the host and the program that embeds it, is not sandboxed at all: it has whatever its operating-system process has, and it is the trusted base ([security.md](security.md)).
+Kernel mode is a mode of a service, not a user. A deployment grants it to services by name, and who may change a deployment is designed with accounts (planned, see [concepts.md](concepts.md#permissions)); a service started by whoever may change the deployment still runs in user mode unless it is granted. Kernel mode is the grant of the kernel interfaces' handles ([handles.md](handles.md)). Code outside WebAssembly, the host and the program that embeds it, is not sandboxed at all: it has whatever its operating-system process has, and it is the trusted base ([security.md](security.md)).
 
 <p align="center"><img width="640" src="../imgs/kernel-mode.svg" alt="One node with three workers, each running its own NoXerve and WebAssembly VM, above the operating system and the files they share: two in user mode, into which the host links only the user interfaces, and a trusted service in kernel mode, into which the host also links the kernel interfaces."/></p>
 
@@ -276,7 +278,7 @@ Imported by every service:
 
 Implemented by every service: `lifecycle` (`start`, `stop`; later `health` and `drain`, which NoXerve's health and draining will call) and `callables` (`invoke`, `drop`).
 
-Capabilities a manifest declares (`network`, `/data`, `/cache`) are permissions within user mode, like file permissions, not kernel mode.
+Imports a manifest asks the host for (`network`, `/data`, `/cache`) are permissions within user mode, like file permissions, not kernel mode ([handles.md](handles.md)).
 
 #### Kernel world: `kernel-worker`
 
@@ -289,9 +291,9 @@ The user world plus:
 | `process` | starting, stopping and watching any worker or process on its node | a service manager | planned |
 | `introspect` | any service's view, the routing table, link statistics; sending frames on a link directly | monitoring, debugging, a service manager | planned |
 | `shm` | zero-copy data with other workers on its node | file and data services | planned |
-| `privilege` | granting and revoking capabilities and kernel mode; issuing admission credentials | an identity service | planned |
+| `privilege` | granting and revoking what a host grants, kernel mode among them; issuing admission credentials | an identity service | planned |
 | `exec` | starting an executable in an operating-system sandbox, with only declared files, devices, limits and outbound reach; watching and stopping it | a service that runs executables | planned |
-| `sync` | binding a directory of the operating system to a replicated file space, as a synced copy or a mount | a service manager that applies the deployment's directories; a service that runs executables | planned |
+| `sync` | at the edge, mirroring read-only content, or a `map` of blob handles, out to a folder of the operating system, and taking one node's folder in, with that node as its only writer; it follows file events and rescans only on an event that says events were lost, or when it starts; never a folder that many workers write ([handles.md](handles.md#files)) | a service manager that applies the deployment's folders; a service that runs executables | planned |
 | `resources` | setting other workers' limits and priority; skipping per-call metering for itself; ahead-of-time code | a service manager, services on hot paths | planned |
 
 #### How the boundary is enforced
@@ -421,9 +423,9 @@ flowchart LR
     spaces -- "Backend trait" --> memory
 ```
 
-The `Backend` trait is the file system's operations on handles and paths relative to a directory handle: open, stat, read, write, set the size, sync, set times, read a directory, create a directory, remove, rename, and symbolic links. Every node has an id, so `Spaces` knows which space each open file is in and when a removed file's last handle closes. The local backend resolves paths with cap-std, beneath each space's directory; the memory backend keeps a tree in memory, with the same answers, and both pass one shared suite of tests. A replicated file space (planned) is a third backend over the same trait, keeping its tree in a `log` and its contents as `blob`s, with `Spaces` counting it as it counts the others.
+The `Backend` trait is the file system's operations on open file descriptors and paths relative to a directory descriptor: open, stat, read, write, set the size, sync, set times, read a directory, create a directory, remove, rename, and symbolic links. Every node has an id, so `Spaces` knows which space each open file is in and when a removed file's last descriptor closes. The local backend resolves paths with cap-std, beneath each space's directory; the memory backend keeps a tree in memory, with the same answers, and both pass one shared suite of tests. A read-only backend over a blob, which shows the blob as a folder, is planned over the same trait. There is no backend that many workers write: NoXerve's core has no shared writable filesystem, since a shared file tells NoXerve nothing of its laws ([handles.md](handles.md#files)).
 
-Wrapping wasmtime's own `wasi:filesystem` would leave two owners of the same files. Its file descriptors are operating system files, so it could serve neither the memory backend nor a replicated one, and its output streams write in the background and report a failure on a later call, after the bytes are counted or not. Implementing the interface over `Spaces` keeps the checks in one module of NoXerve that checks every operation synchronously, before it happens, with no timers and no clock reads, and leaves the host only the file operations themselves, through the local backend.
+Wrapping wasmtime's own `wasi:filesystem` would leave two owners of the same files. Its file descriptors are operating system files, so it could serve neither the memory backend nor one over a blob, and its output streams write in the background and report a failure on a later call, after the bytes are counted or not. Implementing the interface over `Spaces` keeps the checks in one module of NoXerve that checks every operation synchronously, before it happens, with no timers and no clock reads, and leaves the host only the file operations themselves, through the local backend.
 
 ## What workers on a node share
 
@@ -433,7 +435,7 @@ This is the design. Workers on one node share files only, and nothing running an
 - **the package store**, every package by digest, NoXerve's own included, immutable;
 - **the node's folders**, the five classes of the node's tree ([Storage spaces](#storage-spaces)).
 
-Everything that runs is the worker's own. Each worker's NoXerve keeps its membership, its links and the replicas it holds in its service's group, as the protocol says ([protocol.md](protocol.md)), so no worker waits on another and no part of a node is a choke point. Worker ids stay one per worker, derived from peer keys that the host keeps by handle, and a group's key stays its package digest, never the NoXerve version, so updating NoXerve never splits a group. Each worker's CPU and memory are limited by its own store, and its durable files sit under its own directory in the node's tree.
+Everything that runs is the worker's own. Each worker's NoXerve keeps its membership, its links and the replicas it holds in its service's group, as the protocol says ([protocol.md](protocol.md)), so no worker waits on another and no part of a node is a choke point. Worker ids stay one per worker, derived from peer keys that the host keeps by reference, and a group's key stays its package digest, never the NoXerve version, so updating NoXerve never splits a group. Each worker's CPU and memory are limited by its own store, and its durable files sit under its own directory in the node's tree.
 
 **The limits of one worker.** 32-bit WebAssembly memory stops at 4 GiB, and 64-bit memory costs more for every access. So bulk values live in host storage at keys NoXerve names (M1), and keeping a map's copies only on each key's replica set moves up the order of work.
 

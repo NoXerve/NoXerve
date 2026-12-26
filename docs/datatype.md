@@ -2,7 +2,7 @@
 
 Terms, boundaries, versions and owners are defined in [model.md](model.md).
 
-NoxDataType is how NoXerve passes values that contain **callables**: functions of some worker that anyone holding the value can invoke. Code: [`crates/noxerve-datatype`](../crates/noxerve-datatype/src/lib.rs).
+NoxDataType is how NoXerve passes values that contain **callables**: functions of some worker that anyone holding the value can invoke. A callable is one kind of handle, and a value's table carries handles of the other kinds the same way ([handles.md](handles.md#across-workers)). Code: [`crates/noxerve-datatype`](../crates/noxerve-datatype/src/lib.rs).
 
 ## What you can do with a callable
 

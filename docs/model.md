@@ -10,7 +10,7 @@ This page owns the words the other documents use for NoXerve's parts, the two bo
 | **Worker** | One running copy of a service, in its own WebAssembly VM instance with NoXerve linked in. It has its own memory, limits, peer key and view. |
 | **Group** | All the workers of one service. Membership, holds and replication live here, run by each worker's own NoXerve. |
 | **Node** | One machine, with one operating system and one shared file tree. Nothing of NoXerve runs per node: what the workers on a node share is files only. |
-| **Host** | The thin part of machine code inside a process: wasmtime, plus the network (QUIC and TLS), files, the clock and secret keys, which it gives NoXerve as capabilities. It holds no policy. |
+| **Host** | The thin part of machine code inside a process: wasmtime, plus the network (QUIC and TLS), files, the clock and secret keys, which it gives NoXerve through its imports. It holds no policy. |
 | **Program** | A process that embeds NoXerve, the WebAssembly VM and the host. NoxSystem's node program is one; any app can be another. |
 | **Client** | NoXerve and the WebAssembly VM, calling workers and serving nothing. Every client language loads the same client component through a WebAssembly runtime of its own. |
 
@@ -40,16 +40,16 @@ Each number moves on its own. A NoXerve release may add an API level, and states
 
 | Owner | Mechanisms |
 |---|---|
-| **NoXerve** | calls, retries, deadlines, encoding, membership, holds, replication, placement |
+| **NoXerve** | calls, retries, deadlines, encoding, membership, holds, replication, placement, handles ([handles.md](handles.md)) |
 | **The host** | sockets and QUIC and TLS, files, the clock, keys, wasmtime |
 | **NoxSystem** | what runs where, updates, how workers are grouped into processes, grants such as kernel mode |
-| **A service** | its own logic and the laws it declares |
+| **A service** | its own logic, the laws it declares, and whom it gives handles to its own objects |
 
 A mechanism in two rows is a bug. Which peer a link accepts is NoXerve's decision, made in the worker's own NoXerve; the host only carries the handshake. NoxSystem is one service manager; another program that embeds NoXerve takes its row for itself.
 
 ## The node's file tree (design)
 
-One tree per node, in five classes, which the host maps to the operating system's conventions and gives NoXerve as capabilities, so that NoXerve lays the tree out the same way everywhere:
+One tree per node, in five classes, which the host maps to the operating system's conventions and gives NoXerve through its imports, so that NoXerve lays the tree out the same way everywhere:
 
 | Class | Holds | May be deleted |
 |---|---|---|

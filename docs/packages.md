@@ -115,7 +115,7 @@ A service never names a path on the node. Its host mounts each declared space at
 | `/data` | `[storage].data` | this worker on this node, across restarts and upgrades | indexes, local databases, anything rebuildable or replicated elsewhere |
 | `/cache` | `[storage].cache` | until the node needs the space | downloads, temporary files |
 | `/tmp` | (planned) | emptied at every start of the worker | scratch files |
-| `/spaces/<name>` | a named space (planned) | like `/data` | a space of its own size, such as a replicated file space |
+| `/spaces/<name>` | a named space (planned) | like `/data` | a space of its own size, local to the worker like `/data` |
 
 These five are the only folders a service ever sees, and each exists only if its manifest declares it; the SDK reaches them through accessors generated from the manifest ([sdk.md](sdk.md#storage)). Today `/assets`, `/data` and `/cache` are built.
 
@@ -130,7 +130,7 @@ On the node, the host keeps them under its own data directory (`<data-dir>/worke
 - **Each entry costs 4 KiB.** A file, a directory or a symbolic link counts 4 KiB for its name, besides its contents; the space's own top directory is free. A service cannot fill a node with empty files.
 - **A file counts its length.** Its length, not the blocks the disk happens to use: a hole in a sparse file counts as written, so compression or sparse files never let a space hold more than its size.
 - **Hard links are refused** (`not-permitted`), so no file is ever counted twice or in two spaces.
-- **A removed file that is still open** counts until the last handle to it closes, because its bytes stay on the disk until then.
+- **A removed file that is still open** counts until the last descriptor of it closes, because its bytes stay on the disk until then.
 - **Renaming into another space** moves the whole entry, with everything under it, and must fit there.
 - **What does not fit is refused, and changes nothing.** A write, an append, a size change or a rename past the size fails with `insufficient-space`; a truncation or a removal frees what it took. A space that is over its size, because its manifest shrank it, refuses growth and allows removal.
 - **Restarts.** The host counts each space from its files when the worker starts, so a crash or an upgrade never loses track of what a space holds.
@@ -138,7 +138,7 @@ On the node, the host keeps them under its own data directory (`<data-dir>/worke
 
 Paths never lead out of a space: `..` past its top, an absolute path or an absolute symbolic link fails with `not-permitted`, and a relative symbolic link that leads outside it does too. The host resolves every path itself, one component at a time, under the space's directory. Nothing in these checks reads a clock.
 
-Files are local to one node. When placement moves a worker, its `/data` does not follow, so data that must survive belongs in declared `[state]`, or in a replicated file space (planned): a declared space whose files every worker of the service shares, kept as a tree in a `log` with contents as `blob`s. Uninstalling a service deletes its spaces.
+Files are local to one node. When placement moves a worker, its `/data` does not follow, so data that must survive belongs in declared `[state]`. Files that many workers share are not a space: NoXerve's core has no shared writable filesystem, and a folder of shared data is a `map` from names to blob handles ([handles.md](handles.md#files)). Uninstalling a service deletes its spaces.
 
 ### Interfaces are checked, not trusted
 
@@ -166,11 +166,11 @@ world = "example:console/console@0.1.0"   # includes noxerve:platform/kernel-wor
 mode = "kernel"
 ```
 
-The manifest only asks. The host program that runs the service grants kernel mode, or the service does not start; a service manager grants it to the services root granted it in the deployment. See [architecture.md](architecture.md#kernel-mode-and-user-mode) and [security.md](security.md).
+The manifest only asks. The host program that runs the service grants kernel mode, or the service does not start; a service manager grants it to the services the deployment grants it to. See [architecture.md](architecture.md#kernel-mode-and-user-mode) and [security.md](security.md).
 
-### Capabilities
+### Host grants
 
-Capabilities follow least privilege: declared up front, shown at install, denied when absent. A WebAssembly component cannot open sockets, read files or start processes unless its host hands it the means, so the manifest is enforced, not advisory. Today the host hands no component a socket or a process, whatever `network` and `process` say. Outbound reach and the `process` interface are planned.
+What a manifest asks the host for, in `[capabilities]` and `[storage]`, is the imports the host grants when a worker starts, the outer wall below NoXerve's handles ([handles.md](handles.md#what-a-handle-is)). They follow least privilege: declared up front, shown at install, denied when absent. A WebAssembly component cannot open sockets, read files or start processes unless its host hands it the means, so the manifest is enforced, not advisory. Today the host hands no component a socket or a process, whatever `network` and `process` say. Outbound reach and the `process` interface are planned.
 
 `process` deserves a note. Running commands on a node is impossible inside the sandbox by design. A service that needs it is to declare `process = true`, and the operator to approve it when a service manager installs it (planned: nothing reads `process` yet).
 

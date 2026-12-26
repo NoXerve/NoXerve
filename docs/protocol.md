@@ -1104,7 +1104,7 @@ The **access list** of a function says which callers may call it, by the caller 
 [access]
 "*" = ["authenticated"]
 "example:notes/notes@1.0.0#list" = ["anyone"]
-"example:notes/notes@1.0.0#purge" = ["group:admins", "subject:root"]
+"example:notes/notes@1.0.0#purge" = ["group:admins", "subject:ops"]
 ```
 
 ### 8.5 The component
