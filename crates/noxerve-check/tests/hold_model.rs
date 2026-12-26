@@ -574,38 +574,23 @@ fn a_voter_that_lost_its_state_keeps_every_epoch_to_one_holder() {
 
 /// A planted bug: candidates that count the votes a voter gave before it
 /// lost its state, after it recovered. The vote of the earlier lifetime
-/// and one of the later complete two quorums for one epoch. It takes one
-/// message overtaking another, which one order of the net may not offer
-/// within the faults: the search takes the orders in turn until one finds
-/// it.
+/// and one of the later complete two quorums for one epoch.
 #[test]
 fn candidates_that_ignore_recoveries_are_found() {
-    for order in 0..ORDERS {
-        let m = HoldModel {
-            amnesia: true,
-            mutant: Mutant::UnfencedRecovery,
-            liveness: false,
-            order,
-            ..HoldModel::new(CALM_BY, faults().clamp(2, 3))
-        };
-        let start = Instant::now();
-        let c = m.clone().checker().threads(threads()).spawn_bfs().join();
-        searched(
-            &format!("candidates that ignore recoveries, order {order}"),
-            &m,
-            &c,
-            start,
-        );
-        if let Some(path) = c.discovery("each epoch has one holder") {
-            eprintln!("{}", trace(&m, path));
-            return;
-        }
-    }
-    panic!("an epoch held twice is not found in {ORDERS} orders");
+    let m = HoldModel {
+        amnesia: true,
+        mutant: Mutant::UnfencedRecovery,
+        liveness: false,
+        ..HoldModel::new(CALM_BY, faults().clamp(2, 3))
+    };
+    let start = Instant::now();
+    let c = m.clone().checker().threads(threads()).spawn_bfs().join();
+    searched("candidates that ignore recoveries", &m, &c, start);
+    let path = c
+        .discovery("each epoch has one holder")
+        .expect("an epoch held twice is found");
+    eprintln!("{}", trace(&m, path));
 }
-
-/// How many of the net's orders a search for a planted bug takes at most.
-const ORDERS: u64 = 8;
 
 /// A planted bug: a voter that lost its state votes again, from nothing.
 /// It grants an epoch it granted before to another candidate, which then
