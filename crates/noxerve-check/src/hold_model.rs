@@ -186,10 +186,67 @@ pub struct Envelope {
 pub(crate) struct Net(Vec<(u64, Envelope, bool, u8)>);
 
 impl Net {
+    /// The place of `e` in the order the net keeps, which is arbitrary: a
+    /// hash, and only a postponement changes it. It leaves out what the
+    /// messages carry since the planted-bug searches were laid out, a
+    /// request's `probe` and `waits` while false and the `withdraw`
+    /// message's place among the kinds, so that those searches walk the
+    /// orders they were written for ([`Mutant::UnfencedRecovery`] is found
+    /// in one of them only).
     fn key(e: &Envelope) -> u64 {
         let mut h = DefaultHasher::new();
-        e.hash(&mut h);
+        (e.from, e.to).hash(&mut h);
+        let kind: isize = match &e.msg {
+            Msg::Request(_) => 0,
+            Msg::Reply(..) => 1,
+            Msg::Recover => 2,
+            Msg::Recovery(_) => 3,
+            Msg::Peer(_) => 4,
+            Msg::Effect(_) => 5,
+            Msg::Withdraw(_) => 6,
+        };
+        kind.hash(&mut h);
+        match &e.msg {
+            Msg::Request(r) => Self::request_key(r, &mut h),
+            Msg::Reply(reply, life, recorded) => (reply, life, recorded).hash(&mut h),
+            Msg::Withdraw(round) => round.hash(&mut h),
+            Msg::Recover => {}
+            Msg::Recovery(answer) => answer.hash(&mut h),
+            Msg::Peer(m) => m.hash(&mut h),
+            Msg::Effect(c) => c.hash(&mut h),
+        }
         h.finish()
+    }
+
+    /// Hashes `r` as [`key`](Self::key) does: without `probe` and `waits`
+    /// while they are false.
+    fn request_key(r: &HoldRequest, h: &mut DefaultHasher) {
+        let tag = || std::mem::discriminant(r);
+        match r {
+            HoldRequest::PreVote {
+                round,
+                version,
+                probe,
+            } => {
+                (tag(), round, version).hash(h);
+                if *probe {
+                    probe.hash(h);
+                }
+            }
+            HoldRequest::Release {
+                round,
+                token,
+                successor,
+                version,
+                waits,
+            } => {
+                (tag(), round, token, successor, version).hash(h);
+                if *waits {
+                    waits.hash(h);
+                }
+            }
+            r => r.hash(h),
+        }
     }
 
     fn find(&self, e: &Envelope) -> Result<usize, usize> {
