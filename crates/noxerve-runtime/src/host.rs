@@ -27,41 +27,45 @@ use std::time::Duration;
 use noxerve_datatype::Value;
 use noxerve_pkg::{Manifest, StateKind, Storage};
 use noxerve_placement::WorkerId;
+use noxerve_version::ApiLevel;
 use tokio::sync::mpsc;
 use wasmtime::component::{Component, HasSelf, Instance, Linker, ResourceAny, ResourceTable};
-use wasmtime::{Engine, Store, StoreLimits, StoreLimitsBuilder};
+use wasmtime::{Engine, Store, StoreLimits};
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder};
 
 use crate::callables::Handle;
-use crate::mesh::{Answer, Mesh};
-use crate::pedigree::Pedigree;
+use crate::mesh::Mesh;
 use crate::serve::Job;
 use crate::spaces::wasi::SpacesCtx;
 use crate::spaces::{Mode, Spaces, local::Local};
-use crate::wire::{DROP_SESSION, Failure, FailureKind};
-use noxerve_replication::effect::RequestId;
+use crate::wire::{Failure, FailureKind};
 
 pub use crate::callables::CallableRef;
 
+mod call;
 mod calls;
+mod elements;
 mod guest;
 mod holds;
 mod isolation;
 mod kernel;
+mod renew;
+mod tasks;
 
 #[cfg(test)]
 pub(crate) use guest::MAX_WITHIN;
 pub use holds::{HoldingRef, TokenRef};
 pub use isolation::CLOCK_STEP;
 pub use kernel::SessionRef;
+pub(crate) use tasks::in_place_path;
 
 /// The bindings of the kernel world, which includes the user world: one
 /// set of types serves both, and the user linker takes only the user
 /// world's interfaces from it.
 mod bindings {
     wasmtime::component::bindgen!({
-        path: "../../wit",
-        world: "noxerve:platform/kernel-worker",
+        path: ["../../wit", "../../wit/level-2"],
+        world: "noxerve:platform/kernel-worker@1.2.0",
         imports: { default: async | trappable },
         exports: { default: async },
         with: {
@@ -70,14 +74,28 @@ mod bindings {
             "noxerve:platform/dynamic.session": super::kernel::SessionRef,
             "noxerve:platform/hold.token": super::holds::TokenRef,
             "noxerve:platform/hold.holding": super::holds::HoldingRef,
+            "noxerve:platform/call.gather": super::call::GatherRef,
         },
     });
+
+    /// The interfaces of both levels, under one name: level 1's
+    /// (`noxerve:platform@0.1.0`) and level 2's (`@1.2.0`) have no name
+    /// in common.
+    pub mod platform {
+        pub use super::noxerve::platform0_1_0::*;
+        pub use super::noxerve::platform1_2_0::*;
+    }
 }
 
-use bindings::noxerve::platform::types::{Error as WitError, Payload as WitPayload};
-use bindings::noxerve::platform::{group, hold, log, peer, state, types};
+use bindings::platform::types::{Error as WitError, Payload as WitPayload};
+use bindings::platform::{
+    call as calling, dynamic, group, hold, log, manage, peer, state, types, values,
+};
 
-pub use bindings::noxerve::platform::types::Error as CallError;
+pub use bindings::platform::types::Error as CallError;
+
+/// Why a call through level 2's `call` failed.
+pub(crate) use bindings::platform::call::Failure as CallFailure;
 
 /// How often the engine's epoch advances. A running worker yields to the
 /// process's other tasks at every tick.
@@ -163,6 +181,33 @@ pub enum HostError {
 }
 
 impl HostError {
+    /// Why the instance ended, if this error ended it: then nothing runs
+    /// in it again.
+    pub(crate) fn ended(&self) -> Option<String> {
+        let HostError::Wasm(e) = self else {
+            return None;
+        };
+        if let Some(stuck) = e.downcast_ref::<tasks::Stuck>() {
+            return Some(stuck.to_string());
+        }
+        let trap = e.downcast_ref::<wasmtime::Trap>()?;
+        Some(format!("the component trapped: {trap}"))
+    }
+
+    /// Whether the instance ended with this error.
+    pub(crate) fn trapped(&self) -> bool {
+        self.ended().is_some()
+    }
+
+    /// What a fault of this error says: why the instance ended, if it
+    /// did, so that the program can start the worker again and say why.
+    pub(crate) fn fault(&self) -> String {
+        match self.ended() {
+            Some(why) => format!("the worker's instance ended, and it serves no more: {why}"),
+            None => self.to_string(),
+        }
+    }
+
     /// The failure a caller sees.
     pub fn failure(&self) -> Failure {
         let kind = match self {
@@ -204,30 +249,79 @@ impl From<CallError> for Failure {
     }
 }
 
+/// What a level-2 call gives for `f`. A call ends by its deadline, so a
+/// timeout is `cancelled`; a refusal or a cycle on this worker keeps its
+/// own case, which its local part names.
+impl From<Failure> for CallFailure {
+    fn from(f: Failure) -> Self {
+        match f.local {
+            Some(crate::wire::Local::Refused(why)) => return CallFailure::Refused(why),
+            Some(crate::wire::Local::Cycle(path)) => return CallFailure::Cycle(path),
+            None => {}
+        }
+        match f.kind {
+            FailureKind::NotFound => CallFailure::NotFound(f.message),
+            FailureKind::Unavailable => CallFailure::Unavailable(f.message),
+            FailureKind::Denied => CallFailure::Denied(f.message),
+            FailureKind::Invalid => CallFailure::Invalid(f.message),
+            FailureKind::Timeout => CallFailure::Cancelled,
+            FailureKind::Failed => CallFailure::Remote(f.message),
+        }
+    }
+}
+
+impl From<CallFailure> for Failure {
+    fn from(e: CallFailure) -> Self {
+        match e {
+            CallFailure::NotFound(m) => Failure::new(FailureKind::NotFound, m),
+            CallFailure::Unavailable(m) => Failure::new(FailureKind::Unavailable, m),
+            CallFailure::Denied(m) => Failure::new(FailureKind::Denied, m),
+            CallFailure::Invalid(m) => Failure::new(FailureKind::Invalid, m),
+            CallFailure::Remote(m) => Failure::new(FailureKind::Failed, m),
+            CallFailure::Cancelled => Failure::new(FailureKind::Timeout, "cancelled"),
+            CallFailure::Refused(m) => Failure::refused(m),
+            CallFailure::Cycle(path) => Failure::cycle(path),
+            CallFailure::Fenced(token) => Failure::new(
+                FailureKind::Invalid,
+                format!("fenced: a newer token, {token}, is held"),
+            ),
+        }
+    }
+}
+
 /// The engine and the platform imports, for the workers of one service:
 /// the first whose component the host compiles or runs. It refuses any
 /// other service ([`HostError::OtherService`]), so a process that embeds
 /// it holds one service's code and secrets.
+///
+/// Each API level has its own engine and linkers. A component runs at its
+/// package's `min-level`, and sees only that level's interfaces.
 pub struct Host {
+    /// Level 1: the interfaces of `noxerve:platform@0.1.0`, and no async
+    /// exports or imports.
+    first: Level,
+    /// Level 2: level 1's interfaces, `values` and `call`, and async
+    /// exports and imports.
+    second: Level,
+    ticking: Arc<AtomicBool>,
+    service: isolation::OneService,
+}
+
+/// The engine and linkers of one API level.
+struct Level {
     engine: Engine,
     /// The user world, `service-worker`, for every component.
     user: Linker<WorkerState>,
     /// The kernel world, `kernel-worker`, for components granted kernel
     /// mode only.
     kernel: Linker<WorkerState>,
-    ticking: Arc<AtomicBool>,
-    service: isolation::OneService,
 }
 
-impl Host {
-    /// Creates the engine. With `cache_dir`, compiled components are cached
-    /// there, so a process that restarts, or another process of the same
-    /// account on the same machine, skips compilation. The directory is
-    /// made private to the account (see [`noxerve_net::create_private_dir`]),
-    /// and one that cannot be is refused: wasmtime trusts the compiled code
-    /// it finds there, and its names show which components run.
-    pub fn new(cache_dir: Option<&Path>) -> Result<Self, HostError> {
-        let mut config = isolation::config();
+impl Level {
+    /// The engine of level 1 (`calls` false) or level 2 (`calls` true),
+    /// caching compiled components in `cache_dir`.
+    fn new(cache_dir: Option<&Path>, calls: bool) -> Result<Self, HostError> {
+        let mut config = isolation::config(calls);
         if let Some(dir) = cache_dir {
             // wasmtime runs the native code it finds there: the directory
             // is this account's alone, and another account's is refused.
@@ -237,7 +331,6 @@ impl Host {
             config.cache(Some(wasmtime::Cache::new(cache)?));
         }
         let engine = Engine::new(&config)?;
-
         let mut user = Linker::new(&engine);
         crate::spaces::wasi::add_to_linker(&mut user, WorkerState::spaces)?;
         types::add_to_linker::<_, HasSelf<_>>(&mut user, |s| s)?;
@@ -248,27 +341,70 @@ impl Host {
         log::add_to_linker::<_, HasSelf<_>>(&mut user, |s| s)?;
         let mut kernel = Linker::new(&engine);
         crate::spaces::wasi::add_to_linker(&mut kernel, WorkerState::spaces)?;
-        bindings::KernelWorker::add_to_linker::<_, HasSelf<_>>(&mut kernel, |s| s)?;
+        if calls {
+            values::add_to_linker::<_, HasSelf<_>>(&mut user, |s| s)?;
+            calling::add_to_linker::<_, HasSelf<_>>(&mut user, |s| s)?;
+            bindings::KernelWorker::add_to_linker::<_, HasSelf<_>>(&mut kernel, |s| s)?;
+        } else {
+            types::add_to_linker::<_, HasSelf<_>>(&mut kernel, |s| s)?;
+            group::add_to_linker::<_, HasSelf<_>>(&mut kernel, |s| s)?;
+            peer::add_to_linker::<_, HasSelf<_>>(&mut kernel, |s| s)?;
+            state::add_to_linker::<_, HasSelf<_>>(&mut kernel, |s| s)?;
+            hold::add_to_linker::<_, HasSelf<_>>(&mut kernel, |s| s)?;
+            log::add_to_linker::<_, HasSelf<_>>(&mut kernel, |s| s)?;
+            dynamic::add_to_linker::<_, HasSelf<_>>(&mut kernel, |s| s)?;
+            manage::add_to_linker::<_, HasSelf<_>>(&mut kernel, |s| s)?;
+        }
+        Ok(Self {
+            engine,
+            user,
+            kernel,
+        })
+    }
+}
 
-        // Advance the epoch so running guests yield regularly.
+impl Host {
+    /// Creates the engines. With `cache_dir`, compiled components are
+    /// cached there, so a process that restarts, or another process of the
+    /// same account on the same machine, skips compilation. The directory
+    /// is made private to the account (see
+    /// [`noxerve_net::create_private_dir`]), and one that cannot be is
+    /// refused: wasmtime trusts the compiled code it finds there, and its
+    /// names show which components run.
+    pub fn new(cache_dir: Option<&Path>) -> Result<Self, HostError> {
+        let first = Level::new(cache_dir, false)?;
+        let second = Level::new(cache_dir, true)?;
+
+        // Advance the epochs so running guests yield regularly.
         let ticking = Arc::new(AtomicBool::new(true));
-        let (ticker_engine, alive) = (engine.clone(), ticking.clone());
+        let engines = [first.engine.clone(), second.engine.clone()];
+        let alive = ticking.clone();
         std::thread::Builder::new()
             .name("noxerve-epoch".into())
             .spawn(move || {
                 while alive.load(Ordering::Relaxed) {
                     std::thread::sleep(EPOCH_TICK);
-                    ticker_engine.increment_epoch();
+                    for engine in &engines {
+                        engine.increment_epoch();
+                    }
                 }
             })?;
 
         Ok(Self {
-            engine,
-            user,
-            kernel,
+            first,
+            second,
             ticking,
             service: Default::default(),
         })
+    }
+
+    /// The engine and linkers of API level `level`.
+    fn at(&self, level: ApiLevel) -> &Level {
+        if level.get() >= 2 {
+            &self.second
+        } else {
+            &self.first
+        }
     }
 
     /// The service whose workers this host runs, once it runs one.
@@ -282,9 +418,23 @@ impl Host {
         self.service.claim(service)
     }
 
-    /// Compiles a component (or loads it from the cache).
-    pub fn compile(&self, wasm: &[u8]) -> Result<Component, HostError> {
-        Ok(Component::new(&self.engine, wasm)?)
+    /// The user world's linker at `level`, for imports that only tests
+    /// give.
+    #[cfg(test)]
+    pub(crate) fn user_linker(&mut self, level: ApiLevel) -> &mut Linker<WorkerState> {
+        if level.get() >= 2 {
+            &mut self.second.user
+        } else {
+            &mut self.first.user
+        }
+    }
+
+    /// Compiles a component for a package at API level `level`, its
+    /// `min-level` (or loads it from the cache). A component that imports
+    /// an interface of a higher level is refused, as the packer refuses it.
+    pub fn compile(&self, wasm: &[u8], level: ApiLevel) -> Result<Component, HostError> {
+        check_imports(wasm, level)?;
+        Ok(Component::new(&self.at(level).engine, wasm)?)
     }
 }
 
@@ -294,8 +444,8 @@ impl crate::driver::Engine for Host {
     type Component = Component;
     type Error = HostError;
 
-    fn compile(&self, wasm: &[u8]) -> Result<Component, HostError> {
-        Host::compile(self, wasm)
+    fn compile(&self, wasm: &[u8], level: ApiLevel) -> Result<Component, HostError> {
+        Host::compile(self, wasm, level)
     }
 }
 
@@ -333,14 +483,24 @@ pub(crate) struct WorkerState {
     declared: BTreeMap<String, StateKind>,
     /// What the kernel interfaces keep, in kernel mode only.
     kernel: Option<kernel::KernelState>,
-    /// Who made the call the worker is running, as its credential says.
-    caller: Option<Arc<crate::credentials::Caller>>,
-    /// The request id, root and mark of the call the worker is running:
-    /// the calls the component makes are its children.
-    pedigree: Option<Pedigree>,
-    /// How many times the component sent each of its calls while running
-    /// this one: a call sent again is its next attempt.
-    attempts: BTreeMap<RequestId, u32>,
+    /// What each call the worker runs runs for: its caller, pedigree and
+    /// deadline, which the calls the component makes inherit.
+    groups: Arc<std::sync::Mutex<tasks::Groups>>,
+    /// How many references the runtime library holds to each of this
+    /// worker's callables, by local id.
+    counts: BTreeMap<u64, i64>,
+    /// Sessions that clients hold, by connection, then by number.
+    sessions: BTreeMap<u64, BTreeMap<u64, ResourceAny>>,
+    /// The number of the last session, which a new instance goes on from.
+    next_session: u64,
+    /// The sessions running calls borrow, and those closed meanwhile.
+    lends: Arc<std::sync::Mutex<tasks::Lends>>,
+    /// Which of the worker's instances this is, counted from 0: the ids of
+    /// the callables it makes name it ([`renew::mint`]).
+    generation: u64,
+    /// The token of each assigned hold this instance was told it holds,
+    /// so that it hears each `held` once, and `lost` only after it.
+    told: BTreeMap<String, crate::hold::Token>,
 }
 
 /// A call's result as a NoxDataType value.
@@ -358,20 +518,17 @@ pub struct Reply {
 pub(crate) struct Hosted {
     store: Store<WorkerState>,
     instance: Instance,
-    bindings: bindings::KernelWorker,
     component: Component,
     manifest: Manifest,
     mesh: Arc<Mesh>,
     inbox: mpsc::UnboundedReceiver<Job>,
     backlog: VecDeque<Job>,
-    /// How many references the runtime library holds to each of this worker's
-    /// callables, by local id.
-    counts: BTreeMap<u64, i64>,
-    /// Sessions that clients hold, by connection, then by number.
-    sessions: BTreeMap<u64, BTreeMap<u64, ResourceAny>>,
-    next_session: u64,
     /// What the runtime library tells the worker about its assigned holds.
     hold_news: mpsc::UnboundedReceiver<holds::HoldNews>,
+    /// Where that news comes from, to tell a new instance what it holds.
+    news: mpsc::UnboundedSender<holds::HoldNews>,
+    /// Where the worker's instance runs, to make it again.
+    place: renew::Place,
 }
 
 /// The worker's next piece of work: a job from the mesh, or news of an
@@ -395,41 +552,15 @@ impl Hosted {
     ) -> Result<Self, HostError> {
         check_level(&manifest)?;
         host.claim(&manifest.service.id)?;
-        check_mode(&host.engine, component, &manifest, config.kernel.is_some())?;
-        let linker = if config.kernel.is_some() {
-            &host.kernel
-        } else {
-            &host.user
+        let level = host.at(manifest.service.min_level);
+        check_mode(&level.engine, component, &manifest, config.kernel.is_some())?;
+        let place = renew::Place {
+            root: config.root,
+            assets: config.assets,
+            kernel: config.kernel,
         };
-        let (wasi, spaces) = sandbox(&manifest.storage, &config.root, config.assets.as_deref())?;
-        let limits = StoreLimitsBuilder::new()
-            .memory_size(manifest.limits.memory_mb as usize * 1024 * 1024)
-            .build();
-        let state = WorkerState {
-            wasi,
-            spaces,
-            table: ResourceTable::new(),
-            limits,
-            me: config.mesh.me(),
-            service: manifest.service.id.clone(),
-            mesh: config.mesh.clone(),
-            declared: manifest
-                .state
-                .iter()
-                .map(|(name, s)| (name.clone(), s.kind))
-                .collect(),
-            kernel: config.kernel.map(kernel::KernelState::new),
-            caller: None,
-            pedigree: None,
-            attempts: BTreeMap::new(),
-        };
-        let mut store = Store::new(&host.engine, state);
-        store.limiter(|s| &mut s.limits);
-        store.epoch_deadline_async_yield_and_update(1);
-
-        let instance = linker.instantiate_async(&mut store, component).await?;
-        // Both worlds export the same interfaces.
-        let bindings = bindings::KernelWorker::new(&mut store, &instance)?;
+        let (mut store, instance) =
+            renew::instantiate(host, component, &manifest, &config.mesh, &place, None).await?;
         // A worker with assigned holds hears of them through its `holds`
         // export, which it must have.
         let driver = config.mesh.driver.clone();
@@ -458,16 +589,14 @@ impl Hosted {
         Ok(Self {
             store,
             instance,
-            bindings,
             component: component.clone(),
             manifest,
             mesh: config.mesh,
             inbox: config.inbox,
             backlog: VecDeque::new(),
-            counts: BTreeMap::new(),
-            sessions: BTreeMap::new(),
-            next_session: 0,
             hold_news,
+            news,
+            place,
         })
     }
 
@@ -478,140 +607,8 @@ impl Hosted {
     }
 
     /// The worker's mesh.
-    #[cfg(test)]
     pub fn mesh(&self) -> &Arc<Mesh> {
         &self.mesh
-    }
-
-    /// Calls `lifecycle.start`.
-    pub async fn start(&mut self) -> Result<Result<(), CallError>, HostError> {
-        Ok(self
-            .bindings
-            .noxerve_platform_lifecycle()
-            .call_start(&mut self.store)
-            .await?)
-    }
-
-    /// Calls `lifecycle.stop`.
-    pub async fn stop(&mut self) -> Result<(), HostError> {
-        Ok(self
-            .bindings
-            .noxerve_platform_lifecycle()
-            .call_stop(&mut self.store)
-            .await?)
-    }
-
-    /// The next piece of work: a job from the mesh, or news of an assigned
-    /// hold. `None` once the mesh gives no more jobs.
-    pub async fn next_work(&mut self) -> Option<Work> {
-        if let Some(job) = self.backlog.pop_front() {
-            return Some(Work::Job(job));
-        }
-        // News is rare, jobs may be many: the news goes first.
-        tokio::select! {
-            biased;
-            Some(news) = self.hold_news.recv() => Some(Work::Hold(news)),
-            job = self.inbox.recv() => job.map(Work::Job),
-        }
-    }
-
-    /// Runs one piece of work.
-    pub async fn work(&mut self, work: Work) -> Result<(), HostError> {
-        match work {
-            Work::Job(job) => self.run(job).await,
-            Work::Hold(news) => self.tell(news).await,
-        }
-    }
-
-    /// Runs one job from the mesh. Errors of a call go back to its caller;
-    /// only a failure of the worker itself is returned.
-    pub async fn run(&mut self, job: Job) -> Result<(), HostError> {
-        match job {
-            Job::Call {
-                function,
-                args,
-                sessions,
-                reply,
-                ..
-            } if function == DROP_SESSION => {
-                let answer = self.drop_session(&args, sessions).await;
-                let _ = reply.send(answer);
-            }
-            Job::Call {
-                function,
-                args,
-                handles,
-                sessions,
-                caller,
-                pedigree,
-                reply,
-                ..
-            } => {
-                let state = self.store.data_mut();
-                state.caller = caller;
-                state.pedigree = pedigree;
-                let answer = match self.call_with(&function, args, handles, sessions).await {
-                    Ok(r) => Ok((r.value, r.callables)),
-                    Err(e) => Err(e.failure()),
-                };
-                let state = self.store.data_mut();
-                state.caller = None;
-                state.pedigree = None;
-                state.attempts.clear();
-                let _ = reply.send(answer);
-            }
-            Job::Invoke {
-                local_id,
-                args,
-                handles,
-                pedigree,
-                reply,
-            } => {
-                self.store.data_mut().pedigree = Some(pedigree);
-                let answer = match self.invoke_with(local_id, &args, handles).await {
-                    Ok(Ok(r)) => Ok((r.value, r.callables)),
-                    Ok(Err(e)) => Err(e.into()),
-                    Err(e) => Err(e.failure()),
-                };
-                let state = self.store.data_mut();
-                state.pedigree = None;
-                state.attempts.clear();
-                let _ = reply.send(answer);
-            }
-            Job::Count(local_id, delta) => self.count(local_id, delta).await?,
-            Job::Closed(link) => {
-                for (_, session) in self.sessions.remove(&link).unwrap_or_default() {
-                    session.resource_drop_async(&mut self.store).await?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Closes the session that `args` names, `session:<n>`, on the client
-    /// connection `sessions`: its holder dropped it.
-    async fn drop_session(&mut self, args: &[Value], sessions: Option<u64>) -> Answer {
-        let not_found =
-            || Failure::new(FailureKind::NotFound, "no such session on this connection");
-        let [Value::Text(text)] = args else {
-            return Err(Failure::new(
-                FailureKind::Invalid,
-                format!("{DROP_SESSION} takes one session, `{SESSION}<n>`"),
-            ));
-        };
-        let n: u64 = text
-            .strip_prefix(SESSION)
-            .and_then(|n| n.parse().ok())
-            .ok_or_else(not_found)?;
-        let session = sessions
-            .and_then(|c| self.sessions.get_mut(&c))
-            .and_then(|t| t.remove(&n))
-            .ok_or_else(not_found)?;
-        session
-            .resource_drop_async(&mut self.store)
-            .await
-            .map_err(|e| Failure::new(FailureKind::Failed, e.to_string()))?;
-        Ok((Value::Null, Vec::new()))
     }
 
     /// Applies the references the runtime library took or gave back, without
@@ -620,22 +617,11 @@ impl Hosted {
     pub async fn settle(&mut self) -> Result<(), HostError> {
         while let Ok(job) = self.inbox.try_recv() {
             match job {
-                Job::Count(local_id, delta) => self.count(local_id, delta).await?,
+                Job::Count(local_id, delta) => {
+                    self.one(Work::Job(Job::Count(local_id, delta))).await?
+                }
                 other => self.backlog.push_back(other),
             }
-        }
-        Ok(())
-    }
-
-    async fn count(&mut self, local_id: u64, delta: i32) -> Result<(), HostError> {
-        let count = self.counts.entry(local_id).or_default();
-        *count += i64::from(delta);
-        if *count <= 0 {
-            self.counts.remove(&local_id);
-            self.bindings
-                .noxerve_platform_callables()
-                .call_drop(&mut self.store, local_id)
-                .await?;
         }
         Ok(())
     }
@@ -681,6 +667,33 @@ fn check_mode(
 /// node serves.
 fn check_level(manifest: &Manifest) -> Result<(), HostError> {
     crate::packages::too_new(manifest).map_or(Ok(()), |why| Err(HostError::Level(why)))
+}
+
+/// Refuses a component that imports or exports an interface of the
+/// platform above `level`, the `min-level` of its package, naming the
+/// interface and the level it needs.
+fn check_imports(wasm: &[u8], level: ApiLevel) -> Result<(), HostError> {
+    let Ok(interfaces) = noxerve_pkg::ComponentInterfaces::of_component(wasm) else {
+        // Not a component the packer reads: wasmtime says why.
+        return Ok(());
+    };
+    for name in interfaces.imports.iter().chain(&interfaces.exports) {
+        match noxerve_pkg::component::platform_level(name) {
+            Some(Some(needs)) if needs > level => {
+                return Err(HostError::Level(format!(
+                    "the component uses `{name}`, which needs API level {needs}; its \
+                     package's min-level is {level}"
+                )));
+            }
+            Some(None) => {
+                return Err(HostError::Level(format!(
+                    "the component uses `{name}`, a version of the platform that is no API level"
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// `example:hello/greet@0.1.0` → `greet`.

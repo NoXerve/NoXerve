@@ -28,6 +28,12 @@ pub const HOLDS_EXPORT: &str = "holds";
 /// service may import.
 pub const USER_IMPORTS: [&str; 6] = ["types", "group", "peer", "state", "hold", "log"];
 
+/// The platform interfaces that API level 2's user world,
+/// `service-worker@1.2.0`, imports beyond level 1's: values as elements,
+/// and calls from async exports. A service imports them only if its
+/// manifest's `min-level` is 2 or more.
+pub const CALLS_IMPORTS: [&str; 2] = ["values", "call"];
+
 /// The platform interfaces that only the kernel world, `kernel-worker`,
 /// imports. A component imports them only if its manifest declares
 /// `mode = "kernel"`, and its host links them only if its host program
@@ -179,6 +185,15 @@ impl Interfaces {
                     problems.push(format!(
                         "imports `{i}`, a kernel interface, without kernel mode; declare \
                          `mode = \"kernel\"` in [service], which its host must also grant"
+                    ));
+                }
+            } else if CALLS_IMPORTS.contains(&name) {
+                // They exist from level 2 on only: an older version names
+                // no interface of the platform.
+                let level = platform_level(i).flatten();
+                if level.is_none_or(|l| l < ApiLevel::SECOND) {
+                    problems.push(format!(
+                        "imports `{i}`, which the platform offers from API level 2 on only"
                     ));
                 }
             } else if !USER_IMPORTS.contains(&name) {

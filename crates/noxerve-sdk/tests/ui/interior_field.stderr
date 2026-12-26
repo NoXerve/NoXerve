@@ -1,0 +1,5 @@
+error: `count`: `Cell` is interior mutability, which would let one call change what another call sees; a worker runs several calls at once, each as if the others ran on other workers, so keep what calls share in declared state
+ --> tests/ui/interior_field.rs:8:12
+  |
+8 |     count: Cell<u64>,
+  |            ^^^^^^^^^

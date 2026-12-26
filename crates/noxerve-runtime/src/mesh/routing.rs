@@ -3,15 +3,24 @@
 //!
 //! A call waits for every attempt that is under way, and for the machine to
 //! move it on when the worker it waits for is in doubt. The first
-//! answer is the call's. The attempts still under way then end on their
-//! own: they finish the records of an effect key, and say how the worker
-//! they went to is doing.
+//! answer is the call's. An attempt that a worker answers with `timeout`
+//! when the call's own deadline is at most [`SKEW`] ticks away ends the
+//! call: the worker saw the deadline that every attempt shares pass. One
+//! that comes sooner is the callee's own, and the call is tried again as
+//! its law allows. The attempts still under way then end on their own:
+//! they finish the records of an effect key, and say how the worker they
+//! went to is doing.
 
 use std::future::poll_fn;
 use std::task::Poll;
 
 use super::*;
 use crate::driver::BoxFuture;
+
+/// How many ticks of this worker's pacer the pacer of a worker that
+/// answers `timeout` may run ahead of it, for the answer to say that the
+/// call's deadline passed.
+pub(super) const SKEW: u64 = 2;
 
 /// The calls that this worker routes, by the number the machine gave them:
 /// where each hears of an attempt that none of its own steps gave.
@@ -92,6 +101,15 @@ async fn ends(attempts: &mut Vec<Attempt>) -> Ended {
 }
 
 impl Mesh {
+    /// Whether a `timeout` answered now for a call with `deadline` is the
+    /// callee's own, as a native function or a call it made may give: the
+    /// call's deadline is more than [`SKEW`] ticks away, so the callee did
+    /// not see it pass. Such a call may go to another worker, as after
+    /// `unavailable`; any other `timeout` ends it.
+    pub(crate) fn early(&self, deadline: Deadline) -> bool {
+        deadline.tick().saturating_sub(self.driver.now()) > SKEW
+    }
+
     /// The members that calls from here go to last.
     #[cfg(test)]
     pub(crate) fn doubted(&self) -> Vec<WorkerId> {
@@ -220,6 +238,14 @@ impl Mesh {
                 biased;
                 ended = ends(&mut attempts), if !attempts.is_empty() => {
                     let failure = ended.answer.as_ref().err().cloned();
+                    // A worker that answers `timeout` when the deadline is
+                    // near saw it pass, and every attempt shares it: the
+                    // call ends with it, and goes to no other worker. Its
+                    // pacer may run up to `SKEW` ticks ahead of this one's.
+                    // A sooner `timeout` is the callee's own, as a native
+                    // function or a call it made gives, and is tried again.
+                    let timeout = failure.as_ref().is_some_and(|f| f.kind == FailureKind::Timeout);
+                    let late = ended.sent && timeout && !self.early(deadline);
                     answer = Some(ended.answer);
                     let ended = calls::Input::Attempted {
                         id: call.id,
@@ -230,6 +256,9 @@ impl Mesh {
                         own: self.own(),
                     };
                     next = self.step_calls(ended).pop();
+                    if late {
+                        next = Some(calls::Output::Return(call.id));
+                    }
                 }
                 Some(moved) = call.moves.recv() => next = Some(moved),
                 // The last attempt waits for news of a worker that lives.

@@ -1500,6 +1500,23 @@ pub struct Failure {
     pub kind: FailureKind,
     /// A message for people.
     pub message: String,
+    /// What this process knows of the failure beyond its kind, which no
+    /// frame carries yet: a call it refused, or the chain of a cycle.
+    #[serde(skip)]
+    pub(crate) local: Option<Local>,
+}
+
+/// What a [`Failure`] says beyond its kind, inside the process it arose
+/// in. On the wire a refusal is `unavailable` and a cycle is `invalid`,
+/// with the same message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Local {
+    /// The worker refused to start the call, which never ran, for this
+    /// reason.
+    Refused(String),
+    /// The call would come back to a function still waiting on its chain:
+    /// the chain's functions, the first one called first.
+    Cycle(Vec<String>),
 }
 
 /// The kinds of [`Failure`].
@@ -1540,6 +1557,27 @@ impl Failure {
         Failure {
             kind,
             message: message.into(),
+            local: None,
+        }
+    }
+
+    /// A worker's refusal to start a call, for the reason `why`. The call
+    /// never ran, so another worker may run it if the callee's law allows.
+    pub(crate) fn refused(why: impl std::fmt::Display) -> Self {
+        let why = why.to_string();
+        Failure {
+            kind: FailureKind::Unavailable,
+            message: format!("refused: {why}"),
+            local: Some(Local::Refused(why)),
+        }
+    }
+
+    /// The refusal of a call that would come back along `path`.
+    pub(crate) fn cycle(path: Vec<String>) -> Self {
+        Failure {
+            kind: FailureKind::Invalid,
+            message: format!("cycle: {}", path.join(" -> ")),
+            local: Some(Local::Cycle(path)),
         }
     }
 

@@ -304,7 +304,8 @@ NoXerve, the WebAssembly library that each service on a node links like a shared
 
 NoXerve is versioned by **API level**, and the level is the version of its WIT package (planned, step 1 of the [roadmap](roadmap.md#the-move-to-the-webassembly-library)):
 
-- **A level is a WIT version.** Level L is `noxerve:platform@1.L.0`. Every item of the platform carries `@since(version = 1.L.0)`, the level that introduced it, and an item still being designed carries `@unstable(feature = …)` until a later level takes it in. Today's WIT is `noxerve:platform@0.1.0`; the first release of the WebAssembly library ships `1.1.0`, level 1. A release that changes no API keeps its level.
+- **A level is a WIT version.** Level L is `noxerve:platform@1.L.0`. Every item of the platform carries `@since(version = 1.L.0)`, the level that introduced it, and an item still being designed carries `@unstable(feature = …)` until a later level takes it in. Today's level 1 is `noxerve:platform@0.1.0`, in `wit/`; the first release of the WebAssembly library ships it as `1.1.0`. Level 2 is `noxerve:platform@1.2.0`, in `wit/level-2/`. It uses level 1's types and interfaces, adds `values` and `call`, and exports an async `lifecycle`. A release that changes no API keeps its level.
+- **A level's types may change before its first release, and only then.** Until a release ships a level, its interfaces and the types they share are still being designed, and a change to them breaks no deployed service. Level 2 may still change this way. Level 1's `error` keeps its cases, since components built for level 1 already link it, so level 2's `call` has a `failure` of its own, with `cancelled`, `refused`, `cycle` and `fenced`. Once a release ships a level, its types are frozen, and a change comes as a new level.
 - **A service declares two levels** in its manifest, `min-level` and `target-level`:
 
   ```toml
@@ -319,7 +320,7 @@ NoXerve is versioned by **API level**, and the level is the version of its WIT p
 - **Format changes are one-way.** A level that changes a format on disk or in replicated state cannot be undone once a group has used it, so a group's level can be lowered again only down to the last format change.
 - **The wire is versioned apart.** The envelope version of the protocol is not an API level; a hello carries a range of envelope versions, negotiated for each link ([protocol.md](protocol.md#91-the-envelope)).
 
-Most of this is planned. Built today are the two keys, the packer's refusal of a platform import above `min-level`, and a node's refusal to install or load a package whose `min-level` is above the newest level it serves. NoXerve's logic is Rust code compiled into each program that embeds it, and signatures, revocation and threshold keys are built for services' packages only.
+Most of this is planned. Built today are the two keys, the packer's refusal of a platform import above `min-level`, and a node's refusal to install or load a package whose `min-level` is above the newest level it serves. A node serves levels 1 and 2. It links level 2's interfaces, and enables the component model's async calls, only for a package whose `min-level` is 2 or more, and refuses at load a component of a lower `min-level` that imports or exports them. NoXerve's logic is Rust code compiled into each program that embeds it, and signatures, revocation and threshold keys are built for services' packages only.
 
 ## Why a .nox file (tar + zstd) and not OCI
 
