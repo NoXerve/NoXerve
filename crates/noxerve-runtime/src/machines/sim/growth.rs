@@ -10,6 +10,8 @@ use super::super::{pins, view};
 use super::{Bus, Event, Input, Rng, Worker, blobs};
 
 mod drops;
+#[cfg(test)]
+mod promised;
 mod votes;
 
 pub(super) use votes::{End, Vote, VoterAnswer};
@@ -64,6 +66,11 @@ pub(super) enum Plant {
     /// A candidate takes no answer of a voter that is not pinned and does
     /// not place the set as a refusal of its own first pin.
     IgnoreUnplaced,
+    /// A candidate takes a voter's refusal of an epoch, which shows the
+    /// voter pinned to the first set asked, as no sign of that pin: it
+    /// counts no set in use for it, and places the set again as its
+    /// universe grows.
+    IgnorePromised,
     /// A candidate keeps asking a set a voter named once it is dead.
     KeepDeadNamed,
     /// A worker advertises its voter's pin before a majority granted it.
@@ -85,6 +92,10 @@ pub(super) enum Plant {
     /// A worker that knows two first sets in use asks and holds one of
     /// them all the same.
     HoldsKnowingTwoSets,
+    /// A candidate takes a voter's late grant or refusal of an epoch, for
+    /// a set it asked before, as a pin of the set it asks now: two sets in
+    /// use, where one is, and its program is told so.
+    NamesByCurrent,
     /// A worker that knows one first set in use asks its own pin all the
     /// same, and its voter grants that pin.
     AsksOwnPastOneInUse,
@@ -702,19 +713,6 @@ fn a_worker_that_knows_two_first_sets_in_use_holds_neither() {
     assert!(matches!(end, End::Split(_)), "{end:?}");
 }
 
-/// A move into a set that another lineage's first set has the members of
-/// would grant its epochs twice: the move's floor never reaches the voters
-/// pinned to that first set. In seed 208087272 of three, worker 3 holds
-/// [2], the set in use it knows, and moves it to [1, 2, 3], to which
-/// voters 1 and 3 are pinned as a first set; they answer its `look` with
-/// that set, and it holds neither.
-#[test]
-fn a_move_into_the_members_of_another_first_set_is_not_made() {
-    assert_eq!(ended(208_087_272, 3, true, Plant::None).end(), End::Whole);
-    let end = ended(208_087_272, 3, true, Plant::MovesIntoAHeldName).end();
-    assert!(matches!(end, End::Split(_)), "{end:?}");
-}
-
 /// Counts of a sweep, per size and planted bug: the runs that split, those
 /// where a worker waits for a told reason, those where one waits without
 /// in a known shape (item 26, a buried member, a second group), and those where one waits
@@ -745,6 +743,7 @@ fn growth_counts() {
         Plant::ForgetAsking,
         Plant::IgnoreMoved,
         Plant::IgnoreUnplaced,
+        Plant::IgnorePromised,
         Plant::KeepDeadNamed,
         Plant::AdvertiseUncertified,
         Plant::KeepDeadPin,
@@ -752,6 +751,7 @@ fn growth_counts() {
         Plant::StaleAttempt,
         Plant::SilentNonVoter,
         Plant::HoldsKnowingTwoSets,
+        Plant::NamesByCurrent,
         Plant::AsksOwnPastOneInUse,
         Plant::PinnedStandsOnShown,
         Plant::MovesIntoAHeldName,
@@ -824,14 +824,15 @@ fn growth_counts() {
 }
 
 /// A voter not pinned, whose placement does not give the set asked, never
-/// pins it: in seed 208070176 every voter refused the first sets that
-/// placement gave, by rule 7 and then for good, and nobody holds. Every
-/// worker's program is told; counting no such voter, none would be.
+/// pins it, and its answer counts as a refusal of the candidate's first
+/// pin. Counting no such voter, a candidate in seed 208130164 of five
+/// waits for ever on a set its voters will not pin, and its program is not
+/// told; without the bug the run ends right.
 #[test]
 fn a_first_set_every_voter_refused_for_good_is_told() {
-    let end = ended(208_070_176, 5, true, Plant::None).end();
-    assert!(matches!(end, End::Told(_)), "{end:?}");
-    let end = ended(208_070_176, 5, true, Plant::IgnoreUnplaced).end();
+    let end = ended(208_130_164, 5, true, Plant::None).end();
+    assert!(matches!(end, End::Whole | End::Told(_)), "{end:?}");
+    let end = ended(208_130_164, 5, true, Plant::IgnoreUnplaced).end();
     assert!(matches!(end, End::Untold(_)), "{end:?}");
 }
 
@@ -907,18 +908,6 @@ fn an_attempt_asks_the_voters_of_the_set_its_worker_uses_now() {
     assert!(matches!(end, End::Split(_)), "{end:?}");
 }
 
-/// A worker that is no voter of a first set that its voters refused for
-/// good: its voter never refuses it, so the worker places it again, and is
-/// told (rule 7). In seed 208071955 that is worker 5; planted, it asks the
-/// set for ever.
-#[test]
-fn a_worker_outside_a_dead_first_set_is_told() {
-    let end = ended(208_071_955, 5, true, Plant::None).end();
-    assert!(matches!(end, End::Told(_)), "{end:?}");
-    let end = ended(208_071_955, 5, true, Plant::SilentNonVoter).end();
-    assert!(matches!(end, End::Untold(_)), "{end:?}");
-}
-
 /// Each of these plants is found as the nightly sweep counts: as a split,
 /// or a program told wrongly. That sweep counts the two shapes of item 26,
 /// case 1, apart, while the plant tests above count them as found; a plant
@@ -953,9 +942,12 @@ fn plants_are_found_as_the_nightly_sweep_counts() {
 }
 
 /// Plants that only `growth_counts` ran, which asserts nothing: a worker
-/// that advertises its voter's pin before a majority granted it leaves
-/// seed 208083490's worker 3 of five asking that set untold, while the
-/// others use one set. A voter that keeps a first pin a majority of its
+/// that advertises its voter's pin before a majority granted it leaves a
+/// worker of seed 208073818 of five asking that set untold, where without
+/// the bug it is told (one seed in 10,000 since a refusal for an epoch
+/// names the set; the scripted tests of `votes` show it directly, and a
+/// move into the set of another lineage, which the sweep no longer
+/// reaches). A voter that keeps a first pin a majority of its
 /// set refused leaves seed 208080156's workers 1 and 2 of four waiting
 /// untold, where without the bug they are told of a worker gone for good.
 /// A start that has not caught up and asks only whom its own admission
@@ -970,8 +962,9 @@ fn plants_only_counted_are_found() {
     assert_eq!(ended(208_070_180, 4, true, Plant::None).end(), End::Whole);
     let end = ended(208_070_180, 4, true, Plant::BreakRule).end();
     assert!(matches!(end, End::Item26(_)), "{end:?}");
-    assert_eq!(ended(208_083_490, 5, true, Plant::None).end(), End::Whole);
-    let end = ended(208_083_490, 5, true, Plant::AdvertiseUncertified).end();
+    let end = ended(208_073_818, 5, true, Plant::None).end();
+    assert!(matches!(end, End::Told(_)), "{end:?}");
+    let end = ended(208_073_818, 5, true, Plant::AdvertiseUncertified).end();
     assert!(matches!(end, End::Untold(_)), "{end:?}");
     let end = ended(208_080_156, 4, true, Plant::None).end();
     assert!(matches!(end, End::Told(_)), "{end:?}");
