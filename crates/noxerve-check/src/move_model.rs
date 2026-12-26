@@ -83,8 +83,8 @@ use noxerve_replication::Stamp;
 use noxerve_replication::hold::{
     Ballot, Certificate, Fence, FenceRefusal, HoldCandidate, HoldConfig, HoldEvent, HoldReply,
     HoldRequest, HoldVoter, Holder, Instance, MoveCertificate, MoveContext, MoveDurable,
-    MoveOutcome, MoveReply, MoveRequest, Mover, Output, PeerMessage, RecoveryAnswer, SignedReply,
-    StopReason, VoterDurable, VoterRecovery, VoterSet, Wish, recovering,
+    MoveOutcome, MoveReply, MoveRequest, Mover, Output, PeerMessage, RecoveryAnswer, RoundId,
+    SignedReply, StopReason, VoterDurable, VoterRecovery, VoterSet, Wish,
 };
 use stateright::{Model, Property};
 
@@ -92,6 +92,7 @@ use crate::{MODEL, ModelKey, Mutant, answer};
 
 mod due;
 mod installs;
+mod links;
 mod losses;
 mod names;
 mod search;
@@ -315,6 +316,8 @@ pub struct World {
     released: bool,
     /// The voters that have not caught up yet.
     newcomers: BTreeSet<WorkerId>,
+    /// By voter and candidate, the request that the voter keeps (`links`).
+    kept: BTreeMap<(WorkerId, WorkerId), (Vec<WorkerId>, HoldRequest)>,
     /// The lifetime that acquired each epoch.
     pub epochs: BTreeMap<Stamp, Holder>,
     /// Two lifetimes acquired one epoch.
@@ -576,10 +579,10 @@ impl MoveModel {
                     ..
                 }) => w.ousted = true,
                 Output::Event(_) => {}
-                // A withdrawal changes only the answers a voter sends later
-                // for pre-votes it kept ([`HoldVoter::due`]): a late answer
-                // to a round withdrawn is one the candidate ignores.
-                Output::Withdraw(..) => {}
+                // A withdrawal changes the answers a voter sends later for
+                // pre-votes it kept ([`HoldVoter::due`]), which the candidate
+                // ignores, and drops a request it kept to decide later.
+                Output::Withdraw(to, round) => self.withdrawn(w, to, from, round),
             }
         }
         let c = &w.candidates[i].candidate;
@@ -735,14 +738,7 @@ impl MoveModel {
             return;
         };
         let (life, recorded) = Self::names(w, v);
-        if w.voters[v].is_recovering() || matches!(w.voters[v], Voter::Awaiting { .. }) {
-            let reply = recovering(&request);
-            let signed = SignedReply::sign(reply, from, &Instance::default(), 0, &ModelKey(to));
-            w.net.insert(Envelope {
-                from: to,
-                to: from,
-                msg: Msg::Reply(signed, life, recorded),
-            });
+        if self.not_now(w, (from, to), &set, &request) {
             return;
         }
         let Voter::Up(voter, pinned) = &mut w.voters[v] else {
@@ -834,7 +830,10 @@ impl MoveModel {
             self.move_request(w, from, to, request);
             match w.voters[v].set().is_empty() {
                 true => w.voters[v] = awaiting,
-                false => w.heard = true,
+                false => {
+                    w.heard = true;
+                    self.answer_kept(w, v);
+                }
             }
             return;
         }

@@ -1,8 +1,13 @@
 //! A worker that lost its state catches up from every worker the group
 //! listed, also from one that is away and declared dead meanwhile: that one
-//! may come back holding a write that no other worker kept.
+//! may come back holding a write that no other worker kept. And while a
+//! worker catches up, its hold voter cannot vote yet: it keeps what it is
+//! asked, and decides it once it can.
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
+use crate::wire::{Frame, HoldMessage, HoldRequest, PinsMessage};
 
 impl Group {
     async fn holder_comes_back(self) {
@@ -72,5 +77,81 @@ fn a_catch_up_waits_for_a_worker_declared_dead_that_comes_back_with_a_write() {
         let world = World::new(seed);
         let group = Group::new(seed, &world);
         world.run(group.holder_comes_back());
+    }
+}
+
+/// Whether the frame asks a worker for its pins, as a catch-up does.
+fn asks_for_pins(f: &Frame) -> bool {
+    matches!(f, Frame::Pins(PinsMessage::Query { .. }))
+}
+
+/// Whether the frame is a pre-vote of the hold.
+fn pre_vote(f: &Frame) -> bool {
+    let Frame::Hold(h) = f else { return false };
+    let HoldMessage::Request { request, .. } = &h.message else {
+        return false;
+    };
+    matches!(request, HoldRequest::PreVote { .. })
+}
+
+/// Workers 2 and 3 join worker 1, and their catch-ups wait for 1's answer:
+/// what they send 1 waits on its way. Worker 1 tries for the hold on the
+/// three. Its own voter votes; the other two cannot vote yet, answer
+/// nothing, and keep 1's pre-vote. The attempt waits for them, without a
+/// deadline of its own: a caller that gives up drops it. Once their
+/// catch-ups end, each decides the pre-vote it kept, and the attempt gets
+/// the hold with one pre-vote to each, asked no more.
+#[test]
+fn an_attempt_that_voters_catching_up_keep_gets_the_hold_once_they_vote() {
+    for seed in 1..=4 {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            group.start(1).await;
+            let held = Arc::new(AtomicBool::new(true));
+            let pre_votes = Arc::new(Mutex::new(BTreeMap::<u64, usize>::new()));
+            let (holds, counts) = (held.clone(), pre_votes.clone());
+            group.world.hold(move |from, to, f| {
+                if from == 1 && pre_vote(f) {
+                    *counts.lock().unwrap().entry(to).or_default() += 1;
+                }
+                holds.load(Ordering::Relaxed) && to == 1 && asks_for_pins(f)
+            });
+            group.start(2).await;
+            group.start(3).await;
+            let one = group.worker(1).unwrap();
+            group
+                .until("worker 1 sees the three", || one.peers().len() == 3)
+                .await;
+            let hold = one.hold("lead").unwrap();
+            let done = Arc::new(Mutex::new(None));
+            let (ends, asks) = (done.clone(), hold.clone());
+            group.world.spawn(async move {
+                let got = asks.try_acquire().await;
+                *ends.lock().unwrap() = Some(got);
+            });
+            let lead = |m: u64| group.worker(m).unwrap().mesh().holds["lead"].clone();
+            let kept = || {
+                [2, 3]
+                    .iter()
+                    .all(|&m| lead(m).kept_requests() == [one.id()])
+            };
+            group.until("workers 2 and 3 keep 1's pre-vote", kept).await;
+            assert!(done.lock().unwrap().is_none(), "seed {seed}: ended early");
+            held.store(false, Ordering::Relaxed);
+            for m in [2, 3] {
+                group.world.pass(m, 1);
+            }
+            for _ in 0..600 {
+                if done.lock().unwrap().is_some() {
+                    break;
+                }
+                group.world.sleep(millis(100)).await;
+            }
+            let got = done.lock().unwrap().take();
+            assert!(matches!(got, Some(Ok(_))), "seed {seed}: {got:?}");
+            let asked = pre_votes.lock().unwrap().clone();
+            assert_eq!(asked, BTreeMap::from([(2, 1), (3, 1)]), "seed {seed}");
+        });
     }
 }

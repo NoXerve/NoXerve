@@ -732,8 +732,12 @@ impl Replicas {
                 self.storing.lock().expect("storing lock").unheard = true;
                 self.keeps_lists(mesh);
                 self.note_restored(mesh);
-                // A worker heard since may end what a replica withheld.
+                // A worker heard since may end what a replica or a voter
+                // withheld.
                 self.answer_waiting(mesh, None);
+                for hold in mesh.holds.values() {
+                    hold.answer_waiting(mesh);
+                }
             }
             pins::Output::Settled | pins::Output::Grown => {
                 if o == pins::Output::Settled {

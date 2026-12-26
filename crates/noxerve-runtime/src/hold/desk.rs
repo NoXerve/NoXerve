@@ -69,6 +69,13 @@ pub(crate) enum Decision {
     /// The state could not be stored: nothing changed, and the answer is
     /// `recovering`, which promises nothing.
     Failed(std::io::Error),
+    /// The voter cannot vote yet: it lost its state and has not recovered,
+    /// awaits the moves to the set its worker learned, or is not pinned
+    /// while its worker catches up, or while it withholds a set or cannot
+    /// store its universe (`agreed` is `None`). It answers nothing now, as
+    /// a slow voter does, and decides the request once it can vote; the
+    /// caller answers `recovering` for a universe it could not store.
+    NotYet,
     /// A copy of a request that still waits for its answer.
     Copy,
 }
@@ -405,7 +412,7 @@ impl Desk {
 
     /// Stores that the voter lost its state, if it did, so that a later
     /// start, whose data directory no longer says the worker lost it,
-    /// keeps answering `recovering`, and the sets `named` for the hold,
+    /// keeps voting on nothing until it recovers, and the sets `named` for the hold,
     /// which its recovery reads. Returns whether that is stored.
     pub(crate) async fn keep_lost(&self, driver: &Driver, named: BTreeSet<NamedSet>) -> bool {
         let Some(store) = &self.store else {
@@ -637,8 +644,8 @@ impl Desk {
     /// another link is answered too: the first link may have closed, and the
     /// first answer is lost with it. `agreed` is the set placement over this
     /// worker's base gives, which a voter not pinned yet requires; `None`
-    /// while this worker catches up, when a voter not pinned yet answers
-    /// `recovering`. `proves` says whether the request carries a valid
+    /// while this worker catches up, when a voter not pinned yet cannot
+    /// vote ([`Decision::NotYet`]). `proves` says whether the request carries a valid
     /// certificate, for a voter on the set it is given, that the moves it is
     /// given led to ([`HoldRequest::proves`]). `reaches` says whether this
     /// worker sees a path to it from a member: it votes for the successor of
@@ -724,20 +731,15 @@ impl Desk {
         proves: impl FnOnce(&[WorkerId], &[MoveCertificate]) -> bool,
         reaches: impl Fn(WorkerId) -> bool,
     ) -> Decided {
-        let recovering = || Decision::Reply {
-            reply: recovering(request),
-            pinned: None,
-            due: Vec::new(),
-        };
         let mut st = self.lock();
         if st.lost || st.awaits.is_some() {
-            return Decided::Now(recovering());
+            return Decided::Now(Decision::NotYet);
         }
         // A voter not pinned yet has no set to vote for while its
         // worker catches up; a pinned one, by a grant it stored or a
         // move it installed, has.
         let Some(agreed) = agreed.or(st.pinned.as_ref().map(|_| voters)) else {
-            return Decided::Now(recovering());
+            return Decided::Now(Decision::NotYet);
         };
         // Not pinned, the voter stands on the set its worker knows in use,
         // held the hold on, or was shown a certificate of, as on a pin

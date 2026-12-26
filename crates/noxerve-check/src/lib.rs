@@ -241,6 +241,9 @@ pub enum Mutant {
     /// A voter that catches up takes a set that a move made for a first
     /// one: it votes there from nothing.
     NamedAsFirst,
+    /// A voter that could not vote yet drops the requests it kept once it
+    /// can, instead of deciding them: it answers them never.
+    DropsKept,
     /// A candidate that starts again uses the set that the voters name, and
     /// knows no moves to it.
     ForgottenMoves,

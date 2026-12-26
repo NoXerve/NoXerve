@@ -388,10 +388,11 @@ pub enum HoldEvent {
 /// What a refusal leaves a program to do, where it stays until others act.
 fn refusal_detail(refusal: Refusal) -> &'static str {
     match refusal {
+        // A voter that cannot vote yet answers nothing: one that refuses so
+        // has no storage, or could not write to it.
         Refusal::Recovering => {
-            "; unavailable until those voters catch up, which waits for the workers their \
-             catch-up asks: bring back a worker that is down, or replace one gone for good by a \
-             worker with its peer key and an empty data directory"
+            "; those voters cannot store their votes: give each worker a data directory it can \
+             write to"
         }
         _ => "",
     }
@@ -944,6 +945,10 @@ pub(crate) struct HoldRt {
     events: broadcast::Sender<HoldEvent>,
     /// What others asked the voter while it did not know its state.
     waiting: Mutex<BTreeMap<WorkerId, Unanswered>>,
+    /// Counts the times the voter answered those that wait: a request it
+    /// could not vote on, kept after one of those began, is decided again,
+    /// as the change may have come between its decision and its keeping.
+    woken: std::sync::atomic::AtomicU64,
 }
 
 /// What a worker asked a voter that could not answer yet, to be answered
@@ -954,6 +959,26 @@ struct Unanswered {
     recovery: Option<(Weak<Link>, Vec<WorkerId>)>,
     /// A move's look.
     look: Option<MoveRequest>,
+    /// The newest request of its candidate that the voter could not vote
+    /// on yet ([`desk::Decision::NotYet`]): decided once it can, against
+    /// what it holds then.
+    request: Option<Kept>,
+}
+
+/// A request a voter decides once it can vote: the link it came on (0 for
+/// this worker's own candidate), and the set it named (docs/protocol.md,
+/// section 7.5, a voter that cannot vote yet). It is kept in memory alone,
+/// one for each candidate, and dropped once a newer one of that candidate
+/// comes, a later start of it is known or it is declared dead, a
+/// withdrawal covers its round, or its link closed before it is decided.
+/// A crash of this worker loses it, and that is safe: the request was
+/// never answered, every link to this worker closes with the crash, and
+/// once the candidate's link opens again it takes this voter as back
+/// ([`HoldCandidate::voter_back`]) and asks again what its round lacks.
+struct Kept {
+    link: u64,
+    voters: Vec<WorkerId>,
+    request: HoldRequest,
 }
 
 struct RtState {
@@ -1328,6 +1353,7 @@ impl HoldRt {
             woken_by: Default::default(),
             events,
             waiting: Mutex::default(),
+            woken: Default::default(),
         }))
     }
 
@@ -1411,6 +1437,8 @@ impl HoldRt {
     /// its handshake said.
     pub(crate) fn lifetime(&self, mesh: &Arc<Mesh>, member: WorkerId, incarnation: Incarnation) {
         self.desk.lifetime(member, incarnation);
+        // The request of a start that is over is not decided later.
+        self.drop_kept(member, |kept| kept.incarnation < incarnation);
         let mut st = self.lock();
         if st.lifetimes.insert(member, incarnation) != Some(incarnation) {
             st.told.forget(member);
@@ -2034,8 +2062,62 @@ impl HoldRt {
         let mut waiting = self.waiting.lock().expect("waiting lock");
         let of = waiting.entry(from).or_default();
         change(of);
-        if of.recovery.is_none() && of.look.is_none() {
+        if of.recovery.is_none() && of.look.is_none() && of.request.is_none() {
             waiting.remove(&from);
+        }
+    }
+
+    /// Keeps `request` of `from`, over link `link`, which names `voters`,
+    /// for the voter to decide once it can vote, unless it keeps a newer
+    /// one of that candidate: one request each.
+    fn keep_request(&self, from: WorkerId, link: u64, voters: &[WorkerId], request: &HoldRequest) {
+        self.waits(from, |w| {
+            if w.request
+                .as_ref()
+                .is_none_or(|k| k.request.round() <= request.round())
+            {
+                let (voters, request) = (voters.to_vec(), request.clone());
+                w.request = Some(Kept {
+                    link,
+                    voters,
+                    request,
+                });
+            }
+        });
+    }
+
+    /// The candidates whose request the voter keeps.
+    #[cfg(test)]
+    pub(crate) fn kept_requests(&self) -> Vec<WorkerId> {
+        let waiting = self.waiting.lock().expect("waiting lock");
+        let kept = waiting.iter().filter(|(_, w)| w.request.is_some());
+        kept.map(|(&from, _)| from).collect()
+    }
+
+    /// Drops the request of `from` that the voter keeps, if `drops` says
+    /// so of its round.
+    fn drop_kept(&self, from: WorkerId, drops: impl FnOnce(RoundId) -> bool) {
+        self.waits(from, |w| {
+            if w.request.as_ref().is_some_and(|k| drops(k.request.round())) {
+                w.request = None;
+            }
+        });
+    }
+
+    /// Decides a request the voter kept, now that it may vote, and sends
+    /// the answer on the link the request came on, if it is still open;
+    /// this worker's own candidate takes it at once.
+    fn answer_kept(&self, mesh: &Arc<Mesh>, from: WorkerId, kept: Kept) {
+        let Kept {
+            link,
+            voters,
+            request,
+        } = kept;
+        if from == self.me {
+            return self.ask_self(mesh, voters, request);
+        }
+        if let Some(link) = mesh.link(link) {
+            self.answer_on(mesh, link, voters, request);
         }
     }
 
@@ -2044,9 +2126,21 @@ impl HoldRt {
     /// Called when that may have changed; a message that is lost is made up
     /// for by the one who asked.
     pub(crate) fn answer_waiting(&self, mesh: &Arc<Mesh>) {
+        self.woken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.answer_due(mesh);
         let waiting = std::mem::take(&mut *self.waiting.lock().expect("waiting lock"));
-        for (from, Unanswered { recovery, look }) in waiting {
+        for (
+            from,
+            Unanswered {
+                recovery,
+                look,
+                request,
+            },
+        ) in waiting
+        {
+            if let Some(kept) = request {
+                self.answer_kept(mesh, from, kept);
+            }
             if let Some((link, asked)) = recovery
                 && let Some(link) = link.upgrade()
             {
@@ -2394,6 +2488,7 @@ impl HoldRt {
         if !voters.contains(&self.me) {
             return None;
         }
+        let woken = self.woken.load(std::sync::atomic::Ordering::SeqCst);
         self.seed(mesh);
         // Only the first votes of a voter take it: see [`HoldRt::firsts`].
         let first = match self.desk.pinned() {
@@ -2403,8 +2498,9 @@ impl HoldRt {
         // A voter without a pin grants nothing while this worker catches
         // up or cannot store its universe, nor on a set that those it has
         // not heard since it lost its state may know.
-        let silent = mesh.pins(|p| p.is_catching_up() || p.withholds(voters))
-            || first.is_some() && !mesh.state.keeps_lists(mesh);
+        let quiet = mesh.pins(|p| p.is_catching_up() || p.withholds(voters));
+        let unstored = !quiet && first.is_some() && !mesh.state.keeps_lists(mesh);
+        let silent = quiet || unstored;
         let agreed = (!silent).then(|| self.placed(mesh, voters));
         let agreed = agreed.as_ref().map(|a| a.as_deref().unwrap_or_default());
         // A voter that lost its state and is not pinned recovers on the
@@ -2463,6 +2559,17 @@ impl HoldRt {
                 return Some(Answer::Voters(Vec::new(), placed));
             }
             Decision::Copy => return None,
+            // Asked again, it would not know more: it decides the request
+            // once it can vote, and answers nothing until then.
+            // A universe it cannot store is a store that failed.
+            Decision::NotYet if unstored => recovering(request),
+            Decision::NotYet => {
+                self.keep_request(from, link, voters, request);
+                if self.woken.load(std::sync::atomic::Ordering::SeqCst) != woken {
+                    self.answer_waiting(mesh);
+                }
+                return None;
+            }
             // Told so, the candidate need not wait for this voter.
             Decision::Failed(e) => {
                 let what = format!("hold {}: cannot store the voter's state: {e}", self.name);
@@ -2547,6 +2654,48 @@ impl HoldRt {
         })
     }
 
+    /// Answers `request` from the worker at the other end of `link`, which
+    /// names `voters`, on that link, in a task: the voter may have to store
+    /// first.
+    fn answer_on(
+        &self,
+        mesh: &Arc<Mesh>,
+        link: Arc<Link>,
+        voters: Vec<WorkerId>,
+        request: HoldRequest,
+    ) {
+        let Some(rt) = self.this.upgrade() else {
+            return;
+        };
+        let (from, mesh) = (link.worker, mesh.clone());
+        mesh.driver.clone().spawn(async move {
+            let answer = match rt.answer(&mesh, from, link.id, &voters, &request).await {
+                Some(Answer::Reply(signed)) => HoldMessage::Reply {
+                    reply: reply_to_wire(signed.reply),
+                    seal: HoldSeal {
+                        key: signed.key.to_vec(),
+                        trust: signed.trust,
+                        signature: signed.signature.to_vec(),
+                    },
+                    recovered: recoveries_to_wire(&rt.desk.recorded()),
+                },
+                Some(Answer::Voters(set, placed)) => HoldMessage::Voters {
+                    set,
+                    asked: voters.clone(),
+                    placed,
+                },
+                Some(Answer::Moved(chain)) => HoldMessage::Moved(chain_to_wire(&chain)),
+                None => return,
+            };
+            // Posting only queues the frame.
+            let _ = link.post(&wire::Frame::Hold(HoldFrame {
+                name: rt.name.clone(),
+                key: None,
+                message: answer,
+            }));
+        });
+    }
+
     /// Handles a hold frame from worker `link` of this service.
     pub(crate) fn receive(&self, mesh: &Arc<Mesh>, link: &Arc<Link>, message: HoldMessage) {
         let from = link.worker;
@@ -2555,37 +2704,9 @@ impl HoldRt {
         }
         match message {
             HoldMessage::Request { voters, request } => {
-                let (Some(rt), Some(request)) = (self.this.upgrade(), request_from_wire(request))
-                else {
-                    return;
-                };
-                let (link, mesh) = (link.clone(), mesh.clone());
-                mesh.driver.clone().spawn(async move {
-                    let answer = match rt.answer(&mesh, from, link.id, &voters, &request).await {
-                        Some(Answer::Reply(signed)) => HoldMessage::Reply {
-                            reply: reply_to_wire(signed.reply),
-                            seal: HoldSeal {
-                                key: signed.key.to_vec(),
-                                trust: signed.trust,
-                                signature: signed.signature.to_vec(),
-                            },
-                            recovered: recoveries_to_wire(&rt.desk.recorded()),
-                        },
-                        Some(Answer::Voters(set, placed)) => HoldMessage::Voters {
-                            set,
-                            asked: voters.clone(),
-                            placed,
-                        },
-                        Some(Answer::Moved(chain)) => HoldMessage::Moved(chain_to_wire(&chain)),
-                        None => return,
-                    };
-                    // Posting only queues the frame.
-                    let _ = link.post(&wire::Frame::Hold(HoldFrame {
-                        name: rt.name.clone(),
-                        key: None,
-                        message: answer,
-                    }));
-                });
+                if let Some(request) = request_from_wire(request) {
+                    self.answer_on(mesh, link.clone(), voters, request);
+                }
                 return;
             }
             HoldMessage::Reply {
@@ -2681,7 +2802,10 @@ impl HoldRt {
                 return;
             }
             HoldMessage::Withdraw { round } => {
-                self.desk.withdraw((from, link.id), round_from_wire(round));
+                let round = round_from_wire(round);
+                self.desk.withdraw((from, link.id), round);
+                // A round withdrawn is not decided later.
+                self.drop_kept(from, |kept| kept <= round);
                 self.answer_waiting(mesh);
             }
             HoldMessage::Peer {
@@ -2987,6 +3111,9 @@ impl HoldRt {
                 let chain = rt.desk.moves();
                 let mut st = rt.lock();
                 rt.take_moves(&mesh, &mut st, chain);
+                drop(st);
+                // Installed, a voter that awaited the moves can vote.
+                rt.answer_waiting(&mesh);
             }
             if from == rt.me {
                 let recorded = rt.desk.recorded();

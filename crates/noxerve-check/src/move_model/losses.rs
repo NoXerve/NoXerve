@@ -116,6 +116,7 @@ impl MoveModel {
         w.voters[v] = Voter::Up(voter, done.set);
         w.resolved.insert(to);
         w.recovered = true;
+        self.answer_kept(w, v);
     }
 
     /// Whether voter `v` may lose its state: the hold bears one more voter

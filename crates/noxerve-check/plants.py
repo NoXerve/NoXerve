@@ -164,7 +164,9 @@ PLANTS |= {
 # nothing; a member that keeps serving a worker over its old link when the
 # worker opens another with the same start, instead of the new one from its
 # hello on; and a catch-up that waits no more for a listed worker that
-# membership declared dead, which may come back with a write. And membership
+# membership declared dead, which may come back with a write; and a hold
+# voter that, once it can vote, drops the requests it kept until then
+# instead of deciding them, which the move model's `DropsKept` copies. And membership
 # (crates/noxerve-membership/src/): a member not in the group yet that
 # gives its list.
 PLANTS |= {
@@ -193,6 +195,13 @@ PLANTS |= {
             "                        || view.contains(w)\n"
             f"                        || (!c.again.contains(w) && !{on_runtime('drops-the-dead')})\n"
             "                })\n",
+        )
+    ],
+    "drops-a-kept-request": [
+        (
+            RUNTIME + "hold.rs",
+            "            if let Some(kept) = request {\n",
+            f"            if let Some(kept) = request.filter(|_| !{on_runtime('drops-a-kept-request')}) {{\n",
         )
     ],
     "drops-lost-lists": [
@@ -568,6 +577,10 @@ CHECKS = {
     "sim::tests::starts::a_worker_whose_admitter_crashed_before_it_had_the_list_joins_again",
     "drops-the-dead": "! cargo test --release --locked -p noxerve-runtime --lib -- --exact "
     "machines::pins::tests::a_catch_up_waits_for_a_worker_declared_dead_until_it_says_its_state_is_lost",
+    "drops-a-kept-request": "! cargo test --release --locked -p noxerve-runtime --lib -- --exact "
+    "sim::tests::catch_up::an_attempt_that_voters_catching_up_keep_gets_the_hold_once_they_vote && "
+    "! cargo test --release --locked -p noxerve-runtime --lib -- --exact "
+    "sim::tests::holds::an_attempt_waits_for_slow_voters",
     "drops-lost-lists": "! cargo test --release --locked -p noxerve-runtime --lib -- --exact "
     "machines::pins::tests::a_catch_up_withholds_the_keys_of_a_worker_that_lost_its_state_too",
     "no-rewatch": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "

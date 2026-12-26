@@ -18,6 +18,7 @@ impl MoveModel {
             if let Voter::Down(d, m, set) = &w.voters[v] {
                 let voter = HoldVoter::from_durable(d.clone()).with_moving(m.clone());
                 w.voters[v] = Voter::Up(voter, set.clone());
+                self.came_back(&mut w, v);
             }
             if w.newcomers.contains(&self.voters[v]) {
                 self.catch_up(&mut w, v);

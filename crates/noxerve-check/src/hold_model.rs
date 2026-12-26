@@ -75,8 +75,9 @@
 //!   candidate can crash and start again at once in a new incarnation.
 //!   With [`HoldModel::amnesia`], a crashed voter may instead come back
 //!   without its state, as a worker whose disk was lost, in a new
-//!   incarnation: it answers every request with `recovering` while it
-//!   recovers ([`VoterRecovery`]) from the other voters, which record the
+//!   incarnation: it answers no request while it recovers
+//!   ([`VoterRecovery`]), as the runtime's voter does, and decides the
+//!   newest of each candidate once it has; the other voters record the
 //!   recovery and name it in every reply from then on; each candidate
 //!   takes in the voter's incarnation and those recoveries before the
 //!   reply ([`HoldCandidate::lifetime_of`]).
@@ -128,7 +129,6 @@ use noxerve_replication::hold::{
     Certificate, Fence, FenceRefusal, HoldCandidate, HoldConfig, HoldEvent, HoldRequest, HoldVoter,
     Holder, Instance, Output, PeerMessage, Proof, RecoveryAnswer, RoundId, SignedReply, SinkFence,
     StopReason, Verdict, VoteSeal, VoterDurable, VoterRecovery, VoterSet, Wish, next_token,
-    recovering,
 };
 use stateright::{Fairness, Model, Property};
 
@@ -413,6 +413,11 @@ pub struct World {
     pub recovered_voted: bool,
     /// The voters that recovered.
     recovered: BTreeSet<WorkerId>,
+    /// By voter and candidate: the newest request of the candidate that
+    /// the voter could not vote on yet, as it recovers. It decides it once
+    /// it has recovered; a crash of either, or a close of their link, drops
+    /// it, and the candidate asks again over the next link.
+    kept: BTreeMap<(WorkerId, WorkerId), HoldRequest>,
     /// The first two candidates' view still ranks them opposite to the
     /// voters'.
     pub split: bool,
@@ -841,9 +846,17 @@ impl HoldModel {
                     self.outputs(w, c, out);
                     return;
                 }
+                if matches!(w.voters[v], Voter::Recovering(_)) {
+                    // It cannot vote yet: it answers nothing now, and
+                    // decides the newest request once it has recovered.
+                    let kept = w.kept.entry((to, from)).or_insert_with(|| request.clone());
+                    if kept.round() <= request.round() {
+                        *kept = request;
+                    }
+                    return;
+                }
                 let reply = match &mut w.voters[v] {
-                    Voter::Down(_) => return,
-                    Voter::Recovering(_) => recovering(&request),
+                    Voter::Down(_) | Voter::Recovering(_) => return,
                     Voter::Up(voter) => {
                         // The link names the sender's lifetime.
                         voter.lifetime(from, incarnation);
@@ -878,6 +891,9 @@ impl HoldModel {
                 if let Voter::Up(voter) = &mut w.voters[v] {
                     voter.withdraw(from, round);
                     self.due(w, v);
+                }
+                if w.kept.get(&(to, from)).is_some_and(|k| k.round() <= round) {
+                    w.kept.remove(&(to, from));
                 }
             }
             Msg::Recover => {
@@ -917,6 +933,7 @@ impl HoldModel {
                     w.voters[v] = Voter::Up(Box::new(voter));
                     w.recorded[v].extend(done.recorded);
                     w.recovered.insert(to);
+                    self.answer_kept(w, to);
                 }
             }
             Msg::Reply(reply, life, recovered) => {
@@ -1038,12 +1055,34 @@ impl HoldModel {
         let (Some(c), Some(v)) = (self.candidate_index(candidate), self.voter_index(voter)) else {
             return;
         };
+        w.kept.remove(&(voter, candidate));
         if let Voter::Up(up) = &mut w.voters[v] {
             up.link_closed(candidate, 0);
             self.due(w, v);
         }
         let out = w.candidates[c].candidate.link_closed(voter);
         self.outputs(w, c, out);
+    }
+
+    /// Voter `voter` recovered: it decides each request it kept, against
+    /// what it holds now, as if it came now.
+    fn answer_kept(&self, w: &mut World, voter: WorkerId) {
+        let mine: Vec<_> = (w.kept.iter())
+            .filter(|((v, _), _)| *v == voter)
+            .map(|((_, c), request)| (*c, request.clone()))
+            .collect();
+        w.kept.retain(|&(v, _), _| v != voter);
+        for (from, request) in mine {
+            let msg = Msg::Request(request);
+            self.deliver(
+                w,
+                Envelope {
+                    from,
+                    to: voter,
+                    msg,
+                },
+            );
+        }
     }
 
     fn new_round(&self, w: &mut World) {
@@ -1116,6 +1155,7 @@ impl Model for HoldModel {
             blind: false,
             recovered_voted: false,
             recovered: BTreeSet::new(),
+            kept: BTreeMap::new(),
             split: false,
             unwanted: 0,
             wishes: self.wishes,
@@ -1413,6 +1453,8 @@ impl Model for HoldModel {
                 if let Some(v) = self.voter_index(id) {
                     let d = w.voters[v].durable();
                     w.voters[v] = Voter::Down(d);
+                    // What it kept to decide later is lost with it.
+                    w.kept.retain(|&(voter, _), _| voter != id);
                     // The candidates' links to it close.
                     for c in 0..w.candidates.len() {
                         let out = w.candidates[c].candidate.link_closed(id);
@@ -1442,6 +1484,7 @@ impl Model for HoldModel {
                         assert!(out.is_empty(), "an idle candidate sends nothing");
                     }
                     // The voters' links to it close.
+                    w.kept.retain(|&(_, candidate), _| candidate != id);
                     for v in 0..w.voters.len() {
                         if let Voter::Up(voter) = &mut w.voters[v] {
                             voter.link_closed(id, 0);
