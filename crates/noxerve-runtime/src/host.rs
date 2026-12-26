@@ -57,7 +57,6 @@ pub(crate) use guest::MAX_WITHIN;
 pub use holds::{HoldingRef, TokenRef};
 pub use isolation::CLOCK_STEP;
 pub use kernel::SessionRef;
-pub(crate) use renew::Faults;
 pub(crate) use tasks::in_place_path;
 
 /// The bindings of the kernel world, which includes the user world: one
@@ -492,9 +491,16 @@ pub(crate) struct WorkerState {
     counts: BTreeMap<u64, i64>,
     /// Sessions that clients hold, by connection, then by number.
     sessions: BTreeMap<u64, BTreeMap<u64, ResourceAny>>,
+    /// The number of the last session, which a new instance goes on from.
     next_session: u64,
     /// The sessions running calls borrow, and those closed meanwhile.
     lends: Arc<std::sync::Mutex<tasks::Lends>>,
+    /// Which of the worker's instances this is, counted from 0: the ids of
+    /// the callables it makes name it ([`renew::mint`]).
+    generation: u64,
+    /// The token of each assigned hold this instance was told it holds,
+    /// so that it hears each `held` once, and `lost` only after it.
+    told: BTreeMap<String, crate::hold::Token>,
 }
 
 /// A call's result as a NoxDataType value.
@@ -523,8 +529,6 @@ pub(crate) struct Hosted {
     news: mpsc::UnboundedSender<holds::HoldNews>,
     /// Where the worker's instance runs, to make it again.
     place: renew::Place,
-    /// The calls and invocations the worker took to serve so far.
-    calls: u64,
 }
 
 /// The worker's next piece of work: a job from the mesh, or news of an
@@ -593,7 +597,6 @@ impl Hosted {
             hold_news,
             news,
             place,
-            calls: 0,
         })
     }
 

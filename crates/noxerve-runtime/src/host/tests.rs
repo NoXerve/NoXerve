@@ -5,6 +5,7 @@ use crate::mesh::{Events, MeshConfig};
 
 mod calls;
 mod levels;
+mod renew;
 use noxerve_net::PeerKey;
 use noxerve_pkg::Law;
 use wasmtime::component::Val;
@@ -35,6 +36,8 @@ fn state_on(mesh: &Arc<Mesh>) -> WorkerState {
         sessions: BTreeMap::new(),
         next_session: 0,
         lends: Default::default(),
+        generation: 0,
+        told: BTreeMap::new(),
     }
 }
 

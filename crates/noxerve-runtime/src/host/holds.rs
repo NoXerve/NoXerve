@@ -317,6 +317,23 @@ impl super::calls::Exports<'_> {
             HoldNews::Held(name, token) => ("held", name, token),
             HoldNews::Lost(name, token) => ("lost", name, token),
         };
+        // Each token is told `held` once, and `lost` only once told `held`:
+        // a new instance hears what holds now and what changes after, and
+        // the two may overlap.
+        let fresh = acc.with(|mut a| {
+            let told = &mut a.get().told;
+            if function == "held" {
+                told.insert(name.clone(), token.stamp) != Some(token.stamp)
+            } else if told.get(&name) == Some(&token.stamp) {
+                told.remove(&name);
+                true
+            } else {
+                false
+            }
+        });
+        if !fresh {
+            return Ok(());
+        }
         type Told = (String, Option<Vec<u8>>, Resource<TokenRef>);
         let (func, token) = acc.with(|mut a| -> Result<_, HostError> {
             let func = self.typed::<Told, ()>(&mut a, HOLDS_EXPORT, function)?;

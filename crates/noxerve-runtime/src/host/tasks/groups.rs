@@ -96,6 +96,11 @@ pub(crate) struct Stuck {
     /// Whether its worker was told to stop, rather than its deadline
     /// passed.
     stopping: bool,
+    /// The deadline of the call it ran for, as a tick of the worker's
+    /// pacer, if it had one.
+    deadline: Option<u64>,
+    /// Who made that call, as its credential names them.
+    caller: Option<String>,
 }
 
 impl std::fmt::Display for Stuck {
@@ -104,13 +109,18 @@ impl std::fmt::Display for Stuck {
             Some(function) => write!(f, "`{function}`")?,
             None => write!(f, "a hook of a hold or `lifecycle.stop`")?,
         }
-        let since = match self.stopping {
-            true => "the worker was told to stop",
-            false => "its deadline passed",
-        };
+        if let Some(caller) = &self.caller {
+            write!(f, ", called by `{caller}`,")?;
+        }
+        write!(f, " ran {TICKS_TO_END} epoch ticks after ")?;
+        match (self.stopping, self.deadline) {
+            (true, _) => write!(f, "the worker was told to stop")?,
+            (false, Some(tick)) => write!(f, "its deadline passed (tick {tick} of the pacer)")?,
+            (false, None) => write!(f, "its deadline passed")?,
+        }
         write!(
             f,
-            " ran {TICKS_TO_END} epoch ticks after {since} without ending"
+            " without ending: it must wait or yield within its deadline"
         )
     }
 }
@@ -263,8 +273,13 @@ impl WorkerState {
         if counts {
             running.ticks += 1;
             if running.ticks > TICKS_TO_END {
-                let function = running.context.path.last().cloned();
-                return Err(wasmtime::Error::new(Stuck { function, stopping }));
+                let context = &running.context;
+                return Err(wasmtime::Error::new(Stuck {
+                    function: context.path.last().cloned(),
+                    stopping,
+                    deadline: context.deadline.map(|d| d.tick()),
+                    caller: context.caller.as_ref().map(|c| c.subject.clone()),
+                }));
             }
         }
         Ok(wasmtime::UpdateDeadline::Yield(1))

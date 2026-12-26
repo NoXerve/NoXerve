@@ -150,13 +150,12 @@ async fn an_early_timeout_is_tried_again() {
     let a = worker(&runs, None).await.unwrap();
     let at = a.addrs()[0].clone();
     let b = worker(&runs, Some(&at)).await.unwrap();
-    for _ in 0..200 {
-        if [&a, &b].iter().all(|w| w.peers().len() == 2) {
-            break;
+    for w in [&a, &b] {
+        let mut events = w.events();
+        while w.peers().len() < 2 {
+            let _ = events.recv().await;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!([&a, &b].iter().all(|w| w.peers().len() == 2));
 
     let mut client = Client::connect(&at, &Connect::default()).await.unwrap();
     let options = Options {

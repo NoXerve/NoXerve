@@ -105,6 +105,13 @@ impl types::Host for WorkerState {}
 
 impl types::HostCallable for WorkerState {
     async fn new(&mut self, local_id: u64) -> wasmtime::Result<Resource<Handle>> {
+        // Its id names this instance, so that a handle to it reaches no
+        // callable of a later one.
+        let Some(local_id) = super::renew::mint(self.generation, local_id) else {
+            return Err(wasmtime::Error::msg(format!(
+                "the callable id {local_id} is past the ids a component may choose"
+            )));
+        };
         Ok(self.table.push(Handle::own_uncounted(CallableRef {
             owner: self.me,
             local_id,
@@ -125,9 +132,13 @@ impl types::HostCallable for WorkerState {
             Err(e) => return Ok(Err(e)),
         };
         if own {
+            // A callable of an instance that ended is gone.
+            let Some(local_id) = super::renew::local_of(self.generation, name.local_id) else {
+                return Ok(Err(WitError::NotFound(super::renew::GONE.into())));
+            };
             // The SDK runs its own closure when it sees this answer.
             return Ok(Err(WitError::Invalid(if handles.is_empty() {
-                format!("{OWN_CALLABLE}{}", name.local_id)
+                format!("{OWN_CALLABLE}{local_id}")
             } else {
                 "this callable belongs to the calling worker, which cannot pass it \
                  callables through the host; call the function directly"

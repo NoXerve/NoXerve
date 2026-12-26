@@ -98,21 +98,34 @@ async fn a_call_that_never_waits_ends_its_instance_once_its_deadline_passes() {
     };
     park.until(|s| s.notes.iter().any(|(_, n)| n == "spin:s"))
         .await;
+    // A call comes while `spin` runs, and waits: nothing else runs in the
+    // instance meanwhile.
+    let mut running = a.mesh().in_flight.running();
+    let queued = {
+        let a = a.clone();
+        tokio::spawn(async move { call(&a, "probe.whoami", vec![Value::Text("q".into())]).await })
+    };
+    running.wait_for(|&n| n == 2).await.unwrap();
     hold(&workers, false);
     assert_eq!(
         spinning.await.unwrap().unwrap_err().kind,
         FailureKind::Timeout
     );
-    // The fault says why, for the program to start the worker again.
+    // The fault names the function and its deadline, for the program to
+    // see what spun.
     let why = instance_ended(&mut events).await;
     assert!(
-        why.contains("`probe.spin` ran") && why.contains("its deadline passed"),
+        why.contains("`probe.spin`")
+            && why.contains("its deadline passed (tick ")
+            && why.contains("must wait or yield within its deadline"),
         "{why}"
     );
+    // A new instance serves in its place, in the same worker: first the
+    // call that waited, then the next.
+    assert!(queued.await.unwrap().is_ok());
     let notes = park.seen.lock().unwrap().notes.clone();
     assert_eq!(notes, [(a.id(), "spin:s".to_string())]);
     assert_eq!(a.mesh().in_flight.budget.used(), 0);
-    // A new instance serves in its place, in the same worker.
     let after = call(&a, "probe.whoami", vec![Value::Text("x".into())]).await;
     assert!(after.is_ok(), "{after:?}");
     assert!(a.peers().contains(&a.id()));
@@ -155,7 +168,7 @@ async fn stuck(workers: &[Worker], w: &Worker, tag: &str, park: &Park) {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the calls guest, named by NOXERVE_CALLS_GUEST"]
-async fn a_stuck_call_renews_the_instance_and_only_repeated_ones_take_the_worker_out() {
+async fn a_stuck_call_renews_the_instance_and_the_worker_keeps_its_place() {
     let park = Arc::new(Park::default());
     let dir = tempfile::tempdir().unwrap();
     let workers = group_with(&host(&park), dir.path(), 2, &with_hold(), true).await;
@@ -171,28 +184,22 @@ async fn a_stuck_call_renews_the_instance_and_only_repeated_ones_take_the_worker
     let b = workers.iter().find(|w| w.id() != holder).unwrap().clone();
     let token = a.hold("lead").unwrap().held().expect("a holds lead");
     // Each stuck call ends the instance, and a new one serves in its
-    // place: the worker stays in its group, keeps its hold, and tells the
-    // new instance that it holds it.
-    for round in 1..renew::FAULTS_TO_LEAVE {
+    // place, however many there are: the worker stays in its group, keeps
+    // its hold, and tells each new instance once that it holds it.
+    for round in 1..=4 {
         stuck(&workers, &a, &format!("s{round}"), &park).await;
         let after = call(&a, "probe.whoami", vec![Value::Text("x".into())]).await;
         assert!(after.is_ok(), "{after:?}");
         park.until(|s| heard(s, a.id(), "held:lead") > round).await;
+        let seen = park.seen.lock().unwrap();
+        assert_eq!(heard(&seen, a.id(), "held:lead"), round + 1);
+        assert_eq!(heard(&seen, a.id(), "lost:lead"), 0);
+        drop(seen);
         assert_eq!(a.hold("lead").unwrap().held(), Some(token));
         assert!(b.peers().contains(&a.id()));
+        assert!(a.peers().contains(&b.id()));
     }
     assert_eq!(heard(&park.seen.lock().unwrap(), b.id(), "held:lead"), 0);
-    // So many ends within so few calls take the worker out of its group:
-    // the other sees it go, and holds `lead` in its place.
-    let mut news = b.events();
-    stuck(&workers, &a, "last", &park).await;
-    while b.peers().contains(&a.id()) {
-        let _ = news.recv().await;
-    }
-    park.until(|s| heard(s, b.id(), "held:lead") == 1).await;
-    let (now, next) = b.hold("lead").unwrap().holder().expect("a holder");
-    assert_eq!(now, b.id());
-    assert!(next > token, "{next:?} after {token:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -233,7 +240,7 @@ async fn a_caller_that_goes_away_ends_no_instance() {
     hold(&workers, false);
     let why = instance_ended(&mut events).await;
     assert!(
-        why.contains("`probe.settle` ran") && why.contains("its deadline passed"),
+        why.contains("`probe.settle`") && why.contains("its deadline passed"),
         "{why}"
     );
     assert_eq!(a.mesh().in_flight.budget.used(), 0);

@@ -2137,9 +2137,9 @@ async fn run_native(
 /// until the worker stops; then calls `lifecycle.stop`.
 ///
 /// An instance that ends, as a stuck task ends it, is made again in place
-/// and started again, and the worker serves on in its group with its
-/// holds. One whose instance ends [`crate::host::Faults`] too often leaves
-/// its group.
+/// and started again, every time, and the worker serves on in its group
+/// with its holds. Only a new instance that cannot be made, or whose
+/// `start` fails, takes the worker out of its group.
 async fn run_wasm(
     mut hosted: Hosted,
     host: &crate::host::Host,
@@ -2167,39 +2167,32 @@ async fn run_wasm(
     if failed {
         return;
     }
-    let mut faults = crate::host::Faults::default();
     // Told to stop while `start` ran, it serves nothing.
     while stopped.is_some() {
         let Err(e) = hosted.serve(&mut stopped, &fault).await else {
             break;
         };
-        if !e.trapped() {
-            fault(e);
+        let trapped = e.trapped();
+        fault(e);
+        if !trapped {
             break;
         }
         // After a trap nothing runs in the instance, `stop` included.
-        fault(e);
-        let renewed = if faults.too_many(hosted.calls()) {
-            Err(None)
-        } else {
-            match hosted.renew(host).await {
-                Ok(()) => match hosted.start(&mut stopped).await {
-                    Ok(Ok(())) => Ok(()),
-                    Ok(Err(f)) => Err(Some(crate::host::HostError::Wasm(wasmtime::Error::msg(
-                        format!("the component did not start again: {f:?}"),
-                    )))),
-                    Err(e) => Err(Some(e)),
-                },
-                Err(e) => Err(Some(e)),
-            }
+        let renewed = match hosted.renew(host).await {
+            Ok(()) => match hosted.start(&mut stopped).await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(f)) => Err(crate::host::HostError::Wasm(wasmtime::Error::msg(format!(
+                    "the component did not start again: {f:?}"
+                )))),
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
         };
-        if let Err(why) = renewed {
+        if let Err(e) = renewed {
             // A worker that serves nothing leaves its group: the calls
             // queued for it end with `unavailable` as it drops them, and
             // later ones go to the workers that stay.
-            if let Some(e) = why {
-                fault(e);
-            }
+            fault(e);
             let mesh = hosted.mesh().clone();
             drop(hosted);
             mesh.leave().await;

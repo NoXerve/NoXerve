@@ -204,6 +204,12 @@ impl InFlight {
         Running(self.running.clone())
     }
 
+    /// How many calls run, to wait on.
+    #[cfg(test)]
+    pub(crate) fn running(&self) -> watch::Receiver<usize> {
+        self.running.subscribe()
+    }
+
     /// Waits until no call runs, and returns 0; or, at `deadline`,
     /// returns how many still run.
     pub(crate) async fn idle(

@@ -535,7 +535,6 @@ impl Hosted {
         let inbox = &mut self.inbox;
         let backlog = &mut self.backlog;
         let hold_news = &mut self.hold_news;
-        let calls = &mut self.calls;
         let mesh = &self.mesh;
         self.store
             .run_concurrent(async move |acc| {
@@ -643,9 +642,6 @@ impl Hosted {
                         }
                         Step::Work(Work::Hold(told)) => news.push_back(told),
                         Step::Work(Work::Job(job)) => {
-                            if matches!(job, Job::Call { .. } | Job::Invoke { .. }) {
-                                *calls += 1;
-                            }
                             if let Job::Call { function, path, .. } = &job
                                 && let Err(refusal) = chain(path, function)
                             {
@@ -932,6 +928,12 @@ impl Exports<'_> {
         local_id: u64,
         delta: i32,
     ) -> Result<(), HostError> {
+        // A reference to a callable of an instance that ended counts for
+        // nothing here.
+        let generation = acc.with(|mut a| a.get().generation);
+        let Some(local_id) = super::renew::local_of(generation, local_id) else {
+            return Ok(());
+        };
         let gone = acc.with(|mut a| {
             let counts = &mut a.get().counts;
             let count = counts.entry(local_id).or_default();

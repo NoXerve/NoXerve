@@ -2,11 +2,17 @@
 //! whose task runs on past its call's deadline does ([`tasks::TICKS_TO_END`]),
 //! leaves the worker in its group with its holds: rule S1 says that an
 //! instance keeps nothing that the group needs, so a new one serves in its
-//! place. The calls queued meanwhile wait for it. Only a worker whose
-//! instance ends [`FAULTS_TO_LEAVE`] times within [`FAULT_WINDOW`] calls
-//! leaves its group.
+//! place. The calls queued meanwhile wait for it. Every worker runs the
+//! same code, so leaving the group would fix nothing, and would let any
+//! caller take workers out with calls aimed by key: only a new instance
+//! that cannot start takes the worker out.
+//!
+//! The ids of the callables an instance makes name it, by its generation:
+//! a handle to a callable of an instance that ended reaches nothing, and
+//! its references count for nothing, whatever the new instance numbers
+//! its own callables.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -18,14 +24,34 @@ use wasmtime::{Store, StoreLimitsBuilder};
 use super::{Host, HostError, Hosted, WorkerState, holds, kernel, sandbox, tasks};
 use crate::mesh::Mesh;
 
-/// How many times a worker's instance may end within [`FAULT_WINDOW`]
-/// calls before the worker leaves its group: then it is no longer one
-/// stuck call that ends it, and the program that runs it should know.
-pub(crate) const FAULTS_TO_LEAVE: usize = 3;
+/// The bits of a callable's id that the instance chose. The bits above
+/// them hold its generation, which wraps.
+const LOCAL_BITS: u32 = 40;
 
-/// The calls, counted as the worker takes them to serve, within which
-/// [`FAULTS_TO_LEAVE`] ends of its instance make it leave.
-pub(crate) const FAULT_WINDOW: u64 = 100;
+/// What a call of a callable of an instance that ended hears.
+pub(super) const GONE: &str = "the callable belonged to an instance of the worker that ended";
+
+/// The id the host gives the callable `local` of the instance of
+/// `generation`, or `None` if the instance chose an id past its bits.
+pub(super) fn mint(generation: u64, local: u64) -> Option<u64> {
+    (local >> LOCAL_BITS == 0).then(|| (generation << LOCAL_BITS) | local)
+}
+
+/// The id the instance of `generation` chose for the callable `id`, or
+/// `None` if another instance made it.
+pub(super) fn local_of(generation: u64, id: u64) -> Option<u64> {
+    let mask = u64::MAX >> LOCAL_BITS;
+    (id >> LOCAL_BITS == generation & mask).then_some(id & ((1 << LOCAL_BITS) - 1))
+}
+
+/// What a new instance takes over from the one it replaces: the flag the
+/// worker sets when it stops, the generation after it, and the number of
+/// its last session, so that no session name comes twice.
+pub(super) struct Carried {
+    stopping: tasks::Cancel,
+    generation: u64,
+    next_session: u64,
+}
 
 /// Where a worker's instance runs: its directory, its assets and its grant
 /// of kernel mode.
@@ -37,14 +63,14 @@ pub(super) struct Place {
 
 /// A store and an instance of `component` for the worker of `mesh`, with
 /// only what `manifest` grants. A new instance in place of one that ended
-/// shares its flag `stopping`, which the worker sets when it stops.
+/// takes over what that one `carried`.
 pub(super) async fn instantiate(
     host: &Host,
     component: &Component,
     manifest: &Manifest,
     mesh: &Arc<Mesh>,
     place: &Place,
-    stopping: Option<tasks::Cancel>,
+    carried: Option<Carried>,
 ) -> Result<(Store<WorkerState>, Instance), HostError> {
     let level = host.at(manifest.service.min_level);
     let linker = if place.kernel.is_some() {
@@ -58,9 +84,13 @@ pub(super) async fn instantiate(
         .build();
     let level_two = manifest.service.min_level >= ApiLevel::SECOND;
     let mut groups = tasks::Groups::new(level_two);
-    if let Some(stopping) = stopping {
-        groups.share_stopping(stopping);
-    }
+    let (generation, next_session) = match carried {
+        Some(c) => {
+            groups.share_stopping(c.stopping);
+            (c.generation, c.next_session)
+        }
+        None => (0, 0),
+    };
     let groups = Arc::new(std::sync::Mutex::new(groups));
     let state = WorkerState {
         wasi,
@@ -79,8 +109,10 @@ pub(super) async fn instantiate(
         groups: groups.clone(),
         counts: BTreeMap::new(),
         sessions: BTreeMap::new(),
-        next_session: 0,
+        next_session,
         lends: Arc::default(),
+        generation,
+        told: BTreeMap::new(),
     };
     let mut store = Store::new(&level.engine, state);
     store.limiter(|s| &mut s.limits);
@@ -100,47 +132,32 @@ impl Hosted {
     /// Drops the instance, which ended, and makes a new one of the same
     /// component in its place, which `lifecycle.start` has yet to start.
     /// The worker keeps its membership, its holds and the calls queued for
-    /// it; the new instance hears of the assigned holds it has.
+    /// it; the new instance hears of the assigned holds it has, once each.
     pub(crate) async fn renew(&mut self, host: &Host) -> Result<(), HostError> {
-        let stopping = self.stopping();
+        let old = self.store.data();
+        let carried = Carried {
+            stopping: self.stopping(),
+            generation: old.generation.wrapping_add(1),
+            next_session: old.next_session,
+        };
         let (store, instance) = instantiate(
             host,
             &self.component,
             &self.manifest,
             &self.mesh,
             &self.place,
-            Some(stopping),
+            Some(carried),
         )
         .await?;
         self.store = store;
         self.instance = instance;
+        // What came for the old instance is told again from what holds
+        // now; news that comes meanwhile is told once ([`WorkerState::told`]).
+        while self.hold_news.try_recv().is_ok() {}
         for news in holds::held_now(&self.mesh) {
             let _ = self.news.send(news);
         }
         Ok(())
-    }
-
-    /// How many calls and invocations the worker took to serve so far.
-    pub(crate) fn calls(&self) -> u64 {
-        self.calls
-    }
-}
-
-/// The recent ends of a worker's instance, by the count of calls when
-/// each came.
-#[derive(Default)]
-pub(crate) struct Faults(VecDeque<u64>);
-
-impl Faults {
-    /// Counts an end of the instance when the worker had taken `calls`
-    /// calls, and says whether it makes [`FAULTS_TO_LEAVE`] within
-    /// [`FAULT_WINDOW`] calls.
-    pub(crate) fn too_many(&mut self, calls: u64) -> bool {
-        self.0.push_back(calls);
-        while self.0.front().is_some_and(|&c| calls - c > FAULT_WINDOW) {
-            self.0.pop_front();
-        }
-        self.0.len() >= FAULTS_TO_LEAVE
     }
 }
 
@@ -149,12 +166,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_worker_leaves_after_so_many_ends_within_so_many_calls() {
-        let mut faults = Faults::default();
-        assert!(!faults.too_many(0));
-        assert!(!faults.too_many(FAULT_WINDOW + 1));
-        // The first is out of the window: two within it.
-        assert!(!faults.too_many(FAULT_WINDOW + 2));
-        assert!(faults.too_many(FAULT_WINDOW + 3));
+    fn a_callable_id_names_its_instance() {
+        let id = mint(3, 7).unwrap();
+        assert_eq!(local_of(3, id), Some(7));
+        assert_eq!(local_of(4, id), None);
+        assert_eq!(local_of(0, 7), Some(7));
+        assert_eq!(mint(0, 1 << LOCAL_BITS), None);
+        // The generation wraps with its bits.
+        let wraps = 1 << (64 - LOCAL_BITS);
+        assert_eq!(local_of(wraps + 3, mint(wraps + 3, 7).unwrap()), Some(7));
     }
 }

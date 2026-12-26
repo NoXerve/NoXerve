@@ -474,6 +474,11 @@ impl Exports<'_> {
     ) -> Result<Result<Reply, CallError>, HostError> {
         type Invoke = (u64, WitPayload);
         type Invoked = (Result<WitPayload, CallError>,);
+        // A callable of an instance that ended is gone.
+        let generation = acc.with(|mut a| a.get().generation);
+        let Some(local_id) = super::renew::local_of(generation, local_id) else {
+            return Ok(Err(CallError::NotFound(super::renew::GONE.into())));
+        };
         let (func, call) = acc.with(|mut a| -> Result<_, HostError> {
             let func = self.typed::<Invoke, Invoked>(&mut a, CALLABLES, "invoke")?;
             let args = a.get().give(args, handles)?;

@@ -156,10 +156,15 @@ interface lifecycle {
     @since(version = 1.2.0)
     use call.{failure};
 
-    /// Called once when this worker starts, as the first call of its own
-    /// call tree, once the worker's group can reach it. The calls it makes
-    /// have no deadline to inherit, so each gives `shorten`. Calls to this
-    /// worker wait until `start` ends, except those that `start` makes.
+    /// Called when this worker starts, as the first call of its own call
+    /// tree, once the worker's group can reach it, and again in each new
+    /// instance the worker makes in place of one that ended, as one does
+    /// when a call runs on past its deadline without waiting. So it must
+    /// be safe to run again: the new instance starts from nothing, and
+    /// the worker keeps its state, holds and membership. The calls it
+    /// makes have no deadline to inherit, so each gives `shorten`. Calls
+    /// to this worker wait until `start` ends, except those that `start`
+    /// makes.
     @since(version = 1.2.0)
     start: async func() -> result<_, failure>;
 
