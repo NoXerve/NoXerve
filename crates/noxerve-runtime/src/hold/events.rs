@@ -19,6 +19,8 @@ impl HoldRt {
             MemberEvent::Suspected(id, start) => self.desk.verdict(id, start, Verdict::Suspect),
             MemberEvent::Died(id, start) | MemberEvent::Left(id, start) => {
                 self.desk.verdict(id, start, Verdict::Dead);
+                // Nothing that start asked is decided later.
+                self.drop_kept(id, |kept| start.is_none_or(|s| kept.incarnation <= s));
                 self.answer_waiting(mesh);
                 let mut st = self.lock();
                 st.unranked.remove(&id);

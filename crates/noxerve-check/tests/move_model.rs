@@ -403,7 +403,9 @@ fn a_hold_moves_while_its_workers_join_and_start_again() {
     }
 }
 
-/// Each planted bug is found by the same walks.
+/// Each planted bug is found by the same walks. A voter that drops the
+/// requests it kept, once it can vote, leaves a candidate waiting for an
+/// answer that never comes: nothing asks it again.
 #[test]
 fn a_set_taken_without_its_moves_and_a_tenure_dropped_are_found() {
     for (mutant, rules) in [
@@ -420,6 +422,10 @@ fn a_set_taken_without_its_moves_and_a_tenure_dropped_are_found() {
             &["a holder that runs keeps its epoch"],
         ),
         (Mutant::OneCarried, &["a holder that runs keeps its epoch"]),
+        (
+            Mutant::DropsKept,
+            &["a candidate that wants the hold gets it"],
+        ),
     ] {
         let found = joining().into_iter().find_map(|m| {
             let m = MoveModel { mutant, ..m };

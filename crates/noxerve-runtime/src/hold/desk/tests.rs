@@ -389,25 +389,12 @@ async fn a_voter_a_move_installed_names_the_moves_and_votes() {
     let kept = Arc::new(Kept::default());
     let desk = Desk::new(7, Some(kept.clone()), None);
     // Its worker learned the set by name alone: the voter waits for the
-    // moves, also after its worker starts again, votes on nothing, and
+    // moves, also after its worker starts again, cannot vote yet, and
     // says so to one that recovers.
     assert!(desk.learn(&os(), to.clone(), from.clone()).await);
     assert_eq!((desk.pinned(), desk.named_pin()), (None, None));
     let d = vote(&desk, 10, &to, &grant(1, 1), Some(&to)).await;
-    assert!(
-        matches!(
-            d,
-            Decision::Reply {
-                reply: HoldReply::Refused {
-                    refusal: Refusal::Recovering,
-                    ..
-                },
-                pinned: None,
-                ..
-            }
-        ),
-        "{d:?}"
-    );
+    assert!(matches!(d, Decision::NotYet), "{d:?}");
     let asked = desk.answer_recovery(&os(), 9, 2, &to).await;
     let answer = asked.unwrap().unwrap();
     assert_eq!((&answer.set, &answer.awaits), (&to, &from));
@@ -485,20 +472,7 @@ async fn a_voter_that_lost_its_state_votes_on_nothing() {
     assert!(desk.learn(&os(), vec![5, 7, 9], Vec::new()).await);
     for agreed in [None, Some(&[5, 7, 9][..])] {
         let d = vote(&desk, 10, &[5, 7, 9], &grant(1, 1), agreed).await;
-        assert!(
-            matches!(
-                d,
-                Decision::Reply {
-                    reply: HoldReply::Refused {
-                        refusal: Refusal::Recovering,
-                        ..
-                    },
-                    pinned: None,
-                    ..
-                }
-            ),
-            "{d:?}"
-        );
+        assert!(matches!(d, Decision::NotYet), "{d:?}");
     }
     assert_eq!(desk.durable(), VoterDurable::default());
     let moved = desk
@@ -603,21 +577,13 @@ async fn a_voter_that_lost_its_state_recovers_from_the_others() {
     );
 }
 
+/// A voter not pinned yet cannot vote while its worker catches up: it
+/// answers nothing, and the runtime keeps the request for later.
 #[tokio::test(flavor = "current_thread")]
-async fn a_voter_answers_recovering_while_its_worker_catches_up() {
+async fn a_voter_cannot_vote_yet_while_its_worker_catches_up() {
     let desk = Desk::new(7, Some(Arc::new(Kept::default())), None);
-    let Decision::Reply { reply, pinned, .. } = vote(&desk, 10, &[7], &grant(1, 1), None).await
-    else {
-        panic!()
-    };
-    assert_eq!(pinned, None);
-    assert!(matches!(
-        reply,
-        HoldReply::Refused {
-            refusal: Refusal::Recovering,
-            ..
-        }
-    ));
+    let d = vote(&desk, 10, &[7], &grant(1, 1), None).await;
+    assert!(matches!(d, Decision::NotYet), "{d:?}");
     assert_eq!(desk.durable(), VoterDurable::default());
 }
 

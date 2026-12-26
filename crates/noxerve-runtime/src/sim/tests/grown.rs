@@ -297,12 +297,13 @@ fn a_worker_that_awaits_moves_as_its_catch_up_waits_is_told() {
 }
 
 /// What worker 1 sent worker 3 while 3 was behind the move: requests of the
-/// hold, and installs.
+/// hold, and installs; and whether 3 kept a request to decide later.
 #[derive(Default)]
 struct Sent {
     watching: bool,
     requests: usize,
     installs: usize,
+    kept: bool,
 }
 
 /// Whether the frame asks a voter to take a release or confirm a hold.
@@ -318,20 +319,41 @@ fn asks_to_release_or_confirm(f: &Frame) -> bool {
 }
 
 /// Worker 1 alone holds, and moves the hold to the three as 2 and 3 join;
-/// the installs to 3 are lost, so 3's voter is behind the move. Then 1
-/// releases, or confirms, while what it sends 2 waits: only 3 can make the
-/// majority. 3 puts the request aside, and 1 installs the moves on it.
-/// Installed, 3 counts as back: it is asked again, and the release or the
-/// confirm ends without 2. A voter that says again that it is behind is
-/// installed again, and is not asked without end.
+/// the installs to 3 are lost, so 3 knows the new set by name alone and
+/// awaits the moves. Then 1 releases, or confirms, while what it sends 2
+/// waits: only 3 can make the majority. 3 cannot vote yet: it answers
+/// nothing and keeps the request. Once it has the moves, it decides it,
+/// and the release or the confirm ends without 2, with one request to 3.
 #[test]
-fn a_voter_behind_the_move_is_asked_again_once_installed() {
+fn a_voter_that_awaits_the_moves_decides_what_it_kept_once_it_has_them() {
+    for confirms in [false, true] {
+        let mut kept = 0;
+        for seed in 1..=6 {
+            let world = World::new(seed);
+            let group = Group::new(seed, &world);
+            let sent = world.run(group.behind_then_installed(seed, confirms, false));
+            assert_eq!(sent.requests, 1, "seed {seed}, confirms {confirms}");
+            kept += usize::from(sent.kept);
+        }
+        assert!(kept > 0, "confirms {confirms}: 3 never kept a request");
+    }
+}
+
+/// Workers 1 to 3 pin the hold, and it moves to five as 4 and 5 join; the
+/// installs to 3 are lost, so 3 stays pinned to the three, behind the move.
+/// Then 1 releases, or confirms, while what it sends 2 and 4 waits: 1, 3
+/// and 5 make the majority. 3 puts the request aside, and 1 installs the
+/// moves on it. Installed, 3 counts as back: it is asked again, and the
+/// release or the confirm ends. A voter that says again that it is behind
+/// is installed again, and is not asked without end.
+#[test]
+fn a_voter_pinned_behind_the_move_is_asked_again_once_installed() {
     for confirms in [false, true] {
         let mut installed = 0;
         for seed in 1..=6 {
             let world = World::new(seed);
             let group = Group::new(seed, &world);
-            let sent = world.run(group.behind_then_installed(seed, confirms));
+            let sent = world.run(group.behind_then_installed(seed, confirms, true));
             assert!(
                 sent.requests <= 4 && sent.installs <= 4,
                 "seed {seed}, confirms {confirms}: {} requests, {} installs to 3",
@@ -345,12 +367,22 @@ fn a_voter_behind_the_move_is_asked_again_once_installed() {
 }
 
 impl Group {
-    /// The test above on one seed: what 1 sent 3 once it released or
-    /// confirmed, which ended.
-    async fn behind_then_installed(self, seed: u64, confirms: bool) -> Sent {
-        self.start(1).await;
+    /// The tests above on one seed, with 3 `pinned` behind the move or
+    /// awaiting it: what 1 sent 3 once it released or confirmed, which
+    /// ended.
+    async fn behind_then_installed(self, seed: u64, confirms: bool, pinned: bool) -> Sent {
+        let (first, all, away): (&[u64], &[u64], &[u64]) = match pinned {
+            true => (&[1, 2, 3], &[1, 2, 3, 4, 5], &[2, 4]),
+            false => (&[1], &[1, 2, 3], &[2]),
+        };
+        for &m in first {
+            self.start(m).await;
+        }
         let hold = self.worker(1).unwrap().hold("lead").unwrap();
         hold.acquire().await.unwrap();
+        let on_first = || first.iter().all(|&m| self.voters(m) == first.len());
+        self.until("the first set's voters are pinned", on_first)
+            .await;
         let sent = Arc::new(Mutex::new(Sent::default()));
         let seen = sent.clone();
         self.world.hold(move |from, to, f| {
@@ -364,20 +396,24 @@ impl Group {
             }
             false
         });
-        self.start(2).await;
-        self.start(3).await;
-        let moved = || self.voters(1) == 3 && self.voters(2) == 3;
-        self.until("the move to the three is installed on 1 and 2", moved)
+        for &m in all.iter().filter(|m| !first.contains(m)) {
+            self.start(m).await;
+        }
+        let n = all.len();
+        let moved = || all.iter().all(|&m| m == 3 || self.voters(m) == n);
+        self.until("the move is installed on all but 3", moved)
             .await;
         // What waits on its way to 3 is lost.
-        for m in [1, 2] {
+        for &m in all.iter().filter(|&&m| m != 3) {
             self.world.snap(m, 3);
         }
         sent.lock().unwrap().watching = true;
-        for m in [1, 2] {
+        for &m in all.iter().filter(|&&m| m != 3) {
             self.world.pass(m, 3);
         }
-        self.world.stop(1, 2);
+        for &m in away {
+            self.world.stop(1, m);
+        }
         let done = Arc::new(AtomicBool::new(false));
         let (ends, asks) = (done.clone(), hold.clone());
         self.world.spawn(async move {
@@ -388,7 +424,11 @@ impl Group {
             .unwrap();
             ends.store(true, Ordering::Relaxed);
         });
+        let one = self.worker(1).unwrap().id();
         for _ in 0..600 {
+            if self.lead(3).kept_requests().contains(&one) {
+                sent.lock().unwrap().kept = true;
+            }
             if done.load(Ordering::Relaxed) {
                 break;
             }
@@ -397,11 +437,14 @@ impl Group {
         let sent = std::mem::take(&mut *sent.lock().unwrap());
         assert!(
             done.load(Ordering::Relaxed),
-            "seed {seed}, confirms {confirms}: not ended after {} requests and {} installs to 3",
+            "seed {seed}, confirms {confirms}, pinned {pinned}: not ended after {} requests \
+             and {} installs to 3",
             sent.requests,
             sent.installs
         );
-        self.world.pass(1, 2);
+        for &m in away {
+            self.world.pass(1, m);
+        }
         sent
     }
 }

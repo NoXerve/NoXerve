@@ -56,6 +56,7 @@ impl Model for MoveModel {
             restarts: self.restarts,
             released: false,
             newcomers: BTreeSet::new(),
+            kept: BTreeMap::new(),
             epochs: BTreeMap::new(),
             shared: false,
             ousted: false,
@@ -185,6 +186,7 @@ impl Model for MoveModel {
             Action::Lose(e) => {
                 w.faults -= 1;
                 w.net.remove(&e);
+                self.lost(&mut w, &e);
             }
             Action::Tick(id) => {
                 let c = self.candidate_index(id)?;
@@ -242,6 +244,7 @@ impl Model for MoveModel {
                     return None;
                 };
                 w.voters[v] = Voter::Down(voter.durable(), voter.moving().clone(), set.clone());
+                self.went_down(&mut w, v);
             }
             Action::Forget(id) => {
                 w.losses -= 1;
@@ -273,6 +276,7 @@ impl Model for MoveModel {
                     HoldVoter::from_durable(d.clone()).with_moving(m.clone()),
                     set.clone(),
                 );
+                self.came_back(&mut w, v);
             }
         }
         Some(w)

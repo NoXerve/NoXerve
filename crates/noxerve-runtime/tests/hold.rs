@@ -64,8 +64,8 @@ async fn group(dir: &Path, n: usize, opts: &HoldOptions, durable: bool) -> Vec<W
     for i in 1..n {
         workers.push(worker(dir, i, Some(&at), opts, durable).await);
     }
-    // A worker with a data directory that has not caught up answers
-    // `recovering`, and stores no vote.
+    // A worker with a data directory that has not caught up cannot vote
+    // yet: it answers nothing until it has, and stores no vote.
     until("every worker sees every other and caught up", || {
         let ready = |w: &Worker| w.peers().len() == n && !(durable && w.is_catching_up());
         workers.iter().all(ready)

@@ -40,6 +40,7 @@ impl MoveModel {
             true => Voter::Up(voter, set),
             false => Voter::Awaiting { voter, set, from },
         };
+        self.answer_kept(w, v);
     }
 
     /// Candidate `c` starts again, in a new incarnation. Its worker keeps
@@ -54,6 +55,8 @@ impl MoveModel {
         let node = &mut w.candidates[c];
         // Its worker starts again: it knows of no install it made.
         node.installs.clear();
+        self.candidate_gone(w, c);
+        let node = &mut w.candidates[c];
         (node.candidate, node.awaits) = match (kept.is_empty(), from.is_empty()) {
             _ if self.mutant == Mutant::ForgottenMoves => (new(Self::config_on(&set)), None),
             (false, _) => {
