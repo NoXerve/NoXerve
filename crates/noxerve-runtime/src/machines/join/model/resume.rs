@@ -330,16 +330,20 @@ fn records_that_differ(rule: Rule) -> Vec<Setting> {
     settings
 }
 
-/// Members 0, 1 and 2 restart together, and no record holds another: 0
-/// knows 1, 1 knows 2, and 2 knows nobody. Of the three, 1 ranks first,
-/// then 2, then 0: 1 sees 2 claim, and waits until 2 is in its group,
-/// while 0 gives way to 1.
+/// Members 0, 1 and 2 restart together, and no record holds another:
+/// each knows only the next, 0 knows 1, 1 knows 2 and 2 knows 0. Of the
+/// three, 1 ranks first, then 2, then 0: 0 gives way to 1, 2 resumes once
+/// 0 did, and 1, which sees 2 claim, waits until 2 is in its group.
 fn one_way(rule: Rule) -> Vec<Setting> {
     vec![Setting {
         whole: true,
         recorded: vec![BTreeSet::new(); 3],
         ..setting(
-            vec![BTreeSet::from([1]), BTreeSet::from([2]), BTreeSet::new()],
+            vec![
+                BTreeSet::from([1]),
+                BTreeSet::from([2]),
+                BTreeSet::from([0]),
+            ],
             vec![MEMBER; 3],
             (0, WAIT, false),
             rule,

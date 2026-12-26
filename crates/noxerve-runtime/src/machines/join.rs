@@ -565,6 +565,13 @@ impl Join {
         let Some(at) = holder.at.filter(|_| self.config.stored) else {
             return;
         };
+        // It runs: what its address said before, while it was down, no
+        // longer settles it.
+        if let Some(a) = self.addresses.get_mut(at)
+            && !matches!(a.at, At::Waiting(..) | At::Held | At::Noted)
+        {
+            (a.failed, a.refused) = (0, false);
+        }
         if at == self.addresses.len() {
             self.addresses.push(Address {
                 census: true,
@@ -856,10 +863,11 @@ impl Join {
     fn decide(&mut self, known: &Reports, out: &mut Vec<Output>) {
         let me = self.config.me;
         let (set, closed) = closure(me, known);
-        // One that holds stored membership keeps only the reports of the
-        // starts it asked: nobody else can admit it once each answered.
+        // One that holds stored membership keeps only the own reports of
+        // the starts it asked: its set is closed once each of them, and
+        // itself, names the starts that can still admit it.
         let closed = match self.config.stored {
-            true => known.get(&me).is_some_and(|r| r.on.is_some()),
+            true => known.values().all(|r| r.on.is_some()),
             false => closed,
         };
         #[cfg(test)]
