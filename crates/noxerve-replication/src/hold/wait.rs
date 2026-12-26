@@ -599,11 +599,17 @@ impl HoldVoter {
             .map(|(&w, _)| w)
             .collect();
         if can.is_empty() {
-            // Free to grant, but each waiter asked under an older state
-            // version than the voter's: each hears so once, and asks again
-            // under its own version, which may have caught up since.
+            // Nobody holds, but no waiter may be named: each that asked
+            // under an older state version than the voter's hears so once,
+            // and asks again under its own version, which may have caught
+            // up since. One that a tenure still open blocks waits on: told
+            // `behind`, it would ask again at once under the same version,
+            // be refused for that tenure and wait again, for ever.
+            let behind = (self.waiting.open.iter())
+                .find(|&(&w, &(_, v))| matches!(self.check(w, v), Err(Refusal::Behind { .. })))
+                .map(|(&w, &(round, _))| (w, round));
             if self.holding().is_none()
-                && let Some((&w, &(round, _))) = self.waiting.open.iter().next()
+                && let Some((w, round)) = behind
             {
                 self.waiting.open.remove(&w);
                 self.waiting.send_away(w, round);

@@ -835,6 +835,38 @@ fn a_better_waiter_that_is_behind_hears_so_while_the_voter_names_another() {
     assert_eq!(v.named(), Some(10));
 }
 
+/// Nobody holds, but the voter keeps a tenure of 9 that may still be held,
+/// and 9's lifetime is not over: 10's pre-vote, asked under the voter's
+/// version, is refused for 9 and waits. It hears no `behind`, on which it
+/// would ask again at once under the same version, be refused for 9 and
+/// wait again, for ever, while no time passes.
+#[test]
+fn a_waiter_that_an_open_tenure_blocks_hears_no_behind() {
+    let open = OpenTenure {
+        tenure: Tenure {
+            token: token(1),
+            holder: lifetime(9),
+        },
+        proven: false,
+        signs: false,
+    };
+    let mut v = HoldVoter::from_durable(VoterDurable {
+        highest: token(1),
+        released: true,
+        open: vec![open],
+        ..VoterDurable::default()
+    });
+    let replies = ask(&mut v, &[10]);
+    let held = Some(Refusal::Held { holder: 9 });
+    assert!(
+        matches!(replies[..], [HoldReply::PreVote { refusal, .. }] if refusal == held),
+        "{replies:?}"
+    );
+    assert_eq!(v.kept_round(10), Some(r(1)));
+    assert_eq!(v.due(), None);
+    assert_eq!(v.kept_round(10), Some(r(1)), "it still waits");
+}
+
 /// 10's pre-vote of round 10 waits while 9 holds. A grant that 10 sent in
 /// an older attempt, of round 2, comes late, once the voter learned 9
 /// dead: the voter grants it. The pre-vote of round 10 is newer than that
