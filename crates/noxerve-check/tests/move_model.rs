@@ -116,9 +116,9 @@ const SAFETY: [&str; 11] = [
 ];
 
 /// Searches `m` until it finds a counterexample.
-fn finding(m: &MoveModel) -> impl Checker<MoveModel> {
+fn finding(m: &MoveModel, law: &'static str) -> impl Checker<MoveModel> {
     let start = Instant::now();
-    let any = HasDiscoveries::AnyOf(SAFETY.into());
+    let any = HasDiscoveries::AnyOf([law].into());
     let search = m.clone().checker().threads(threads()).finish_when(any);
     let c = search.spawn_dfs().join();
     let (states, took) = (c.state_count(), start.elapsed());
@@ -158,8 +158,7 @@ fn check(m: &MoveModel, reached: &[&'static str]) {
 /// contends: no epoch is held twice; the voter in both sets, frozen on the
 /// old one, is installed on the new one; the holder's confirm during the
 /// freeze is refused with `Moving`; the holder confirms its epoch on the
-/// new set; and the sink, pinned to the old voter, refuses a certificate
-/// of the new set until it took the moves.
+/// new set.
 #[test]
 fn a_hold_moves_from_one_voter_to_three_with_one_holder_per_epoch() {
     let m = MoveModel::new(&[1, 2, 3], HORIZON, faults(1));
@@ -172,8 +171,28 @@ fn a_hold_moves_from_one_voter_to_three_with_one_holder_per_epoch() {
             "a confirm is refused with Moving",
             "the holder confirms on the new set",
             "a new epoch on the new set",
-            "the sink refuses a new set's certificate, then takes one",
         ],
+    );
+}
+
+/// As above, with the two faults it takes for the sink, pinned to the old
+/// voter, to refuse a certificate of the new set until it took the moves:
+/// the certificate must reach the sink before the moves, so one message
+/// is postponed and another lost, and a lost message closes its link, so
+/// one fault no longer reaches it. The run with two faults (protocol.yml)
+/// searches it, with the safety rules, in about 100 s and 6 GB; with fewer
+/// it cannot be there, and the search is left out.
+#[test]
+fn the_sink_refuses_a_new_sets_certificate_until_it_took_the_moves() {
+    let faults = faults(1);
+    if faults < 2 {
+        eprintln!("the sink's refusal takes two faults, not {faults}: left out");
+        return;
+    }
+    let m = MoveModel::new(&[1, 2, 3], HORIZON, faults);
+    check(
+        &m,
+        &["the sink refuses a new set's certificate, then takes one"],
     );
 }
 
@@ -261,7 +280,7 @@ fn a_move_to_voters_that_cannot_vote_is_found() {
         joiners_lost: true,
         ..MoveModel::new(&[1, 2, 3], HORIZON, 1)
     };
-    let c = finding(&m);
+    let c = finding(&m, "a set freezes for one that can vote");
     let path = c
         .discovery("a set freezes for one that can vote")
         .expect("a freeze for a set that cannot vote is found");
@@ -348,7 +367,7 @@ fn a_frozen_voter_that_votes_is_found() {
         mutant: Mutant::FrozenVoter,
         ..MoveModel::new(&[1, 2, 3], HORIZON, 1)
     };
-    let c = finding(&m);
+    let c = finding(&m, "a frozen voter votes on nothing");
     let path = c
         .discovery("a frozen voter votes on nothing")
         .expect("the frozen voter's vote is found");
@@ -357,14 +376,21 @@ fn a_frozen_voter_that_votes_is_found() {
 
 /// A planted bug: an install that does not raise the new voters' epochs to
 /// the move's floor. A candidate on the new set is granted the epoch the
-/// holder holds: the model finds it.
+/// holder holds: the model finds it. It takes two faults, since a lost
+/// message closes its link; the safety rules hold unplanted with two
+/// (above), and with fewer the search is left out.
 #[test]
 fn a_move_without_its_floor_is_found() {
+    let faults = faults(1);
+    if faults < 2 {
+        eprintln!("a move without its floor takes two faults, not {faults}: left out");
+        return;
+    }
     let m = MoveModel {
         mutant: Mutant::MoveWithoutFloor,
-        ..MoveModel::new(&[1, 2, 3], HORIZON, 1)
+        ..MoveModel::new(&[1, 2, 3], HORIZON, faults)
     };
-    let c = finding(&m);
+    let c = finding(&m, "each epoch has one holder");
     let path = c
         .discovery("each epoch has one holder")
         .expect("an epoch held twice is found");
