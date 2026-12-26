@@ -376,16 +376,12 @@ async fn a_component_cannot_call_its_own_worker() {
     }
 }
 
-/// The SDK knows the host's refusal of a call with no other worker by
-/// the same words: a change to one is a change to both.
+/// The host's refusal of a level-1 call with no other worker keeps the
+/// words the SDK of level 1 reads, for the packages built with it. The
+/// SDK of level 2 reads none: the host runs such a call in place.
 #[test]
-fn the_sdk_reads_the_refusal_of_a_call_with_no_other_worker_as_the_host_writes_it() {
-    let sdk = include_str!("../../../noxerve-sdk/src/calls.rs");
-    let constant = format!("const NO_OTHER_WORKER: &str = \"{NO_OTHER_WORKER}\";");
-    assert!(
-        sdk.contains(&constant),
-        "the SDK's calls.rs has no `{constant}`"
-    );
+fn the_refusal_of_a_call_with_no_other_worker_keeps_its_words() {
+    assert_eq!(NO_OTHER_WORKER, "no-other-worker:");
 }
 
 #[test]
@@ -514,15 +510,15 @@ async fn hosts_the_hello_service() {
             .unwrap(),
         vec![Val::Option(None)]
     );
-    // Alone in its view, the worker is the one for every key: the call by
-    // key runs in place, and the greeter it hands back is its own.
+    // Called here, `relay` runs for no call, so its call by key has no
+    // deadline to inherit, and the host refuses it.
     let relayed = w
         .call("greet.relay", &[Val::String("ada".into())])
         .await
         .unwrap();
-    let greeting = format!("hello from worker {me}");
     assert!(
-        matches!(&relayed[..], [Val::Result(Ok(Some(v)))] if **v == Val::String(greeting.clone())),
+        matches!(&relayed[..], [Val::Result(Err(Some(e)))]
+            if matches!(&**e, Val::String(m) if m.contains("no deadline to inherit"))),
         "{relayed:?}"
     );
 
@@ -817,12 +813,16 @@ async fn a_component_cannot_pass_the_size_of_its_space() {
     // The standard library's own writes stop there too. It writes
     // through the preview 1 adapter that Rust's wasm32-wasip2 target
     // embeds, which reports a failed stream write as an I/O error
-    // without asking for its code.
+    // without asking for its code; newer releases of the standard library
+    // name that kind `InputOutputError`.
     let Err((kind, written)) = fill(&mut w, "/data/a", MIB).await else {
         panic!("more than 1 MiB went into a space of 1 MiB");
     };
     assert!(
-        matches!(kind.as_str(), "StorageFull" | "Uncategorized"),
+        matches!(
+            kind.as_str(),
+            "StorageFull" | "Uncategorized" | "InputOutputError"
+        ),
         "{kind}"
     );
     assert_eq!(written, 0, "{written}");

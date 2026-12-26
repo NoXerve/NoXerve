@@ -1,0 +1,5 @@
+error[E0599]: no method named `retry` found for struct `noxerve::Call<L>` in the current scope
+  --> tests/ui/retry_removed.rs:10:32
+   |
+10 |     let _ = GET.call_any(args).retry(3);
+   |                                ^^^^^ method not found in `noxerve::Call<ReadOnly>`
