@@ -257,6 +257,10 @@ pub(crate) struct Replicas {
     /// How often an operation of a register sent its phase again.
     #[cfg(test)]
     pub(crate) resent: AtomicU64,
+    /// While true, this worker's answers to catch-ups wait, as if its
+    /// reads of the pins were slow (tests only).
+    #[cfg(test)]
+    pub(crate) slow_answers: tokio::sync::watch::Sender<bool>,
     /// The requests that replicas without their state could not answer yet,
     /// by key: the last of each kind of each worker that asked
     /// ([`answers`]).
@@ -403,6 +407,8 @@ impl Replicas {
             growing: Default::default(),
             #[cfg(test)]
             resent: AtomicU64::new(0),
+            #[cfg(test)]
+            slow_answers: tokio::sync::watch::Sender::new(false),
             watches: Watches::default(),
         }
     }

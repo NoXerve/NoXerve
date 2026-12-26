@@ -4,10 +4,8 @@
 //! worker catches up, its hold voter cannot vote yet: it keeps what it is
 //! asked, and decides it once it can.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use super::*;
-use crate::wire::{Frame, HoldMessage, HoldRequest, PinsMessage};
+use crate::wire::{Frame, HoldMessage, HoldRequest};
 
 impl Group {
     async fn holder_comes_back(self) {
@@ -80,11 +78,6 @@ fn a_catch_up_waits_for_a_worker_declared_dead_that_comes_back_with_a_write() {
     }
 }
 
-/// Whether the frame asks a worker for its pins, as a catch-up does.
-fn asks_for_pins(f: &Frame) -> bool {
-    matches!(f, Frame::Pins(PinsMessage::Query { .. }))
-}
-
 /// Whether the frame is a pre-vote of the hold.
 fn pre_vote(f: &Frame) -> bool {
     let Frame::Hold(h) = f else { return false };
@@ -95,7 +88,7 @@ fn pre_vote(f: &Frame) -> bool {
 }
 
 /// Workers 2 and 3 join worker 1, and their catch-ups wait for 1's answer:
-/// what they send 1 waits on its way. Worker 1 tries for the hold on the
+/// 1 is slow to read its pins. Worker 1 tries for the hold on the
 /// three. Its own voter votes; the other two cannot vote yet, answer
 /// nothing, and keep 1's pre-vote. The attempt waits for them, without a
 /// deadline of its own: a caller that gives up drops it. Once their
@@ -108,14 +101,15 @@ fn an_attempt_that_voters_catching_up_keep_gets_the_hold_once_they_vote() {
         let group = Group::new(seed, &world);
         world.run(async move {
             group.start(1).await;
-            let held = Arc::new(AtomicBool::new(true));
+            let slow = group.worker(1).unwrap().mesh().state.slow_answers.clone();
+            slow.send_replace(true);
             let pre_votes = Arc::new(Mutex::new(BTreeMap::<u64, usize>::new()));
-            let (holds, counts) = (held.clone(), pre_votes.clone());
+            let counts = pre_votes.clone();
             group.world.hold(move |from, to, f| {
                 if from == 1 && pre_vote(f) {
                     *counts.lock().unwrap().entry(to).or_default() += 1;
                 }
-                holds.load(Ordering::Relaxed) && to == 1 && asks_for_pins(f)
+                false
             });
             group.start(2).await;
             group.start(3).await;
@@ -138,10 +132,7 @@ fn an_attempt_that_voters_catching_up_keep_gets_the_hold_once_they_vote() {
             };
             group.until("workers 2 and 3 keep 1's pre-vote", kept).await;
             assert!(done.lock().unwrap().is_none(), "seed {seed}: ended early");
-            held.store(false, Ordering::Relaxed);
-            for m in [2, 3] {
-                group.world.pass(m, 1);
-            }
+            slow.send_replace(false);
             for _ in 0..600 {
                 if done.lock().unwrap().is_some() {
                     break;

@@ -403,6 +403,8 @@ impl Replicas {
         let (mesh, link) = (mesh.clone(), link.clone());
         mesh.driver.clone().spawn(async move {
             let this = &mesh.state;
+            #[cfg(test)]
+            let _ = this.slow_answers.subscribe().wait_for(|slow| !slow).await;
             // A replica made and a vote cast from now on know that the
             // asker lost its state; what was made before is listed.
             let of = question.lost.map(|incarnation| Recovered {
