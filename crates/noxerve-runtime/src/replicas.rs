@@ -694,11 +694,11 @@ impl Replicas {
                 // A catch-up asks every worker it hears of: over links held
                 // or relays, not a direct link to each.
                 let query = self.pins_query(mesh, id, after, all);
-                mesh.send_frame_held(to, Frame::Pins(query));
+                mesh.send_frame_held(to, Frame::Pins(query), unsent(mesh, to));
             }
             pins::Output::AskWorkers { id, to, lists } => {
                 let query = listing::workers_query(id, &lists);
-                mesh.send_frame_held(to, Frame::Pins(query));
+                mesh.send_frame_held(to, Frame::Pins(query), unsent(mesh, to));
             }
             pins::Output::Learned(listed) => {
                 let mesh = mesh.clone();
@@ -2614,4 +2614,11 @@ mod tests {
         };
         assert_eq!(from_entries(&to_entries(&delta)), delta);
     }
+}
+
+/// Tells the catch-up that its question to `to` was not sent: it asks
+/// again once a link to `to` opens or the view changes.
+fn unsent(mesh: &Arc<Mesh>, to: WorkerId) -> crate::mesh::post::Failed {
+    let mesh = mesh.clone();
+    Box::new(move || mesh.step_pins(pins::Input::Unsent(to)))
 }

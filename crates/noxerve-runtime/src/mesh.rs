@@ -216,6 +216,8 @@ pub(crate) struct Mesh {
     access: OnceLock<Access>,
     events: Events,
     pub(crate) oversized: Arc<post::Oversized>,
+    /// The frames to every worker that no link took.
+    pub(crate) unsent: post::Unsent,
     tasks: Mutex<Vec<crate::driver::Task>>,
     /// The driver: the pacer, and the interfaces through which the worker
     /// acts on the process.
@@ -355,6 +357,7 @@ impl Mesh {
             credentials: config.credentials,
             access: OnceLock::new(),
             oversized: post::Oversized::new(config.events.clone()),
+            unsent: post::Unsent::default(),
             events: config.events,
             tasks: Mutex::new(Vec::new()),
             driver: config.driver.clone(),
@@ -1381,6 +1384,9 @@ impl Mesh {
                     for hold in self.holds.values() {
                         hold.back(self, link.worker);
                     }
+                    // A catch-up asks again a worker that no link took its
+                    // question to.
+                    self.step_pins(crate::machines::pins::Input::Linked(link.worker));
                 }
             }
             Frame::Refused(refused) => {

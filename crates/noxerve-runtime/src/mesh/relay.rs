@@ -351,6 +351,10 @@ pub(crate) struct Relays {
     listing: Mutex<Listing>,
     /// The opens that wait for membership's doubt of a worker.
     pub(crate) doubts: ends::Doubts,
+    /// The members to which the last relayed open was refused by every
+    /// relay asked for the hop limit, which no event changes: only a direct
+    /// link reaches them.
+    past_hops: Mutex<BTreeSet<WorkerId>>,
     session: OnceLock<Arc<RelaySession>>,
     /// Whether this worker changes the bytes it passes on, to test that
     /// the ends notice.
@@ -375,6 +379,7 @@ impl Relays {
             via: Mutex::new((String::new(), false, None)),
             listing: Mutex::new(Listing::default()),
             doubts: ends::Doubts::default(),
+            past_hops: Mutex::new(BTreeSet::new()),
             session: OnceLock::new(),
             #[cfg(test)]
             tamper: AtomicBool::new(false),
@@ -383,6 +388,22 @@ impl Relays {
             #[cfg(test)]
             probes: probes::Probes::default(),
         }
+    }
+
+    /// Records whether every relay asked for a link to `to` refused for
+    /// the hop limit.
+    pub(super) fn past_hops(&self, to: WorkerId, past: bool) {
+        let mut set = self.past_hops.lock().expect("hops lock");
+        match past {
+            true => set.insert(to),
+            false => set.remove(&to),
+        };
+    }
+
+    /// Whether only a direct link reaches `to`: every relay asked for the
+    /// last relayed open refused for the hop limit.
+    pub(crate) fn only_direct(&self, to: WorkerId) -> bool {
+        self.past_hops.lock().expect("hops lock").contains(&to)
     }
 
     /// The `via` list this worker announces, and whether it names all of
@@ -595,9 +616,10 @@ impl Mesh {
 
     /// A link to member `id` that opens no direct link of its own: one in
     /// the pool, else one through relays, and a direct link only if no
-    /// relay takes it, as in a group too small for one. A catch-up asks
-    /// every worker it hears of (machines/pins.rs); over this, a join adds
-    /// no direct link per worker of the group to the pool.
+    /// relay can take it: in a group too small for one, or where every
+    /// relay refuses for the hop limit. A catch-up asks every worker it
+    /// hears of (machines/pins.rs); over this, a join adds no direct link
+    /// per worker of the group to the pool.
     pub(crate) async fn held_or_relayed_link(
         self: &Arc<Self>,
         id: WorkerId,
@@ -615,7 +637,15 @@ impl Mesh {
         );
         match self.relayed_link(id, held).await {
             Ok(link) => Ok(link),
-            Err(_) => self.member_link(id).await,
+            // A direct link only where no relay can take it: in a group of
+            // two, or past the hop limit of every relay. Any other refusal
+            // may end with an event, a link or another view, and the
+            // caller waits for it.
+            Err(_) if self.with_membership(|m| m.len() <= 2).unwrap_or(true) => {
+                self.member_link(id).await
+            }
+            Err(_) if self.relays.only_direct(id) => self.member_link(id).await,
+            Err(why) => Err(why),
         }
     }
 
