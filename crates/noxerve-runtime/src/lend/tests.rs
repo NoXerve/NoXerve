@@ -70,7 +70,7 @@ fn lending(kept: &Arc<Kept>) -> (Arc<Mesh>, Arc<Lending>) {
         starts: Arc::default(),
         driver,
     });
-    let rt = HoldRt::new("lent", HoldOptions::default(), (me, 1), None, Vec::new()).unwrap();
+    let rt = HoldRt::new("lent", HoldOptions::default(), (me, 1), None).unwrap();
     (mesh, Arc::new(Lending::new(rt)))
 }
 
