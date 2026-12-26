@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::counts::{Counts, Declared};
+use crate::counts::{BySeed, Counts, Declared};
 use crate::graph::short;
 use crate::growth::Tolerance;
 use crate::instructions::METRIC;
@@ -68,7 +68,7 @@ pub fn missing(old: &Counts, new: &Counts, sizes: &BTreeSet<u64>) -> Vec<String>
 /// of message are for people, and may move: their sums may not. Nor is it
 /// told of a frame that is sent as its operation returns, and falls on the
 /// other side of it.
-pub fn drift(old: &Counts, new: &Counts) -> Vec<String> {
+pub fn drift(old: &Counts, new: &Counts, seeds: &BySeed) -> Vec<String> {
     let mut found = Vec::new();
     for (cost, sizes) in &new.costs {
         for (n, metrics) in sizes {
@@ -81,14 +81,33 @@ pub fn drift(old: &Counts, new: &Counts) -> Vec<String> {
                 let then = then.get(metric).copied().unwrap_or(0.0);
                 if (now - then).abs() > LEAST.max(SEEDED * then.abs()) {
                     let (then, now) = (short(then), short(now));
+                    let of = of_seeds(seeds, cost, metric, *n);
                     found.push(format!(
-                        "{cost} at {n} workers: {metric} was {then}, and is {now}"
+                        "{cost} at {n} workers: {metric} was {then}, and is {now}{of}"
                     ));
                 }
             }
         }
     }
     found
+}
+
+/// The value of each seed that a median of several is of, so that a change
+/// of a median shows which draws moved: `; by seed 9, 17 (seeds 1, 2)`.
+fn of_seeds(seeds: &BySeed, cost: &str, metric: &str, n: u64) -> String {
+    let key = (cost.to_string(), metric.to_string(), n);
+    match seeds.get(&key) {
+        Some(values) if values.len() > 1 => {
+            let numbers: Vec<String> = values.iter().map(|(_, v)| short(*v)).collect();
+            let named: Vec<String> = values.iter().map(|(s, _)| s.to_string()).collect();
+            format!(
+                "; by seed {} (seeds {})",
+                numbers.join(", "),
+                named.join(", ")
+            )
+        }
+        _ => String::new(),
+    }
 }
 
 fn is_held(metric: &str) -> bool {
@@ -115,13 +134,29 @@ mod tests {
         let old = counts(100.0, 1.0);
         for (frames, changes) in [(100.0, 0), (109.0, 0), (91.0, 0), (111.0, 1), (89.0, 1)] {
             assert_eq!(
-                drift(&old, &counts(frames, 50.0)).len(),
+                drift(&old, &counts(frames, 50.0), &BySeed::new()).len(),
                 changes,
                 "{frames}"
             );
         }
-        assert_eq!(drift(&Counts::default(), &old).len(), 1);
-        assert_eq!(drift(&counts(0.02, 0.0), &counts(0.05, 0.0)).len(), 0);
+        assert_eq!(drift(&Counts::default(), &old, &BySeed::new()).len(), 1);
+        assert_eq!(
+            drift(&counts(0.02, 0.0), &counts(0.05, 0.0), &BySeed::new()).len(),
+            0
+        );
+    }
+
+    #[test]
+    fn names_the_seeds_of_a_median_that_moved() {
+        let old = counts(100.0, 1.0);
+        let one = BySeed::from([(("a call".into(), "frames".into(), 30), vec![(1, 120.0)])]);
+        let found = drift(&old, &counts(120.0, 1.0), &one);
+        assert_eq!(found, ["a call at 30 workers: frames was 100, and is 120"]);
+        let values = vec![(1, 90.0), (2, 120.0), (3, 130.0)];
+        let three = BySeed::from([(("a call".into(), "frames".into(), 30), values)]);
+        let found = drift(&old, &counts(120.0, 1.0), &three);
+        let told = "a call at 30 workers: frames was 100, and is 120; by seed 90, 120, 130 (seeds 1, 2, 3)";
+        assert_eq!(found, [told]);
     }
 
     #[test]

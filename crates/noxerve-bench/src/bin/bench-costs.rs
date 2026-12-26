@@ -92,7 +92,7 @@ fn check(
         let sizes: std::collections::BTreeSet<u64> = sizes.map(|&(_, _, n)| n).collect();
         faults.extend(missing(&counts, &new, &sizes));
         if !write {
-            faults.extend(drift(&counts, &new));
+            faults.extend(drift(&counts, &new, &seeds));
         }
         counts.update(new);
     }

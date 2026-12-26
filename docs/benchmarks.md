@@ -315,7 +315,7 @@ What opens a link or keeps the group together is not in these numbers but in the
 
 ### Replacing a lost holder
 
-[One worker may do a job, but nothing depends on that worker](zero-center.md): if it is lost, the next one is deterministic, cheap to find, and correct. Here every worker of the group waits for one hold, and the worker that has it is lost: its process crashes, so that its links close; its machine loses power, so that they say nothing; or every link between it and the others breaks, and it goes on running. A holder that is cut off stops once membership tells it that too few voters are in reach, and the last row says how long it still believed that it held after the next one did. For comparison, the holder hands the hold over by plan.
+[One worker may do a job, but nothing depends on that worker](zero-center.md): if it is lost, the next one is deterministic, cheap to find, and correct. Here every worker of the group waits for one hold, and the worker that has it is lost: its process crashes, so that its links close; its machine loses power, so that they say nothing; or every link between it and the others breaks, and it goes on running. A holder that is cut off stops once membership tells it that too few voters are in reach, and the last row says how long it still believed that it held after the next one did. For comparison, the holder hands the hold over by plan. Each number is the median of its seeds: 10 at 3 and 30 workers, 3 at 300 and 5 at 1,000.
 
 <!-- counted: replaced -->
 
@@ -463,7 +463,7 @@ CI measures each cost at several sizes and checks two things:
 1. **Step.** Between neighbouring sizes a < b, the cost c(b) is at most c(a) × f(b) / f(a) for the declared growth f. A constant part of the cost only makes this generous.
 2. **Difference.** Over three sizes a < b < d, c(d) is at most c(b) + (c(b) − c(a)) × (f(d) − f(b)) / (f(b) − f(a)), which is what the first two sizes predict. The constant part cancels, so it cannot hide a growth either.
 
-Both allow 5% for instructions and 10% for seeded counts, and counts of rounds one round more, since rounds pass in whole protocol periods and one draw moves a median by about a round, where each value is the median of the seeds: 10 seeds at 3 and 30 workers, so that no one seed's draws decide whether a promise holds, 3 at 300 and 1 at 1,000. A promise that breaks is reported with the value of each seed. Growth is judged from 30 workers up: below that some mechanisms are not needed, so 3 workers say nothing about growth, and their cost is a number of its own. Limits hold at every size, without a tolerance.
+Both allow 5% for instructions and 10% for seeded counts, and counts of rounds one round more, since rounds pass in whole protocol periods and one draw moves a median by about a round, where each value is the median of the seeds: 10 seeds at 3 and 30 workers, so that no one seed's draws decide whether a promise holds, 3 at 300, and at 1,000 workers 5 for the losses of a holder, whose draws vary most, and 1 for every other part. A promise that breaks is reported with the value of each seed. Growth is judged from 30 workers up: below that some mechanisms are not needed, so 3 workers say nothing about growth, and their cost is a number of its own. Limits hold at every size, without a tolerance.
 
 CI does not choose the curve by fitting: several curves fit a few points about equally well, and the question is only whether the cost stays below the declared one. The local exponent in the table is for readers.
 
