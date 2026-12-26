@@ -45,6 +45,9 @@
 //! [`Output::Learned`], and once the driver stored that, [`Input::Stored`],
 //! the worker has caught up.
 //!
+//! A question that no link took stays unanswered, and is asked again once
+//! a link opens or the view changes (module `unsent`).
+//!
 //! **What it costs.** One question and one answer per worker, whatever the
 //! number of objects, and the pins.
 //!
@@ -123,6 +126,7 @@ pub(crate) use named::{
 
 mod choice;
 mod named;
+mod unsent;
 
 /// The ticks of the pacer between two askings of a catch-up's listings:
 /// those between two resends of a register operation.
@@ -161,6 +165,10 @@ pub(crate) enum Input {
     /// The driver stored the pins that this worker named
     /// ([`Output::Told`]).
     Took(WorkerId),
+    /// The question to `worker` was not sent: no link took it.
+    Unsent(WorkerId),
+    /// A link to `worker` opened.
+    Linked(WorkerId),
     /// A tick of the pacer.
     Tick,
     /// Worker `from` answered listing `id`.
@@ -331,6 +339,9 @@ pub(crate) struct Pins {
     resend: Every,
     /// The id of this worker's listings.
     listing: u64,
+    /// The workers it waits for whose question was not sent
+    /// ([`Input::Unsent`]).
+    unsent: BTreeSet<WorkerId>,
 }
 
 impl Pins {
@@ -358,6 +369,7 @@ impl Pins {
             named: BTreeMap::new(),
             resend: Every::new(RESEND_TICKS),
             listing,
+            unsent: BTreeSet::new(),
         }
     }
 
@@ -774,8 +786,11 @@ impl Machine for Pins {
                 self.step(Input::Seen(members.clone()), out);
                 self.ask_also(&members, out);
                 self.ask_unheard(&entered, out);
+                self.ask_unsent(out);
                 self.learned(out);
             }
+            Input::Unsent(worker) => self.unsent(worker),
+            Input::Linked(worker) => self.linked(worker, out),
             Input::Took(worker) => {
                 if self.unheard.remove(&worker) {
                     out.push(Output::Unheard(self.unheard()));

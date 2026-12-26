@@ -194,3 +194,30 @@ async fn a_relay_whose_path_came_back_is_tried_again() {
         m.worker.shutdown().await;
     }
 }
+
+/// T can open no relayed stream (its hop limit is 0), and S opens none
+/// itself; both joined through X, the only worker either links to. Every
+/// relay T asks for S refuses for the hop limit, which no event changes:
+/// only a direct link reaches S, and T's catch-up dials it. S's question
+/// to T, which nothing took, goes once that link opens. Both catch up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_catch_up_dials_a_worker_that_no_relay_can_reach() {
+    let [kx, ks, kt] = keys();
+    set_hop_limit(kt.peer_id(), 0);
+    OPENS_NONE.lock().unwrap().push(ks.peer_id());
+    let x = start(kx, None).await;
+    let s = start(ks, Some(&x.worker)).await;
+    let t = start(kt, Some(&x.worker)).await;
+    all_see(&[&x, &s, &t]).await;
+    for m in [&s, &t] {
+        let mesh = m.worker.mesh();
+        hears(&m.worker, || !mesh.pins(|p| p.is_catching_up())).await;
+    }
+    let mesh = t.worker.mesh();
+    assert!(mesh.relays.only_direct(s.worker.id()));
+    assert!(mesh.holds_direct_link(s.worker.id()));
+
+    for m in [t, s, x] {
+        m.worker.shutdown().await;
+    }
+}

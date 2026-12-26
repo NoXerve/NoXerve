@@ -309,6 +309,38 @@ impl Mesh {
 /// What to do about a frame that no link took.
 pub(crate) type Failed = Box<dyn FnOnce() + Send>;
 
+/// The frames to every worker that no link took
+/// ([`Mesh::send_frame_held`]): no link to the worker was held, and no relay
+/// passed it on. None goes in silence: each is counted, and why the last
+/// to each worker did not go is kept until one goes.
+#[derive(Default)]
+pub(crate) struct Unsent {
+    count: AtomicU64,
+    why: Mutex<BTreeMap<WorkerId, String>>,
+}
+
+impl Unsent {
+    fn noted(&self, to: WorkerId, why: String) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.why.lock().expect("unsent lock").insert(to, why);
+    }
+
+    fn sent(&self, to: WorkerId) {
+        self.why.lock().expect("unsent lock").remove(&to);
+    }
+
+    /// How many frames were not sent.
+    pub(crate) fn count(&self) -> u64 {
+        self.count.load(Ordering::Relaxed)
+    }
+
+    /// By worker, why the last frame to it was not sent, if none went
+    /// since.
+    pub(crate) fn why(&self) -> BTreeMap<WorkerId, String> {
+        self.why.lock().expect("unsent lock").clone()
+    }
+}
+
 /// Sending to a worker of this service by its id. A frame goes over the
 /// pooled link, or over a new one, relayed if need be, if there is none or
 /// the pooled one closes. One that is too large for a frame fits no link,
@@ -329,16 +361,21 @@ impl Mesh {
 
     /// Sends `frame` to worker `to` over a link this worker holds, or
     /// through relays ([`Mesh::held_or_relayed_link`]): for what goes to
-    /// every worker, which must not open a direct link to each.
-    pub(crate) fn send_frame_held(self: &Arc<Self>, to: WorkerId, frame: Frame) {
+    /// every worker, which must not open a direct link to each. If no link
+    /// takes it, it is not sent: that is counted, with why ([`Unsent`]),
+    /// and `failed` is called.
+    pub(crate) fn send_frame_held(self: &Arc<Self>, to: WorkerId, frame: Frame, failed: Failed) {
         let mesh = self.clone();
         self.driver.spawn(async move {
-            let Ok(link) = mesh.held_or_relayed_link(to).await else {
-                return;
+            let why = match mesh.held_or_relayed_link(to).await {
+                Ok(link) => match link.post(&frame) {
+                    Ok(()) => return mesh.unsent.sent(to),
+                    Err(why) => why.message,
+                },
+                Err(why) => why.message,
             };
-            if let Err(why) = link.post(&frame) {
-                let _ = mesh.deliver(to, &frame, Some((why, link))).await;
-            }
+            mesh.unsent.noted(to, why);
+            failed();
         });
     }
 

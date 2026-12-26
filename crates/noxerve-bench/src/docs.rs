@@ -377,6 +377,10 @@ fn forms(counts: &Counts) -> String {
             "bytes of the catch-up questions of all joins",
             "catch-up/bytes",
         ),
+        (
+            "catch-up questions of all joins that no link took",
+            "catch-up/not sent",
+        ),
     ];
     for (name, metric) in rows {
         let _ = writeln!(s, "| {name} | {} |", cells(&counts.series(FORMS, metric)));

@@ -85,6 +85,8 @@ impl Counted {
         // (machines/pins.rs): the questions of every join, in all.
         let kinds_sent = count.kinds();
         let asked = kinds_sent.get("pins.query").copied().unwrap_or_default();
+        // And the questions that no link took, which go again later.
+        let unsent: u64 = (workers.iter()).map(|(_, w)| w.mesh().unsent.count()).sum();
         let most = sent.iter().map(|s| s.bytes).max().unwrap_or(0) as f64;
         json!({
             "rumors": rumors as f64 / n,
@@ -94,7 +96,11 @@ impl Counted {
             "rounds": rounds(quiet - begun),
             "rounds until whole": rounds(whole - begun),
             "rounds after whole": rounds(quiet - whole),
-            "catch-up": {"questions": asked.frames as f64, "bytes": asked.bytes as f64},
+            "catch-up": {
+                "questions": asked.frames as f64,
+                "bytes": asked.bytes as f64,
+                "not sent": unsent as f64,
+            },
             "kinds": kinds(&count, n),
         })
     }
