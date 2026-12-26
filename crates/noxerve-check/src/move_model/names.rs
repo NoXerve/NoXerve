@@ -7,7 +7,7 @@ impl MoveModel {
     /// The newest set that a voter which is up names, with the set it grew
     /// from: what a worker learns as it catches up. The voter names a set
     /// it awaits as well.
-    fn named(&self, w: &World, but: Option<usize>) -> (Vec<WorkerId>, Vec<WorkerId>) {
+    pub(super) fn named(&self, w: &World, but: Option<usize>) -> (Vec<WorkerId>, Vec<WorkerId>) {
         let others = w.voters.iter().enumerate().filter(|(v, _)| Some(*v) != but);
         let named = others.filter_map(|(_, voter)| match voter {
             Voter::Up(v, set) => {
