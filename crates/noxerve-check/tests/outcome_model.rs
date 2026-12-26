@@ -136,10 +136,6 @@ breaks! {
     an_unreached_receiver_breaks_the_fourth_design: unreached under Fourth breaks AGREE,
     a_silent_out_set_breaks_the_fourth_design: one_returning_mortal under Fourth breaks USABLE,
     a_record_dropped_for_a_notice_breaks_the_fifth_design: notice under Fifth breaks ONE_SET,
-    // Searched with faults first (`faults_first`), which changes only the
-    // order of the search, not what it finds; the replay below is the
-    // execution itself.
-    an_out_set_beside_unreached_receivers_breaks_the_fifth_design: out_and_unreached under Fifth breaks USABLE,
 }
 
 /// Takes the first action enabled in `w` that `pick` accepts, and fails
@@ -174,6 +170,11 @@ fn deliver(from: u8, to: u8, msg: impl Fn(&Msg) -> bool) -> impl Fn(&Action) -> 
 /// reached; all three come back. Worker 1 resolves the outcome at 0, and
 /// no round knows the decree's value, so 3 stays out and the round hears
 /// 1 alone.
+///
+/// This replay is the check of that break: no search finds it. Depth first
+/// from the start, even with faults first (`faults_first`), the search
+/// visits 800 million states and does not reach it, so it has no entry in
+/// `breaks!`.
 #[test]
 fn an_out_set_beside_unreached_receivers_replays_against_the_fifth_design() {
     let m = OutcomeModel::out_and_unreached(Rules::Fifth);

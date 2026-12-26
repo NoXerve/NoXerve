@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use noxerve_placement::WorkerId;
 
-use noxerve_replication::hold::{MoveCertificate, follow};
+use noxerve_replication::hold::{HoldReply, MoveCertificate, Refusal, follow};
 use noxerve_replication::sets::on_lineage;
 
 use super::desk::Desk;
@@ -41,6 +41,33 @@ impl Firsts {
             self.named.entry(set.to_vec()).or_default().insert(from);
         }
     }
+}
+
+/// Takes voter `from`'s `reply` to this worker's candidate as a sign of its
+/// pin (protocol, voter set, rule 3): a voter grants, or refuses for an
+/// epoch, a version or a holder, only on the set it is pinned to; one not
+/// pinned answers `recovering`, with the set it places, or yes to a
+/// pre-vote. So, to a request for a first set, a grant or any refusal but
+/// `recovering` counts the voter as pinned to that set, and names it: a
+/// set of this worker's own choice is placed no more. A voter that dropped
+/// its first pin by rule 7 keeps its promise, and may refuse a set that
+/// its placement gives for an epoch too: it counts as pinned to it one
+/// answer early, which costs at most a set counted in use, never a grant.
+pub(super) fn shows_pin(st: &mut RtState, from: WorkerId, reply: &HoldReply) {
+    let pinned = match *reply {
+        HoldReply::Granted { .. } => true,
+        HoldReply::PreVote { refusal, .. } => refusal.is_some_and(|r| r != Refusal::Recovering),
+        HoldReply::Refused { refusal, .. } => refusal != Refusal::Recovering,
+        // Answers to a holder's confirm or release: its set is certified.
+        HoldReply::Confirmed { .. } | HoldReply::Released { .. } => false,
+    };
+    let first = st.moves.is_empty() && st.voters.as_ref() == Some(&st.cand_voters);
+    if !pinned || !first || !st.cand_voters.contains(&from) {
+        return;
+    }
+    let asked = st.cand_voters.clone();
+    st.firsts.named(from, &asked);
+    st.chosen = false;
 }
 
 /// What a voter pinned to a set of another lineage than a move's answers
