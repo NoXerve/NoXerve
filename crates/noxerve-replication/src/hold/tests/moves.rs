@@ -764,7 +764,7 @@ fn a_move_ends_the_wait_of_an_idle_member_that_made_way() {
 /// Candidate 2's grant is refused by voter 1, which names 1; voter 1 then
 /// answers 2's pre-vote again, which says more already. The set moves
 /// during the grant round, which starts again on the new set and fails
-/// there, each voter saying that 1 holds. 2 makes way nowhere, asks again
+/// there, each voter having seen a newer epoch. 2 makes way nowhere, asks again
 /// and holds. Planted, the move keeps where it made way, the answer is
 /// lost with the old round, and 2 waits for a word from voter 1 that came
 /// already. Returns what 2 holds.
@@ -790,12 +790,12 @@ fn answered_then_moves(keeps_ways: bool) -> Option<Stamp> {
     let round = round_of(&out, is_grant).expect("the grant goes on, anew");
     let mut after = Vec::new();
     for v in [1, 2, 3, 4] {
-        let held = HoldReply::Refused {
+        let stale = HoldReply::Refused {
             round,
-            refusal: Refusal::Held { holder: 1 },
-            highest: token(0),
+            refusal: Refusal::Stale,
+            highest: token(5),
         };
-        after.extend(c.handle(v, sign(v, 2, held)));
+        after.extend(c.handle(v, sign(v, 2, stale)));
     }
     assert!(!c.is_attempting(), "the grant failed");
     w.run(2, after);
@@ -822,9 +822,12 @@ fn release_refused_for_a_move(leaves: bool) -> bool {
     w.rounds(3);
     let t = w.cands[&1].holding().expect("1 holds");
     let (mut m, out) = w.mover(ballot(1, 9), &[1, 2, 3], &[1, 2, 3, 4]);
-    w.deliver(&mut m, out, |v, r| {
-        v == 3 && matches!(r, MoveRequest::Look { .. } | MoveRequest::Freeze { .. })
+    w.deliver(&mut m, out, |v, r| match r {
+        MoveRequest::Look { .. } => true,
+        MoveRequest::Freeze { .. } => v == 3,
+        _ => false,
     });
+    assert!(w.voters[&3].0.moving().frozen(), "3 promised the move");
     let c = w.cands.get_mut(&1).unwrap();
     c.leaves_frozen_releases = leaves;
     c.set_wish(Wish::Nothing);
