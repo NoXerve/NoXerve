@@ -8,8 +8,8 @@ const SETTLES: u64 = 120;
 impl MoveModel {
     /// Runs on from `w` with no more faults: voters that are down start
     /// again, those that join catch up, and a candidate that is told of a
-    /// move under way runs a mover to complete it, as its worker does,
-    /// again after each that ended unmade.
+    /// move under way completes it with a mover of its own, as its worker
+    /// does (`frozen`), again after each that ended unmade.
     /// Candidate `wants` alone wants the hold from now on. Returns whether
     /// it gets it, with a certificate that the sink takes; the state at the
     /// end says more.
@@ -35,11 +35,6 @@ impl MoveModel {
                 false => Wish::Nothing,
             });
         }
-        // As the runtime's worker keeps it: a voter said it promised a
-        // move, or its own move ended unmade, and no move was made since.
-        let first = &w.movers[0];
-        let unmade = !first.seen.is_none() && first.mover.is_none();
-        let mut frozen = w.refused_moving || unmade;
         for _ in 0..SETTLES {
             self.new_round(&mut w);
             w.refused_moving = false;
@@ -63,21 +58,14 @@ impl MoveModel {
                     (false, false) => node.candidate.release_kept(),
                 };
                 self.outputs(&mut w, i, out);
+                self.own_move_round(&mut w, i);
             }
-            frozen |= w.refused_moving;
-            frozen &= !w.movers.iter().any(|n| n.done);
+            // A mover under way goes on; one that ended does not start
+            // again: the workers that a voter told of a move complete it.
             for m in 0..self.movers.len() {
                 if let Some(mover) = w.movers[m].mover.as_mut() {
                     let out = mover.tick();
                     self.mover_outputs(&mut w, m, out);
-                    // One that ended unmade moves again, as the runtime's
-                    // worker does after its wait.
-                    let node = &w.movers[m];
-                    frozen |= m == 0 && node.mover.is_none() && !node.done;
-                } else if frozen && m == 0 {
-                    frozen = false;
-                    w.movers[m].starts = 1;
-                    self.start_mover(&mut w, m, false);
                 }
             }
             if let Some(held) = w.candidates[c].candidate.certificate().cloned() {
