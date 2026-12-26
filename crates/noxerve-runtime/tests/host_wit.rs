@@ -83,6 +83,7 @@ const MAP: &[Block] = &[
         methods: &[
             ("read", Wit("files.read")),
             ("write", Wit("files.write")),
+            ("append", Wit("files.append")),
             ("remove", Wit("files.remove")),
             ("rename", Wit("files.rename")),
             ("list", Wit("files.read-dir")),

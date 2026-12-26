@@ -103,6 +103,11 @@ interface files {
     /// old contents or the new ones.
     write: async func(path: string, bytes: list<u8>) -> result<_, error>;
 
+    /// Appends `bytes` to the file at `path`, made with the folders above
+    /// it if there is none. Once it returns, they outlive a crash; a crash
+    /// before then may leave any part of them.
+    append: async func(path: string, bytes: list<u8>) -> result<_, error>;
+
     /// Removes the file at `path`, if there is one.
     remove: async func(path: string) -> result<_, error>;
 
