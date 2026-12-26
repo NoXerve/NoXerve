@@ -10,6 +10,7 @@
 //! back. A voter that cannot vote yet (it recovers, awaits moves, or has
 //! not caught up) answers nothing, keeps the newest request of each
 //! candidate, and decides it once it can vote, against what it holds then.
+//! A candidate's withdrawal goes over the net as any message.
 //!
 //! Two workers may be cut off from each other until the cut heals. A link
 //! between them closes once, as the runtime's does when it loses what it
@@ -89,14 +90,25 @@ impl MoveModel {
         }
     }
 
-    /// Candidate `from` withdrew `round` at voter `to`: a request of it
-    /// that the voter kept is not decided later.
+    /// Candidate `from`'s withdrawal of `round` reaches voter `to`: a
+    /// request of it that the voter kept is not decided later, and the
+    /// voter takes it as the runtime's does: a pre-vote of it that waits
+    /// there goes, and so does a naming that a release with `waits` kept,
+    /// after which a waiter there may be answered at once. A withdrawal
+    /// lost on the way closes the link, which ends that naming too.
     pub(super) fn withdrawn(&self, w: &mut World, to: WorkerId, from: WorkerId, round: RoundId) {
         if w.kept
             .get(&(to, from))
             .is_some_and(|(_, k)| k.round() <= round)
         {
             w.kept.remove(&(to, from));
+        }
+        let Some(v) = self.voter_index(to) else {
+            return;
+        };
+        if let Voter::Up(up, _) | Voter::Awaiting { voter: up, .. } = &mut w.voters[v] {
+            up.withdraw(from, round);
+            Self::due(w, v, to);
         }
     }
 

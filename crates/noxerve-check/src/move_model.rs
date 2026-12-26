@@ -139,6 +139,9 @@ pub enum Msg {
     Recover(u64, Vec<WorkerId>),
     /// The answer, with the incarnation and the set of the request.
     Recovery(u64, Vec<WorkerId>, RecoveryAnswer),
+    /// From a candidate to a voter: it withdraws its requests up to this
+    /// round.
+    Withdraw(RoundId),
     /// Between candidates.
     Peer(PeerMessage),
     /// From a mover, or a candidate that installs, to a voter.
@@ -610,10 +613,11 @@ impl MoveModel {
                     ..
                 }) => w.ousted = true,
                 Output::Event(_) => {}
-                // A withdrawal changes the answers a voter sends later for
-                // pre-votes it kept ([`HoldVoter::due`]), which the candidate
-                // ignores, and drops a request it kept to decide later.
-                Output::Withdraw(to, round) => self.withdrawn(w, to, from, round),
+                Output::Withdraw(to, round) => w.net.insert(Envelope {
+                    from,
+                    to,
+                    msg: Msg::Withdraw(round),
+                }),
             }
         }
         let c = &w.candidates[i].candidate;
@@ -707,6 +711,7 @@ impl MoveModel {
         }
         match msg {
             Msg::Request(set, request) => self.request(w, from, to, set, request),
+            Msg::Withdraw(round) => self.withdrawn(w, to, from, round),
             Msg::Reply(reply, life, recorded) => {
                 if let Some(c) = self.candidate_index(to) {
                     let candidate = &mut w.candidates[c].candidate;
