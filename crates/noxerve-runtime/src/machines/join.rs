@@ -681,7 +681,7 @@ impl Join {
             _ => None,
         };
         for (i, a) in self.addresses.iter().enumerate() {
-            if let At::Waiting(start, reports) = &a.at
+            if let At::Waiting(_, reports) = &a.at
                 && (!self.counts(i) || follows == Some(i))
             {
                 merge(&mut known, reports.values());

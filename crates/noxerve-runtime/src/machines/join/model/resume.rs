@@ -329,10 +329,15 @@ fn records_that_differ(rule: Rule) -> Vec<Setting> {
 /// Members 0, 1 and 2 restart together, and no record holds another:
 /// each knows only the next, 0 knows 1, 1 knows 2 and 2 knows 0. Of the
 /// three, 1 ranks first, then 2, then 0: 0 gives way to 1, 2 resumes once
-/// 0 did, and 1, which sees 2 claim, waits until 2 is in its group.
+/// 0 did, and 1, which sees 2 claim, waits until 2 is in its group. One
+/// that asks another while that one is still down takes its silence for
+/// an answer, and may resume apart from it, as (c) of protocol.md,
+/// section 2.5, allows: the laws here are those of any setting, and not
+/// that the three end in one group.
 fn one_way(rule: Rule) -> Vec<Setting> {
     vec![Setting {
         whole: true,
+        one: false,
         recorded: vec![BTreeSet::new(); 3],
         ..setting(
             vec![
@@ -366,9 +371,9 @@ fn neither_holds_the_other(s: &Setting) -> bool {
 /// members that come back with their state, or one with and one without,
 /// at most one resumes, the other joins it, also when one crashes after
 /// the other gave way to it. The whole group restarts, also with one
-/// member's data directory lost; three that restart, each knowing only the next, end in one
-/// group. With records that differ, only two whose records hold
-/// neither ever resume apart, and they do. With a joining worker between
+/// member's data directory lost; so do three, each knowing only the
+/// next. With records that differ, only two whose records hold neither
+/// ever resume apart, and they do. With a joining worker between
 /// two, three members that come back with their state, without and with
 /// a crash after one gave way, four that restart together, and a resumer
 /// that does not reach the first, the sweeps of protocol.yml.
