@@ -33,8 +33,8 @@
     "reconcile_digest.entries_100000": 4268,
     "reconcile_write.entries_1000": 3135,
     "reconcile_write.entries_100000": 3711,
-    "register_compare_and_set.three_replicas": 8311,
-    "register_read.three_replicas": 4153,
-    "register_write.three_replicas": 7633
+    "register_compare_and_set.three_replicas": 17090,
+    "register_read.three_replicas": 9293,
+    "register_write.three_replicas": 15598
   }
 }

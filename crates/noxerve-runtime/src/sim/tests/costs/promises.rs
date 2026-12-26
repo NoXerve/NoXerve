@@ -65,7 +65,6 @@ const RELINKS: &str = "back from a cut, a contender links directly to each of it
 const ONE_OTHER: &str = "a candidate that ranks after the next makes way at most once as the loss reaches the views: it withdraws from the v voters, releases there the epoch they keep for it, and asks them again, 3v frames; one whose rank changes tells it its new rank only if the last back it took ranked after it";
 const UNTIL: &str = "until the voters know that the holder is lost, the next worker's pre-vote waits at the v voters; as the loss reaches them one at a time, they answer it, a grant round of it may fail at those not yet told, and it withdraws and asks again: at most 5v frames, the next's announcement apart";
 const AFTER: &str = "once the voters know that the holder is lost, each of the v voters answers the next worker's waiting pre-vote, takes its grant and votes, 3v frames, and it withdraws from those that did not vote, at most ⌊v/2⌋: 3v + ⌊v/2⌋, with v = 3 in a group of three and 5 from five workers";
-const DRAWN: &str = "in some draws the next and a voter compete for the hold, and attempts are measured, not bounded: over seeds 1 to 6 with two draws each, a power loss asks a median of 12.5 frames at 300 workers and 10 at 1,000, and a mean of 25.3 and 17.1, and once the loss is known a median of 5 and 3.5, and a mean of 9.67 and 8.08; over seeds 1 to 3, a crash asks a median of 23.8 frames at 300 workers, and a mean of 20.2; until the nightly states these rows over seeds";
 const SYNCS: &str = "each write is a file of its own, synced with its directory";
 const VIA: &str = "a worker announces a new record of itself each time a new link ranks above one of the workers that it lists as links to it";
 const ASKS: &str = "a replica asks the other replicas for a blob's items as well as the writer, and each that has none yet answers that it misses them";
@@ -104,7 +103,7 @@ const PROMISES: &[Promise] = &[
     ("hold, confirm", "frames", CONSTANT, "only the five voters are asked", None),
     ("hold, handover", "frames", LINEAR, "five voters, and every worker hears once who holds it", None),
     (CRASH, "rounds/known", LOG, "a probe, the wait for others' progress, then gossip", None),
-    (CRASH, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(DRAWN)),
+    (CRASH, "asked/frames", CONSTANT, "only the hold's voters are asked", None),
     (CRASH, "asked until known/frames", AtMostUpTo(until_known(3), 4), UNTIL, None),
     (CRASH, "asked until known/frames", AtMostFrom(until_known(5), 5), UNTIL, None),
     (CRASH, "asked after/frames", AtMostUpTo(asked_after(3), 4), AFTER, None),
@@ -113,11 +112,11 @@ const PROMISES: &[Promise] = &[
     (CRASH, "asked until known by one other/frames", AtMostFrom(one_other(5), 5), ONE_OTHER, None),
     (CRASH, "share/out of order", AtMost(0), "every worker computes the same order", None),
     (POWER, "rounds/known", LOG, "a probe, the wait for others' progress, then gossip", None),
-    (POWER, "asked/frames", CONSTANT, "only the hold's voters are asked", Some(DRAWN)),
+    (POWER, "asked/frames", CONSTANT, "only the hold's voters are asked", None),
     (POWER, "asked until known/frames", AtMostUpTo(until_known(3), 4), UNTIL, None),
     (POWER, "asked until known/frames", AtMostFrom(until_known(5), 5), UNTIL, None),
     (POWER, "asked after/frames", AtMostUpTo(asked_after(3), 4), AFTER, None),
-    (POWER, "asked after/frames", AtMostFrom(asked_after(5), 5), AFTER, Some(DRAWN)),
+    (POWER, "asked after/frames", AtMostFrom(asked_after(5), 5), AFTER, None),
     (POWER, "asked until known by one other/frames", AtMostUpTo(one_other(3), 4), ONE_OTHER, None),
     (POWER, "asked until known by one other/frames", AtMostFrom(one_other(5), 5), ONE_OTHER, None),
     (POWER, "share/out of order", AtMost(0), "every worker computes the same order", None),

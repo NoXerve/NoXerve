@@ -351,7 +351,7 @@ The loss is known once a majority of the hold's voters has dropped the holder fr
 
 What one operation executes on one core, without its setup, with Rust 1.100.1 on x86-64 Linux. `n` is the number of workers; a number after another word is its size. These are the counts of [`baseline.json`](../crates/noxerve-bench/baseline.json), which a new count may exceed by at most 5%.
 
-The three `register` workloads exceed theirs: [CI counts](https://github.com/NoXerve/NoXerve/actions/runs/50450708834) 8,843 instructions for a read, 14,904 for a write and 16,342 for a compare-and-set. The benchmark job fails until either the code or the baseline is corrected.
+A `register` operation counts the lineage that each value carries and the answer of each replica that it keeps, so that it can tell whether its own value took effect and drop the answers of a replica that lost its state: that doubled its count when registers became safe under contention and recovery.
 
 <!-- counted: instructions -->
 
