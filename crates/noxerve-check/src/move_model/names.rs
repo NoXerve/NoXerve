@@ -57,6 +57,7 @@ impl MoveModel {
         let node = &mut w.candidates[c];
         // Its worker starts again: it knows of no install it made.
         node.installs.clear();
+        node.own = Default::default();
         self.candidate_gone(w, c);
         let node = &mut w.candidates[c];
         (node.candidate, node.awaits) = match (kept.is_empty(), from.is_empty()) {

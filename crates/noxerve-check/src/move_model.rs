@@ -100,6 +100,7 @@ use stateright::{Model, Property};
 use crate::{MODEL, ModelKey, Mutant, answer};
 
 mod due;
+mod frozen;
 mod installs;
 mod links;
 mod losses;
@@ -287,6 +288,8 @@ struct CandidateNode {
     /// The voters it installed as they put its request aside, with the
     /// number of moves sent and whether each counted as back since.
     installs: BTreeMap<WorkerId, (usize, bool)>,
+    /// The move of its own worker (`frozen`).
+    own: frozen::OwnMove,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -598,7 +601,10 @@ impl MoveModel {
                         w.confirmed_after_move = true;
                     }
                 }
-                Output::Event(HoldEvent::Moving) => w.refused_moving = true,
+                Output::Event(HoldEvent::Moving) => {
+                    w.refused_moving = true;
+                    Self::heard_moving(w, i);
+                }
                 Output::Event(HoldEvent::Stopped {
                     reason: StopReason::Superseded | StopReason::Behind,
                     ..
@@ -724,6 +730,12 @@ impl MoveModel {
             }
             Msg::Recover(life, asked) => self.recover(w, from, to, life, asked),
             Msg::Recovery(life, asked, answer) => self.recovered(w, from, to, life, &asked, answer),
+            Msg::MoveReply(reply, life, recorded)
+                if let Some(c) = self.candidate_index(to)
+                    && w.candidates[c].own.mover.is_some() =>
+            {
+                self.own_move_reply(w, (c, from), reply, life, &recorded);
+            }
             Msg::MoveReply(MoveReply::Moved { chain }, ..) if self.mover_index(to).is_none() => {
                 self.told(w, from, to, chain);
             }
