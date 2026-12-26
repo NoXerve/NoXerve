@@ -521,7 +521,7 @@ fn handed(token: Stamp, voters: &[WorkerId]) -> Certificate {
         token,
         lifetime(20),
         (voters.iter())
-            .map(|&v| SignedVote::sign(&Instance::default(), 0, token, lifetime(20), &Key(v))),
+            .map(|&v| SignedVote::sign(&Instance::default(), 0, token, lifetime(20), 0, &Key(v))),
     )
 }
 

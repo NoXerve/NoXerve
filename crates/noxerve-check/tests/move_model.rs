@@ -11,8 +11,9 @@
 use std::time::Instant;
 
 use noxerve_check::Mutant;
-use noxerve_check::move_model::{Action, MoveModel, Msg, World};
-use noxerve_replication::hold::MoveRequest;
+use noxerve_check::move_model::{Action, Envelope, MoveModel, Msg, World};
+use noxerve_replication::Stamp;
+use noxerve_replication::hold::{HoldRequest, Holder, MoveRequest};
 use stateright::{Checker, HasDiscoveries, Model, Path};
 
 const HORIZON: u64 = 9;
@@ -101,11 +102,12 @@ fn walks(m: &MoveModel, seeds: u64) -> Option<(u64, &'static str, String)> {
     None
 }
 
-const SAFETY: [&str; 11] = [
+const SAFETY: [&str; 12] = [
     "each epoch has one holder",
     "a voter that can vote keeps no request",
     "a holder that runs keeps its epoch",
-    "no voter signs two votes in one epoch",
+    "no voter signs two votes in one epoch within one incarnation",
+    "two incarnations of one voter never count for one epoch",
     "a holder has the moves to show",
     "a frozen voter votes on nothing",
     "a set moves to one set",
@@ -469,4 +471,76 @@ fn a_set_taken_without_its_moves_and_a_tenure_dropped_are_found() {
         eprintln!("{mutant:?}, seed {seed}: {broken}\n{at}");
         assert!(rules.contains(&broken), "{mutant:?}: {broken}\n{at}");
     }
+}
+
+/// Seed 3844's walk of the three-voter world, by script. Voter 2 grants
+/// epoch 2 to candidate 11, whose grants to 1 and 3 are lost; 11 starts
+/// again, and 2 comes back without its state. It recovers from 1 and 3,
+/// which never voted in epoch 2, and grants it again, to 11's new
+/// lifetime. Returns whether that reads as a lie, with the lifetimes that
+/// 2 signed a vote in epoch 2 for.
+fn votes_again_in_a_forgotten_epoch(mutant: Mutant) -> (bool, Vec<Holder>) {
+    let m = MoveModel {
+        mutant,
+        restarts: 1,
+        losses: 1,
+        ..MoveModel::of_three(&[1, 2, 3, 4], 16, 4)
+    };
+    let e2 = Stamp {
+        epoch: 2,
+        sequence: 0,
+    };
+    let mut w = m.init_states().remove(0);
+    let mut between = [Action::Release(10), Action::Again(11), Action::Forget(2)]
+        .into_iter()
+        .peekable();
+    loop {
+        let mut actions = Vec::new();
+        m.actions(&w, &mut actions);
+        let lost = |a: &Action| match a {
+            Action::Lose(Envelope {
+                from: 11,
+                to,
+                msg: Msg::Request(_, HoldRequest::Grant { round, .. }),
+            }) => *to != 2 && round.incarnation == 1,
+            _ => false,
+        };
+        let due = match between.peek() {
+            Some(Action::Release(_)) => true,
+            Some(_) => w.signed_for(2, e2).len() == 1,
+            None => false,
+        };
+        let next = match actions.iter().find(|a| lost(a)) {
+            Some(lost) => lost.clone(),
+            None if due && actions.contains(between.peek().expect("an action")) => {
+                between.next().expect("an action")
+            }
+            // What comes by itself is offered first, but for a release.
+            None => match (actions.into_iter()).find(|a| !matches!(a, Action::Release(_))) {
+                Some(next) => next,
+                None => break,
+            },
+        };
+        eprintln!("  {next:?}");
+        w = m.next_state(&w, next).expect("an action that was offered");
+    }
+    eprintln!("{}", m.describe(&w));
+    assert!(between.next().is_none(), "the order ran to its end");
+    (w.lied, w.signed_for(2, e2))
+}
+
+/// A voter that lost its state may vote again in an epoch whose only vote
+/// it forgot: that vote decided nothing. Signed in its new incarnation,
+/// the two votes prove no lie. A planted bug signs every vote without the
+/// incarnation: the two then read as a proof that the voter lied.
+#[test]
+fn votes_signed_without_the_voters_incarnation_are_found() {
+    let holder = |life| Holder {
+        worker: 11,
+        incarnation: life,
+    };
+    let (lied, signed) = votes_again_in_a_forgotten_epoch(Mutant::None);
+    assert!(!lied);
+    assert_eq!(signed, [holder(1), holder(2)], "it voted again");
+    assert!(votes_again_in_a_forgotten_epoch(Mutant::UnsignedIncarnation).0);
 }

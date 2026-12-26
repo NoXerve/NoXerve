@@ -12,7 +12,7 @@ impl MoveModel {
             return;
         };
         while let Some((to, reply)) = voter.due() {
-            let signed = SignedReply::sign(reply, to, &Instance::default(), 0, &ModelKey(id));
+            let signed = SignedReply::sign(reply, to, &Instance::default(), 0, life, &ModelKey(id));
             w.net.insert(Envelope {
                 from: id,
                 to,

@@ -197,7 +197,7 @@ fn a_handover_held_back_falls_with_the_voter_that_lied() {
     for lied in [false, true] {
         let (mut voters, mut c, asked) = Liar::asks();
         let votes = [1, 3]
-            .map(|v| SignedVote::sign(&Instance::default(), 0, token(4), lifetime(10), &Key(v)));
+            .map(|v| SignedVote::sign(&Instance::default(), 0, token(4), lifetime(10), 0, &Key(v)));
         let take_over = PeerMessage::TakeOver {
             token: token(4),
             certificate: Some(Certificate::from_votes(token(4), lifetime(10), votes)),

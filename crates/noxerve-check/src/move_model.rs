@@ -52,8 +52,17 @@
 //! - always: a lifetime that holds keeps its epoch, until it releases it or
 //!   gives way, unless no quorum confirmed it for long: no voter counts it
 //!   as over, since none does in this model while it runs;
-//! - always: no voter signs votes for two lifetimes in one epoch, which
-//!   would prove that it lied;
+//! - always: no voter signs votes for two lifetimes in one epoch within
+//!   one incarnation, which would prove that it lied. A voter that lost
+//!   its state may sign again in an epoch whose only vote it forgot: no
+//!   quorum took that vote, as a recovery reads a voter of every quorum,
+//!   so it made no holder, and votes of two incarnations prove nothing;
+//! - always: two incarnations of one voter never count for one epoch in
+//!   certificates for two lifetimes. Certificates for one lifetime are
+//!   left out: a holder renews its certificate from confirm votes, so after
+//!   a voter recovered one epoch's certificate may carry its vote of the
+//!   first incarnation and later one of the next, and one lifetime holds
+//!   the epoch all the same;
 //! - always: a holder on a set that a move made has the moves to show;
 //! - always: a voter frozen by a move grants and confirms nothing on its
 //!   old set: a holder's confirm during the freeze is refused (`Moving`),
@@ -84,7 +93,7 @@ use noxerve_replication::hold::{
     Ballot, Certificate, Fence, FenceRefusal, HoldCandidate, HoldConfig, HoldEvent, HoldReply,
     HoldRequest, HoldVoter, Holder, Instance, MoveCertificate, MoveContext, MoveDurable,
     MoveOutcome, MoveReply, MoveRequest, Mover, Output, PeerMessage, RecoveryAnswer, RoundId,
-    SignedReply, StopReason, VoterDurable, VoterRecovery, VoterSet, Wish,
+    SignedReply, StopReason, VoterDurable, VoterKey, VoterRecovery, VoterSet, Wish,
 };
 use stateright::{Model, Property};
 
@@ -97,6 +106,7 @@ mod losses;
 mod names;
 mod search;
 mod settle;
+mod sink;
 
 /// The recoveries a voter recorded, with the incarnation of each.
 type Recorded = Vec<(WorkerId, u64)>;
@@ -326,10 +336,19 @@ pub struct World {
     pub ousted: bool,
     /// A holder on a set that a move made had no moves to show.
     pub bare: bool,
-    /// Whom each voter signed a vote for, by epoch.
-    signed: BTreeMap<(WorkerId, Stamp), Holder>,
-    /// A voter signed votes for two lifetimes in one epoch.
+    /// Whom each voter signed a vote for, by the incarnation the vote
+    /// names and epoch.
+    signed: BTreeMap<(WorkerId, u64, Stamp), Holder>,
+    /// A voter signed votes for two lifetimes in one epoch, in one
+    /// incarnation.
     pub lied: bool,
+    /// For each epoch and voter key, the lifetime and the voter's
+    /// incarnation of a vote in a certificate that a holder acquired or
+    /// showed.
+    counted: BTreeMap<(Stamp, VoterKey), BTreeSet<(Holder, u64)>>,
+    /// Two incarnations of one voter counted for one epoch in certificates
+    /// for two lifetimes.
+    pub two_lives: bool,
     /// A voter or a candidate that awaited moves got them.
     pub heard: bool,
     /// A voter frozen by a move voted on its old set.
@@ -564,6 +583,9 @@ impl MoveModel {
                     if *w.epochs.entry(token).or_insert(me) != me {
                         w.shared = true;
                     }
+                    if let Some(c) = w.candidates[i].candidate.certificate().cloned() {
+                        Self::count(w, &c);
+                    }
                     if w.candidates[i].candidate.config().voters() != self.from {
                         w.acquired_after_move = true;
                     }
@@ -789,13 +811,18 @@ impl MoveModel {
             let proven = request.proves(from, at, pinned, moves, config.faults(), MODEL);
             answer(Mutant::None, voter, from, 0, &request, proven)
         };
-        if let HoldReply::Granted { token, holder, .. } = reply {
-            w.lied |= *w.signed.entry((to, token)).or_insert(holder) != holder;
-        }
         if frozen && matches!(reply, HoldReply::Granted { .. }) {
             w.frozen_voted = true;
         }
-        let signed = SignedReply::sign(reply, from, &Instance::default(), 0, &ModelKey(to));
+        let signs = match self.mutant {
+            Mutant::UnsignedIncarnation => 1,
+            _ => life,
+        };
+        let signed = SignedReply::sign(reply, from, &Instance::default(), 0, signs, &ModelKey(to));
+        if let HoldReply::Granted { token, holder, .. } = reply {
+            let entry = w.signed.entry((to, signed.incarnation, token));
+            w.lied |= *entry.or_insert(holder) != holder;
+        }
         w.net.insert(Envelope {
             from: to,
             to: from,
@@ -905,52 +932,6 @@ impl MoveModel {
                 to: from,
                 msg: Msg::MoveReply(reply, life, recorded),
             });
-        }
-    }
-
-    /// An effect at the sink.
-    fn effect(&self, w: &mut World, certificate: &Certificate) {
-        let (token, holder) = (certificate.token, certificate.holder);
-        let before = w.sink.newest();
-        let followed = w.sink.set();
-        let signed_by: Vec<WorkerId> = certificate
-            .votes
-            .iter()
-            .map(|s| crate::owner(&s.key))
-            .collect();
-        let new_set = !signed_by.iter().all(|v| self.from.contains(v));
-        let tag = holder.worker * 1000 + holder.incarnation;
-        // One effect per tenure and set signed by.
-        let id = tag * 10 + u64::from(new_set);
-        // An epoch it took for this holder already needs no certificate
-        // again.
-        let known = w.sink_took.get(&token) == Some(&tag);
-        match w.sink.accept(token, certificate, id) {
-            Ok(()) => {
-                if before.is_some_and(|b| token < b) {
-                    w.sink_regressed = true;
-                }
-                if *w.sink_took.entry(token).or_insert(tag) != tag {
-                    w.sink_split = true;
-                }
-                if new_set && !known {
-                    // It followed the moves to the set that signed, before
-                    // or with this certificate.
-                    let now = w.sink.set();
-                    if !signed_by.iter().all(|v| now.contains(v)) {
-                        w.sink_unmoved = true;
-                    }
-                    if w.sink_refused_new {
-                        w.sink_took_new_after_refusal = true;
-                    }
-                }
-            }
-            Err(FenceRefusal::Uncertified(_))
-                if new_set && certificate.moves.is_empty() && followed == self.from =>
-            {
-                w.sink_refused_new = true;
-            }
-            Err(_) => {}
         }
     }
 

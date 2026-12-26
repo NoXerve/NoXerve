@@ -1524,6 +1524,11 @@ impl HoldCandidate {
         if !self.fencing.counts(from, life) {
             return Vec::new();
         }
+        // A vote counts in the incarnation it signs, which is the one it
+        // came from: a proof against its voter needs both to be one.
+        if matches!(signed.reply, HoldReply::Granted { .. }) && signed.incarnation != life {
+            return Vec::new();
+        }
         self.keys.insert(from, signed.key);
         let reply = signed.reply;
         self.heard_from(from, &reply);

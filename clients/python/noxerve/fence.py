@@ -111,20 +111,22 @@ def instance_bytes(service: str, name: str, scope: str, key: bytes | None = None
     return out + b"\x01" + _lp(key)
 
 
-def vote_message(instance: bytes, trust: int, token: Token, worker: int, incarnation: int) -> bytes:
-    """The bytes a voter signs to grant `token` to the holder `worker` in
-    its lifetime `incarnation`."""
-    fields = (trust, token.epoch, token.sequence, worker, incarnation)
+def vote_message(instance: bytes, trust: int, token: Token, worker: int, incarnation: int, voter: int) -> bytes:
+    """The bytes a voter in its incarnation `voter` signs to grant `token`
+    to the holder `worker` in its lifetime `incarnation`."""
+    fields = (trust, token.epoch, token.sequence, worker, incarnation, voter)
     return VOTE_CONTEXT + _lp(instance) + b"".join(f.to_bytes(8, "big") for f in fields)
 
 
 @dataclass(frozen=True)
 class Seal:
     """One voter's signed vote in a certificate: its Ed25519 public key, the
-    trust epoch it signed under, and the signature."""
+    trust epoch it signed under, the voter's incarnation, and the
+    signature."""
 
     key: bytes
     trust: int
+    incarnation: int
     signature: bytes
 
 
@@ -276,7 +278,7 @@ class Certificate:
             int(holder["worker"]),
             int(holder["incarnation"]),
             tuple(
-                Seal(bytes(v["key"]), int(v.get("trust", 0)), bytes(v["signature"]))
+                Seal(bytes(v["key"]), int(v.get("trust", 0)), int(v.get("incarnation", 0)), bytes(v["signature"]))
                 for v in item["votes"]
             ),
             tuple(MoveCertificate.from_wire(m) for m in item.get("moves", ())),
@@ -299,7 +301,7 @@ class Certificate:
             if v.key in seen:
                 raise Uncertified("repeated")
             seen.add(v.key)
-            message = vote_message(instance, v.trust, self.token, self.worker, self.incarnation)
+            message = vote_message(instance, v.trust, self.token, self.worker, self.incarnation, v.incarnation)
             if not verify(v.key, message, v.signature):
                 raise Uncertified("bad-signature")
         if len(seen) < quorum:

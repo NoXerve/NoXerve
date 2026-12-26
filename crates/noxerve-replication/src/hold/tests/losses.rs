@@ -124,7 +124,8 @@ fn answers(
 ) -> Vec<(WorkerId, HoldRequest)> {
     c.lifetime_of(v, life, recorded);
     let reply = voters.get_mut(&v).unwrap().handle(10, req);
-    requests(c.handle(v, sign(v, 10, reply)))
+    let signed = SignedReply::sign(reply, 10, &Instance::default(), 0, life, &Key(v));
+    requests(c.handle(v, signed))
 }
 
 /// A candidate's grant round counts voter 2's grant, and voter 3 is out of

@@ -515,6 +515,7 @@ fn seal(i: u8) -> HoldSeal {
     HoldSeal {
         key: vec![i; 32],
         trust: 0,
+        incarnation: u64::from(i),
         signature: vec![i; 64],
     }
 }
@@ -573,7 +574,7 @@ fn local_hold_frames_have_the_documented_form() {
         "certificate" => {
             "token" => {"epoch" => 5, "sequence" => 0},
             "holder" => {"worker" => 2, "incarnation" => 9},
-            "votes" => [{"key" => k, "trust" => 0, "signature" => sig}]
+            "votes" => [{"key" => k, "trust" => 0, "incarnation" => 1, "signature" => sig}]
         }}}}}})
         .unwrap(),
         &mut expected,

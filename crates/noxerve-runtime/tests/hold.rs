@@ -446,11 +446,17 @@ async fn voters_that_sign_two_grants_of_one_epoch_are_evicted() {
         incarnation: 1,
     };
     let instance = Instance::new(SERVICE, HOLD, "group", None);
+    // Each lie signs the incarnation of its voter's honest vote: in one
+    // incarnation, the two votes are a proof.
+    let life = |k: &PeerKey| {
+        let honest = honest.votes.iter().find(|v| v.key == k.public_key());
+        honest.map_or(0, |v| v.incarnation)
+    };
     let lie = Certificate::from_votes(
         token,
         rival,
         keys.iter()
-            .map(|k| SignedVote::sign(&instance, 0, token, rival, &Lie(k))),
+            .map(|k| SignedVote::sign(&instance, 0, token, rival, life(k), &Lie(k))),
     );
     holds[0].observe_certified(&lie);
     let liars: Vec<WorkerId> = honest

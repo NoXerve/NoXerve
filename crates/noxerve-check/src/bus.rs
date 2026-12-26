@@ -1113,6 +1113,7 @@ impl Bus {
                 .map(|s| VoteSeal {
                     key: ModelKey(s).public(),
                     trust: 0,
+                    incarnation: 0,
                     signature: [7; 64],
                 })
                 .collect(),
@@ -1576,7 +1577,8 @@ impl Bus {
                 return;
             };
             let link = node.voter.as_ref().and_then(|v| v.link(to));
-            let signed = SignedReply::sign(reply, to, &Instance::default(), 0, &ModelKey(server));
+            let signed =
+                SignedReply::sign(reply, to, &Instance::default(), 0, 0, &ModelKey(server));
             self.answer_on(server, to, Msg::HoldReply(signed), link);
         }
     }
@@ -1611,7 +1613,8 @@ impl Bus {
                 };
                 // Stored before the reply leaves.
                 node.durable = voter.durable();
-                let signed = SignedReply::sign(reply, from, &Instance::default(), 0, &ModelKey(to));
+                let signed =
+                    SignedReply::sign(reply, from, &Instance::default(), 0, 0, &ModelKey(to));
                 self.answer_on(to, from, Msg::HoldReply(signed), link);
                 self.due(to);
             }
