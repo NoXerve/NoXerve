@@ -16,6 +16,10 @@ use super::plain_bytes;
 pub struct Join {
     /// Matches the answer.
     pub id: u64,
+    /// Whether the asker holds stored membership of the group: a start it
+    /// asks counts it as one that depends on it (protocol.md, section 2.5).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub holds: bool,
 }
 
 /// The most addresses a worker may join through, and so the most starts a
@@ -54,19 +58,14 @@ pub struct Report {
     /// (protocol.md, section 2.5).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub resumes: bool,
-    /// How recent the stored membership it resumes by is: the starts of
-    /// its group's workers that its record had heard of. Of two starts that
-    /// resume, the more recent goes first (protocol.md, section 2.5).
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub recency: u64,
+    /// Whether the worker holds stored membership of its group, whether or
+    /// not it still claims to resume it (protocol.md, section 2.5).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub holds: bool,
     /// The starts that can still admit it, all of them joining themselves;
     /// `None` while anyone else can.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on: Option<Vec<Start>>,
-}
-
-fn is_zero(n: &u64) -> bool {
-    *n == 0
 }
 
 /// The answer to a [`Join`] of a worker that is joining itself.

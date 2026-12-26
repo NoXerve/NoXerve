@@ -9,9 +9,11 @@
 //! The record is the file `group` in the data directory: the group's
 //! placement seed in hex, so that the group a start resumes places as
 //! before and workers admitted to it take it for theirs; then a line for
-//! each change, `+` and an address of another member of its view that
-//! came, `-` and one that went, and `r` and how recent the record is, the
-//! starts of the group's workers it had heard of. A start writes it whole
+//! each change: `+`, the worker id of another member in hex, a space and
+//! its address, for one that came or moved, and `-` and the worker id for
+//! one that left on purpose or that the members' list no longer holds at
+//! all. A member that the group convicted stays, so that a partition or
+//! a false verdict does not take it out of the record. A start writes it whole
 //! as it enters the group, and appends the changes of its members, synced,
 //! each time they change; once more was appended than the whole would
 //! take, it writes it whole again, so the file stays within about twice
@@ -21,7 +23,7 @@
 //! ([`crate::incarnation`]), and a worker that leaves its group removes
 //! it.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::io::{Error, ErrorKind};
 
 use crate::hold::hex;
@@ -35,18 +37,16 @@ pub(crate) const FILE: &str = "group";
 pub(crate) struct Record {
     /// The group's placement seed.
     pub(crate) seed: Vec<u8>,
-    /// How recent the record is: the starts of the group's workers that
-    /// the start that wrote it had heard of, the sum of their counts.
-    pub(crate) recency: u64,
-    /// The addresses of the other members, as that start last knew them.
-    pub(crate) addresses: BTreeSet<String>,
+    /// The other members, by worker id, with their addresses as the start
+    /// that wrote it last knew them.
+    pub(crate) addresses: BTreeMap<u64, String>,
 }
 
 impl Record {
     /// The record whole, as the file holds it.
     pub(crate) fn text(&self) -> String {
         let mut text = format!("{}\n", hex(&self.seed));
-        text.push_str(&changes(&BTreeSet::new(), &self.addresses, self.recency));
+        text.push_str(&changes(&BTreeMap::new(), &self.addresses));
         text
     }
 
@@ -59,32 +59,35 @@ impl Record {
             seed: unhex(lines.next()?.trim())?,
             ..Self::default()
         };
+        let worker = |w: &str| u64::from_str_radix(w, 16).ok();
         for line in lines {
             match (line.get(..1)?, line.get(1..)?) {
-                ("+", addr) => record.addresses.insert(addr.to_owned()),
-                ("-", addr) => record.addresses.remove(addr),
-                ("r", n) => {
-                    record.recency = n.trim().parse().ok()?;
-                    true
+                ("+", rest) => {
+                    let (w, addr) = rest.split_once(' ')?;
+                    record.addresses.insert(worker(w)?, addr.to_owned());
+                }
+                ("-", w) => {
+                    record.addresses.remove(&worker(w)?);
                 }
                 _ => return None,
-            };
+            }
         }
         Some(record)
     }
 }
 
-/// The lines that change a record of the addresses `from` into one of
-/// `to`, of recency `recency`.
-pub(crate) fn changes(from: &BTreeSet<String>, to: &BTreeSet<String>, recency: u64) -> String {
+/// The lines that change a record of the members `from` into one of
+/// `to`.
+pub(crate) fn changes(from: &BTreeMap<u64, String>, to: &BTreeMap<u64, String>) -> String {
     let mut text = String::new();
-    for addr in to.difference(from) {
-        text.push_str(&format!("+{addr}\n"));
+    for (worker, addr) in to {
+        if from.get(worker) != Some(addr) {
+            text.push_str(&format!("+{worker:016x} {addr}\n"));
+        }
     }
-    for addr in from.difference(to) {
-        text.push_str(&format!("-{addr}\n"));
+    for worker in from.keys().filter(|w| !to.contains_key(w)) {
+        text.push_str(&format!("-{worker:016x}\n"));
     }
-    text.push_str(&format!("r{recency}\n"));
     text
 }
 
@@ -146,24 +149,28 @@ mod tests {
         let dir = StoragePath::files(dir.path());
         assert_eq!(read(Some(&dir)).unwrap(), None);
         assert_eq!(read(None).unwrap(), None);
-        let addrs = |a: &[&str]| a.iter().map(|&a| a.to_owned()).collect::<BTreeSet<_>>();
+        let addrs = |a: &[(u64, &str)]| {
+            (a.iter())
+                .map(|&(w, a)| (w, a.to_owned()))
+                .collect::<BTreeMap<_, _>>()
+        };
         let mut record = Record {
             seed: b"org.example".to_vec(),
-            recency: 12,
-            addresses: addrs(&["quic://10.0.0.1:4000", "quic://10.0.0.2:4000"]),
+            addresses: addrs(&[(1, "quic://10.0.0.1:4000"), (2, "quic://10.0.0.2:4000")]),
         };
         write(&dir, &record.text()).unwrap();
         assert_eq!(read(Some(&dir)).unwrap().as_ref(), Some(&record));
         // Changes appended, and one that a crash cut off.
-        let to = addrs(&["quic://10.0.0.2:4000", "quic://10.0.0.3:4000"]);
-        append(&dir, &changes(&record.addresses, &to, 15)).unwrap();
-        append(&dir, "+quic://10.0.0.9:40").unwrap();
-        (record.addresses, record.recency) = (to, 15);
+        // One moved, one came and one went.
+        let to = addrs(&[(2, "quic://10.0.0.5:4000"), (3, "quic://10.0.0.3:4000")]);
+        append(&dir, &changes(&record.addresses, &to)).unwrap();
+        append(&dir, "+0000000000000009 quic://10.0.0.9:40").unwrap();
+        record.addresses = to;
         assert_eq!(read(Some(&dir)).unwrap(), Some(record));
         let empty = Record::default();
         write(&dir, &empty.text()).unwrap();
         assert_eq!(read(Some(&dir)).unwrap(), Some(empty));
-        dir.join(FILE).write(b"not hex\nr1\n").unwrap();
+        dir.join(FILE).write(b"not hex\n-01\n").unwrap();
         assert!(read(Some(&dir)).is_err());
         remove(&dir).unwrap();
         remove(&dir).unwrap();

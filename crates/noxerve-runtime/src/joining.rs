@@ -69,12 +69,35 @@ pub(crate) struct Config {
     pub(crate) addrs: Vec<String>,
     /// How many of the addresses, at their end, are the record's.
     pub(crate) remembered: usize,
+    /// The group's placement seed, the record's if there is one: it ranks
+    /// the starts that resume (protocol.md, section 2.5).
+    pub(crate) seed: Vec<u8>,
     pub(crate) founder: Founder,
     /// Draws the order they are asked in.
     pub(crate) draw: u64,
     /// The starts of other workers it knows: it takes in those that the
     /// members it asks name in their hellos.
     pub(crate) starts: Arc<KnownStarts>,
+}
+
+/// What a worker that asks to join, and holds stored membership of the
+/// group, is to the join machine: its worker id, and, if this worker's
+/// record of the group does not hold it, the place of the address its
+/// hello named, added to the addresses if it is new (protocol.md, section
+/// 2.5).
+pub(crate) fn holder(config: &mut Arc<Config>, worker: u64, listen: Option<&str>) -> join::Holder {
+    let recorded = (config.stored.as_ref()).is_none_or(|r| r.addresses.contains_key(&worker));
+    let at = listen.filter(|_| !recorded).map(|addr| {
+        match config.addrs.iter().position(|a| a == addr) {
+            Some(at) => at,
+            None => {
+                let config = Arc::make_mut(config);
+                config.addrs.push(addr.to_owned());
+                config.addrs.len() - 1
+            }
+        }
+    });
+    join::Holder { worker, at }
 }
 
 impl Config {
@@ -277,6 +300,8 @@ struct Taken {
     /// Reads the next frame, if one is wanted.
     reader: Option<Running<()>>,
     stage: Stage,
+    /// The listen address its hello named.
+    listen: Option<String>,
 }
 
 /// The task behind a [`Door`].
@@ -311,12 +336,22 @@ impl Task {
         outcome: oneshot::Sender<Outcome>,
     ) -> Self {
         config.hello.incarnation = Some(taken.get());
-        let mut order: Vec<usize> = (0..config.addrs.len()).collect();
-        // Spread newcomers over the members, in the order the draw gives.
+        // Spread newcomers over the members, in the order the draw gives;
+        // the record's addresses come after those the program gave.
+        let given = config.addrs.len() - config.remembered;
+        let mut order: Vec<usize> = (0..given).collect();
         let mut rng = noxerve_placement::balance::Rng::new(config.draw);
         for i in (1..order.len()).rev() {
             order.swap(i, rng.index(i + 1));
         }
+        order.extend(given..config.addrs.len());
+        let record = (config.stored.iter())
+            .flat_map(|r| r.addresses.iter())
+            .filter_map(|(&worker, addr)| {
+                let at = config.addrs.iter().position(|a| a == addr)?;
+                Some((at, worker))
+            })
+            .collect();
         let join = Join::new(
             join::Config {
                 me: Start {
@@ -325,8 +360,10 @@ impl Task {
                 },
                 founding: config.founding,
                 stored: config.stored.is_some(),
-                recency: config.stored.as_ref().map_or(0, |r| r.recency),
-                deferred: (config.addrs.len() - config.remembered..config.addrs.len()).collect(),
+                record,
+                given,
+                seed: config.seed.clone(),
+                bound: wire::MAX_REPORTS,
                 attempts: ATTEMPTS,
                 #[cfg(test)]
                 rule: join::model::Rule::Closed,
@@ -620,6 +657,7 @@ impl Task {
                 writer,
                 reader: None,
                 stage: Stage::Hello,
+                listen: None,
             },
         );
         self.read(link);
@@ -721,6 +759,7 @@ impl Task {
                     }
                     (member, Decision::Allow) => {
                         l.stage = Stage::Admitted(member);
+                        l.listen = hello.listen.clone();
                         // A client's calls wait for the worker to run.
                         if hello.service.is_some() {
                             self.read(link);
@@ -730,8 +769,12 @@ impl Task {
             }
             (Stage::Admitted(true), Frame::Join(join)) => {
                 l.stage = Stage::Asked(join.id);
+                let worker = worker_id(&l.conn.peer_id());
+                let listen = l.listen.clone();
+                let holder =
+                    (join.holds).then(|| holder(&mut self.config, worker, listen.as_deref()));
                 self.greet(link);
-                self.step(join::Input::Asked(link));
+                self.step(join::Input::Asked(link, holder));
                 // Nothing follows but the end of the link.
                 self.read(link);
             }
@@ -797,7 +840,11 @@ pub(crate) async fn ask(config: &Config, addr: &str, answered: impl Fn(Answer)) 
         let mut unsent = None;
         let hello = (config.hello_on(&*conn, Side::Opened, Some(wire::Asks::Join)))
             .map_err(|e| e.to_string())?;
-        for frame in [Frame::Hello(hello), Frame::Join(wire::Join { id: 1 })] {
+        let holds = config.stored.is_some();
+        for frame in [
+            Frame::Hello(hello),
+            Frame::Join(wire::Join { id: 1, holds }),
+        ] {
             let bytes = wire::encode(&frame).map_err(|f| f.message)?;
             if let Err(e) = conn.send(bytes).await {
                 unsent = Some(e.to_string());

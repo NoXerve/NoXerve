@@ -106,11 +106,14 @@ pub enum Purpose {
     /// The member a fan-out relay asks for a missing message, at the
     /// message's own pedigree; counter: the ask.
     FanoutPull,
+    /// The rank of a worker among the starts that resume its group, at the
+    /// worker id as eight bytes, big-endian; counter 0.
+    ResumeRank,
 }
 
 impl Purpose {
     /// Every purpose.
-    pub const ALL: [Purpose; 11] = [
+    pub const ALL: [Purpose; 12] = [
         Purpose::TwoChoices,
         Purpose::RetryOrder,
         Purpose::JoinOrder,
@@ -122,6 +125,7 @@ impl Purpose {
         Purpose::Peers,
         Purpose::FanoutDigest,
         Purpose::FanoutPull,
+        Purpose::ResumeRank,
     ];
 
     /// The label that enters the hash.
@@ -138,6 +142,7 @@ impl Purpose {
             Purpose::Peers => "peers",
             Purpose::FanoutDigest => "fanout-digest",
             Purpose::FanoutPull => "fanout-pull",
+            Purpose::ResumeRank => "resume-rank",
         }
     }
 }

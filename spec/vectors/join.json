@@ -1,5 +1,5 @@
 {
-  "about": "The decisions of a start that joins (docs/protocol.md, sections 2.5 and 9.7). Each case is a start, its founding (`fail`, `wait` or `found`), whether its data directory holds stored membership of its group (`stored`) and how recent that is (`recency`), and what each of its addresses answers each time it is asked: nothing (null), or `joining` with these reports, the answering start's own first, in the fields of the `joining` frame. `end` is what the start does once nothing more comes: `resumed` its group, `found` a group, `unreachable` (its join fails), `joined` or `refused` at an address, or null, when it waits. `founds` and `resumes` are what its own report says then. A report names the starts that can still admit its start (`on`); a set of starts is closed once each one's report is known and names only starts of the set.",
+  "about": "The decisions of a start that joins (docs/protocol.md, sections 2.5 and 9.7). Each case is a start, its founding (`fail`, `wait` or `found`), whether its data directory holds stored membership of its group (`stored`), the members of its record it was not given (`record`, by worker id: its last addresses, which its census alone asks), and what each of its addresses answers each time it is asked: nothing (null), or `joining` with these reports, the answering start's own first, in the fields of the `joining` frame. `end` is what the start does once nothing more comes: `resumed` its group, `found` a group, `unreachable` (its join fails), `joined` or `refused` at an address, or null, when it waits. `founds` and `resumes` are what its own report says then. A report names the starts that can still admit its start (`on`); a set of starts is closed once each one's report is known and names only starts of the set; `holds` says that a start holds stored membership of its group. The group's seed is `model` (hex 6d6f64656c). `heaps`: the starts of a group that resume, ordered by rank, the draw `resume-rank` at the worker id (docs/protocol.md, section 6.10), then by worker id, each with its parent, the start at (place - 1) / 2.",
   "cases": [
     {
       "answers": [
@@ -23,7 +23,7 @@
       "founding": "fail",
       "founds": false,
       "name": "with stored membership, set to fail: a start that depends on it is its only address, and it resumes",
-      "recency": 0,
+      "record": [],
       "resumes": true,
       "start": {
         "incarnation": 1,
@@ -53,7 +53,7 @@
       "founding": "wait",
       "founds": false,
       "name": "with stored membership, set to wait: it resumes",
-      "recency": 0,
+      "record": [],
       "resumes": true,
       "start": {
         "incarnation": 1,
@@ -83,7 +83,7 @@
       "founding": "found",
       "founds": true,
       "name": "with stored membership, set to found: it resumes",
-      "recency": 0,
+      "record": [],
       "resumes": true,
       "start": {
         "incarnation": 1,
@@ -113,7 +113,7 @@
       "founding": "fail",
       "founds": false,
       "name": "without stored membership, set to fail: it fails",
-      "recency": 0,
+      "record": [],
       "resumes": false,
       "start": {
         "incarnation": 1,
@@ -144,7 +144,7 @@
       "founding": "fail",
       "founds": false,
       "name": "without stored membership, set to fail, and the start it reaches resumes: it waits",
-      "recency": 0,
+      "record": [],
       "resumes": false,
       "start": {
         "incarnation": 1,
@@ -175,7 +175,7 @@
       "founding": "found",
       "founds": false,
       "name": "set to found, and a start of a larger worker id resumes: it gives way",
-      "recency": 0,
+      "record": [],
       "resumes": false,
       "start": {
         "incarnation": 1,
@@ -206,7 +206,7 @@
       "founding": "fail",
       "founds": false,
       "name": "with stored membership, and the start of a larger worker id resumes as well: the smaller waits for it to give way",
-      "recency": 0,
+      "record": [],
       "resumes": true,
       "start": {
         "incarnation": 1,
@@ -237,7 +237,7 @@
       "founding": "fail",
       "founds": false,
       "name": "with stored membership, and the start of a smaller worker id resumes as well: it gives way",
-      "recency": 0,
+      "record": [],
       "resumes": false,
       "start": {
         "incarnation": 1,
@@ -262,7 +262,7 @@
       "founding": "fail",
       "founds": false,
       "name": "with stored membership, and a start of its set that does not depend on it: it waits",
-      "recency": 0,
+      "record": [],
       "resumes": true,
       "start": {
         "incarnation": 1,
@@ -278,7 +278,7 @@
       "founding": "fail",
       "founds": false,
       "name": "with stored membership, and nobody answers: it waits, and does not fail",
-      "recency": 0,
+      "record": [],
       "resumes": true,
       "start": {
         "incarnation": 1,
@@ -294,7 +294,7 @@
       "founding": "found",
       "founds": true,
       "name": "with stored membership, set to found, and nobody depends on it: it founds, with the seed of its record",
-      "recency": 0,
+      "record": [],
       "resumes": true,
       "start": {
         "incarnation": 1,
@@ -306,6 +306,7 @@
       "answers": [
         [
           {
+            "holds": true,
             "number": 1,
             "of": {
               "incarnation": 1,
@@ -316,8 +317,34 @@
                 "incarnation": 1,
                 "worker": 1
               }
-            ],
-            "recency": 5,
+            ]
+          }
+        ]
+      ],
+      "end": "resumed",
+      "founding": "fail",
+      "founds": false,
+      "name": "with stored membership, and its record holds worker 2, which holds it too, ranks after it and does not claim: its census asks 2, and it resumes",
+      "record": [
+        2
+      ],
+      "resumes": true,
+      "start": {
+        "incarnation": 1,
+        "worker": 1
+      },
+      "stored": true
+    },
+    {
+      "answers": [
+        [
+          {
+            "holds": true,
+            "number": 1,
+            "of": {
+              "incarnation": 1,
+              "worker": 1
+            },
             "resumes": true
           }
         ]
@@ -325,14 +352,68 @@
       "end": null,
       "founding": "fail",
       "founds": false,
-      "name": "with stored membership of recency 2, and a start of a larger worker id resumes with recency 5: it gives way to the more recent",
-      "recency": 2,
+      "name": "with stored membership, and its record holds worker 1, which holds it too, ranks first and resumes: it follows 1, and waits for it",
+      "record": [
+        1
+      ],
       "resumes": false,
       "start": {
         "incarnation": 1,
-        "worker": 1
+        "worker": 2
       },
       "stored": true
+    }
+  ],
+  "heaps": [
+    {
+      "heap": [
+        {
+          "parent": null,
+          "rank": "0076012ad5460c72",
+          "worker": 2
+        },
+        {
+          "parent": 2,
+          "rank": "0ef6184db0ea005d",
+          "worker": 9
+        },
+        {
+          "parent": 2,
+          "rank": "12e1896f88ec6972",
+          "worker": 6
+        },
+        {
+          "parent": 9,
+          "rank": "5832bb4b5ae4d07d",
+          "worker": 1
+        },
+        {
+          "parent": 9,
+          "rank": "74b8ef40de1e358b",
+          "worker": 4
+        },
+        {
+          "parent": 6,
+          "rank": "81ac4f3a92c2b6cc",
+          "worker": 5
+        },
+        {
+          "parent": 6,
+          "rank": "b56366d95902c820",
+          "worker": 3
+        },
+        {
+          "parent": 1,
+          "rank": "b9d332a8ed88cfba",
+          "worker": 7
+        },
+        {
+          "parent": 1,
+          "rank": "d8705d49ed3f42da",
+          "worker": 8
+        }
+      ],
+      "seed": "6c6162"
     }
   ]
 }

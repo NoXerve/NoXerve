@@ -119,7 +119,7 @@ fn a_worker_tells_those_that_ask_what_it_depends_on() {
     let mut join = Join::new(config(1, Founding::Wait), vec![0, 1]);
     let me = |number, on| report(1, number, on);
     assert_eq!(
-        step(&mut join, Input::Asked(7)),
+        step(&mut join, Input::Asked(7, None)),
         [Output::Answer(7, vec![me(1, None)])]
     );
     step(&mut join, Input::Start);
@@ -161,7 +161,7 @@ fn a_worker_tells_those_that_ask_what_it_depends_on() {
 #[test]
 fn beyond_the_bound_a_worker_reports_that_anyone_may_admit_it() {
     let mut join = Join::new(config(1, Founding::Wait), vec![0, 1]);
-    step(&mut join, Input::Asked(7));
+    step(&mut join, Input::Asked(7, None));
     step(&mut join, Input::Start);
     // Two workers, each of which depends on many that the other does not.
     let many = |from: u64| -> Vec<Report> {
@@ -258,7 +258,7 @@ fn a_join_with_an_admission_in_hand_does_not_end_otherwise() {
     for founding in [Founding::Fail, Founding::Found] {
         let (a, b, c) = (0, 1, 2);
         let mut join = Join::new(config(1, founding), vec![a, b, c]);
-        let mut out = step(&mut join, Input::Asked(7));
+        let mut out = step(&mut join, Input::Asked(7, None));
         out.extend(step(&mut join, Input::Start));
         // Attempts that get no answer, up to the pause after the last.
         let attempts = |join: &mut Join, at: usize, out: &mut Vec<Output>| {
@@ -313,7 +313,7 @@ fn a_late_current_request_counts_as_an_attempt_without_an_answer() {
 fn a_worker_whose_admitter_is_gone_joins_again_and_goes_on_telling_those_that_asked() {
     let mut join = Join::new(config(1, Founding::Wait), vec![0, 1]);
     let me = |number, on| report(1, number, on);
-    step(&mut join, Input::Asked(7));
+    step(&mut join, Input::Asked(7, None));
     assert_eq!(
         step(&mut join, Input::Start),
         [Output::Ask(0), Output::Ask(1)]
@@ -363,7 +363,7 @@ fn a_worker_whose_admitter_is_gone_joins_again_and_goes_on_telling_those_that_as
 #[test]
 fn a_worker_that_joins_again_on_a_members_word_keeps_its_admitters_address() {
     let mut join = Join::new(config(1, Founding::Fail), vec![0, 1]);
-    step(&mut join, Input::Asked(7));
+    step(&mut join, Input::Asked(7, None));
     step(&mut join, Input::Start);
     assert_eq!(step(&mut join, Input::Admitted(0)), [Output::Joined(0)]);
     assert_eq!(
@@ -522,63 +522,68 @@ fn a_start_with_stored_membership_and_nobody_that_depends_on_it_waits() {
     assert_eq!(ends(&step(&mut join, Input::Force)), Some(&Output::Resumed));
 }
 
-/// Of two starts that hold stored membership, the one whose membership is
-/// the more recent ranks first, whatever their worker ids; a give-way to a
+/// Of two starts that hold stored membership, the one of the smaller rank
+/// ranks first, whatever their worker ids: in the group whose seed is
+/// [`model::SEED`], worker 3 ranks before 1, 2 and 0. A give-way to a
 /// resumer lapses once a later start of it is known.
 #[test]
-fn the_more_recent_resumer_ranks_first_and_a_give_way_to_a_passed_one_lapses() {
-    let stored = |recency| Config {
-        stored: true,
-        recency,
-        ..config(1, Founding::Fail)
+fn the_smaller_rank_resumes_first_and_a_give_way_to_a_passed_one_lapses() {
+    let order: Vec<u64> = {
+        let mut workers: Vec<u64> = (0..4).collect();
+        workers.sort_by_key(|&w| (resume_rank(model::SEED, w), w));
+        workers
     };
-    let joining = |incarnation, number, recency| Input::Joining {
+    assert_eq!(order, [3, 1, 2, 0]);
+    let stored = |worker| Config {
+        stored: true,
+        ..config(worker, Founding::Fail)
+    };
+    let joining = |incarnation, number| Input::Joining {
         at: 0,
-        from: start(2, incarnation),
+        from: start(3, incarnation),
         reports: vec![Report {
-            of: start(2, incarnation),
+            of: start(3, incarnation),
             resumes: true,
-            recency,
-            ..report(2, number, Some(&[1]))
+            holds: true,
+            ..report(3, number, Some(&[1]))
         }],
     };
-    // 2 is the more recent: 1 gives way to it.
-    let mut join = Join::new(stored(3), vec![0]);
+    // 3 ranks first: 1 gives way to it.
+    let mut join = Join::new(stored(1), vec![0]);
     step(&mut join, Input::Start);
-    assert_eq!(ends(&step(&mut join, joining(1, 1, 5))), None);
-    assert_eq!(join.yields.map(|(_, s)| s), Some(start(2, 1)));
+    assert_eq!(ends(&step(&mut join, joining(1, 1))), None);
+    assert_eq!(join.yields.map(|(_, s)| s), Some(start(3, 1)));
     assert!(!join.report.resumes);
-    // A later start of 2 answers at that address, and has lost its state:
+    // A later start of 3 answers at that address, and has lost its state:
     // the give-way lapses, and 1 resumes with it.
     let out = step(
         &mut join,
         Input::Joining {
             at: 0,
-            from: start(2, 2),
+            from: start(3, 2),
             reports: vec![Report {
-                of: start(2, 2),
-                ..report(2, 1, Some(&[1]))
+                of: start(3, 2),
+                ..report(3, 1, Some(&[1]))
             }],
         },
     );
     assert_eq!(ends(&out), Some(&Output::Resumed));
-    // 1 is the more recent: it ranks first.
-    let mut join = Join::new(stored(9), vec![0]);
+    // 0 ranks after 3: it gives way too, though its worker id is the
+    // smaller.
+    let mut join = Join::new(stored(0), vec![0]);
     step(&mut join, Input::Start);
-    assert_eq!(ends(&step(&mut join, joining(1, 1, 5))), None);
-    assert_eq!(join.yields, None);
+    assert_eq!(ends(&step(&mut join, joining(1, 1))), None);
+    assert_eq!(join.yields.map(|(_, s)| s), Some(start(3, 1)));
 }
 
-/// The addresses of the record are asked only once the others cannot
-/// admit: one that answers that it joins itself, or one that is settled.
+/// The census of the record: a start that holds stored membership asks
+/// its parent in the heap of its record first, and follows it if it holds
+/// the group's state too. The first of the record asks every other member
+/// and claims meanwhile; the link of one that holds the state and does not
+/// claim is dropped once it answered, and the first resumes once every
+/// member answered.
 #[test]
-fn the_addresses_of_the_record_are_asked_once_the_others_cannot_admit() {
-    let config = Config {
-        stored: true,
-        deferred: vec![1],
-        ..config(1, Founding::Fail)
-    };
-    let mut join = Join::new(config, vec![0, 1]);
+fn the_census_follows_the_parent_and_the_first_asks_every_member() {
     let asks = |out: &[Output]| {
         out.iter()
             .filter_map(|o| match o {
@@ -587,18 +592,76 @@ fn the_addresses_of_the_record_are_asked_once_the_others_cannot_admit() {
             })
             .collect::<Vec<_>>()
     };
-    assert_eq!(asks(&step(&mut join, Input::Start)), [0]);
-    let joining = Input::Joining {
-        at: 0,
-        from: start(2, 1),
-        reports: vec![report(2, 1, Some(&[1]))],
+    let answer = |at, worker, holds| Input::Joining {
+        at,
+        from: start(worker, 1),
+        reports: vec![Report {
+            holds,
+            ..report(worker, 1, None)
+        }],
     };
-    let out = step(&mut join, joining);
-    assert_eq!((asks(&out), ends(&out)), (vec![1], None));
-    assert_eq!(
-        ends(&step(&mut join, Input::Admitted(1))),
-        Some(&Output::Joined(1))
+    // The record of each of workers 0 to 3 holds the other three, at
+    // addresses 0, 1 and 2 in the order of their ids: the heap is 3, 1, 2,
+    // 0, and the parent of 0 is 1, at its address 0.
+    let record = |me: u64| Config {
+        stored: true,
+        record: (0..4u64).filter(|&w| w != me).enumerate().collect(),
+        given: 0,
+        ..config(me, Founding::Fail)
+    };
+    let mut join = Join::new(record(0), vec![0, 1, 2]);
+    assert_eq!(asks(&step(&mut join, Input::Start)), [0]);
+    assert!(!join.report.resumes);
+    step(&mut join, answer(0, 1, true));
+    assert!(join.follows());
+    // Worker 3 is the first: it asks the whole record, by rank, and claims
+    // meanwhile.
+    let mut join = Join::new(record(3), vec![0, 1, 2]);
+    assert_eq!(asks(&step(&mut join, Input::Start)), [1, 2, 0]);
+    assert!(join.report.resumes);
+    let out = step(&mut join, answer(0, 0, true));
+    assert!(out.contains(&Output::Drop(0)), "{out:?}");
+    step(&mut join, answer(1, 1, false));
+    let out = step(&mut join, answer(2, 2, true));
+    assert_eq!(ends(&out), Some(&Output::Resumed));
+}
+
+/// A start that holds stored membership, whose record does not hold a
+/// worker that asks it and holds the group's state too, counts that worker
+/// in its census from then on, at the address its hello named: one of a
+/// smaller rank is followed, not resumed past.
+#[test]
+fn a_holder_the_record_does_not_hold_is_counted_once_it_asks() {
+    let config = Config {
+        stored: true,
+        given: 0,
+        ..config(1, Founding::Fail)
+    };
+    let mut join = Join::new(config, vec![]);
+    step(&mut join, Input::Start);
+    assert!(join.report.resumes);
+    // 3 ranks first, and asks: 1 asks it at its new address 0.
+    let holder = Holder {
+        worker: 3,
+        at: Some(0),
+    };
+    let out = step(&mut join, Input::Asked(7, Some(holder)));
+    assert!(out.contains(&Output::Ask(0)), "{out:?}");
+    assert!(!join.report.resumes);
+    let out = step(
+        &mut join,
+        Input::Joining {
+            at: 0,
+            from: start(3, 1),
+            reports: vec![Report {
+                holds: true,
+                resumes: true,
+                ..report(3, 1, None)
+            }],
+        },
     );
+    assert_eq!(ends(&out), None);
+    assert!(join.follows());
 }
 
 /// A give-way to a resumer lapses once its address is settled without it,

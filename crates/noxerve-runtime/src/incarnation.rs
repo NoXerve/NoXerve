@@ -396,16 +396,6 @@ impl KnownStarts {
         Some(newest).filter(|&n| passes(n, incarnation))
     }
 
-    /// How many starts of other workers it has heard of, with `own`, this
-    /// worker's own start: the sum of the counts of the newest of each. It
-    /// only grows, and tells how recent a record of the group is
-    /// (protocol.md, section 2.5).
-    pub(crate) fn heard_count(&self, own: Incarnation) -> u64 {
-        let heard = self.heard.lock().expect("starts lock");
-        let others = heard.known.values().map(|k| count(k.newest));
-        others.fold(count(own), u64::saturating_add)
-    }
-
     /// The workers it has heard a start of, sorted.
     pub(crate) fn workers(&self) -> Vec<WorkerId> {
         let heard = self.heard.lock().expect("starts lock");

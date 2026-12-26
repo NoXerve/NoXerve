@@ -2,9 +2,9 @@
 //! (protocol.md, section 2.5). A member that comes back with its data
 //! directory holds it; one that comes back without, or whose line of starts
 //! a later start passed, does not; a worker that enters the group holds it
-//! from then on, and every member's record is written again then, more
-//! recent. A record holds the addresses of the group's members, which its
-//! start asks once none of its other addresses can admit it.
+//! from then on. A record holds the members of the group, whose addresses
+//! its start's census asks: by default those it is given, and in some
+//! sweeps others, some missing members the others' hold.
 //!
 //! The laws: such a start never fails, nor does one whose addresses lead
 //! to it while it may still resume ([`World::fails`]); where every
@@ -12,11 +12,9 @@
 //! group while another is in one, so that two starts of one group never
 //! each resume, nor one resume and another found apart
 //! ([`World::starts_group`]); and where no event is left, the first start
-//! that holds the group's state among those it reaches, by how recent its
-//! state is and then by worker id, has resumed, if a start it reaches
-//! reaches it too ([`World::resumes_where_it_can`]).
-
-use std::cmp::Reverse;
+//! that holds the group's state among those it reaches, by rank, has
+//! resumed, if a start it reaches reaches it too
+//! ([`World::resumes_where_it_can`]).
 
 use super::*;
 
@@ -72,8 +70,11 @@ impl World {
         if self.stored[i].is_some() {
             return Err(format!("{i} fails, and holds its group's state"));
         }
+        // One that follows another waits for it, as one that gave way.
         let claims = |j: usize| match &self.workers[j] {
-            Worker::Joining(join) => self.stored[j].is_some() && join.yields.is_none(),
+            Worker::Joining(join) => {
+                self.stored[j].is_some() && join.yields.is_none() && !join.follows()
+            }
             _ => false,
         };
         match others.iter().copied().find(|&j| j != i && claims(j)) {
@@ -84,14 +85,14 @@ impl World {
 
     /// Where no event is left: a joining worker that holds stored
     /// membership of the group, and is the first that does among the
-    /// workers it reaches, by how recent its state is and then by worker
-    /// id, waits only if no joining worker it reaches reaches it too. With
+    /// workers it reaches, by rank ([`resume_rank`], then worker id), waits
+    /// only if no joining worker it reaches reaches it too. With
     /// such a worker its set is closed, and that worker depends on it, so
     /// it resumes. Not while a worker it reaches is in limbo or in a group,
     /// or keeps an address only an answer settles: then its set is not
     /// closed.
     pub(super) fn resumes_where_it_can(&self, s: &Setting) -> Result<(), String> {
-        let rank = |k: usize| (Reverse(self.stored[k]), k);
+        let rank = |k: usize| (resume_rank(SEED, k as u64), k);
         for j in (0..self.workers.len()).filter(|&j| self.holds_state(j)) {
             let reach = self.admitters(s, j, true);
             let first = reach
@@ -143,6 +144,9 @@ fn setting(
         one: true,
         remembered: Vec::new(),
         lost: None,
+        recorded: Vec::new(),
+        bound: None,
+        whole: false,
     }
 }
 
@@ -259,6 +263,97 @@ fn a_resumer_that_does_not_reach_the_first(rule: Rule) -> Vec<Setting> {
     }]
 }
 
+/// The whole group restarts: members `0..n` all come back at once with
+/// their data directories, set to wait, or one of them without (`lost`).
+/// Worker 0 was given no address, the others only 0's; each one's record
+/// holds every other, whose addresses the census alone asks. A set holds
+/// at most `n - 1` reports: the census keeps the record's reports out of
+/// it.
+fn a_group_restarts(n: usize, crashes: u32) -> Vec<Setting> {
+    let others = |i: usize| (0..n).filter(|&j| j != i).collect::<BTreeSet<_>>();
+    let given = |i: usize| match i {
+        0 => BTreeSet::new(),
+        _ => BTreeSet::from([0]),
+    };
+    (std::iter::once(None).chain((0..n).map(Some)))
+        .map(|lost| Setting {
+            whole: true,
+            bound: Some(n - 1),
+            crashes,
+            lost,
+            remembered: (0..n).map(|i| &others(i) - &given(i)).collect(),
+            recorded: (0..n).map(given).collect(),
+            ..setting(
+                (0..n).map(others).collect(),
+                vec![MEMBER; n],
+                (0, WAIT, false),
+                Rule::Closed,
+            )
+        })
+        .collect()
+}
+
+/// Members 0, 1 and 2 restart together, given no address, with records
+/// that differ: each one's record holds one or both of the others, stale
+/// or not, and its census asks them. A worker that holds the group's state
+/// and asks one whose record does not hold it is counted by that one's
+/// census.
+fn records_that_differ(rule: Rule) -> Vec<Setting> {
+    let others = |i: usize| (0..3).filter(|&j| j != i).collect::<Vec<_>>();
+    let choices = |i: usize| {
+        let o = others(i);
+        vec![
+            BTreeSet::from([o[0]]),
+            BTreeSet::from([o[1]]),
+            BTreeSet::from([o[0], o[1]]),
+        ]
+    };
+    let mut settings = Vec::new();
+    for r0 in choices(0) {
+        for r1 in choices(1) {
+            for r2 in choices(2) {
+                let records = vec![r0.clone(), r1.clone(), r2.clone()];
+                settings.push(Setting {
+                    whole: true,
+                    remembered: records.clone(),
+                    recorded: vec![BTreeSet::new(); 3],
+                    ..setting(
+                        (0..3).map(|i| others(i).into_iter().collect()).collect(),
+                        vec![MEMBER; 3],
+                        (0, WAIT, false),
+                        rule,
+                    )
+                });
+            }
+        }
+    }
+    settings
+}
+
+/// Members 1 and 2 restart together, and joining worker 0 knows both;
+/// 1 knows 2, but 2 knows nobody, and neither's record holds the other.
+/// 1 ranks first: it sees 2 claim, and waits until 2 is in its group.
+fn one_way(rule: Rule) -> Vec<Setting> {
+    vec![Setting {
+        whole: true,
+        recorded: vec![BTreeSet::new(); 3],
+        ..setting(
+            vec![BTreeSet::from([1, 2]), BTreeSet::from([2]), BTreeSet::new()],
+            vec![WAIT, MEMBER, MEMBER],
+            (0, WAIT, false),
+            rule,
+        )
+    }]
+}
+
+/// Whether two of the workers each have a record that does not hold the
+/// other: the limit (c) of protocol.md, section 2.5, under which two
+/// starts may each resume.
+fn neither_holds_the_other(s: &Setting) -> bool {
+    let n = s.founding.len();
+    (0..n).any(|i| (i + 1..n).any(|j| !s.record(i).contains(&j) && !s.record(j).contains(&i)))
+}
+
 /// Over every order of events: a start that holds its group's state, and
 /// whose admitted worker waits for it in limbo, resumes the group, so that
 /// without a crash the two end in one group under every setting; one that
@@ -269,10 +364,13 @@ fn a_resumer_that_does_not_reach_the_first(rule: Rule) -> Vec<Setting> {
 /// member alive, the start that comes back enters through it. Of two
 /// members that come back with their state, or one with and one without,
 /// at most one resumes, the other joins it, also when one crashes after
-/// the other gave way to it. With a joining worker between two, three
-/// members that come
-/// back with their state, and a resumer that does not reach the first,
-/// the sweeps of protocol.yml.
+/// the other gave way to it. The whole group restarts, also with one
+/// member's data directory lost, and the records' reports stay out of
+/// every set. With records that differ, only two whose records hold
+/// neither ever resume apart, and they do. With a joining worker between
+/// two, three members that come back with their state, without and with
+/// a crash after one gave way, four that restart together, and a resumer
+/// that does not reach the first, the sweeps of protocol.yml.
 #[test]
 fn a_start_that_holds_its_groups_state_resumes_it_and_nobody_starts_a_second() {
     for (crashes, raises) in [(0, 0), (1, 0), (0, 1)] {
@@ -300,6 +398,22 @@ fn a_start_that_holds_its_groups_state_resumes_it_and_nobody_starts_a_second() {
         &convicted,
         "a convicted admitter comes back with its state",
     ));
+    holds(&run(&a_group_restarts(3, 0), "a group of three restarts"));
+    holds(&run(&one_way(Rule::Closed), "one way"));
+    let differ = run(&records_that_differ(Rule::Closed), "records that differ");
+    let beyond: Vec<_> = (differ.broken.iter())
+        .filter(|(s, _)| !neither_holds_the_other(s))
+        .collect();
+    assert!(beyond.is_empty(), "beyond the limit: {:?}", beyond.first());
+    assert!(
+        !differ.broken.is_empty(),
+        "two whose records hold neither never resume apart"
+    );
+    println!(
+        "records that differ: {} of {} settings break, each with two records that hold neither",
+        differ.broken.len(),
+        differ.settings
+    );
     if full() {
         holds(&run(
             &two_hold_the_state(Rule::Closed, true, 0),
@@ -319,16 +433,24 @@ fn a_start_that_holds_its_groups_state_resumes_it_and_nobody_starts_a_second() {
             (3, WAIT, false),
             Rule::Closed,
         );
-        holds(&run(&[three], "three hold the state"));
+        holds(&run(&[three.clone()], "three hold the state"));
+        let crash = Setting {
+            crashes: 1,
+            ..three
+        };
+        holds(&run(&[crash], "three hold the state, 1 crash"));
+        holds(&run(&a_group_restarts(4, 0), "a group of four restarts"));
     }
 }
 
 /// The planted rules: a start that holds its group's state and does as
 /// its setting says, as one without, fails with it, or waits for ever with
 /// the worker in limbo that waits for it; one that leaves out the
-/// addresses of its record resumes apart from a member alive; and, in the
-/// sweeps of protocol.yml, one that resumes while another still says it
-/// does resumes next to it. A give-way that never lapses is found by the
+/// addresses of its record resumes apart from a member alive; one that
+/// takes no census of its record waits for ever, given no address; one
+/// that follows nobody resumes apart from one whose record holds it; and,
+/// in the sweeps of protocol.yml, one that resumes while another still
+/// says it does resumes next to it. A give-way that never lapses is found by the
 /// unit tests of the machine: a stop for good of a worker that admitted
 /// another leaves that one in limbo for ever in this composite, which has
 /// no group left to convict it.
@@ -352,11 +474,16 @@ fn a_start_that_holds_its_groups_state_and_does_not_resume_is_found() {
         "Unremembered",
         "0 resumes",
     );
-    if full() {
-        found(
-            a_resumer_that_does_not_reach_the_first(Rule::Twice),
-            "Twice",
-            "resumes, and",
-        );
-    }
+    found(
+        records_that_differ(Rule::Uncounted),
+        "Uncounted",
+        "waits for ever",
+    );
+    let following = run(&records_that_differ(Rule::Following), "Following");
+    assert!(
+        (following.broken.iter()).any(|(s, _)| !neither_holds_the_other(s)),
+        "Following: {:?}",
+        following.broken.first()
+    );
+    found(one_way(Rule::Twice), "Twice", "apart from");
 }

@@ -397,8 +397,14 @@ async fn a_new_start_of_a_worker_replaces_the_earlier_one_at_once() {
     assert!(!second.closed.load(Ordering::Relaxed));
     // A new start joins: admitted, and both links of the old one close.
     let (third, c) = link_asking(&mesh, peer, 8 << 32, Some(wire::Asks::Join));
-    c.send(wire::encode(&Frame::Join(wire::Join { id: 5 })).unwrap())
-        .unwrap();
+    c.send(
+        wire::encode(&Frame::Join(wire::Join {
+            id: 5,
+            holds: false,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
     until("the join is answered", || {
         third
             .sent
@@ -433,8 +439,14 @@ async fn a_worker_of_another_version_is_refused() {
     for version in [wire::VERSION - 1, wire::VERSION + 1] {
         let peer = PeerKey::generate().unwrap().peer_id();
         let (link, tx) = link_of_version(&mesh, peer, 7, version);
-        tx.send(wire::encode(&Frame::Join(wire::Join { id: 5 })).unwrap())
-            .unwrap();
+        tx.send(
+            wire::encode(&Frame::Join(wire::Join {
+                id: 5,
+                holds: false,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
         until("the link closes", || link.closed.load(Ordering::Relaxed)).await;
         let sent = link.sent.lock().unwrap();
         assert!(

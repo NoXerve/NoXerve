@@ -96,6 +96,12 @@ pub(crate) enum Rule {
     /// Planted: a start leaves out the addresses its record of the group
     /// holds.
     Unremembered,
+    /// Planted: a start that holds stored membership takes no census of
+    /// its record: it decides by its set alone.
+    Uncounted,
+    /// Planted: a start that holds stored membership follows nobody: it
+    /// claims, and resumes once every address of its record answered.
+    Following,
 }
 
 impl Rule {
@@ -120,20 +126,27 @@ impl Rule {
             | Rule::Unresumed
             | Rule::Twice
             | Rule::Sticky
-            | Rule::Unremembered => closed,
+            | Rule::Unremembered
+            | Rule::Uncounted
+            | Rule::Following => closed,
             Rule::Joining => on(me).is_some(),
             Rule::Waiting => on(me).is_some_and(|w| w.into_iter().all(|s| on(s).is_some())),
         }
     }
 }
 
+/// The placement seed of the group in the composite.
+pub(super) const SEED: &[u8] = b"model";
+
 pub(super) fn config(worker: u64, founding: Founding) -> Config {
     Config {
         me: start(worker, 1),
         founding,
         stored: false,
-        recency: 0,
-        deferred: Vec::new(),
+        record: Vec::new(),
+        given: usize::MAX,
+        seed: SEED.to_vec(),
+        bound: crate::wire::MAX_REPORTS,
         attempts: ATTEMPTS,
         rule: Rule::Closed,
     }
@@ -152,7 +165,7 @@ pub(super) fn report(worker: u64, number: u64, on: Option<&[u64]>) -> Report {
         number,
         founds: false,
         resumes: false,
-        recency: 0,
+        holds: false,
         on: on.map(|on| on.iter().map(|&w| start(w, 1)).collect()),
     }
 }
@@ -208,9 +221,20 @@ struct Setting {
     /// Whether the addresses of every worker lead to every other: then no
     /// worker resumes or founds a group while another is in one.
     one: bool,
-    /// The addresses of each worker's record, asked once no other can
-    /// admit: by a start without its state too. None if empty.
+    /// The members of each worker's record that are not among the addresses
+    /// it is given: the census alone asks them, and they come after the
+    /// given ones. A subset of its addresses; none if empty.
     remembered: Vec<BTreeSet<usize>>,
+    /// The members of each worker's record among the addresses it is
+    /// given; if empty, every worker's record holds all its addresses.
+    recorded: Vec<BTreeSet<usize>>,
+    /// The most reports a set holds, below [`crate::wire::MAX_REPORTS`] to
+    /// try the bound in a small group.
+    bound: Option<usize>,
+    /// Whether the whole group restarts: every member begins fallen, and
+    /// comes back with its data directory unless `amnesia` or `lost` say
+    /// otherwise.
+    whole: bool,
     /// The one member that loses its data directory as it crashes.
     lost: Option<usize>,
 }
@@ -358,17 +382,46 @@ impl Setting {
     /// The join of worker `i` as the start `incarnation`, with stored
     /// membership of the group if `stored`.
     fn join(&self, i: usize, incarnation: u64, stored: Option<u64>) -> Join {
-        let remembered = self.remembered.get(i).into_iter().flatten();
+        let record = self.record(i).into_iter();
         let config = Config {
             me: start(i as u64, incarnation),
             founding: self.founding(i).expect("a joining worker"),
             stored: stored.is_some(),
-            recency: stored.unwrap_or(0),
-            deferred: remembered.map(|&j| self.place(i, j)).collect(),
+            record: record.map(|j| (self.place(i, j), j as u64)).collect(),
+            given: self.addresses[i].len() - self.census(i).count(),
+            seed: SEED.to_vec(),
+            bound: self.bound.unwrap_or(crate::wire::MAX_REPORTS),
             attempts: self.attempts,
             rule: self.rule,
         };
         Join::new(config, (0..self.addresses[i].len()).collect())
+    }
+
+    /// The members of worker `i`'s record: its addresses, unless the
+    /// setting gives records.
+    pub(super) fn record(&self, i: usize) -> BTreeSet<usize> {
+        if self.recorded.is_empty() {
+            return self.addresses[i].clone();
+        }
+        let of = |v: &Vec<BTreeSet<usize>>| v.get(i).cloned().unwrap_or_default();
+        &of(&self.remembered) | &of(&self.recorded)
+    }
+
+    /// The addresses of worker `i` that the census alone asks.
+    fn census(&self, i: usize) -> impl Iterator<Item = &usize> {
+        self.remembered.get(i).into_iter().flatten()
+    }
+
+    /// The worker at place `place` of the addresses of `i`: those it is
+    /// given first, then those the census alone asks, each by worker.
+    fn at(&self, i: usize, place: usize) -> usize {
+        let census = self.remembered.get(i);
+        let is_census = |j: &&usize| census.is_some_and(|c| c.contains(j));
+        let given = self.addresses[i].iter().filter(|j| !is_census(j));
+        *given
+            .chain(self.addresses[i].iter().filter(is_census))
+            .nth(place)
+            .expect("an address")
     }
 
     /// Whether member `j` comes back without its data directory.
@@ -376,11 +429,10 @@ impl Setting {
         self.amnesia || self.lost == Some(j)
     }
 
-    /// The place of worker `j` in the addresses of `i`.
+    /// The place of worker `j` in the addresses of `i` ([`Setting::at`]).
     fn place(&self, i: usize, j: usize) -> usize {
-        self.addresses[i]
-            .iter()
-            .position(|&a| a == j)
+        (0..self.addresses[i].len())
+            .find(|&p| self.at(i, p) == j)
             .expect("an address")
     }
 
@@ -390,6 +442,7 @@ impl Setting {
             workers: (0..n)
                 .map(|i| match self.founding[i] {
                     Some(_) => Worker::Joining(self.join(i, 1, None)),
+                    None if self.whole => Worker::Fallen,
                     None => Worker::Member,
                 })
                 .collect(),
@@ -445,7 +498,8 @@ impl World {
             let Worker::Joining(join) = &self.workers[i] else {
                 continue;
             };
-            for (place, &j) in s.addresses[i].iter().enumerate() {
+            for &j in &s.addresses[i] {
+                let place = s.place(i, j);
                 if s.can_reach(i, j)
                     && self.is_up(j)
                     && (settled || !(join.is_settled(place) || self.revived.contains(&j)))
@@ -536,7 +590,7 @@ impl World {
         let mut out = Vec::new();
         join.step(input, &mut out);
         for o in out {
-            let to = |place: usize| *s.addresses[i].iter().nth(place).expect("an address");
+            let to = |place: usize| s.at(i, place);
             match o {
                 Output::Ask(place) => {
                     self.links.insert((i, to(place)), Link::Asked);
@@ -799,7 +853,15 @@ impl World {
                 match link {
                     Link::Asked if up && !admits => {
                         self.learn(j, i);
-                        return self.input(s, j, Input::Asked(i as u64));
+                        // One that holds the group's state says which worker
+                        // it is; one the record of the start it asks does
+                        // not hold is counted by that start's census.
+                        let holder = self.holds_state(i).then(|| Holder {
+                            worker: i as u64,
+                            at: (!s.record(j).contains(&i) && s.addresses[j].contains(&i))
+                                .then(|| s.place(j, i)),
+                        });
+                        return self.input(s, j, Input::Asked(i as u64, holder));
                     }
                     Link::Open(frames) if !frames.is_empty() => {
                         let (from, reports) = frames.pop_front().expect("a frame");
@@ -941,6 +1003,9 @@ fn sweep_settings(
             one: false,
             remembered: Vec::new(),
             lost: None,
+            recorded: Vec::new(),
+            bound: None,
+            whole: false,
         }));
     }
     settings
@@ -983,7 +1048,12 @@ fn the_join_machine_obeys_the_laws_of_state_machines() {
                         .collect(),
                 },
                 6 => silent(at),
-                7 | 8 => Input::Asked(below(3)),
+                7 => Input::Asked(below(3), None),
+                8 => {
+                    let (link, worker, at) = (below(3), 2 + below(4), below(4) as usize);
+                    let at = (at < 3).then_some(at);
+                    Input::Asked(link, Some(Holder { worker, at }))
+                }
                 9 => Input::Gone(below(3)),
                 10 => Input::Raised {
                     at: (below(4) > 0).then_some(at),

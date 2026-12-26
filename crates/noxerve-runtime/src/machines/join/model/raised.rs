@@ -164,6 +164,9 @@ fn members_that_crash(founding: Option<Founding>, rule: Rule) -> Vec<Setting> {
         one: false,
         remembered: Vec::new(),
         lost: None,
+        recorded: Vec::new(),
+        bound: None,
+        whole: false,
     };
     let mut settings = vec![setting(1, 0)];
     if full() {

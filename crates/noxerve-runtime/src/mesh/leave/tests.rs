@@ -109,7 +109,7 @@ fn leave(mesh: &Arc<Mesh>) -> tokio::task::JoinHandle<Handover> {
 
 /// A frame for a link to carry.
 fn frame(id: u64) -> Frame {
-    Frame::Join(wire::Join { id })
+    Frame::Join(wire::Join { id, holds: false })
 }
 
 /// Takes every frame from `end` until the link closes.

@@ -18,8 +18,9 @@
 //! its start until the last one that it causes, so neither membership nor
 //! the messages that open a link are in it; those are in what an idle
 //! worker sends, and the count of open links goes with them. What it costs
-//! to replace a lost holder is in [`lost`], and what it costs a group to
-//! form, until it is quiet, in [`forms`].
+//! to replace a lost holder is in [`lost`], what it costs a group to form,
+//! until it is quiet, in [`forms`], and what it costs a whole group to come
+//! back from a restart in [`restarts`].
 //!
 //! Each part of the count runs in a world of its own, built from the same
 //! seed ([`Part`]), so a change to one mechanism moves only the counts of
@@ -33,6 +34,7 @@ mod forms;
 mod least;
 mod lost;
 mod promises;
+mod restarts;
 
 use crate::sim::meter::{Count, Of, Sent, all};
 
@@ -130,6 +132,17 @@ struct Counted {
 
 impl Counted {
     async fn start(&self, machine: u64) {
+        // Through up to three others, spread over the group.
+        let there: Vec<u64> = (self.workers().iter()).map(|(h, _)| h.machine).collect();
+        let before = there.len() as u64;
+        let through: BTreeSet<u64> = (0..before.min(3))
+            .map(|i| there[((machine * 7 + i * 13) % before) as usize])
+            .collect();
+        self.start_through(machine, through).await;
+    }
+
+    /// Starts the worker of `machine`, given the addresses of `through`.
+    async fn start_through(&self, machine: u64, through: BTreeSet<u64>) {
         let key = World::key(machine);
         let home = self.world.home(machine, &key);
         let functions = Functions::new()
@@ -154,12 +167,6 @@ impl Counted {
             .hold("lead")
             .functions(functions)
             .driver(home.driver());
-        // Through up to three others, spread over the group.
-        let there: Vec<u64> = (self.workers().iter()).map(|(h, _)| h.machine).collect();
-        let before = there.len() as u64;
-        let through: BTreeSet<u64> = (0..before.min(3))
-            .map(|i| there[((machine * 7 + i * 13) % before) as usize])
-            .collect();
         for other in through {
             builder = builder.join(format!("quic://127.0.0.1:{other}"));
         }
@@ -567,16 +574,19 @@ enum Part {
     Operations,
     Maps,
     Losses,
+    /// Every worker crashes at once, and starts again with its data.
+    Restarts,
 }
 
 impl Part {
-    const ALL: [(Part, &'static str); 6] = [
+    const ALL: [(Part, &'static str); 7] = [
         (Part::Forms, "forms"),
         (Part::Idle, "idle"),
         (Part::Contested, "contested"),
         (Part::Operations, "operations"),
         (Part::Maps, "maps"),
         (Part::Losses, "losses"),
+        (Part::Restarts, "restarts"),
     ];
 
     /// The parts that `NOXERVE_COUNT_PARTS` names, by the names of
@@ -664,6 +674,9 @@ fn counted_in(members: u64, seed: u64, part: Part) -> Map<String, Json> {
             Part::Losses => {
                 let said = |what: &str| eprintln!("{members} members, seed {seed}: {what}");
                 costs.extend(group.losses(&said).await);
+            }
+            Part::Restarts => {
+                costs.insert(restarts::RESTARTS.into(), group.restarts().await);
             }
         }
         told();

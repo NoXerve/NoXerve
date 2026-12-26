@@ -49,6 +49,9 @@ fn two_founders(rule: Rule) -> Setting {
         one: false,
         remembered: Vec::new(),
         lost: None,
+        recorded: Vec::new(),
+        bound: None,
+        whole: false,
     }
 }
 

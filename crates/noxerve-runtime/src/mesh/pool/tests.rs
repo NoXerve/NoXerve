@@ -188,8 +188,14 @@ async fn a_question_on_a_link_that_serves_is_refused_and_it_serves_on() {
     };
     tx.send(wire::encode(&Frame::WatchStart(watch)).unwrap())
         .unwrap();
-    tx.send(wire::encode(&Frame::Join(wire::Join { id: 2 })).unwrap())
-        .unwrap();
+    tx.send(
+        wire::encode(&Frame::Join(wire::Join {
+            id: 2,
+            holds: false,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
     round_trip(&fed, &tx, 3).await;
     let refused = |id| {
         let sent = fed.sent.lock().unwrap();

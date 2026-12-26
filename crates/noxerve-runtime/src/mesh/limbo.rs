@@ -34,8 +34,9 @@ pub(crate) struct Limbo {
 
 /// What a worker in limbo hears of.
 pub(crate) enum Heard {
-    /// A worker asks on this link to be admitted, with this request id.
-    Asked(Arc<Link>, u64),
+    /// A worker asks on this link to be admitted, with this request id;
+    /// whether it holds stored membership of the group.
+    Asked(Arc<Link>, u64, bool),
     /// That link closed.
     Gone(u64),
     /// The request numbered so, to this address, was answered.
@@ -135,10 +136,13 @@ impl Task {
 
     fn take(&mut self, mesh: &Arc<Mesh>, heard: Heard) {
         let input = match heard {
-            Heard::Asked(link, id) => {
+            Heard::Asked(link, id, holds) => {
                 let at = link.id;
+                let listen = link.listen();
+                let holder = holds
+                    .then(|| joining::holder(&mut self.config, link.worker, listen.as_deref()));
                 self.askers.insert(at, (link, id));
-                join::Input::Asked(at)
+                join::Input::Asked(at, holder)
             }
             Heard::Gone(link) => {
                 self.askers.remove(&link);

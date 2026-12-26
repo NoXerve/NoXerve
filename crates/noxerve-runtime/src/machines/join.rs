@@ -49,7 +49,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use noxerve_machine::Machine;
 
-use crate::wire::{MAX_REPORTS, Report, Start};
+use crate::wire::{Report, Start};
 use crate::worker::Founding;
 
 /// The attempts at one address without an answer that settle it.
@@ -111,8 +111,9 @@ pub(crate) enum Input {
     Unanswered(usize, String),
     /// The address has not answered within [`ASK_TICKS`]; it may still.
     Late(usize),
-    /// A worker asks this one to admit it, on this link.
-    Asked(u64),
+    /// A worker asks this one to admit it, on this link; if it holds
+    /// stored membership of the group, which worker it is.
+    Asked(u64, Option<Holder>),
     /// The link of a worker that asked closed.
     Gone(u64),
     /// The worker cannot go on with its start.
@@ -128,6 +129,18 @@ pub(crate) enum Input {
     /// address if a member said that start is gone, and no later start of
     /// it is known: no silence there settles it.
     Again(Option<usize>),
+}
+
+/// A worker that asks to be admitted, and holds stored membership of the
+/// group (protocol.md, section 2.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Holder {
+    /// Its worker id.
+    pub(crate) worker: u64,
+    /// The place of its address among the addresses, if this start's record
+    /// does not hold it: one past the last if the address is new to it.
+    /// The census then counts it as a member of the record.
+    pub(crate) at: Option<usize>,
 }
 
 /// One output of the `join` state machine.
@@ -177,6 +190,10 @@ enum At {
     Waiting(Start, Reports),
     /// Asked again after a pause.
     Pausing,
+    /// An address of the record answered that its start joins itself, and
+    /// its link was dropped: what it said of itself is kept
+    /// ([`Address::noted`]).
+    Noted,
     /// Its worker admitted this start, while a request made before a raise
     /// still waits for its answer.
     Held,
@@ -195,10 +212,12 @@ struct Address {
     earlier: bool,
     /// It is kept: only an answer settles it, never silence.
     kept: bool,
-    /// It is one that the record of the group holds: it is asked only once
-    /// no address that is not one can admit this start
-    /// ([`Config::deferred`]).
-    deferred: bool,
+    /// It is an address of the record of the group that the program did not
+    /// give: asked by the census alone, and its reports are not in the set
+    /// ([`Join::census`]).
+    census: bool,
+    /// What its start last said of itself, once its link was dropped.
+    noted: Option<Report>,
     /// Why the last attempt got no answer.
     why: String,
 }
@@ -213,14 +232,17 @@ pub(crate) struct Config {
     /// Whether it holds stored membership of its group: it resumes that
     /// group rather than fail or found, and never fails by a closed set.
     pub(crate) stored: bool,
-    /// How recent that stored membership is: the starts of its group's
-    /// workers that its record had heard of. Of two starts that resume,
-    /// the more recent goes first.
-    pub(crate) recency: u64,
-    /// The addresses its record holds: those of its group's members, as it
-    /// last knew them. It asks them only once none of its other addresses
-    /// can admit it, so that it resumes only once they are settled too.
-    pub(crate) deferred: Vec<usize>,
+    /// The members its record of the group holds: the place of each one's
+    /// address among the addresses, and its worker id. Those that are not
+    /// among the addresses the program gave are asked by the census alone.
+    pub(crate) record: Vec<(usize, u64)>,
+    /// The places of the addresses that the program gave.
+    pub(crate) given: usize,
+    /// The group's placement seed: the ranks of starts that resume are
+    /// drawn from it ([`resume_rank`]).
+    pub(crate) seed: Vec<u8>,
+    /// The most reports a set holds: [`crate::wire::MAX_REPORTS`].
+    pub(crate) bound: usize,
     /// The attempts that settle an address: [`ATTEMPTS`].
     pub(crate) attempts: u32,
     /// The rule the machine founds by, to plant a wrong one.
@@ -251,6 +273,71 @@ pub(crate) struct Join {
     yields: Option<(Rank, Start)>,
     /// What this worker told the program its founding waits on.
     waits: Option<Start>,
+    /// The members of the record and this start, by rank: each one's rank,
+    /// worker id and address, none for this start's own. The parent of the
+    /// one at place `p > 0` is at `(p - 1) / 2`.
+    heap: Vec<(u64, u64, Option<usize>)>,
+    /// The links of the workers that asked and hold stored membership of
+    /// the group.
+    holders: BTreeSet<u64>,
+}
+
+impl Address {
+    /// An address not asked yet.
+    fn new() -> Self {
+        Address {
+            at: At::Ready,
+            failed: 0,
+            refused: false,
+            earlier: false,
+            kept: false,
+            census: false,
+            noted: None,
+            why: String::new(),
+        }
+    }
+}
+
+/// Where the census of the record stands (protocol.md, section 2.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Census {
+    /// This start holds no stored membership: it takes none.
+    Off,
+    /// It follows the start at this address, a member of the record that
+    /// holds the group's state: it waits for it, and never resumes.
+    Follows(usize),
+    /// It asks these addresses of the record before it knows; `true` once
+    /// it is the first of its record that holds the group's state, and asks
+    /// the rest.
+    Asks(Vec<usize>, bool),
+    /// Every address of the record is settled, or answered by a start
+    /// that holds no state or follows another: it may resume.
+    Done,
+}
+
+/// What an address of the record said.
+enum Seen {
+    /// Nothing yet.
+    Unknown,
+    /// Nothing, after every attempt, or a refusal.
+    Silent,
+    /// Its start holds the group's state.
+    Holder,
+    /// Its start holds no state, or its worker admitted this one.
+    Other,
+}
+
+/// The rank of `worker` among starts that resume, in the group whose
+/// placement seed is `seed`: the draw `resume-rank` at the worker id as
+/// eight bytes, big-endian, counter 0 (protocol.md, sections 2.5 and 6.10).
+pub(crate) fn resume_rank(seed: &[u8], worker: u64) -> u64 {
+    use noxerve_placement::draw::{DrawKey, Purpose, draw};
+    draw(
+        &DrawKey::derive(seed),
+        &worker.to_be_bytes(),
+        Purpose::ResumeRank,
+        0,
+    )
 }
 
 /// How a join ended.
@@ -296,24 +383,14 @@ fn forget(root: Start, known: &mut Reports) {
 }
 
 /// The rank of a claim: of two, the smaller goes first. A start that
-/// resumes ranks before one that founds; of two that resume, the one whose
-/// stored membership is the more recent goes first (protocol.md, section
-/// 2.5).
+/// resumes ranks before one that founds; of two that resume, the one of the
+/// smaller [`resume_rank`] goes first (protocol.md, section 2.5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct Rank(u8, std::cmp::Reverse<u64>);
+struct Rank(u8, u64);
 
 impl Rank {
     /// Below every claim.
-    const MAX: Rank = Rank(u8::MAX, std::cmp::Reverse(0));
-}
-
-/// The rank of what `report` claims, if it claims anything.
-fn rank(report: &Report) -> Option<Rank> {
-    match (report.resumes, report.founds) {
-        (true, _) => Some(Rank(0, std::cmp::Reverse(report.recency))),
-        (false, true) => Some(Rank(1, std::cmp::Reverse(0))),
-        (false, false) => None,
-    }
+    const MAX: Rank = Rank(u8::MAX, 0);
 }
 
 impl Join {
@@ -331,23 +408,12 @@ impl Join {
             number: 1,
             founds: config.founding == Founding::Found,
             resumes: config.stored,
-            recency: if config.stored { config.recency } else { 0 },
+            holds: config.stored,
             on: None,
         };
         let mut join = Self {
             config,
-            addresses: vec![
-                Address {
-                    at: At::Ready,
-                    failed: 0,
-                    refused: false,
-                    earlier: false,
-                    kept: false,
-                    deferred: false,
-                    why: String::new(),
-                };
-                order.len()
-            ],
+            addresses: vec![Address::new(); order.len()],
             queue: order.clone().into(),
             order,
             report,
@@ -357,27 +423,125 @@ impl Join {
             end: None,
             yields: None,
             waits: None,
+            heap: Vec::new(),
+            holders: BTreeSet::new(),
         };
-        for &i in &join.config.deferred {
-            if let Some(a) = join.addresses.get_mut(i) {
-                a.deferred = true;
-                // Planted: the addresses of the record are left out, as
-                // settled without an answer.
-                #[cfg(test)]
-                if join.config.rule == model::Rule::Unremembered {
-                    a.failed = join.config.attempts;
-                    a.why = "left out".into();
-                    join.queue.retain(|&q| q != i);
+        if join.config.stored {
+            let seed = &join.config.seed;
+            let me = join.config.me.worker;
+            let mut heap = vec![(resume_rank(seed, me), me, None)];
+            for &(at, worker) in &join.config.record {
+                if worker != me && at < join.addresses.len() {
+                    heap.push((resume_rank(seed, worker), worker, Some(at)));
                 }
             }
+            heap.sort_unstable();
+            heap.dedup_by_key(|e| e.1);
+            join.heap = heap;
         }
+        let given = join.config.given;
+        for (i, a) in join.addresses.iter_mut().enumerate().skip(given) {
+            a.census = true;
+            // Planted: the addresses of the record are left out, as
+            // settled without an answer.
+            #[cfg(test)]
+            if join.config.rule == model::Rule::Unremembered {
+                a.failed = join.config.attempts;
+                a.why = "left out".into();
+                join.queue.retain(|&q| q != i);
+            }
+            #[cfg(not(test))]
+            let _ = (i, a);
+        }
+        // It claims from the first only if it is the first of its record
+        // that holds the group's state.
+        join.report.resumes = matches!(join.census(), Census::Done | Census::Asks(_, true));
         join
+    }
+
+    /// What the record's address `i` said ([`Seen`]).
+    fn seen(&self, i: usize) -> Seen {
+        let a = &self.addresses[i];
+        let own = match &a.at {
+            At::Waiting(start, reports) => reports.get(start),
+            At::Noted => a.noted.as_ref(),
+            At::Held => return Seen::Other,
+            _ if self.is_settled(i) => return Seen::Silent,
+            _ => return Seen::Unknown,
+        };
+        match own {
+            Some(r) if r.holds => Seen::Holder,
+            _ => Seen::Other,
+        }
+    }
+
+    /// Where the census of the record stands (protocol.md, section 2.5). A
+    /// start that holds stored membership follows the first start that
+    /// holds it too and whose record does not hold this worker; else its
+    /// nearest ancestor in the heap that holds it; else, asking the record
+    /// by rank, the first that holds it of a smaller rank. With none, it is
+    /// the first of its record that holds the group's state: it asks every
+    /// address of the record, and may resume once each is settled or
+    /// answered.
+    fn census(&self) -> Census {
+        if !self.config.stored || self.heap.is_empty() {
+            return Census::Off;
+        }
+        // Planted: no census, or one that follows nobody.
+        #[cfg(test)]
+        let (uncounted, following) = (
+            self.config.rule == model::Rule::Uncounted,
+            self.config.rule == model::Rule::Following,
+        );
+        #[cfg(not(test))]
+        let (uncounted, following) = (false, false);
+        if uncounted {
+            return Census::Done;
+        }
+        let at = |p: usize| self.heap[p].2.expect("a member of the record");
+        let pos = self
+            .heap
+            .iter()
+            .position(|e| e.2.is_none())
+            .expect("this start");
+        let holds = |p: usize| !following && matches!(self.seen(at(p)), Seen::Holder);
+        let mut p = pos;
+        while p > 0 {
+            p = (p - 1) / 2;
+            match self.seen(at(p)) {
+                Seen::Unknown => return Census::Asks(vec![at(p)], false),
+                Seen::Holder if !following => return Census::Follows(at(p)),
+                Seen::Holder | Seen::Silent | Seen::Other => {}
+            }
+        }
+        if let Some(p) = (0..pos).find(|&p| holds(p)) {
+            return Census::Follows(at(p));
+        }
+        // At most a few of the record at once, more in a large record.
+        let width = ASKS.max(self.heap.len().next_power_of_two().trailing_zeros() as usize);
+        let unknown = |range: std::ops::Range<usize>| -> Vec<usize> {
+            range
+                .filter(|&p| matches!(self.seen(at(p)), Seen::Unknown))
+                .map(at)
+                .take(width)
+                .collect()
+        };
+        let lower = unknown(0..pos);
+        if !lower.is_empty() {
+            return Census::Asks(lower, false);
+        }
+        let higher = unknown(pos + 1..self.heap.len());
+        match higher.is_empty() {
+            true => Census::Done,
+            false => Census::Asks(higher, true),
+        }
     }
 
     /// This machine, for the mesh to go on with once the door that ran it
     /// closes: those that asked the door ask the mesh again.
     pub(crate) fn handed(mut self) -> Self {
         self.askers.clear();
+        self.holders.clear();
         self
     }
 
@@ -391,6 +555,46 @@ impl Join {
     fn is_quiet(&self, i: usize) -> bool {
         let a = &self.addresses[i];
         !matches!(a.at, At::Waiting(..)) && (a.refused || a.failed >= self.config.attempts)
+    }
+
+    /// A worker that holds the group's state asked: if this start's record
+    /// does not hold it, the census counts it as a member of the record
+    /// from now on, at the place of its address, so that a start of a
+    /// smaller rank is never resumed past (protocol.md, section 2.5).
+    fn meet(&mut self, holder: Holder) {
+        let Some(at) = holder.at.filter(|_| self.config.stored) else {
+            return;
+        };
+        if at == self.addresses.len() {
+            self.addresses.push(Address {
+                census: true,
+                ..Address::new()
+            });
+            self.order.push(at);
+            self.queue.push_back(at);
+        }
+        if at < self.addresses.len() && !self.heap.iter().any(|e| e.1 == holder.worker) {
+            let entry = (
+                resume_rank(&self.config.seed, holder.worker),
+                holder.worker,
+                Some(at),
+            );
+            let place = self.heap.partition_point(|e| *e < entry);
+            self.heap.insert(place, entry);
+        }
+    }
+
+    /// Whether the census alone asks address `i`: one of the record's that
+    /// it was not given, while it holds stored membership. One that lost
+    /// it asks them as the others.
+    fn counts(&self, i: usize) -> bool {
+        self.config.stored && self.addresses[i].census
+    }
+
+    /// Whether it follows a start of its record ([`Census::Follows`]).
+    #[cfg(test)]
+    pub(super) fn follows(&self) -> bool {
+        matches!(self.census(), Census::Follows(_))
     }
 
     /// Whether an address that only an answer settles is not settled.
@@ -436,6 +640,7 @@ impl Join {
         let mut on = BTreeSet::new();
         for (i, a) in self.addresses.iter().enumerate() {
             match &a.at {
+                _ if self.counts(i) => {}
                 At::Waiting(start, _) => {
                     on.insert(*start);
                 }
@@ -443,16 +648,42 @@ impl Join {
                 _ => return None,
             }
         }
+        // The start it follows can still admit it; while the census asks,
+        // anyone may.
+        match self.census() {
+            Census::Off | Census::Done => {}
+            Census::Asks(..) => return None,
+            Census::Follows(i) => match &self.addresses[i].at {
+                At::Waiting(start, _) => {
+                    on.insert(*start);
+                }
+                _ => return None,
+            },
+        }
         Some(on.into_iter().collect())
     }
 
     /// The newest reports of the starts this worker depends on, and its
-    /// own, with `on` in it.
+    /// own, with `on` in it. A start that holds stored membership keeps
+    /// only the own reports of the starts it asked: it decides by them and
+    /// by its census, so that its set stays as small as its addresses in a
+    /// group of any size.
     fn known(&self, on: Option<Vec<Start>>) -> Reports {
         let mut known = Reports::new();
-        for a in &self.addresses {
-            if let At::Waiting(_, reports) = &a.at {
-                merge(&mut known, reports.values());
+        // Of the addresses the census alone asks, only the start it follows
+        // counts: the others say only whether they hold the group's state.
+        let follows = match self.census() {
+            Census::Follows(i) => Some(i),
+            _ => None,
+        };
+        for (i, a) in self.addresses.iter().enumerate() {
+            if let At::Waiting(start, reports) = &a.at
+                && (!self.counts(i) || follows == Some(i))
+            {
+                match self.config.stored {
+                    true => merge(&mut known, reports.get(start)),
+                    false => merge(&mut known, reports.values()),
+                }
             }
         }
         known.insert(
@@ -491,7 +722,7 @@ impl Join {
             number: 1,
             founds: self.report.founds,
             resumes: false,
-            recency: 0,
+            holds: false,
             on: None,
         };
         let asked = true;
@@ -516,9 +747,15 @@ impl Join {
                     self.addresses[i].at = At::Ready;
                     self.queue.push_back(i);
                 }
+                // What the census noted counts no more: it is asked again.
+                At::Noted => {
+                    (self.addresses[i].at, self.addresses[i].noted) = (At::Ready, None);
+                    self.queue.push_back(i);
+                }
                 _ => {}
             }
         }
+        self.heap.clear();
     }
 
     /// Whether a request made before a raise still waits for its answer.
@@ -565,15 +802,28 @@ impl Join {
 
     /// Asks the addresses that are next, those that are not settled first.
     fn ask(&mut self, out: &mut Vec<Output>) {
-        let mut asked = self.addresses.iter().filter(|a| a.at == At::Asked).count();
-        // The addresses of the record wait while another may admit.
-        let open = |j: &Self, i: usize| {
-            !j.addresses[i].deferred
-                && !j.is_settled(i)
-                && !matches!(j.addresses[i].at, At::Waiting(..))
+        // The census asks the addresses of the record it stands on, and the
+        // start it follows again if its link was dropped.
+        let wanted = match self.census() {
+            Census::Asks(asks, _) => asks,
+            Census::Follows(i) if self.addresses[i].at == At::Noted => {
+                self.addresses[i].at = At::Ready;
+                self.queue.push_back(i);
+                vec![i]
+            }
+            _ => Vec::new(),
         };
-        let defer = (0..self.addresses.len()).any(|i| open(self, i));
-        let askable = |j: &Self, i: usize| !(defer && j.addresses[i].deferred);
+        for i in wanted {
+            if let Some(next) = self.queue.iter().position(|&q| q == i) {
+                self.queue.remove(next);
+                self.addresses[i].at = At::Asked;
+                out.push(Output::Ask(i));
+            }
+        }
+        let mut asked = (0..self.addresses.len())
+            .filter(|&i| self.addresses[i].at == At::Asked && !self.counts(i))
+            .count();
+        let askable = |j: &Self, i: usize| !j.counts(i);
         while asked < ASKS {
             let candidates = || {
                 self.queue
@@ -599,6 +849,12 @@ impl Join {
     fn decide(&mut self, known: &Reports, out: &mut Vec<Output>) {
         let me = self.config.me;
         let (set, closed) = closure(me, known);
+        // One that holds stored membership keeps only the reports of the
+        // starts it asked: nobody else can admit it once each answered.
+        let closed = match self.config.stored {
+            true => known.get(&me).is_some_and(|r| r.on.is_some()),
+            false => closed,
+        };
         #[cfg(test)]
         let closed = self.config.rule.closed(closed, me, known);
         if self.config.stored || self.config.founding == Founding::Found {
@@ -661,12 +917,22 @@ impl Join {
                     && noxerve_replication::starts_after(s.incarnation, y.incarnation)
             })
         };
-        let others: BTreeSet<(Rank, Start)> = set
-            .iter()
-            .filter(|&s| s.worker != me.worker && !passed(s))
-            .filter_map(|s| Some((rank(known.get(s)?)?, *s)))
+        // The claimants of its set, and those among the addresses the census
+        // alone asks that still claim.
+        let contacts: BTreeMap<Start, Report> = (0..self.addresses.len())
+            .filter(|&i| self.counts(i))
+            .filter_map(|i| match &self.addresses[i].at {
+                At::Waiting(start, reports) => Some((*start, reports.get(start)?.clone())),
+                _ => None,
+            })
             .collect();
-        let mine = (rank(&self.claimed()).unwrap_or(Rank::MAX), me);
+        let report_of = |s: &Start| known.get(s).or_else(|| contacts.get(s));
+        let others: BTreeSet<(Rank, Start)> = (set.iter().chain(contacts.keys()))
+            .filter(|&s| s.worker != me.worker && !passed(s))
+            .filter_map(|s| Some((self.rank(report_of(s)?)?, *s)))
+            .collect();
+        let census = self.census();
+        let mine = (self.rank(&self.claimed()).unwrap_or(Rank::MAX), me);
         #[cfg(test)]
         let rule = self.config.rule;
         #[cfg(test)]
@@ -685,7 +951,8 @@ impl Join {
             return;
         }
         // A give-way to a resumer that can no longer resume lapses.
-        let lapses = |&(r, y): &(Rank, Start)| r.0 == 0 && (passed(&y) || !set.contains(&y));
+        let gone = |y: &Start| !set.contains(y) && !contacts.contains_key(y);
+        let lapses = |&(r, y): &(Rank, Start)| r.0 == 0 && (passed(&y) || gone(&y));
         #[cfg(test)]
         let lapses = |y: &(Rank, Start)| rule != model::Rule::Sticky && lapses(y);
         if self.yields.as_ref().is_some_and(lapses) {
@@ -713,11 +980,18 @@ impl Join {
         let alone = others.is_empty() && !lapsing;
         #[cfg(test)]
         let alone = alone || (rule == model::Rule::Twice && self.config.stored);
+        // A start depends on it: one of its set whose report leads to it,
+        // one that holds the group's state and asked it, or one of its
+        // record that holds the group's state, which follows it.
         let depended = || {
             set.iter()
                 .any(|s| s.worker != me.worker && !passed(s) && closure(*s, known).0.contains(&me))
+                || !self.holders.is_empty()
+                || (0..self.addresses.len())
+                    .any(|i| self.counts(i) && matches!(self.seen(i), Seen::Holder))
         };
-        if self.config.stored && closed && free && alone && depended() {
+        let first = matches!(census, Census::Done | Census::Asks(_, true));
+        if self.config.stored && closed && free && alone && census == Census::Done && depended() {
             self.end = Some(End::InGroup);
             out.push(Output::Resumed);
             return;
@@ -730,7 +1004,9 @@ impl Join {
         let founds = founder && free;
         #[cfg(test)]
         let founds = founds || (founder && rule == model::Rule::Loud);
-        let resumes = self.config.stored && free;
+        // It claims once it is the first of its record that holds the
+        // group's state.
+        let resumes = self.config.stored && free && first;
         if (founds, resumes) != (self.report.founds, self.report.resumes) {
             self.report.founds = founds;
             self.report.resumes = resumes;
@@ -741,7 +1017,15 @@ impl Join {
                 .copied()
                 .find(|s| known.get(s).is_none_or(|r| r.on.is_none()) && *s != me)
         };
+        let followed = match census {
+            Census::Follows(i) => match &self.addresses[i].at {
+                At::Waiting(start, _) => Some(*start),
+                _ => None,
+            },
+            _ => None,
+        };
         let waits = (self.yields.map(|(_, s)| s))
+            .or(followed)
             .or_else(|| others.first().map(|&(_, s)| s))
             .or_else(open);
         #[cfg(test)]
@@ -749,6 +1033,37 @@ impl Join {
         if waits != self.waits {
             self.waits = waits;
             out.push(Output::Waits(waits));
+        }
+    }
+
+    /// The rank of what `report` claims, if it claims anything.
+    fn rank(&self, report: &Report) -> Option<Rank> {
+        match (report.resumes, report.founds) {
+            (true, _) => Some(Rank(0, resume_rank(&self.config.seed, report.of.worker))),
+            (false, true) => Some(Rank(1, 0)),
+            (false, false) => None,
+        }
+    }
+
+    /// Drops the links of the addresses the census alone asks whose start
+    /// neither claims nor is followed: what it said is kept.
+    fn note(&mut self, out: &mut Vec<Output>) {
+        let follows = match self.census() {
+            Census::Follows(i) => Some(i),
+            _ => None,
+        };
+        for i in 0..self.addresses.len() {
+            let a = &self.addresses[i];
+            let At::Waiting(start, reports) = &a.at else {
+                continue;
+            };
+            let own = reports.get(start).cloned();
+            let claims = own.as_ref().is_some_and(|r| r.resumes || r.founds);
+            if self.counts(i) && follows != Some(i) && !claims {
+                let a = &mut self.addresses[i];
+                (a.at, a.noted) = (At::Noted, own);
+                out.push(Output::Drop(i));
+            }
         }
     }
 
@@ -785,7 +1100,7 @@ impl Join {
         let mut known = self.known(on.clone());
         // More than a frame carries: this worker says that anyone may
         // still admit it, so that nobody founds by what it cannot say.
-        let on = on.filter(|_| known.len() <= MAX_REPORTS);
+        let on = on.filter(|_| known.len() <= self.config.bound);
         if on != self.report.on {
             self.report.on = on;
             self.report.number += 1;
@@ -815,11 +1130,16 @@ impl Machine for Join {
             return;
         }
         match input {
-            Input::Asked(link) => {
+            Input::Asked(link, holder) => {
                 self.askers.insert(link, Reports::new());
+                if let Some(holder) = holder {
+                    self.holders.insert(link);
+                    self.meet(holder);
+                }
             }
             Input::Gone(link) => {
                 self.askers.remove(&link);
+                self.holders.remove(&link);
             }
             // Its report goes on past what it said before.
             Input::Again(kept) if self.end == Some(End::InGroup) => {
@@ -878,6 +1198,7 @@ impl Machine for Join {
                 out.push(Output::Found);
             }
             Input::Joining { at, from, reports } if self.awaits(at) => {
+                let bound = self.config.bound;
                 let a = &mut self.addresses[at];
                 let mut known = match std::mem::replace(&mut a.at, At::Asked) {
                     At::Waiting(start, known) if start == from => known,
@@ -888,7 +1209,7 @@ impl Machine for Join {
                 // It answered: whatever it lacked before, it is there.
                 a.failed = 0;
                 a.refused = false;
-                if known.contains_key(&from) && known.len() <= MAX_REPORTS {
+                if known.contains_key(&from) && known.len() <= bound {
                     a.at = At::Waiting(from, known);
                 } else {
                     a.failed = 1;
@@ -937,6 +1258,9 @@ impl Machine for Join {
             self.ask(out);
             let known = self.known(self.on());
             self.decide(&known, out);
+            if self.end.is_none() {
+                self.note(out);
+            }
         }
         if self.end != Some(End::Failed) {
             self.answer(out);

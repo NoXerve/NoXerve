@@ -54,7 +54,10 @@ fn frames_round_trip() {
         detail: BTreeMap::new(),
         asks: None,
     }));
-    round_trip(Frame::Join(Join { id: 1 }));
+    round_trip(Frame::Join(Join {
+        id: 1,
+        holds: false,
+    }));
     round_trip(Frame::Echo(crate::wire::Echo { id: 5 }));
     round_trip(Frame::Echoed(crate::wire::Echo { id: 5 }));
     round_trip(Frame::Drain(crate::wire::Drain {}));
@@ -70,7 +73,7 @@ fn frames_round_trip() {
                 number: 3,
                 founds: true,
                 resumes: false,
-                recency: 0,
+                holds: false,
                 on: Some(vec![start(4)]),
             },
             Report {
@@ -78,7 +81,7 @@ fn frames_round_trip() {
                 number: 1,
                 founds: false,
                 resumes: true,
-                recency: 7,
+                holds: true,
                 on: None,
             },
         ],

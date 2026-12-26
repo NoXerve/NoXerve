@@ -4,7 +4,7 @@
 //! of it holds stored membership of that group and knows its members'
 //! addresses ([`crate::stored`]).
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use super::Mesh;
 use crate::storage::StoragePath;
@@ -13,8 +13,8 @@ use crate::stored::{Record, changes};
 /// What the record holds, as this start wrote it.
 #[derive(Default)]
 pub(super) struct Recorded {
-    /// The addresses of the other members it holds.
-    addresses: BTreeSet<String>,
+    /// The other members it holds, with their addresses.
+    addresses: BTreeMap<u64, String>,
     /// How many bytes the file holds; none before it is written whole.
     size: usize,
     /// How many of them the record took when it was last written whole.
@@ -41,9 +41,11 @@ impl Mesh {
         self.rerecord_group();
     }
 
-    /// Records the change of the members of the view, if they changed: the
-    /// addresses that came and went, appended, and how recent the record
-    /// is. Once more was appended than the whole record takes, it writes
+    /// Records the change of the members, if they changed: those that came
+    /// or moved, and those that left on purpose or that the members' list
+    /// no longer holds, appended. A member that the group convicted stays,
+    /// so that a partition or a false verdict does not take it out. Once
+    /// more was appended than the whole record takes, it writes
     /// the whole record again instead. A record that cannot be written
     /// leaves the one before, and the program hears of it. A start that is
     /// over, or that a later one passed, writes none.
@@ -54,11 +56,11 @@ impl Mesh {
         if self.is_over() || self.is_passed() {
             return;
         }
-        let addresses: BTreeSet<String> = self
+        let addresses: BTreeMap<u64, String> = self
             .with_membership(|m| {
                 (m.members())
-                    .filter(|r| r.status.in_view() && r.id != self.me)
-                    .map(|r| r.addr.to_owned())
+                    .filter(|r| r.status != noxerve_membership::Status::Left && r.id != self.me)
+                    .map(|r| (r.id, r.addr.to_owned()))
                     .collect()
             })
             .unwrap_or_default();
@@ -69,14 +71,12 @@ impl Mesh {
         if recorded.size > 0 && recorded.addresses == addresses {
             return;
         }
-        let recency = self.starts.heard_count(self.incarnation);
-        let change = changes(&recorded.addresses, &addresses, recency);
+        let change = changes(&recorded.addresses, &addresses);
         let written = if recorded.size > 0 && recorded.size + change.len() <= 2 * recorded.whole {
             crate::stored::append(dir, &change).map(|()| recorded.size + change.len())
         } else {
             let record = Record {
                 seed: self.seed.clone(),
-                recency,
                 addresses: addresses.clone(),
             };
             let text = record.text();

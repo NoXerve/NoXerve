@@ -1,5 +1,5 @@
 {
-  "about": "Draws by pedigree (docs/protocol.md, section 6.10). keys: a group's placement seed (hex) and the draw key derived from it. draws: the seed, the pedigree (hex), the purpose label, the counter (decimal text, since it may pass 2^53), the draw as a 64-bit value in hex, and the index (value × n) >> 64 for n = 2 to 16. Pedigrees: a request id of 16 bytes; a worker's loop, u64be(worker id) || u64be(incarnation) of worker 0x0102030405060708 at incarnation 3, with the counter round × 65536 + n for round 9; a broadcast message, u64be(sender) || u64be(seq) of sender 42 and seq 7. two-choices: for attempt a of a call, the draws at counters 2a and 2a + 1 pick two members other than the caller's own (local), sorted by worker id; candidates are the two picked, and chosen-at-equal-cost the winner when every cost is equal, which is the caller's own worker if it is a candidate, else the first picked.",
+  "about": "Draws by pedigree (docs/protocol.md, section 6.10). keys: a group's placement seed (hex) and the draw key derived from it. draws: the seed, the pedigree (hex), the purpose label, the counter (decimal text, since it may pass 2^53), the draw as a 64-bit value in hex, and the index (value × n) >> 64 for n = 2 to 16. Pedigrees: a request id of 16 bytes; a worker's loop, u64be(worker id) || u64be(incarnation) of worker 0x0102030405060708 at incarnation 3, with the counter round × 65536 + n for round 9; a broadcast message, u64be(sender) || u64be(seq) of sender 42 and seq 7; a worker's rank among the starts that resume its group, u64be(worker id) of that worker, counter 0. two-choices: for attempt a of a call, the draws at counters 2a and 2a + 1 pick two members other than the caller's own (local), sorted by worker id; candidates are the two picked, and chosen-at-equal-cost the winner when every cost is equal, which is the caller's own worker if it is a candidate, else the first picked.",
   "draws": [
     {
       "counter": "0",
@@ -365,6 +365,30 @@
       "counter": "0",
       "index-2-to-16": [
         1,
+        1,
+        2,
+        2,
+        3,
+        3,
+        4,
+        4,
+        5,
+        5,
+        6,
+        6,
+        7,
+        7,
+        8
+      ],
+      "pedigree": "0102030405060708",
+      "purpose": "resume-rank",
+      "seed": "6c6162",
+      "value": "80dc887853a8fc9f"
+    },
+    {
+      "counter": "0",
+      "index-2-to-16": [
+        1,
         2,
         2,
         3,
@@ -720,6 +744,30 @@
       "purpose": "fanout-pull",
       "seed": "6f72672e6578616d706c652e67726565746572",
       "value": "f9aa75a8fe508878"
+    },
+    {
+      "counter": "0",
+      "index-2-to-16": [
+        0,
+        0,
+        0,
+        0,
+        1,
+        1,
+        1,
+        1,
+        1,
+        2,
+        2,
+        2,
+        2,
+        2,
+        3
+      ],
+      "pedigree": "0102030405060708",
+      "purpose": "resume-rank",
+      "seed": "6f72672e6578616d706c652e67726565746572",
+      "value": "310cc9e16d554b06"
     },
     {
       "counter": "18446744073709551615",

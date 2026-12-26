@@ -1112,17 +1112,22 @@ impl WorkerBuilder {
             0,
         );
         // The addresses the program gave, then those of the record of the
-        // group that it did not: those are asked only once the others
-        // cannot admit (docs/protocol.md, section 2.5).
+        // group that it did not: the census of the record asks those
+        // (docs/protocol.md, section 2.5).
         let mut addrs = std::mem::take(&mut self.join);
         let given = addrs.len();
-        let remembered = stored.iter().flat_map(|r| r.addresses.iter());
+        let remembered = stored.iter().flat_map(|r| r.addresses.values());
         for addr in remembered {
             if *addr != member_addr && !addrs.contains(addr) {
                 addrs.push(addr.clone());
             }
         }
         let remembered = addrs.len() - given;
+        // The group's seed ranks the starts that resume: the record's.
+        let group_seed = match &stored {
+            Some(r) => r.seed.clone(),
+            None => (self.seed.clone()).unwrap_or_else(|| self.service.as_bytes().to_vec()),
+        };
         // Whoever asks meanwhile is answered.
         let mut door = Door::open(
             joining::Config {
@@ -1148,6 +1153,7 @@ impl WorkerBuilder {
                 stored,
                 addrs,
                 remembered,
+                seed: group_seed,
                 founder: self.tell_founder(),
                 draw,
                 starts: starts.clone(),

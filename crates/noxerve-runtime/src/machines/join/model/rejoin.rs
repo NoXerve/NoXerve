@@ -199,6 +199,9 @@ fn admitter_comes_back(rule: Rule) -> Vec<Setting> {
                 one: false,
                 remembered: Vec::new(),
                 lost: None,
+                recorded: Vec::new(),
+                bound: None,
+                whole: false,
             });
         }
     }
@@ -255,6 +258,9 @@ fn members_that_come_back(
                 one: false,
                 remembered: Vec::new(),
                 lost: None,
+                recorded: Vec::new(),
+                bound: None,
+                whole: false,
             });
         }
     }
@@ -397,6 +403,9 @@ pub(super) fn admitter_dies(waiter: bool, rule: Rule) -> Vec<Setting> {
                 one: false,
                 remembered: Vec::new(),
                 lost: None,
+                recorded: Vec::new(),
+                bound: None,
+                whole: false,
             });
         }
     }

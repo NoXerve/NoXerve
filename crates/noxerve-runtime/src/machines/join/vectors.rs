@@ -34,8 +34,9 @@ struct Case {
     worker: u64,
     founding: Founding,
     stored: bool,
-    /// How recent its stored membership is.
-    recency: u64,
+    /// The members of its record that it was not given, by worker id: the
+    /// last of its addresses, which the census alone asks.
+    record: Vec<u64>,
     answers: Vec<Answer>,
 }
 
@@ -56,7 +57,7 @@ fn cases() -> Vec<Case> {
         worker,
         founding,
         stored,
-        recency: 0,
+        record: Vec::new(),
         answers,
     };
     let depends = || Joining(vec![of(2, &[1], false)]);
@@ -140,15 +141,29 @@ fn cases() -> Vec<Case> {
             vec![Silent],
         ),
         Case {
-            recency: 2,
+            record: vec![2],
             ..case(
-                "with stored membership of recency 2, and a start of a larger worker id resumes with recency 5: it gives way to the more recent",
+                "with stored membership, and its record holds worker 2, which holds it too, ranks after it and does not claim: its census asks 2, and it resumes",
                 1,
                 Fail,
                 true,
                 vec![Joining(vec![Report {
-                    recency: 5,
-                    ..of(2, &[1], true)
+                    holds: true,
+                    ..of(2, &[1], false)
+                }])],
+            )
+        },
+        Case {
+            record: vec![1],
+            ..case(
+                "with stored membership, and its record holds worker 1, which holds it too, ranks first and resumes: it follows 1, and waits for it",
+                2,
+                Fail,
+                true,
+                vec![Joining(vec![Report {
+                    holds: true,
+                    on: None,
+                    ..of(1, &[], true)
                 }])],
             )
         },
@@ -162,9 +177,13 @@ const ASKS: usize = 100;
 /// Runs `case`: the output that ends the join, if one does, and the
 /// start's own report then.
 fn decide(case: &Case) -> (Option<Output>, Report) {
+    let given = case.answers.len() - case.record.len();
     let config = Config {
         stored: case.stored,
-        recency: case.recency,
+        record: (case.record.iter().enumerate())
+            .map(|(i, &w)| (given + i, w))
+            .collect(),
+        given,
         ..config(case.worker, case.founding)
     };
     let mut join = Join::new(config, (0..case.answers.len()).collect());
@@ -227,7 +246,7 @@ fn generated() -> Json {
             "start": start(case.worker, 1),
             "founding": founding(case.founding),
             "stored": case.stored,
-            "recency": case.recency,
+            "record": case.record,
             "answers": answers.collect::<Vec<_>>(),
             "end": end(output),
             "founds": own.founds,
@@ -235,8 +254,29 @@ fn generated() -> Json {
         })
     });
     json!({
-        "about": "The decisions of a start that joins (docs/protocol.md, sections 2.5 and 9.7). Each case is a start, its founding (`fail`, `wait` or `found`), whether its data directory holds stored membership of its group (`stored`) and how recent that is (`recency`), and what each of its addresses answers each time it is asked: nothing (null), or `joining` with these reports, the answering start's own first, in the fields of the `joining` frame. `end` is what the start does once nothing more comes: `resumed` its group, `found` a group, `unreachable` (its join fails), `joined` or `refused` at an address, or null, when it waits. `founds` and `resumes` are what its own report says then. A report names the starts that can still admit its start (`on`); a set of starts is closed once each one's report is known and names only starts of the set.",
+        "about": "The decisions of a start that joins (docs/protocol.md, sections 2.5 and 9.7). Each case is a start, its founding (`fail`, `wait` or `found`), whether its data directory holds stored membership of its group (`stored`), the members of its record it was not given (`record`, by worker id: its last addresses, which its census alone asks), and what each of its addresses answers each time it is asked: nothing (null), or `joining` with these reports, the answering start's own first, in the fields of the `joining` frame. `end` is what the start does once nothing more comes: `resumed` its group, `found` a group, `unreachable` (its join fails), `joined` or `refused` at an address, or null, when it waits. `founds` and `resumes` are what its own report says then. A report names the starts that can still admit its start (`on`); a set of starts is closed once each one's report is known and names only starts of the set; `holds` says that a start holds stored membership of its group. The group's seed is `model` (hex 6d6f64656c). `heaps`: the starts of a group that resume, ordered by rank, the draw `resume-rank` at the worker id (docs/protocol.md, section 6.10), then by worker id, each with its parent, the start at (place - 1) / 2.",
         "cases": cases.collect::<Vec<_>>(),
+        "heaps": [heap(b"lab", &(1..=9).collect::<Vec<_>>())],
+    })
+}
+
+/// The heap of the starts of `workers` that resume the group whose seed is
+/// `seed`: by rank, then worker id, each with its parent.
+fn heap(seed: &[u8], workers: &[u64]) -> Json {
+    let mut heap: Vec<(u64, u64)> = (workers.iter())
+        .map(|&w| (resume_rank(seed, w), w))
+        .collect();
+    heap.sort_unstable();
+    let entries = heap.iter().enumerate().map(|(p, &(rank, worker))| {
+        json!({
+            "worker": worker,
+            "rank": format!("{rank:016x}"),
+            "parent": (p > 0).then(|| heap[(p - 1) / 2].1),
+        })
+    });
+    json!({
+        "seed": seed.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+        "heap": entries.collect::<Vec<_>>(),
     })
 }
 

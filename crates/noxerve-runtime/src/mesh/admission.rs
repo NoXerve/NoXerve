@@ -4,13 +4,13 @@ use super::*;
 
 impl Mesh {
     /// Answers the `join` with this id that came on `link`.
-    pub(super) fn answer(self: &Arc<Self>, link: &Arc<Link>, id: u64) {
+    pub(super) fn answer(self: &Arc<Self>, link: &Arc<Link>, id: u64, holds: bool) {
         if self.asked_on_another(link, id, wire::Asks::Join) {
             return;
         }
         let (mesh, link) = (self.clone(), link.clone());
         self.driver.spawn(async move {
-            match mesh.answer_join(&link, id).await {
+            match mesh.answer_join(&link, id, holds).await {
                 Ok(admitted) => {
                     let _ = link.post(&Frame::Admitted(Admitted { id, ..admitted }));
                 }
@@ -27,7 +27,12 @@ impl Mesh {
 
     /// Whether the newcomer on `link` may join, with the request `id`, and
     /// if so what it needs; the answers without their id.
-    async fn answer_join(&self, link: &Arc<Link>, id: u64) -> Result<Admitted, Refused> {
+    async fn answer_join(
+        &self,
+        link: &Arc<Link>,
+        id: u64,
+        holds: bool,
+    ) -> Result<Admitted, Refused> {
         let refused = |reason, message: String| Refused {
             id: 0,
             reason,
@@ -57,7 +62,7 @@ impl Mesh {
                 }
                 _ if !asked => {
                     asked = true;
-                    self.hear_in_limbo(limbo::Heard::Asked(link.clone(), id));
+                    self.hear_in_limbo(limbo::Heard::Asked(link.clone(), id, holds));
                 }
                 _ => {}
             }
@@ -155,8 +160,10 @@ mod tests {
             me,
             founding: crate::Founding::Wait,
             stored: false,
-            recency: 0,
-            deferred: Vec::new(),
+            record: Vec::new(),
+            given: usize::MAX,
+            seed: Vec::new(),
+            bound: crate::wire::MAX_REPORTS,
             attempts: ATTEMPTS,
             rule: join::model::Rule::Closed,
         };
@@ -183,6 +190,7 @@ mod tests {
             stored: None,
             addrs: vec![addr.clone()],
             remembered: 0,
+            seed: Vec::new(),
             founder: Default::default(),
             draw: 0,
             starts: mesh.starts.clone(),
@@ -206,7 +214,7 @@ mod tests {
     }
 
     fn join(id: u64) -> Bytes {
-        wire::encode(&Frame::Join(wire::Join { id })).unwrap()
+        wire::encode(&Frame::Join(wire::Join { id, holds: false })).unwrap()
     }
 
     /// A worker in limbo admits nobody: it says that it is joining, and

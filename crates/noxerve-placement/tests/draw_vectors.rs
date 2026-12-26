@@ -69,6 +69,7 @@ fn positions() -> Vec<(String, Vec<u8>, &'static str, u64)> {
     let request: Vec<u8> = (0u8..16).collect();
     let node = node_pedigree(0x0102_0304_0506_0708, 3).to_vec();
     let message = message_pedigree(42, 7).to_vec();
+    let worker = 0x0102_0304_0506_0708u64.to_be_bytes().to_vec();
     let mut out = Vec::new();
     for seed in ["lab", "org.example.greeter"] {
         for c in [0, 1, 2, 5] {
@@ -112,6 +113,12 @@ fn positions() -> Vec<(String, Vec<u8>, &'static str, u64)> {
             seed.to_string(),
             message.clone(),
             Purpose::FanoutPull.label(),
+            0,
+        ));
+        out.push((
+            seed.to_string(),
+            worker.clone(),
+            Purpose::ResumeRank.label(),
             0,
         ));
     }
@@ -181,7 +188,7 @@ fn generate() -> Json {
         }
     }
     json!({
-        "about": "Draws by pedigree (docs/protocol.md, section 6.10). keys: a group's placement seed (hex) and the draw key derived from it. draws: the seed, the pedigree (hex), the purpose label, the counter (decimal text, since it may pass 2^53), the draw as a 64-bit value in hex, and the index (value × n) >> 64 for n = 2 to 16. Pedigrees: a request id of 16 bytes; a worker's loop, u64be(worker id) || u64be(incarnation) of worker 0x0102030405060708 at incarnation 3, with the counter round × 65536 + n for round 9; a broadcast message, u64be(sender) || u64be(seq) of sender 42 and seq 7. two-choices: for attempt a of a call, the draws at counters 2a and 2a + 1 pick two members other than the caller's own (local), sorted by worker id; candidates are the two picked, and chosen-at-equal-cost the winner when every cost is equal, which is the caller's own worker if it is a candidate, else the first picked.",
+        "about": "Draws by pedigree (docs/protocol.md, section 6.10). keys: a group's placement seed (hex) and the draw key derived from it. draws: the seed, the pedigree (hex), the purpose label, the counter (decimal text, since it may pass 2^53), the draw as a 64-bit value in hex, and the index (value × n) >> 64 for n = 2 to 16. Pedigrees: a request id of 16 bytes; a worker's loop, u64be(worker id) || u64be(incarnation) of worker 0x0102030405060708 at incarnation 3, with the counter round × 65536 + n for round 9; a broadcast message, u64be(sender) || u64be(seq) of sender 42 and seq 7; a worker's rank among the starts that resume its group, u64be(worker id) of that worker, counter 0. two-choices: for attempt a of a call, the draws at counters 2a and 2a + 1 pick two members other than the caller's own (local), sorted by worker id; candidates are the two picked, and chosen-at-equal-cost the winner when every cost is equal, which is the caller's own worker if it is a candidate, else the first picked.",
         "keys": keys,
         "draws": draws,
         "two-choices": choices,

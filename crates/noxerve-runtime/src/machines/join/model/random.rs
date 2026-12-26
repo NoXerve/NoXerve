@@ -55,6 +55,9 @@ fn random_run(seed: u64) -> Result<(Setting, World), String> {
         one: false,
         remembered: Vec::new(),
         lost: None,
+        recorded: Vec::new(),
+        bound: None,
+        whole: false,
     };
     let mut world = s.world();
     let mut path = Vec::new();

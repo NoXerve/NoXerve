@@ -21,7 +21,7 @@ use noxerve_runtime::wire::{
     self, Asks, Drain, Echo, EffectClaim, EffectDone, EffectWait, EpochAnswer, EpochClaim,
     EpochReply, EpochRequest, EpochValue, Frame, Hello, HoldCertificate, HoldFrame, HoldHolder,
     HoldKey, HoldMessage, HoldPeer, HoldProof, HoldRefusal, HoldReply, HoldRequest, HoldRound,
-    HoldSeal, HoldToken, HoldVote, Invoke, Joining, LocalHold, LocalHoldAnswer, LocalHoldOp,
+    HoldSeal, HoldToken, HoldVote, Invoke, Join, Joining, LocalHold, LocalHoldAnswer, LocalHoldOp,
     LocalHoldReply, MapEntry, Recovered, RegisterAnswer, RegisterId, RegisterReply,
     RegisterRequest, RegisterTag, Report, Root, Start, StartGone, StateFrame, StateMessage, Target,
     WatchStart,
@@ -555,6 +555,10 @@ fn frames() -> Vec<(&'static str, Frame)> {
             }),
         ),
         (
+            "join from a start that holds stored membership of its group",
+            Frame::Join(Join { id: 1, holds: true }),
+        ),
+        (
             "the hello of a worker in limbo on the link it opens to watch",
             Frame::Hello(Hello {
                 version: wire::VERSION,
@@ -580,7 +584,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
             }),
         ),
         (
-            "joining from a later start of that worker, which holds stored membership of its group, of recency 7, and resumes it, with the report of the worker in limbo that depends on it",
+            "joining from a later start of that worker, which holds stored membership of its group and resumes it, with the report of the worker in limbo that depends on it",
             Frame::Joining(Joining {
                 id: 1,
                 reports: vec![
@@ -589,7 +593,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
                         number: 2,
                         founds: false,
                         resumes: true,
-                        recency: 7,
+                        holds: true,
                         on: Some(vec![IN_LIMBO]),
                     },
                     Report {
@@ -597,7 +601,7 @@ fn frames() -> Vec<(&'static str, Frame)> {
                         number: 3,
                         founds: false,
                         resumes: false,
-                        recency: 0,
+                        holds: false,
                         on: Some(vec![RESUMER]),
                     },
                 ],

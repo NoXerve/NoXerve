@@ -1360,7 +1360,7 @@ impl Mesh {
                 link.conn.abort();
             }
             _ if !link.is_admitted() => {}
-            Frame::Join(join) => self.answer(link, join.id),
+            Frame::Join(join) => self.answer(link, join.id, join.holds),
             Frame::WatchStart(watch) => self.watch_start(link, watch),
             Frame::Admitted(_) | Frame::Joining(_) | Frame::StartGone(_) => {}
             Frame::Membership(message) => {
@@ -1958,6 +1958,11 @@ impl Link {
     /// the link leads to. `None` before the hello, and for a client.
     pub(crate) fn incarnation(&self) -> Option<Incarnation> {
         self.hello.get().and_then(|h| h.incarnation)
+    }
+
+    /// The listen address the peer's hello named, if it named one.
+    pub(crate) fn listen(&self) -> Option<String> {
+        self.hello.get().and_then(|h| h.listen.clone())
     }
 
     pub(crate) fn is_closed(&self) -> bool {
