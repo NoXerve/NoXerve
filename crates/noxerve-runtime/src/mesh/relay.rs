@@ -614,6 +614,13 @@ impl Mesh {
         self.relayed_link(id, direct).await
     }
 
+    /// Whether the view holds nobody but this worker and `id`: no worker
+    /// can relay to it.
+    fn alone_with(&self, id: WorkerId) -> bool {
+        let view = self.view();
+        view.members().len() == 2 && view.members().contains(&id)
+    }
+
     /// A link to member `id` that opens no direct link of its own: one in
     /// the pool, else one through relays, and a direct link only if no
     /// relay can take it: in a group too small for one, or where every
@@ -640,10 +647,9 @@ impl Mesh {
             // A direct link only where no relay can take it: in a group of
             // two, or past the hop limit of every relay. Any other refusal
             // may end with an event, a link or another view, and the
-            // caller waits for it.
-            Err(_) if self.with_membership(|m| m.len() <= 2).unwrap_or(true) => {
-                self.member_link(id).await
-            }
+            // caller waits for it. A view of two that does not hold `id`
+            // is one still to learn the group.
+            Err(_) if self.alone_with(id) => self.member_link(id).await,
             Err(_) if self.relays.only_direct(id) => self.member_link(id).await,
             Err(why) => Err(why),
         }
