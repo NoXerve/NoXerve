@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use noxerve_placement::WorkerId;
 
-use noxerve_replication::hold::{HoldReply, MoveCertificate, Refusal, follow};
+use noxerve_replication::hold::{HoldReply, MoveCertificate, Refusal, RoundId, follow};
 use noxerve_replication::sets::on_lineage;
 
 use super::desk::Desk;
@@ -32,9 +32,34 @@ pub(super) struct Firsts {
     one: Option<Vec<WorkerId>>,
     /// Two first sets in use, once it knows them.
     pub(super) two: Option<(Vec<WorkerId>, Vec<WorkerId>)>,
+    /// The first set the candidate's requests name now, with the newest
+    /// round a request named something else in: a reply to a later round
+    /// answered that set.
+    asked: Option<(Vec<WorkerId>, Option<RoundId>)>,
+    /// The newest round the candidate sent a request in.
+    sent: Option<RoundId>,
 }
 
 impl Firsts {
+    /// The candidate sent a request of `round` that names `set`, a first
+    /// set, or one a move made if `first` is false.
+    pub(super) fn sent(&mut self, round: RoundId, set: &[WorkerId], first: bool) {
+        let same = self.asked.as_ref().is_some_and(|(s, _)| s == set);
+        if !first {
+            self.asked = None;
+        } else if !same {
+            self.asked = Some((set.to_vec(), self.sent));
+        }
+        self.sent = self.sent.max(Some(round));
+    }
+
+    /// The first set that the request a reply of `round` answers named,
+    /// if it is known to have named one.
+    fn asked_in(&self, round: RoundId) -> Option<&[WorkerId]> {
+        let (set, after) = self.asked.as_ref()?;
+        after.is_none_or(|after| round > after).then_some(set)
+    }
+
     /// Voter `from` answered that it is pinned to the first set `set`.
     pub(super) fn named(&mut self, from: WorkerId, set: &[WorkerId]) {
         if !set.is_empty() {
@@ -53,6 +78,8 @@ impl Firsts {
 /// its first pin by rule 7 keeps its promise, and may refuse a set that
 /// its placement gives for an epoch too: it counts as pinned to it one
 /// answer early, which costs at most a set counted in use, never a grant.
+/// The set is the one the reply's round asked: an answer to an attempt
+/// on another set, late, names nothing of the set asked now.
 pub(super) fn shows_pin(st: &mut RtState, from: WorkerId, reply: &HoldReply) {
     let pinned = match *reply {
         HoldReply::Granted { .. } => true,
@@ -61,11 +88,10 @@ pub(super) fn shows_pin(st: &mut RtState, from: WorkerId, reply: &HoldReply) {
         // Answers to a holder's confirm or release: its set is certified.
         HoldReply::Confirmed { .. } | HoldReply::Released { .. } => false,
     };
-    let first = st.moves.is_empty() && st.voters.as_ref() == Some(&st.cand_voters);
-    if !pinned || !first || !st.cand_voters.contains(&from) {
+    let asked = st.firsts.asked_in(reply.round()).map(<[WorkerId]>::to_vec);
+    let Some(asked) = asked.filter(|asked| pinned && asked.contains(&from)) else {
         return;
-    }
-    let asked = st.cand_voters.clone();
+    };
     st.firsts.named(from, &asked);
     st.chosen = false;
 }

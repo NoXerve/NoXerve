@@ -9,7 +9,12 @@ use super::VoterAnswer;
 /// voter pinned to `first`, a first set; the others' to `others`, by a
 /// move from `from` if that is given.
 fn set_up(plant: Plant, first: &[u64], others: &[u64], from: Option<&[u64]>) -> Bus {
-    let mut bus = ended(1, 5, false, plant);
+    set_up_of(5, plant, first, others, from)
+}
+
+/// [`set_up`] in a group of `n`.
+fn set_up_of(n: u64, plant: Plant, first: &[u64], others: &[u64], from: Option<&[u64]>) -> Bus {
+    let mut bus = ended(1, n, false, plant);
     for (id, w) in &mut bus.workers {
         assert!(w.up);
         w.used = None;
@@ -155,8 +160,9 @@ fn a_pinned_voter_stands_on_no_set_that_grew() {
 #[test]
 fn a_worker_outside_a_dead_first_set_it_placed_is_told() {
     for plant in [Plant::None, Plant::SilentNonVoter] {
-        let all = [1, 2, 3, 4, 5];
-        let mut bus = set_up(plant, &all, &all, None);
+        // Of four, placement gives three: one worker is outside the set.
+        let all = [1, 2, 3, 4];
+        let mut bus = set_up_of(4, plant, &all, &all, None);
         let set = placed(bus.salt, &bus.workers[&1].pins().base(&[]));
         let id = *all
             .iter()
