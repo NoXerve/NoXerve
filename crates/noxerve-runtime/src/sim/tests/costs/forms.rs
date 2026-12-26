@@ -81,6 +81,10 @@ impl Counted {
         let n = workers.len() as f64;
         let rounds = |d: Duration| d.as_secs_f64() / ROUND.as_secs_f64();
         let total = count.total();
+        // A worker that joins asks every worker it hears of for its pins
+        // (machines/pins.rs): the questions of every join, in all.
+        let kinds_sent = count.kinds();
+        let asked = kinds_sent.get("pins.query").copied().unwrap_or_default();
         let most = sent.iter().map(|s| s.bytes).max().unwrap_or(0) as f64;
         json!({
             "rumors": rumors as f64 / n,
@@ -90,6 +94,7 @@ impl Counted {
             "rounds": rounds(quiet - begun),
             "rounds until whole": rounds(whole - begun),
             "rounds after whole": rounds(quiet - whole),
+            "catch-up": {"questions": asked.frames as f64, "bytes": asked.bytes as f64},
             "kinds": kinds(&count, n),
         })
     }
