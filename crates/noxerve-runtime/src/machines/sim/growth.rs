@@ -92,6 +92,10 @@ pub(super) enum Plant {
     /// A worker that knows two first sets in use asks and holds one of
     /// them all the same.
     HoldsKnowingTwoSets,
+    /// A candidate takes a voter's late grant or refusal of an epoch, for
+    /// a set it asked before, as a pin of the set it asks now: two sets in
+    /// use, where one is, and its program is told so.
+    NamesByCurrent,
     /// A worker that knows one first set in use asks its own pin all the
     /// same, and its voter grants that pin.
     AsksOwnPastOneInUse,
@@ -747,6 +751,7 @@ fn growth_counts() {
         Plant::StaleAttempt,
         Plant::SilentNonVoter,
         Plant::HoldsKnowingTwoSets,
+        Plant::NamesByCurrent,
         Plant::AsksOwnPastOneInUse,
         Plant::PinnedStandsOnShown,
         Plant::MovesIntoAHeldName,

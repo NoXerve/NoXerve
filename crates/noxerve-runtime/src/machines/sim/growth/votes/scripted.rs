@@ -192,3 +192,33 @@ fn a_pin_no_majority_granted_is_not_advertised() {
         assert_eq!(bus.advertised(1), expected, "{plant:?}");
     }
 }
+
+/// Worker 1 asks [3, 4, 5], a set of its own choice, while the group of
+/// five is pinned to all five, certified. Answers to an attempt it made
+/// before on that set come late: a grant by voter 3 and a refusal of an
+/// epoch by voter 4. They name nothing of [3, 4, 5]: worker 1 knows one
+/// set in use. Planted, each names its voter pinned to the set asked now,
+/// as the runtime's hold did before a reply named the set its round
+/// asked: two sets in use, and its program is told so.
+#[test]
+fn a_late_answer_for_another_set_names_no_pin_of_the_set_asked_now() {
+    for plant in [Plant::None, Plant::NamesByCurrent] {
+        let all = vec![1, 2, 3, 4, 5];
+        let mut bus = set_up(plant, &all, &all, None);
+        for w in bus.workers.values_mut() {
+            w.vote.certified = Some(all.clone());
+        }
+        let asked = vec![3, 4, 5];
+        let w = bus.workers.get_mut(&1).unwrap();
+        w.chosen = Some(asked.clone());
+        w.asking = (asked, Default::default());
+        let epoch = w.vote.epoch;
+        bus.proposed(3, 1, all.clone(), epoch, VoterAnswer::Granted);
+        bus.proposed(4, 1, all.clone(), epoch, VoterAnswer::Stale(epoch + 1));
+        assert_eq!(
+            bus.two_in_use(1),
+            plant == Plant::NamesByCurrent,
+            "{plant:?}"
+        );
+    }
+}
