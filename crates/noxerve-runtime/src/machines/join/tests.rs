@@ -448,13 +448,30 @@ fn a_start_with_stored_membership_resumes_its_group_with_a_start_that_depends_on
 /// A start set to fail does not fail while a start of its set resumes: it
 /// waits to be admitted by it. One set to found gives way to it, though its
 /// worker id is the smaller: a resumer ranks before every founder. Of two
-/// resumers that depend on each other, the one of the smaller worker id
-/// resumes, and the other gives way.
+/// resumers that depend on each other, the one of the larger worker id
+/// gives way, and the other resumes once it hears so.
 #[test]
 fn a_resumer_ranks_before_founders_and_the_smaller_of_two_resumes() {
     assert_eq!(ends(&beside(Founding::Fail, false, true)), None);
     assert_eq!(ends(&beside(Founding::Found, false, true)), None);
-    let out = beside(Founding::Fail, true, true);
+    // Worker 1 waits while worker 2 says that it resumes, and resumes once
+    // 2 says that it gave way.
+    let config = Config {
+        stored: true,
+        ..config(1, Founding::Fail)
+    };
+    let mut join = Join::new(config, vec![0]);
+    step(&mut join, Input::Start);
+    let joining = |number, resumes| Input::Joining {
+        at: 0,
+        from: start(2, 1),
+        reports: vec![Report {
+            resumes,
+            ..report(2, number, Some(&[1]))
+        }],
+    };
+    assert_eq!(ends(&step(&mut join, joining(1, true))), None);
+    let out = step(&mut join, joining(2, false));
     assert_eq!(ends(&out), Some(&Output::Resumed));
     // Worker 2 hears worker 1 resume, and gives way.
     let config = Config {

@@ -196,10 +196,10 @@
           }
         ]
       ],
-      "end": "resumed",
+      "end": null,
       "founding": "fail",
       "founds": false,
-      "name": "with stored membership, and the start of a larger worker id resumes as well: the smaller resumes",
+      "name": "with stored membership, and the start of a larger worker id resumes as well: the smaller waits for it to give way",
       "resumes": true,
       "start": {
         "incarnation": 1,

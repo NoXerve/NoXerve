@@ -566,11 +566,13 @@ impl Join {
     /// earlier ones are not. As ranks only go down, no start gives way to
     /// itself through others, and the first of a set gives way to none.
     ///
-    /// Once its set is closed and it gave way to nobody, a start that holds
-    /// stored membership resumes if a start of its set depends on it,
-    /// directly or through others: it continues its group with them. Else,
-    /// set to found, it founds once no other start of its set claims to;
-    /// otherwise it waits, and never fails, as its group lives on in it.
+    /// Once its set is closed, it gave way to nobody and no other start of
+    /// its set claims any more, a start that holds stored membership
+    /// resumes if a start of its set depends on it, directly or through
+    /// others: it continues its group with them. Else, set to found, it
+    /// founds; otherwise it waits, and never fails, as its group lives on
+    /// in it. A start that claims by an earlier report than another's so
+    /// waits until every other claimant of its set gave way.
     fn claim(
         &mut self,
         set: &BTreeSet<Start>,
@@ -629,7 +631,7 @@ impl Join {
             set.iter()
                 .any(|s| s.worker != me.worker && !passed(s) && closure(*s, known).0.contains(&me))
         };
-        if self.config.stored && closed && free && depended() {
+        if self.config.stored && closed && free && others.is_empty() && depended() {
             self.end = Some(End::InGroup);
             out.push(Output::Resumed);
             return;

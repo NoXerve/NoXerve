@@ -102,7 +102,7 @@ fn cases() -> Vec<Case> {
             vec![resumer()],
         ),
         case(
-            "with stored membership, and the start of a larger worker id resumes as well: the smaller resumes",
+            "with stored membership, and the start of a larger worker id resumes as well: the smaller waits for it to give way",
             1,
             Fail,
             true,
