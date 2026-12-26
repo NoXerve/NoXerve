@@ -246,6 +246,11 @@ pub enum Mutant {
     /// A voter that catches up takes a set that a move made for a first
     /// one: it votes there from nothing.
     NamedAsFirst,
+    /// A voter that recovers keeps only the newest tenure that may be held,
+    /// as a list capped at one for each installed voter it read does when it
+    /// read one: a newer epoch that a quorum never granted ends an older one
+    /// that is held.
+    CappedTenures,
     /// A voter that could not vote yet drops the requests it kept once it
     /// can, instead of deciding them: it answers them never.
     DropsKept,

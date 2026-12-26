@@ -319,8 +319,8 @@ impl MoveCertificate {
     }
 
     /// The tenures that may still be held when the set moved, newest first,
-    /// at most one for each seal: the voters of the new set keep them as
-    /// open tenures.
+    /// one for each start that may hold: the voters of the new set keep
+    /// them as open tenures.
     pub fn may_be_held(&self, faults: Faults) -> Vec<Tenure> {
         let words: Vec<Word<'_>> = self.seals.iter().map(|s| s.state.word()).collect();
         let missing = self.from.len().saturating_sub(words.len());
