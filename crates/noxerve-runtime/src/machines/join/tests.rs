@@ -2,6 +2,7 @@
 
 use super::model::{config, report, silent, start, step};
 use super::*;
+use crate::wire::MAX_REPORTS;
 
 /// Runs a join that nobody else asks, over `n` addresses whose workers
 /// answer by `answer`: the addresses asked, and the last output. A worker

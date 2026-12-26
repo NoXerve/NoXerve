@@ -282,9 +282,9 @@ fn a_group_restarts(n: usize, crashes: u32) -> Vec<Setting> {
             crashes,
             lost,
             remembered: (0..n).map(|i| &others(i) - &given(i)).collect(),
-            recorded: (0..n).map(given).collect(),
+            recorded: (0..n).map(&given).collect(),
             ..setting(
-                (0..n).map(others).collect(),
+                (0..n).map(&others).collect(),
                 vec![MEMBER; n],
                 (0, WAIT, false),
                 Rule::Closed,

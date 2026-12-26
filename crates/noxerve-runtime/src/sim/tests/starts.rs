@@ -538,10 +538,11 @@ fn a_member_with_its_state_whose_only_address_waits_for_it_in_limbo_resumes_the_
             for (m, other) in [(1, 2), (2, 1)] {
                 let files = group.world.files(m);
                 let text = String::from_utf8(files[&record].clone()).unwrap();
-                let held = crate::stored::Record::parse(&text).map(|r| r.addresses);
+                let held = crate::stored::Record::parse(&text)
+                    .map(|r| r.addresses.into_values().collect::<Vec<_>>());
                 let addr = format!("quic://127.0.0.1:{other}");
                 assert!(
-                    text.starts_with(&hex) && held == Some([addr].into()),
+                    text.starts_with(&hex) && held == Some(vec![addr]),
                     "seed {seed}: {text}"
                 );
             }
