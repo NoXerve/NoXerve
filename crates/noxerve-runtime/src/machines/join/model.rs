@@ -419,7 +419,7 @@ impl Setting {
         let is_census = |j: &&usize| census.is_some_and(|c| c.contains(j));
         let given = self.addresses[i].iter().filter(|j| !is_census(j));
         *given
-            .chain(self.addresses[i].iter().filter(is_census))
+            .chain(self.addresses[i].iter().filter(|j| is_census(j)))
             .nth(place)
             .expect("an address")
     }

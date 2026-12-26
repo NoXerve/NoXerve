@@ -310,8 +310,8 @@ enum Census {
     /// it is the first of its record that holds the group's state, and asks
     /// the rest.
     Asks(Vec<usize>, bool),
-    /// Every address of the record is settled, or answered by a start
-    /// that holds no state or follows another: it may resume.
+    /// It is the first of its record, and every other address of the
+    /// record is settled or answered: it may resume.
     Done,
 }
 
@@ -455,7 +455,9 @@ impl Join {
         }
         // It claims from the first only if it is the first of its record
         // that holds the group's state.
-        join.report.resumes = matches!(join.census(), Census::Done | Census::Asks(_, true));
+        let first = matches!(join.census(), Census::Done | Census::Asks(_, true));
+        join.report.resumes = first;
+        join.report.founds &= first || !join.config.stored;
         join
     }
 
@@ -476,13 +478,11 @@ impl Join {
     }
 
     /// Where the census of the record stands (protocol.md, section 2.5). A
-    /// start that holds stored membership follows the first start that
-    /// holds it too and whose record does not hold this worker; else its
-    /// nearest ancestor in the heap that holds it; else, asking the record
-    /// by rank, the first that holds it of a smaller rank. With none, it is
-    /// the first of its record that holds the group's state: it asks every
-    /// address of the record, and may resume once each is settled or
-    /// answered.
+    /// start that holds stored membership follows its nearest ancestor in
+    /// the heap that holds it too; else, asking the record by rank, the
+    /// first of a smaller rank that does. With none, it is the first of its
+    /// record that holds the group's state: it asks every address of the
+    /// record, and may resume once each is settled or answered.
     fn census(&self) -> Census {
         if !self.config.stored || self.heap.is_empty() {
             return Census::Off;
@@ -996,12 +996,15 @@ impl Join {
             out.push(Output::Resumed);
             return;
         }
-        if founder && closed && free && others.is_empty() && !lapsing {
+        // One that holds stored membership founds only once its census is
+        // done: never while it follows another.
+        let counted = matches!(census, Census::Off | Census::Done);
+        if founder && closed && free && others.is_empty() && !lapsing && counted {
             self.end = Some(End::InGroup);
             out.push(Output::Found);
             return;
         }
-        let founds = founder && free;
+        let founds = founder && free && (first || !self.config.stored);
         #[cfg(test)]
         let founds = founds || (founder && rule == model::Rule::Loud);
         // It claims once it is the first of its record that holds the
