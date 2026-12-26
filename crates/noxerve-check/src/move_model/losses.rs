@@ -136,6 +136,9 @@ impl MoveModel {
         if self.mutant == Mutant::RecoveredAsFree {
             durable.open.clear();
         }
+        if self.mutant == Mutant::CappedTenures {
+            durable.open.truncate(1);
+        }
         let voter = HoldVoter::from_durable(durable).with_moving(done.moving);
         w.voters[v] = Voter::Up(voter, done.set);
         w.resolved.insert(to);

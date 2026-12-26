@@ -22,8 +22,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use noxerve_placement::WorkerId;
+
 use super::{Holder, VoterDurable};
-use crate::Stamp;
+use crate::{Incarnation, Stamp};
 
 /// An epoch, and the lifetime it was granted to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -61,12 +63,17 @@ pub(super) struct Word<'a> {
 /// The tenures that may still be held on a set with quorums of `quorum`
 /// voters, by what some of its voters say while `missing` others say
 /// nothing: each that a quorum may have granted, counting every missing
-/// voter, and that no voter saw released. Newest first, and at most one for
-/// each voter that says something; older ones are left out first.
+/// voter, and that no voter saw released. Newest first.
 ///
-/// A tenure that is left out costs its holder the hold, as if the voters had
-/// declared it dead, and never an epoch's safety: that rests on the newest
-/// epoch alone.
+/// A tenure is left out only on evidence that it ended: a voter saw it
+/// released, it no longer may have had a quorum, or its holder's start
+/// ended, as a newer start of the same worker is named. Of one start, only
+/// the newest epoch is kept, as a start holds one epoch at a time. A newer
+/// epoch alone never ends one: a newer epoch that a quorum never granted
+/// leaves the holder of an older one holding, and its voters must say so.
+/// So the list holds at most one tenure for each start that got a vote and
+/// is not known to have ended: the contenders still alive, however many
+/// voters the set has.
 pub(super) fn may_be_held(words: &[Word<'_>], missing: usize, quorum: usize) -> Vec<Tenure> {
     let mut named: BTreeMap<Tenure, usize> = BTreeMap::new();
     let mut over: BTreeSet<Tenure> = BTreeSet::new();
@@ -85,10 +92,18 @@ pub(super) fn may_be_held(words: &[Word<'_>], missing: usize, quorum: usize) -> 
             *named.entry(t).or_default() += 1;
         }
     }
+    // The newest start named of each worker: an older one has ended.
+    let mut starts: BTreeMap<WorkerId, Incarnation> = BTreeMap::new();
+    for t in named.keys().chain(&over) {
+        let newest = starts.entry(t.holder.worker).or_default();
+        *newest = (*newest).max(t.holder.incarnation);
+    }
+    let ended = |t: &Tenure| starts[&t.holder.worker] > t.holder.incarnation;
     let may = |(t, n): (Tenure, usize)| (n + missing >= quorum && !over.contains(&t)).then_some(t);
-    let mut held: Vec<Tenure> = named.into_iter().rev().filter_map(may).collect();
-    held.truncate(words.len());
-    held
+    let mut kept: BTreeSet<Holder> = BTreeSet::new();
+    (named.into_iter().rev().filter_map(may))
+        .filter(|t| !ended(t) && kept.insert(t.holder))
+        .collect()
 }
 
 impl VoterDurable {

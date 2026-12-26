@@ -493,6 +493,53 @@ fn a_set_taken_without_its_moves_and_a_tenure_dropped_are_found() {
     }
 }
 
+/// A walk of the five-voter world, as a random walk found it: 10 starts
+/// again and holds epoch 2 by the votes of 2 and 3, while its grant to 1
+/// is overtaken by its withdrawal there. 1 then grants epoch 3 to 11,
+/// which never has a quorum and keeps it. The set moves to 1 to 4 under
+/// the seals of 1 and 3, so the voters of the new set keep both epochs as
+/// open tenures, and 10 confirms epoch 2 there. Then 2 loses its state,
+/// and recovers from 1, the one installed voter it reads. Replays the
+/// recorded actions while each is offered, judging the rules of
+/// [`SAFETY`] after each. Returns how many it took, and the rule broken.
+fn replays_a_stray_epoch(mutant: Mutant) -> (usize, Option<&'static str>) {
+    let [.., world] = joining();
+    let m = MoveModel { mutant, ..world };
+    let mut w = m.init_states().remove(0);
+    let path = include_str!("move_model/stray_epoch.txt");
+    for (i, line) in path.lines().enumerate() {
+        let mut actions = Vec::new();
+        m.actions(&w, &mut actions);
+        let Some(a) = actions.into_iter().find(|a| format!("{a:?}") == line) else {
+            return (i, None);
+        };
+        w = m.next_state(&w, a).expect("an action that was offered");
+        for p in m.properties() {
+            if SAFETY.contains(&p.name) && !(p.condition)(&m, &w) {
+                return (i + 1, Some(p.name));
+            }
+        }
+    }
+    (path.lines().count(), None)
+}
+
+/// An epoch that never had a quorum ends no open tenure: the voter that
+/// recovers keeps 10's epoch 2 besides 11's epoch 3, and refuses 11 while
+/// 10 holds. A planted bug keeps only the newest: 10 runs on an epoch that
+/// no quorum keeps.
+#[test]
+fn an_epoch_that_never_had_a_quorum_ends_no_tenure() {
+    let (taken, broken) = replays_a_stray_epoch(Mutant::None);
+    assert_eq!(broken, None);
+    let forget = include_str!("move_model/stray_epoch.txt")
+        .lines()
+        .position(|l| l == "Forget(2)")
+        .expect("2 loses its state");
+    assert!(taken > forget, "the walk goes past the loss: {taken}");
+    let (_, broken) = replays_a_stray_epoch(Mutant::CappedTenures);
+    assert_eq!(broken, Some("a holder that runs keeps its epoch"));
+}
+
 /// Seed 3844's walk of the three-voter world, by script. Voter 2 grants
 /// epoch 2 to candidate 11, which is cut off from 1 and 3 as its grants
 /// go out. 2 comes back without its state and recovers from 1 and 3,

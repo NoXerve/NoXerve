@@ -640,3 +640,34 @@ fn a_freeze_sent_again_is_promised_again() {
         assert_eq!(moved, !plant, "planted {plant}: {:?}", m.outcome());
     }
 }
+
+/// A voter that read one voter of four, while three said nothing: that one
+/// granted epoch 3 to 11, which never had a quorum, and keeps epoch 2 for
+/// 10 as an open tenure. Both may be held, and both are kept: a newer epoch
+/// alone ends no tenure. Of one worker, only its newest start counts, and
+/// of one start, only its newest epoch.
+#[test]
+fn a_newer_epoch_alone_ends_no_tenure() {
+    use super::super::tenures::{Word, may_be_held};
+    let open = [tenure(2, 10)];
+    let word = Word {
+        vote: Some(tenure(3, 11)),
+        released: false,
+        open: &open,
+    };
+    assert_eq!(may_be_held(&[word], 3, 3), [tenure(3, 11), tenure(2, 10)]);
+    let later = Tenure {
+        token: token(1),
+        holder: Holder {
+            worker: 11,
+            incarnation: 2,
+        },
+    };
+    let open = [tenure(2, 10), tenure(1, 10), later];
+    let word = Word {
+        vote: Some(tenure(3, 11)),
+        released: false,
+        open: &open,
+    };
+    assert_eq!(may_be_held(&[word], 3, 3), [tenure(2, 10), later]);
+}
