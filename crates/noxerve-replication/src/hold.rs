@@ -650,6 +650,11 @@ pub struct HoldCandidate {
     /// Voters that the request of that release found no way to after a
     /// quorum took it: each is sent it again once it is back.
     lost_releases: BTreeSet<WorkerId>,
+    /// Voters that refused that release as they promised a move of the
+    /// voter set ([`Refusal::Moving`]): each keeps the epoch for this
+    /// member, and is sent the release again once this candidate takes the
+    /// move, if the set it moves to keeps it.
+    frozen_releases: BTreeSet<WorkerId>,
     /// How much the member wants the hold.
     wish: Wish,
     /// A handover that reached it while its pre-vote was reading the
@@ -734,6 +739,14 @@ pub struct HoldCandidate {
     /// sent, though the member wants the hold no more.
     #[cfg(test)]
     stale_waits: bool,
+    /// A planted bug, for the test that finds it: a move keeps the voters
+    /// where the member made way, and an idle member does not ask again.
+    #[cfg(test)]
+    keeps_ways_on_move: bool,
+    /// A planted bug, for the test that finds it: a release that a voter
+    /// refused as it promised a move does not go to it again.
+    #[cfg(test)]
+    leaves_frozen_releases: bool,
 }
 
 impl HoldCandidate {
@@ -758,6 +771,7 @@ impl HoldCandidate {
             claimers: BTreeSet::new(),
             last_release: None,
             lost_releases: BTreeSet::new(),
+            frozen_releases: BTreeSet::new(),
             wish: Wish::Hold,
             pending: None,
             held: None,
@@ -786,6 +800,10 @@ impl HoldCandidate {
             leaves_no_place: false,
             #[cfg(test)]
             stale_waits: false,
+            #[cfg(test)]
+            keeps_ways_on_move: false,
+            #[cfg(test)]
+            leaves_frozen_releases: false,
         }
     }
 
@@ -923,7 +941,10 @@ impl HoldCandidate {
     /// two chains are one the prefix of the other, and the longer is kept.
     /// If the chain moves on from this candidate's set, the candidate uses
     /// the set it ends at from now on, and sends the current round to its
-    /// voters. A holder keeps its epoch and confirms it there; its
+    /// voters. It makes way at no voter of the old set: an idle member
+    /// asks again there. A voter that refused its last release as it
+    /// promised the move, and that the new set keeps, is sent that release
+    /// again. A holder keeps its epoch and confirms it there; its
     /// certificate carries the moves, so that a fence pinned to an earlier
     /// set takes it. A chain that does not verify, or that does not pass
     /// through this candidate's set, changes nothing.
@@ -954,18 +975,53 @@ impl HoldCandidate {
             return Vec::new();
         }
         self.config.voters = end;
+        // It makes way nowhere now: each pre-vote it made way with waits on
+        // the old set's word, which counts no more, and one that a voter
+        // answered during the grant round under way told so in that round,
+        // which starts again below. An idle member asks again on the new
+        // set. It keeps `stays`: each says what a voter stored of this
+        // member, which a move changes nothing of, and a release that went
+        // past it no more would void there the grant of the member that
+        // voter named.
+        #[cfg(test)]
+        let keeps = self.keeps_ways_on_move;
+        #[cfg(not(test))]
+        let keeps = false;
+        if !keeps {
+            self.made_way_at.clear();
+        }
+        // A voter that refused the last release as it promised this move
+        // keeps the epoch: the release goes to it again, unless the move
+        // retired it, whose copy nobody asks again.
+        let frozen = std::mem::take(&mut self.frozen_releases);
+        let mut out = Vec::new();
+        if let Some((round, token)) = self.last_release
+            && self.round_mut().is_none()
+        {
+            for v in frozen
+                .into_iter()
+                .filter(|v| self.config.voters.contains(v))
+            {
+                out.push(Output::Request(v, self.release_request(round, token)));
+            }
+        }
         // The round under way starts again on the new set, under a new
         // id: no answer from the old set counts there. A holder with no
         // confirm under way confirms its epoch there at once: no rhythm
         // asks it to later.
         if self.round_mut().is_none() && self.holding().is_some() {
-            return self.start_confirm();
+            out.extend(self.start_confirm());
+            return out;
         }
         let id = self.next_id();
         if let Some(round) = self.round_mut() {
             *round = Round::new(id);
         }
-        self.send_round()
+        out.extend(self.send_round());
+        if self.is_idle() && !keeps {
+            out.extend(self.resume());
+        }
+        out
     }
 
     /// Says how much the member wants the hold. One that wants nothing
@@ -1183,6 +1239,7 @@ impl HoldCandidate {
         if successor.is_none() {
             self.last_release = Some((round.id, token));
             self.lost_releases.clear();
+            self.frozen_releases.clear();
             let (covered, newer): (BTreeMap<_, _>, _) = std::mem::take(&mut self.told)
                 .into_iter()
                 .partition(|&(_, claimed)| claimed <= token);
@@ -1567,7 +1624,18 @@ impl HoldCandidate {
             let current = self
                 .round_mut()
                 .is_some_and(|round| round.id == reply.round());
-            return if current {
+            // The voter keeps the epoch of a release it refused so, until
+            // the release reaches it on the set the move ends at. That may
+            // be after a quorum took the release and the round ended: the
+            // caller runs the move all the same, so that the candidate
+            // takes it ([`moved`](Self::moved)).
+            let release = self.last_release.is_some_and(|(r, _)| r == reply.round());
+            #[cfg(test)]
+            let release = release && !self.leaves_frozen_releases;
+            if release {
+                self.frozen_releases.insert(from);
+            }
+            return if current || release {
                 vec![Output::Event(HoldEvent::Moving)]
             } else {
                 Vec::new()
