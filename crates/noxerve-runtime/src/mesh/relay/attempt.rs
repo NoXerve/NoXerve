@@ -255,8 +255,11 @@ impl Mesh {
                 }
             }
         }
-        let past_hops = past_hops && !otherwise && !self.ended(&ends);
-        self.relays.past_hops(to, past_hops);
+        // An attempt that asked no relay leaves what the last one found.
+        if past_hops || otherwise {
+            let past_hops = past_hops && !otherwise && !self.ended(&ends);
+            self.relays.past_hops(to, past_hops);
+        }
         Err(answered.unwrap_or(last))
     }
 
