@@ -542,6 +542,11 @@ impl Pins {
         self.catch_up.is_some()
     }
 
+    /// Whether this worker's first view is complete.
+    pub(crate) fn is_view_complete(&self) -> bool {
+        self.complete
+    }
+
     /// Whether a first set may be chosen: see rule 4.
     pub(crate) fn is_settled(&self) -> bool {
         self.settled

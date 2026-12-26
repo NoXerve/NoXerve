@@ -1353,6 +1353,11 @@ impl Mesh {
                     if let Some(complete) = self.complete.get() {
                         complete.send_replace(true);
                     }
+                    // A voter that keeps requests may now know that it
+                    // cannot come to decide them.
+                    for hold in self.holds.values() {
+                        hold.refuse_kept_if_unable(self);
+                    }
                 }
             }
         }

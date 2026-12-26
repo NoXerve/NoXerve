@@ -360,6 +360,21 @@ impl Replicas {
         }
     }
 
+    /// Whether this worker's catch-up cannot end with the workers in its
+    /// view: its first view is complete, and the catch-up waits for a
+    /// worker out of that view, which can answer only once it is back. One
+    /// that answered only in part completes its answer by a push, and one
+    /// not yet in a first view that is still forming may enter it: neither
+    /// keeps the catch-up from ending.
+    pub(crate) fn catch_up_cannot_end(&self, mesh: &Mesh) -> bool {
+        let view = mesh.view();
+        let away = |w: &WorkerId| !view.members().contains(w);
+        let cannot = |p: &crate::machines::pins::Pins| {
+            p.is_catching_up() && p.is_view_complete() && p.awaited().iter().any(away)
+        };
+        mesh.pins(cannot)
+    }
+
     /// The workers that this worker's catch-up waits for, once each of
     /// them is out of its view, its last link closed, or it answered only
     /// in part, as it waits for others itself: none while it has caught

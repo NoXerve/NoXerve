@@ -2096,13 +2096,18 @@ impl HoldRt {
 
     /// Whether the voter, which cannot vote yet, cannot come to vote with
     /// the workers in reach now (docs/protocol.md, section 7.5): its
-    /// worker's catch-up waits only for workers out of the view or that
-    /// cannot answer in full, or its recovery only for voters that
+    /// worker's first view is complete, and its catch-up waits for a
+    /// worker out of that view, or its recovery only for voters that
     /// membership has out of reach. It then answers `recovering`, which
     /// ends the candidate's round, where one that may still come to vote
     /// answers nothing yet and keeps the request.
     fn unable(&self, mesh: &Mesh) -> bool {
-        if !mesh.state.catch_up_blocked(mesh).is_empty() {
+        // Before the first view is complete, a worker out of it may be one
+        // still to enter it.
+        if !mesh.pins(|p| p.is_view_complete()) {
+            return false;
+        }
+        if mesh.state.catch_up_cannot_end(mesh) {
             return true;
         }
         if !self.desk.is_lost() {
@@ -2119,8 +2124,9 @@ impl HoldRt {
     /// Answers the requests the voter keeps, if it cannot come to vote with
     /// the workers in reach now ([`HoldRt::unable`]): each is decided again
     /// and refused as `recovering`. Called on the events that may change
-    /// that, never on a timer: the view, a link that closes, an answer to
-    /// the catch-up or the recovery, and a recovery that starts.
+    /// that, never on a timer: the view and its first completion, a link
+    /// that closes, an answer to the catch-up or the recovery, and a
+    /// recovery that starts.
     pub(crate) fn refuse_kept_if_unable(&self, mesh: &Arc<Mesh>) {
         let kept =
             (self.waiting.lock().expect("waiting lock").values()).any(|w| w.request.is_some());
