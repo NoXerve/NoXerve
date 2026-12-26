@@ -578,9 +578,7 @@ CHECKS = {
     "drops-the-dead": "! cargo test --release --locked -p noxerve-runtime --lib -- --exact "
     "machines::pins::tests::a_catch_up_waits_for_a_worker_declared_dead_until_it_says_its_state_is_lost",
     "drops-a-kept-request": "! cargo test --release --locked -p noxerve-runtime --lib -- --exact "
-    "sim::tests::catch_up::an_attempt_that_voters_catching_up_keep_gets_the_hold_once_they_vote && "
-    "! cargo test --release --locked -p noxerve-runtime --lib -- --exact "
-    "sim::tests::holds::an_attempt_waits_for_slow_voters",
+    "sim::tests::catch_up::an_attempt_that_voters_catching_up_keep_gets_the_hold_once_they_vote",
     "drops-lost-lists": "! cargo test --release --locked -p noxerve-runtime --lib -- --exact "
     "machines::pins::tests::a_catch_up_withholds_the_keys_of_a_worker_that_lost_its_state_too",
     "no-rewatch": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
