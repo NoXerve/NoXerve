@@ -220,7 +220,7 @@ impl Net {
 
     /// Hashes `r` as [`key`](Self::key) does: without `probe` and `waits`
     /// while they are false.
-    pub(crate) fn request_key(r: &HoldRequest, h: &mut DefaultHasher) {
+    fn request_key(r: &HoldRequest, h: &mut DefaultHasher) {
         let tag = || std::mem::discriminant(r);
         match r {
             HoldRequest::PreVote {

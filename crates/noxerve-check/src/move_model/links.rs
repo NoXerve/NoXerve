@@ -13,24 +13,6 @@
 
 use super::*;
 
-impl Net {
-    /// The place of `e` in the order the net keeps, which is arbitrary: a
-    /// hash, which leaves out a request's `probe` and `waits` while false,
-    /// as the hold model's does (`hold_model`, `Net::key`).
-    pub(super) fn order(e: &Envelope) -> u64 {
-        let mut h = DefaultHasher::new();
-        (e.from, e.to).hash(&mut h);
-        match &e.msg {
-            Msg::Request(set, r) => {
-                (std::mem::discriminant(&e.msg), set).hash(&mut h);
-                crate::hold_model::Net::request_key(r, &mut h);
-            }
-            msg => msg.hash(&mut h),
-        }
-        h.finish()
-    }
-}
-
 impl MoveModel {
     /// Whether voter `v` cannot vote yet.
     fn cannot_vote(&self, w: &World, v: usize) -> bool {

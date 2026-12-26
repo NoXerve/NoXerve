@@ -160,7 +160,9 @@ struct Net(Vec<(u64, Envelope, bool)>);
 
 impl Net {
     fn key(e: &Envelope) -> u64 {
-        Self::order(e)
+        let mut h = DefaultHasher::new();
+        e.hash(&mut h);
+        h.finish()
     }
 
     fn find(&self, e: &Envelope) -> Result<usize, usize> {
