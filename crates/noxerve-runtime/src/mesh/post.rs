@@ -327,6 +327,21 @@ impl Mesh {
         });
     }
 
+    /// Sends `frame` to worker `to` over a link this worker holds, or
+    /// through relays ([`Mesh::held_or_relayed_link`]): for what goes to
+    /// every worker, which must not open a direct link to each.
+    pub(crate) fn send_frame_held(self: &Arc<Self>, to: WorkerId, frame: Frame) {
+        let mesh = self.clone();
+        self.driver.spawn(async move {
+            let Ok(link) = mesh.held_or_relayed_link(to).await else {
+                return;
+            };
+            if let Err(why) = link.post(&frame) {
+                let _ = mesh.deliver(to, &frame, Some((why, link))).await;
+            }
+        });
+    }
+
     /// Sends a state frame to worker `to`, and calls `failed` when no link
     /// takes it.
     pub(crate) fn send_state_or(self: &Arc<Self>, to: WorkerId, frame: StateFrame, failed: Failed) {
