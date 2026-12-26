@@ -24,6 +24,12 @@ fn installs(f: &Frame) -> bool {
     !chain.is_empty()
 }
 
+/// Whether the frame asks a voter to seal a move.
+fn seals(f: &Frame) -> bool {
+    let Frame::Hold(h) = f else { return false };
+    matches!(h.message, HoldMessage::Move(HoldMoveRequest::Seal { .. }))
+}
+
 impl Group {
     /// The hold `lead` on worker `m`.
     fn lead(&self, m: u64) -> Arc<HoldRt> {
@@ -458,5 +464,68 @@ impl Group {
             self.world.pass(1, m);
         }
         sent
+    }
+}
+
+/// Workers 1, 2 and 3 use `lead`, and the one with the largest id holds
+/// it. As 4 and 5 join, it moves the hold to all five, and crashes once it
+/// asked the others to seal, with those requests lost: the voters of the
+/// three that promised its ballot stay frozen. The worker with the
+/// smallest id asks for the hold, is refused with `moving`, and moves; the
+/// voters refuse its ballot, below the one they promised. It moves again
+/// after its rank's wait, under a larger ballot, and the hold moves to the
+/// five. Planted, a worker whose move ended unmade moves no more, and the
+/// voters stay frozen.
+#[test]
+fn a_worker_whose_move_ended_unmade_moves_again() {
+    for plant in [false, true] {
+        crate::hold::MOVES_NOT_AGAIN.with(|p| p.set(plant));
+        let world = World::new(1);
+        let group = Group::new(1, &world);
+        let five = world.run(async move {
+            for m in 1..=3 {
+                group.start(m).await;
+            }
+            group.whole().await;
+            group.caught_up().await;
+            let id = |m: u64| group.worker(m).unwrap().id();
+            let holder = (1..=3).max_by_key(|&m| id(m)).unwrap();
+            let asker = (1..=3).min_by_key(|&m| id(m)).unwrap();
+            let hold = group.worker(holder).unwrap().hold("lead").unwrap();
+            hold.acquire().await.unwrap();
+            let sealing = Arc::new(AtomicBool::new(false));
+            let seen = sealing.clone();
+            group.world.hold(move |from, _, f| {
+                let held = from == holder && seals(f);
+                if held {
+                    seen.store(true, Ordering::Relaxed);
+                }
+                held
+            });
+            group.start(4).await;
+            group.start(5).await;
+            let asked = || sealing.load(Ordering::Relaxed);
+            group
+                .until("the holder asks the others to seal", asked)
+                .await;
+            group.crash(holder);
+            group.world.hold(|_, _, _| false);
+            for m in (1..=5).filter(|&m| m != holder) {
+                group.world.pass(holder, m);
+            }
+            let asks = group.worker(asker).unwrap().hold("lead").unwrap();
+            group.world.spawn(async move {
+                let _ = asks.acquire().await;
+            });
+            for _ in 0..1_200 {
+                if group.voters(asker) == 5 {
+                    return true;
+                }
+                group.world.sleep(millis(100)).await;
+            }
+            false
+        });
+        crate::hold::MOVES_NOT_AGAIN.with(|p| p.set(false));
+        assert_eq!(five, !plant, "planted {plant}");
     }
 }

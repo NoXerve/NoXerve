@@ -721,6 +721,10 @@ pub struct HoldCandidate {
     unreached: BTreeSet<WorkerId>,
     next_round: u64,
     state: State,
+    /// A planted bug, for the test that finds it: a voter whose answer a
+    /// recovery ended is asked nothing more.
+    #[cfg(test)]
+    asks_no_fenced: bool,
 }
 
 impl HoldCandidate {
@@ -767,6 +771,8 @@ impl HoldCandidate {
             unreached: BTreeSet::new(),
             next_round: 0,
             state: State::Idle,
+            #[cfg(test)]
+            asks_no_fenced: false,
         }
     }
 
@@ -1499,6 +1505,8 @@ impl HoldCandidate {
         out.extend(self.make_way_for_unreleased());
         // A voter whose answer a recovery ended is asked again.
         let fenced = self.round_mut().map(|r| std::mem::take(&mut r.fenced));
+        #[cfg(test)]
+        let fenced = fenced.filter(|_| !self.asks_no_fenced);
         out.extend(self.ask(fenced.unwrap_or_default()));
         out
     }

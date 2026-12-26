@@ -499,7 +499,12 @@ pub fn decide(
             // The ballot it promised is promised again: the mover's
             // freeze went again, as one whose promise was lost does, and
             // a refusal of its own ballot would leave it waiting.
-            if *ballot < moving.promised {
+            #[cfg(test)]
+            let own =
+                REFUSES_ITS_OWN_FREEZE.with(std::cell::Cell::get) && *ballot == moving.promised;
+            #[cfg(not(test))]
+            let own = false;
+            if *ballot < moving.promised || own {
                 return answer(MoveReply::Refused {
                     promised: moving.promised,
                 });
@@ -615,6 +620,14 @@ fn install(
         moving: Some(moving),
         pin: Some(last.to.clone()),
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A planted bug, for the test that finds it: a voter refuses a freeze
+    /// of the ballot it promised.
+    pub(super) static REFUSES_ITS_OWN_FREEZE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 /// A move's stage, for a [`Mover`].
