@@ -362,6 +362,18 @@ impl Mesh {
         links.into_iter().find(|l| pool.may_serve(l))
     }
 
+    /// An open link to member `id` that may serve it, direct or relayed,
+    /// whichever end opened it, and no dial.
+    pub(crate) fn serving_link(&self, id: WorkerId) -> Option<Arc<Link>> {
+        let open = |l: &&Arc<Link>| l.worker == id && !l.is_closed();
+        let links: Vec<Arc<Link>> = {
+            let links = self.links.lock().expect("links lock");
+            links.values().filter(open).cloned().collect()
+        };
+        let pool = self.pool.lock().expect("pool lock");
+        links.into_iter().find(|l| pool.may_serve(l))
+    }
+
     /// The peer answered echo `id` on `link`.
     pub(super) fn echoed(&self, link: &Arc<Link>, id: u64) {
         let mut pool = self.pool.lock().expect("pool lock");

@@ -2335,10 +2335,16 @@ fn undeclared(name: &str) -> Failure {
 }
 
 /// Tells the catch-up that its question to `to` was not sent: it asks
-/// again once a link to `to` opens or the view changes.
+/// again once a link to `to` opens or the view changes. A link that
+/// opened while the question looked for a way is that event, come before.
 fn unsent(mesh: &Arc<Mesh>, to: WorkerId) -> crate::mesh::post::Failed {
     let mesh = mesh.clone();
-    Box::new(move || mesh.step_pins(pins::Input::Unsent(to)))
+    Box::new(move || {
+        mesh.step_pins(pins::Input::Unsent(to));
+        if mesh.serving_link(to).is_some() {
+            mesh.step_pins(pins::Input::Linked(to));
+        }
+    })
 }
 
 #[cfg(test)]
