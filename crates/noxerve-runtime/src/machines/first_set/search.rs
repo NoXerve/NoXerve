@@ -24,7 +24,26 @@ pub(super) struct Found {
     /// steps of the first.
     pub(super) known: usize,
     pub(super) first_known: Option<Vec<Step>>,
+    /// The worlds with an epoch past [`EPOCHS`], from which the search
+    /// goes no further.
+    pub(super) past_epochs: usize,
 }
+
+/// The latest epoch a search follows: a candidate refused for an epoch
+/// asks again past it, so two that ask one set can raise them for ever.
+///
+/// The runtime's candidates duel so too, and what ends it there is their
+/// succession rank, which this model has no rounds for: after a failed
+/// attempt a candidate waits `retry + rank × step` rounds of its hold
+/// (`HoldCandidate::after_failure` in noxerve-replication), so the best
+/// ranked one asks alone for `step` rounds, and wins once its voters answer
+/// within them. Two candidates of one rank wait alike and can duel in step;
+/// ranks come from the succession order over the view, and differ between
+/// any two workers whose views agree, so the view change that makes them
+/// agree ends that duel (`two_candidates_of_one_rank_duel_until_a_view_ranks_them`
+/// there). Past this epoch the model stands in for that: each world it does
+/// not follow has an order in which one candidate asks alone and wins.
+const EPOCHS: u8 = 4;
 
 /// Every world seen, by its fingerprint: how it was first reached, and
 /// from which worlds. Worlds are told apart by a 64-bit hash alone, as
@@ -55,7 +74,9 @@ impl Seen {
         let mut world = self.start.clone();
         let mut way = Vec::new();
         for pick in picks.into_iter().rev() {
-            let step = world.steps(self.rules).swap_remove(pick as usize);
+            let step = world
+                .steps(self.rank, self.rules)
+                .swap_remove(pick as usize);
             world = world
                 .take(step.clone(), self.rank, self.rules)
                 .reduced(self.rules);
@@ -69,7 +90,19 @@ impl Seen {
 /// and whether a world is stuck. It keeps every world that it has still to
 /// visit.
 pub(super) fn search(rank: &'static [WorkerId], rules: Rules) -> Found {
-    let first = World::new();
+    search_from(&World::new(), rank, rules, |_| false)
+}
+
+/// Every world from `first`, as [`search`] visits them, which counts a
+/// split that `known` knows of, goes on from it no further, and goes on
+/// with the other worlds: the first one is kept.
+pub(super) fn search_from(
+    first: &World,
+    rank: &'static [WorkerId],
+    rules: Rules,
+    known: impl Fn(&World) -> bool,
+) -> Found {
+    let first = first.clone();
     let print = |w: &World| {
         let mut h = DefaultHasher::new();
         w.hash(&mut h);
@@ -95,6 +128,12 @@ pub(super) fn search(rank: &'static [WorkerId], rules: Rules) -> Found {
                 queue.len()
             );
         }
+        if w.split(rules) && known(&w) {
+            found.known += 1;
+            found.first_known.get_or_insert_with(|| seen.way(at));
+            done.push(at);
+            continue;
+        }
         if w.split(rules) {
             found.split = Some(seen.way(at));
             return found;
@@ -103,7 +142,16 @@ pub(super) fn search(rank: &'static [WorkerId], rules: Rules) -> Found {
             found.all_used = true;
             done.push(at);
         }
-        for (pick, step) in (0..).zip(w.steps(rules)) {
+        // Past the epochs searched, two candidates of one set refuse each
+        // other's attempts in turn: the search goes no further, and takes
+        // the world for one that ends, as it does once either asks
+        // without the other.
+        if w.epochs() > EPOCHS {
+            found.past_epochs += 1;
+            done.push(at);
+            continue;
+        }
+        for (pick, step) in (0..).zip(w.steps(rank, rules)) {
             let next = w.take(step, rank, rules).reduced(rules);
             let to = match seen.by.entry(print(&next)) {
                 Entry::Occupied(e) => *e.get(),
@@ -177,7 +225,7 @@ fn way_out(w: &World, rank: &'static [WorkerId], rules: Rules) -> Out {
         if by.len() > AROUND {
             return Out::Many;
         }
-        for step in w.steps(rules) {
+        for step in w.steps(rank, rules) {
             let next = w.take(step.clone(), rank, rules).reduced(rules);
             if let Entry::Vacant(e) = by.entry(print(&next)) {
                 e.insert(before.len());
@@ -277,7 +325,7 @@ pub(super) fn walks_past(
                     }
                 }
             }
-            let mut steps = w.steps(rules);
+            let mut steps = w.steps(rank, rules);
             if steps.is_empty() {
                 found.stuck.get_or_insert(way);
                 break;
