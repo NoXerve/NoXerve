@@ -55,7 +55,10 @@ impl Counted {
 
     /// Starts `members` workers, 50 ms apart, and counts what every worker
     /// sends until the group is whole, and until it is quiet. Rumors are
-    /// the new records that a worker announced of itself.
+    /// the new records that a worker announced of itself. What each worker
+    /// writes to its record of the group ([`crate::stored`]) is counted as
+    /// well, in all and for each worker that joins, as each changes the
+    /// members of every view once.
     pub(super) async fn forms(&self, members: u64) -> Json {
         let own = |w: &Worker| (w.mesh().with_membership(|m| m.incarnation())).unwrap_or(0);
         self.world.count(Of::ALL);
@@ -82,6 +85,11 @@ impl Counted {
         let rounds = |d: Duration| d.as_secs_f64() / ROUND.as_secs_f64();
         let total = count.total();
         let most = sent.iter().map(|s| s.bytes).max().unwrap_or(0) as f64;
+        let record = count
+            .files
+            .get(crate::stored::FILE)
+            .copied()
+            .unwrap_or_default();
         json!({
             "rumors": rumors as f64 / n,
             "frames": total.frames as f64 / n,
@@ -91,6 +99,13 @@ impl Counted {
             "rounds until whole": rounds(whole - begun),
             "rounds after whole": rounds(quiet - whole),
             "kinds": kinds(&count, n),
+            "group record": {
+                "writes": record.writes as f64 / n,
+                "syncs": record.syncs as f64 / n,
+                "bytes": record.bytes as f64 / n,
+                "syncs each join": record.syncs as f64 / n / n,
+                "bytes each join": record.bytes as f64 / n / n,
+            },
         })
     }
 }

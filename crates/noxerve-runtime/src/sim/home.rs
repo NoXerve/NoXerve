@@ -51,6 +51,18 @@ impl Storage for Home {
         Ok(())
     }
 
+    fn append(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        let mut s = self.world.lock();
+        s.heard(self.id, &format!("appended to {}", path.display()));
+        s.meter.appended(self.id, self.machine, path, bytes.len());
+        let files = s.files.entry(self.machine).or_default();
+        files
+            .entry(path.to_path_buf())
+            .or_default()
+            .extend_from_slice(bytes);
+        Ok(())
+    }
+
     fn remove(&self, path: &Path) -> std::io::Result<()> {
         let mut s = self.world.lock();
         s.heard(self.id, &format!("removed {}", path.display()));

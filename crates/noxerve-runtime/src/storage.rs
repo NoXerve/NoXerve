@@ -27,6 +27,15 @@ pub(crate) trait Storage: Send + Sync + 'static {
     /// returns, the file outlives a crash; a crash before that leaves the
     /// old contents or the new ones.
     fn write(&self, path: &Path, bytes: &[u8]) -> Result<()>;
+    /// Appends `bytes` to the file at `path`, made if there is none. Once
+    /// this returns, they outlive a crash; a crash before may leave any
+    /// part of them. Here, by writing the whole file again.
+    fn append(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        let mut all = self.read(path)?.unwrap_or_default();
+        all.extend_from_slice(bytes);
+        self.write(path, &all)
+    }
+
     /// Removes the file at `path`, if there is one. Once this returns, the
     /// removal outlives a crash.
     fn remove(&self, path: &Path) -> Result<()>;
@@ -79,6 +88,10 @@ impl Storage for OfStart {
 
     fn write(&self, path: &Path, bytes: &[u8]) -> Result<()> {
         self.change(|files| files.write(path, bytes))
+    }
+
+    fn append(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        self.change(|files| files.append(path, bytes))
     }
 
     fn remove(&self, path: &Path) -> Result<()> {
@@ -138,6 +151,10 @@ impl StoragePath {
 
     pub(crate) fn write(&self, bytes: &[u8]) -> Result<()> {
         self.storage.write(&self.path, bytes)
+    }
+
+    pub(crate) fn append(&self, bytes: &[u8]) -> Result<()> {
+        self.storage.append(&self.path, bytes)
     }
 
     pub(crate) fn remove(&self) -> Result<()> {
@@ -213,6 +230,23 @@ impl Storage for Files {
         }
         written?;
         sync_dir(dir)
+    }
+
+    /// Synced, and the directory too if the file is new.
+    fn append(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        let dir = path.parent().unwrap_or(Path::new("."));
+        make_dir(dir)?;
+        let new = found(std::fs::metadata(path))?.is_none();
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        f.write_all(bytes)?;
+        f.sync_data()?;
+        if new {
+            sync_dir(dir)?;
+        }
+        Ok(())
     }
 
     fn remove(&self, path: &Path) -> Result<()> {

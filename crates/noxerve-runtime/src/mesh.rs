@@ -238,8 +238,8 @@ pub(crate) struct Mesh {
     /// The data directory, if the worker has one: it records there that it
     /// is in its group ([`Mesh::record_group`]).
     record: OnceLock<crate::storage::StoragePath>,
-    /// The record last written, once this start is in its group.
-    recorded: Mutex<Option<String>>,
+    /// What the record holds, once this start is in its group.
+    recorded: Mutex<Option<group::Recorded>>,
     /// Woken when this worker's own join completes or it leaves: joins it
     /// was asked to answer meanwhile wait for it.
     in_group: Notify,

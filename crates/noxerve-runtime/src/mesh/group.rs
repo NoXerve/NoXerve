@@ -1,12 +1,25 @@
 //! The record, in the data directory, of the group this worker is in
 //! (protocol.md, section 2.5): written once its start is in the group, and
-//! again whenever the members of its view change, so that a later start of
-//! it holds stored membership of that group and knows its members'
+//! changed whenever the members of its view change, so that a later start
+//! of it holds stored membership of that group and knows its members'
 //! addresses ([`crate::stored`]).
+
+use std::collections::BTreeSet;
 
 use super::Mesh;
 use crate::storage::StoragePath;
-use crate::stored::Record;
+use crate::stored::{Record, changes};
+
+/// What the record holds, as this start wrote it.
+#[derive(Default)]
+pub(super) struct Recorded {
+    /// The addresses of the other members it holds.
+    addresses: BTreeSet<String>,
+    /// How many bytes the file holds; none before it is written whole.
+    size: usize,
+    /// How many of them the record took when it was last written whole.
+    whole: usize,
+}
 
 impl Mesh {
     /// Records the group in `dir` from now on, once this start is in it.
@@ -15,23 +28,25 @@ impl Mesh {
     }
 
     /// This start is in its group: it records so, if the worker has a data
-    /// directory, and does again whenever its view changes.
+    /// directory, and records each change of its view's members.
     pub(crate) fn record_group(&self) {
         if self.record.get().is_none() {
             return;
         }
         let mut recorded = self.recorded.lock().expect("record lock");
         if recorded.is_none() {
-            *recorded = Some(String::new());
+            *recorded = Some(Recorded::default());
         }
         drop(recorded);
         self.rerecord_group();
     }
 
-    /// Writes the record again if it changed: the group's seed, how recent
-    /// it is, and the addresses of the other members of the view. A record
-    /// that cannot be written leaves the one before; the program hears of
-    /// it. A start that is over, or that a later one passed, writes none.
+    /// Records the change of the members of the view, if they changed: the
+    /// addresses that came and went, appended, and how recent the record
+    /// is. Once more was appended than the whole record takes, it writes
+    /// the whole record again instead. A record that cannot be written
+    /// leaves the one before, and the program hears of it. A start that is
+    /// over, or that a later one passed, writes none.
     pub(crate) fn rerecord_group(&self) {
         let Some(dir) = self.record.get() else {
             return;
@@ -39,31 +54,44 @@ impl Mesh {
         if self.is_over() || self.is_passed() {
             return;
         }
-        let mut addresses: Vec<String> = self
+        let addresses: BTreeSet<String> = self
             .with_membership(|m| {
                 (m.members())
                     .filter(|r| r.status.in_view() && r.id != self.me)
-                    .map(|r| r.addr.to_string())
+                    .map(|r| r.addr.to_owned())
                     .collect()
             })
             .unwrap_or_default();
-        addresses.sort_unstable();
-        addresses.dedup();
-        let record = Record {
-            seed: self.seed.clone(),
-            recency: self.starts.heard_count(self.incarnation),
-            addresses,
+        let mut guard = self.recorded.lock().expect("record lock");
+        let Some(recorded) = guard.as_mut() else {
+            return;
         };
-        let text = record.text();
-        let mut recorded = self.recorded.lock().expect("record lock");
-        match recorded.as_ref() {
-            Some(last) if *last != text => {}
-            _ => return,
+        if recorded.size > 0 && recorded.addresses == addresses {
+            return;
         }
-        match crate::stored::write(dir, &text) {
-            Ok(()) => *recorded = Some(text),
+        let recency = self.starts.heard_count(self.incarnation);
+        let change = changes(&recorded.addresses, &addresses, recency);
+        let written = if recorded.size > 0 && recorded.size + change.len() <= 2 * recorded.whole {
+            crate::stored::append(dir, &change).map(|()| recorded.size + change.len())
+        } else {
+            let record = Record {
+                seed: self.seed.clone(),
+                recency,
+                addresses: addresses.clone(),
+            };
+            let text = record.text();
+            crate::stored::write(dir, &text).map(|()| {
+                recorded.whole = text.len();
+                text.len()
+            })
+        };
+        match written {
+            Ok(size) => (recorded.size, recorded.addresses) = (size, addresses),
+            // What a failed append left is no line: the next change writes
+            // the whole record.
             Err(e) => {
-                drop(recorded);
+                recorded.size = 0;
+                drop(guard);
                 self.fault(format!(
                     "the group this worker is in could not be recorded: {e}"
                 ));

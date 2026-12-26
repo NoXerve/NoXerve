@@ -45,6 +45,8 @@ pub(crate) struct Count {
     pub(crate) sent: BTreeMap<u64, BTreeMap<String, Sent>>,
     /// What each home stored.
     pub(crate) stored: BTreeMap<u64, Stored>,
+    /// What all homes stored, by the name of the file.
+    pub(crate) files: BTreeMap<String, Stored>,
     /// The frames that arrive at each home: when, and how many messages had
     /// to follow one another until this one.
     arrivals: BTreeMap<u64, Vec<(Duration, u32)>>,
@@ -155,6 +157,13 @@ impl Meter {
         self.stored(home, path, 1, made + 2, bytes as u64);
     }
 
+    /// `home` on `machine` appends `bytes` to the file `path`: a sync of
+    /// the file, and of the directories it makes.
+    pub(super) fn appended(&mut self, home: u64, machine: u64, path: &Path, bytes: usize) {
+        let made = self.make_dir(machine, path);
+        self.stored(home, path, 1, made + 1, bytes as u64);
+    }
+
     /// `home` on `machine` moves the file or directory `from` to `to`.
     pub(super) fn renamed(&mut self, home: u64, machine: u64, from: &Path, to: &Path) {
         let made = self.make_dir(machine, to);
@@ -166,10 +175,15 @@ impl Meter {
         if let Some((of, count)) = &mut self.open
             && of.has_file(path)
         {
-            let stored = count.stored.entry(home).or_default();
-            stored.writes += writes;
-            stored.syncs += syncs;
-            stored.bytes += bytes;
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+            for stored in [
+                count.stored.entry(home).or_default(),
+                count.files.entry(name.unwrap_or_default()).or_default(),
+            ] {
+                stored.writes += writes;
+                stored.syncs += syncs;
+                stored.bytes += bytes;
+            }
         }
     }
 
