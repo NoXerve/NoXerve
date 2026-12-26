@@ -7,18 +7,11 @@ use std::fs::OpenOptions;
 use std::io::{Read, Write};
 
 use exports::example::files::files::Guest;
-use noxerve::Error;
 
 #[noxerve::service]
 struct Files;
 
-impl noxerve::Service for Files {
-    fn start() -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn stop() {}
-}
+impl noxerve::Service for Files {}
 
 /// The kind of an error, as the standard library names it.
 fn kind(e: &std::io::Error) -> String {

@@ -8,6 +8,6 @@ interface greet {
 }
 
 world service {
-    include noxerve:platform/service-worker@0.1.0;
+    include noxerve:platform/service-worker@1.2.0;
     export greet;
 }

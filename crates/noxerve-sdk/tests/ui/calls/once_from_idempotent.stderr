@@ -13,6 +13,8 @@ help: the following other types implement trait `MayAct`
    | ^^^^^^^^^^^^^^^^^^^^^ `Keyed`
    | impl MayAct for Once {}
    | ^^^^^^^^^^^^^^^^^^^^ `noxerve::law::Once`
+   | impl MayAct for Start {}
+   | ^^^^^^^^^^^^^^^^^^^^^ `noxerve::law::Start`
    = note: required for `noxerve::law::Once` to implement `CallableFrom<noxerve::law::Idempotent>`
 note: required by a bound in `Shop::<'call, G>::charge`
   --> tests/ui/calls/once_from_idempotent.rs:8:1

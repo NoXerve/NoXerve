@@ -1,0 +1,30 @@
+package test:one@0.1.0;
+
+/// What the tests give the guest.
+interface witness {
+    /// Tells the test that `what` happened.
+    note: func(what: string);
+    /// Whether the test let `spin` end.
+    released: func() -> bool;
+}
+
+/// The functions the tests call.
+interface probe {
+    /// Gives back `text`.
+    echo: func(text: string) -> string;
+    /// Calls `probe.echo("hi")` on the other worker for `key`, through
+    /// level 1's `peer.call-key-within`: the text it gave back, or the
+    /// host's error as text.
+    relay: func(key: list<u8>) -> result<string, string>;
+    /// Traps.
+    trap: func();
+    /// Notes `spinning`, then runs without waiting on the host until the
+    /// test lets it end, and gives the number of turns it took.
+    spin: func() -> u64;
+}
+
+world guest {
+    include noxerve:platform/service-worker@0.1.0;
+    import witness;
+    export probe;
+}

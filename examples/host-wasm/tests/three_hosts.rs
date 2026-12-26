@@ -32,7 +32,7 @@ fn package(dir: &Path) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/noxerve-runtime/testdata");
     let src = dir.join("hello");
     std::fs::create_dir(&src).unwrap();
-    std::fs::copy(testdata.join("hello.wasm"), src.join("service.wasm")).unwrap();
+    std::fs::copy(hello_wasm(), src.join("service.wasm")).unwrap();
     std::fs::copy(testdata.join("hello.toml"), src.join("manifest.toml")).unwrap();
     noxerve_pkg::pack(&src, &dir.join("dist")).unwrap()
 }
@@ -123,6 +123,9 @@ fn public_key(data: &Path, worker: u64) -> [u8; 32] {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn three_hosts_form_hello_group() {
+    if skip() {
+        return;
+    }
     let started = Instant::now();
     let dir = tempfile::tempdir().unwrap();
     let package = package(dir.path());
@@ -322,4 +325,28 @@ async fn three_hosts_form_hello_group() {
     );
     w3.leave();
     eprintln!("took {:?}", started.elapsed());
+}
+
+/// The hello component, which CI builds from source and names in
+/// `NOXERVE_HELLO_WASM`; `make testdata` builds it for a local run.
+fn hello_wasm() -> std::path::PathBuf {
+    std::env::var_os("NOXERVE_HELLO_WASM")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            panic!("NOXERVE_HELLO_WASM names no component: `make testdata` builds it")
+        })
+}
+
+/// Whether a test of the hello component is skipped: it was not built,
+/// and the test does not run in CI, where a missing component fails it.
+fn skip() -> bool {
+    if std::env::var_os("NOXERVE_HELLO_WASM").is_some() {
+        return false;
+    }
+    assert!(
+        std::env::var_os("CI").is_none(),
+        "NOXERVE_HELLO_WASM names no component: CI builds it first"
+    );
+    eprintln!("skipped: NOXERVE_HELLO_WASM not set; `make testdata` builds the component");
+    true
 }

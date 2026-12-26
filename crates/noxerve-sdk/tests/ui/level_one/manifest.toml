@@ -1,0 +1,12 @@
+# The service of the case in this directory, whose manifest declares no
+# `min-level`, so its level is 1: the attribute finds this file, the
+# nearest manifest.toml above the case, and reads the WIT in wit/.
+[service]
+id = "org.noxerve.test.level-one"
+name = "Level one"
+version = "0.1.0"
+world = "example:ui/service@0.1.0"
+
+[interfaces]
+exports = ["example:ui/greet@0.1.0"]
+imports = []

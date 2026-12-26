@@ -73,8 +73,8 @@ pub(crate) fn wit_type(ty: &syn::Type, uses: &mut Uses, named: bool) -> Result<S
             match (primitive, name.as_str(), args.as_slice()) {
                 (Some(p), _, []) => Ok(p),
                 (None, "Error", []) => {
-                    uses.insert("error");
-                    Ok("error".into())
+                    uses.insert("failure");
+                    Ok("failure".into())
                 }
                 (None, "Callable", []) => {
                     uses.insert("callable");
@@ -83,8 +83,8 @@ pub(crate) fn wit_type(ty: &syn::Type, uses: &mut Uses, named: bool) -> Result<S
                 (None, "Vec", [t]) => Ok(format!("list<{}>", wit_type(t, uses, named)?)),
                 (None, "Option", [t]) => Ok(format!("option<{}>", wit_type(t, uses, named)?)),
                 (None, "Result", [t]) => {
-                    uses.insert("error");
-                    Ok(format!("result<{}, error>", ok_type(t, uses, named)?))
+                    uses.insert("failure");
+                    Ok(format!("result<{}, failure>", ok_type(t, uses, named)?))
                 }
                 (None, "Result", [t, e]) => Ok(format!(
                     "result<{}, {}>",
@@ -178,6 +178,9 @@ pub(crate) fn doc_lines(attrs: &[syn::Attribute]) -> Vec<String> {
 pub(crate) struct WitFunction {
     /// Its WIT name.
     pub name: String,
+    /// Whether it is `async`: an `async fn`, which may wait on the calls
+    /// it makes, is an `async func`.
+    pub asyncness: bool,
     /// Its law, as `[laws]` names it, which the WIT shows in its
     /// documentation, for readers.
     pub law: String,
@@ -225,12 +228,21 @@ pub(crate) fn interface_file(
         out.push_str(&doc_line("", line));
     }
     out.push_str(&format!("interface {interface} {{\n"));
-    if !uses.is_empty() {
-        let uses: Vec<&str> = uses.iter().copied().collect();
+    // A platform type comes from its interface: `failure` from level 2's
+    // `call`, the others from level 1's `types`.
+    let (call, types): (Vec<&str>, Vec<&str>) = uses.iter().copied().partition(|u| *u == "failure");
+    if !types.is_empty() {
         out.push_str(&format!(
             "    use noxerve:platform/types@{}.{{{}}};\n",
             crate::PLATFORM_VERSION,
-            uses.join(", ")
+            types.join(", ")
+        ));
+    }
+    if !call.is_empty() {
+        out.push_str(&format!(
+            "    use noxerve:platform/call@{}.{{{}}};\n",
+            crate::LEVEL_TWO,
+            call.join(", ")
         ));
     }
     for (i, f) in functions.iter().enumerate() {
@@ -251,15 +263,16 @@ pub(crate) fn interface_file(
             .map(|r| format!(" -> {r}"))
             .unwrap_or_default();
         out.push_str(&format!(
-            "    {}: func({}){result};\n",
+            "    {}: {}func({}){result};\n",
             f.name,
+            if f.asyncness { "async " } else { "" },
             params.join(", ")
         ));
     }
     out.push_str("}\n\n");
     out.push_str(&format!(
         "world {world_name} {{\n    include noxerve:platform/service-worker@{};\n",
-        crate::PLATFORM_VERSION
+        crate::LEVEL_TWO
     ));
     for import in imports {
         out.push_str(&format!("    import {import};\n"));
@@ -305,7 +318,8 @@ mod tests {
             ("String", "string"),
             ("Vec<u8>", "list<u8>"),
             ("Option<Vec<String>>", "option<list<string>>"),
-            ("noxerve::Result<String>", "result<string, error>"),
+            ("noxerve::Result<String>", "result<string, failure>"),
+            ("Result<u8, Error>", "result<u8, failure>"),
             ("Result<(), String>", "result<_, string>"),
             ("(u32, bool)", "tuple<u32, bool>"),
             ("Callable", "callable"),
@@ -324,10 +338,12 @@ mod tests {
     #[test]
     fn writes_an_interface_and_its_world() {
         let mut uses = Uses::new();
-        uses.insert("error");
+        uses.insert("failure");
+        uses.insert("callable");
         let functions = [
             WitFunction {
                 name: "hits".into(),
+                asyncness: false,
                 law: "read-only".into(),
                 docs: vec!["How many.".into()],
                 params: vec![("chunk".into(), "u64".into())],
@@ -335,6 +351,7 @@ mod tests {
             },
             WitFunction {
                 name: "reset".into(),
+                asyncness: true,
                 law: "once".into(),
                 docs: vec![],
                 params: vec![],
@@ -358,7 +375,8 @@ package example:pi@0.1.0;
 
 /// Pi.
 interface pi {
-    use noxerve:platform/types@0.1.0.{error};
+    use noxerve:platform/types@0.1.0.{callable};
+    use noxerve:platform/call@1.2.0.{failure};
 
     /// Law: read-only.
     ///
@@ -366,19 +384,18 @@ interface pi {
     hits: func(chunk: u64) -> u64;
 
     /// Law: once.
-    reset: func();
+    reset: async func();
 }
 
 world service {
-    include noxerve:platform/service-worker@0.1.0;
+    include noxerve:platform/service-worker@1.2.0;
     export noxerve:platform/holds@0.1.0;
     export pi;
 }
 ";
         assert_eq!(text, want);
-        let mut resolve = wit_parser::Resolve::default();
         let platform = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../wit");
-        resolve.push_dir(&platform).unwrap();
+        let mut resolve = crate::platform_resolve(&platform).unwrap();
         let pkg = resolve.push_str("pi.wit", &text).unwrap();
         resolve.select_world(&[pkg], Some("service")).unwrap();
     }
