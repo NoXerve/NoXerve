@@ -355,6 +355,9 @@ pub(crate) struct Relays {
     /// relay asked for the hop limit, which no event changes: only a direct
     /// link reaches them.
     past_hops: Mutex<BTreeSet<WorkerId>>,
+    /// The members a direct dial for a link no relay takes is under way
+    /// to: one at a time each.
+    dialling: Mutex<BTreeSet<WorkerId>>,
     session: OnceLock<Arc<RelaySession>>,
     /// Whether this worker changes the bytes it passes on, to test that
     /// the ends notice.
@@ -380,6 +383,7 @@ impl Relays {
             listing: Mutex::new(Listing::default()),
             doubts: ends::Doubts::default(),
             past_hops: Mutex::new(BTreeSet::new()),
+            dialling: Mutex::new(BTreeSet::new()),
             session: OnceLock::new(),
             #[cfg(test)]
             tamper: AtomicBool::new(false),
@@ -614,6 +618,24 @@ impl Mesh {
         self.relayed_link(id, direct).await
     }
 
+    /// A direct link to member `id`, which no relay takes, through at most
+    /// one dial at a time. While one is under way, another caller dials
+    /// nothing: it fails at once, and what it sends goes once the dial's
+    /// link opens, an event of its own. A dial that hangs so holds up one
+    /// task, not one per caller, and the next dial begins only after it
+    /// ended, on a later event.
+    async fn dial_once(self: &Arc<Self>, id: WorkerId) -> Result<Arc<Link>, Failure> {
+        let dialling = &self.relays.dialling;
+        if !dialling.lock().expect("dialling lock").insert(id) {
+            return Err(Failure::new(
+                FailureKind::Unavailable,
+                format!("a direct dial to worker {id} is under way"),
+            ));
+        }
+        let _ended = Dialling(dialling, id);
+        self.member_link(id).await
+    }
+
     /// Whether the view holds nobody but this worker and `id`: no worker
     /// can relay to it.
     fn alone_with(&self, id: WorkerId) -> bool {
@@ -649,8 +671,9 @@ impl Mesh {
             // may end with an event, a link or another view, and the
             // caller waits for it. A view of two that does not hold `id`
             // is one still to learn the group.
-            Err(_) if self.alone_with(id) => self.member_link(id).await,
-            Err(_) if self.relays.only_direct(id) => self.member_link(id).await,
+            Err(_) if self.alone_with(id) || self.relays.only_direct(id) => {
+                self.dial_once(id).await
+            }
             Err(why) => Err(why),
         }
     }
@@ -1397,6 +1420,15 @@ impl relays::Links for Known<'_> {
 struct Listing {
     lists: BTreeMap<WorkerId, Vec<WorkerId>>,
     by: BTreeMap<WorkerId, BTreeSet<WorkerId>>,
+}
+
+/// Ends a direct dial of [`Mesh::dial_once`] as it is dropped.
+struct Dialling<'a>(&'a Mutex<BTreeSet<WorkerId>>, WorkerId);
+
+impl Drop for Dialling<'_> {
+    fn drop(&mut self) {
+        self.0.lock().expect("dialling lock").remove(&self.1);
+    }
 }
 
 /// Tells whatever `remove` took out that its stream ended.
