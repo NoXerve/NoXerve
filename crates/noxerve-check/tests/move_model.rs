@@ -579,7 +579,7 @@ fn shown(a: &Action) -> String {
 /// and recovers from 1, the one installed voter it reads. Replays the
 /// recorded actions while each is offered, judging the rules of
 /// [`SAFETY`] after each. Returns how many it took, and the rule broken.
-fn replays_a_stray_epoch(mutant: Mutant) -> (usize, Option<&'static str>) {
+fn replays_a_stray_epoch(mutant: Mutant) -> (usize, Option<&'static str>, Vec<Action>) {
     let [.., world] = joining();
     // As the walks set it for seed 56879, which found it.
     let horizon = 2 + 56879 % world.horizon;
@@ -603,32 +603,40 @@ fn replays_a_stray_epoch(mutant: Mutant) -> (usize, Option<&'static str>) {
                 "{}\nnot offered: {line}\noffered: {actions:?}",
                 m.describe(&w)
             );
-            return (i, None);
+            return (i, None, actions);
         };
         w = m.next_state(&w, a).expect("an action that was offered");
         for p in m.properties() {
             if SAFETY.contains(&p.name) && !(p.condition)(&m, &w) {
-                return (i + 1, Some(p.name));
+                return (i + 1, Some(p.name), Vec::new());
             }
         }
     }
-    (path.lines().count(), None)
+    (path.lines().count(), None, Vec::new())
 }
 
 /// An epoch that never had a quorum ends no open tenure: the voter that
 /// recovers keeps 10's epoch 2 besides 11's epoch 3, and refuses 11 while
-/// 10 holds. A planted bug keeps only the newest: 10 runs on an epoch that
-/// no quorum keeps.
+/// 10 holds, where the walk as recorded had it vote for 11. A planted bug
+/// keeps only the newest: 10 runs on an epoch that no quorum keeps.
 #[test]
 fn an_epoch_that_never_had_a_quorum_ends_no_tenure() {
-    let (taken, broken) = replays_a_stray_epoch(Mutant::None);
+    let (taken, broken, offered) = replays_a_stray_epoch(Mutant::None);
     assert_eq!(broken, None);
-    let forget = include_str!("move_model/stray_epoch.txt")
-        .lines()
-        .position(|l| l == "Forget(2)")
-        .expect("2 loses its state");
-    assert!(taken > forget, "the walk goes past the loss: {taken}");
-    let (_, broken) = replays_a_stray_epoch(Mutant::CappedTenures);
+    let path: Vec<&str> = include_str!("move_model/stray_epoch.txt").lines().collect();
+    let forget = path.iter().position(|&l| l == "Forget(2)");
+    assert!(taken > forget.expect("2 loses its state"), "past the loss");
+    let answer = "Deliver(Envelope { from: 2, to: 11, msg: Reply(PreVote";
+    assert!(
+        path[taken].starts_with(answer),
+        "stops at 2's answer: {taken}"
+    );
+    let refused = |a: &Action| {
+        let a = format!("{a:?}");
+        a.starts_with(answer) && a.contains("refusal: Some(Held { holder: 10 })")
+    };
+    assert!(offered.iter().any(refused), "2 refuses 11 while 10 holds");
+    let (_, broken, _) = replays_a_stray_epoch(Mutant::CappedTenures);
     assert_eq!(broken, Some("a holder that runs keeps its epoch"));
 }
 
