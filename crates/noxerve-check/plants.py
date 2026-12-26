@@ -166,7 +166,9 @@ PLANTS |= {
 # hello on; and a catch-up that waits no more for a listed worker that
 # membership declared dead, which may come back with a write; and a hold
 # voter that, once it can vote, drops the requests it kept until then
-# instead of deciding them, which the move model's `DropsKept` copies. And membership
+# instead of deciding them, which the move model's `DropsKept` copies, or
+# that stays silent when it cannot come to vote with the workers in reach.
+# And membership
 # (crates/noxerve-membership/src/): a member not in the group yet that
 # gives its list.
 PLANTS |= {
@@ -202,6 +204,14 @@ PLANTS |= {
             RUNTIME + "hold.rs",
             "            if let Some(kept) = request {\n",
             f"            if let Some(kept) = request.filter(|_| !{on_runtime('drops-a-kept-request')}) {{\n",
+        )
+    ],
+    "silent-when-unable": [
+        (
+            RUNTIME + "hold.rs",
+            "    fn unable(&self, mesh: &Mesh) -> bool {\n",
+            "    fn unable(&self, mesh: &Mesh) -> bool {\n"
+            f"        if {on_runtime('silent-when-unable')} {{\n            return false;\n        }}\n",
         )
     ],
     "a-probe-takes-a-kept-place": [
@@ -586,6 +596,8 @@ CHECKS = {
     "machines::pins::tests::a_catch_up_waits_for_a_worker_declared_dead_until_it_says_its_state_is_lost",
     "drops-a-kept-request": "! cargo test --release --locked -p noxerve-runtime --lib -- --exact "
     "sim::tests::catch_up::an_attempt_that_voters_catching_up_keep_gets_the_hold_once_they_vote",
+    "silent-when-unable": "! cargo test --release --locked -p noxerve-runtime --lib -- --exact "
+    "sim::tests::catch_up::a_voter_that_cannot_come_to_vote_with_the_workers_in_reach_refuses",
     "drops-lost-lists": "! cargo test --release --locked -p noxerve-runtime --lib -- --exact "
     "machines::pins::tests::a_catch_up_withholds_the_keys_of_a_worker_that_lost_its_state_too",
     "no-rewatch": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "

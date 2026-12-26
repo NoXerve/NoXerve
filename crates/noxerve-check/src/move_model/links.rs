@@ -10,6 +10,10 @@
 //! back. A voter that cannot vote yet (it recovers, awaits moves, or has
 //! not caught up) answers nothing, keeps the newest request of each
 //! candidate, and decides it once it can vote, against what it holds then.
+//! One that recovers and whose recovery waits only for voters it cannot
+//! reach, down or cut off from it, cannot come to vote: it refuses with
+//! `recovering`, also what it kept, on the events that may bring that
+//! about (a crash, a cut, an answer to its recovery).
 //! A candidate's withdrawal goes over the net as any message.
 //!
 //! Two workers may be cut off from each other until the cut heals. A link
@@ -18,6 +22,8 @@
 //! that is down, and anything else sent over it is lost, without a fault.
 //! A voter takes in no set named by one cut off from it. As the cut heals,
 //! the link opens again.
+
+use noxerve_replication::hold::recovering;
 
 use super::*;
 
@@ -58,6 +64,18 @@ impl MoveModel {
         if !self.cannot_vote(w, v) {
             return false;
         }
+        if self.unable(w, v) {
+            let (life, recorded) = Self::names(w, v);
+            let reply = recovering(request);
+            let signed =
+                SignedReply::sign(reply, from, &Instance::default(), 0, life, &ModelKey(to));
+            w.net.insert(Envelope {
+                from: to,
+                to: from,
+                msg: Msg::Reply(signed, life, recorded),
+            });
+            return true;
+        }
         // As the runtime's voter: a later round takes the place of the one
         // kept, but a probe for the voter's key only that of a probe.
         let probe = |r: &HoldRequest| matches!(r, HoldRequest::PreVote { probe: true, .. });
@@ -68,6 +86,41 @@ impl MoveModel {
             w.kept.insert((to, from), (set.to_vec(), request.clone()));
         }
         true
+    }
+
+    /// Whether voter `v` recovers and its recovery waits only for voters
+    /// it cannot reach: down, or cut off from it.
+    fn unable(&self, w: &World, v: usize) -> bool {
+        let Voter::Recovering(r) = &w.voters[v] else {
+            return false;
+        };
+        let me = self.voters[v];
+        let reaches = |x: WorkerId| {
+            !Self::is_cut(w, me, x)
+                && self
+                    .voter_index(x)
+                    .is_some_and(|i| !matches!(w.voters[i], Voter::Down(..)))
+        };
+        !r.may_end(reaches)
+    }
+
+    /// Each voter that cannot come to vote now ([`MoveModel::unable`])
+    /// refuses the requests it kept, as `recovering`.
+    pub(super) fn refuse_kept(&self, w: &mut World) {
+        for v in 0..w.voters.len() {
+            if !self.unable(w, v) {
+                continue;
+            }
+            let voter = self.voters[v];
+            let mine: Vec<_> = (w.kept.iter())
+                .filter(|((to, _), _)| *to == voter)
+                .map(|((_, from), kept)| (*from, kept.clone()))
+                .collect();
+            w.kept.retain(|&(to, _), _| to != voter);
+            for (from, (set, request)) in mine {
+                self.request(w, from, voter, set, request);
+            }
+        }
     }
 
     /// Voter `v` may be able to vote now: it decides each request it kept,
@@ -126,6 +179,7 @@ impl MoveModel {
             .0
             .retain(|(_, e, _)| (e.from.min(e.to), e.from.max(e.to)) != pair);
         self.closed(w, a, b);
+        self.refuse_kept(w);
     }
 
     /// Ends the cut between `a` and `b`: a link between a candidate and a
@@ -181,6 +235,7 @@ impl MoveModel {
             let out = w.candidates[c].candidate.link_closed(id);
             self.outputs(w, c, out);
         }
+        self.refuse_kept(w);
     }
 
     /// Voter `v` is up again: the candidates' links to it open again.

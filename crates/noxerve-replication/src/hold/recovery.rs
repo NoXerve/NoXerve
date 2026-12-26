@@ -197,6 +197,18 @@ impl VoterRecovery {
         self.left().1
     }
 
+    /// Whether the recovery may still end on answers of the workers that
+    /// `reaches` says can answer now: it has ended, or one of the voters it
+    /// waits for is in reach. One that waits only for voters out of reach
+    /// cannot end until one of them is back, and its voter says so to a
+    /// request, where one that may end says nothing yet (docs/protocol.md,
+    /// section 7.5). An answer narrows whom it waits for, so a recovery
+    /// that waits for some in reach and needs others out of reach is told
+    /// apart once those in reach have answered.
+    pub fn may_end(&self, reaches: impl Fn(WorkerId) -> bool) -> bool {
+        self.done().is_some() || self.unanswered().into_iter().any(reaches)
+    }
+
     /// The set being read: what a request names, and its answer repeats.
     pub fn set(&self) -> &[WorkerId] {
         &self.reads
@@ -530,6 +542,37 @@ mod tests {
             assert_eq!(moving.frozen(), taken, "{set:?}");
             assert_eq!(moving.sealed.is_some(), taken, "{set:?}");
         }
+    }
+
+    /// Voter 1 of `{0, 1, 2}` reads both others: with 0 out of reach, it
+    /// may end only while 2 has not answered, and once 2 has, it cannot
+    /// until 0 is back.
+    #[test]
+    fn a_recovery_that_waits_only_for_voters_out_of_reach_cannot_end() {
+        let set = vec![0, 1, 2];
+        let (mut r, _) = VoterRecovery::start(1, set.clone(), &set, Faults::Crash, 1);
+        let reaches = |w: WorkerId| w != 0;
+        assert!(r.may_end(reaches));
+        let answer = RecoveryAnswer {
+            resolved: true,
+            durable: VoterDurable::default(),
+            moving: MoveDurable::default(),
+            set: Vec::new(),
+            awaits: Vec::new(),
+            recorded: Vec::new(),
+        };
+        r.handle(
+            2,
+            &set,
+            answer.clone(),
+            &Instance::default(),
+            Scheme::ED25519,
+        );
+        assert_eq!(r.done(), None);
+        assert!(!r.may_end(reaches));
+        assert!(r.may_end(|_| true));
+        r.handle(0, &set, answer, &Instance::default(), Scheme::ED25519);
+        assert!(r.may_end(|_| false), "it has ended");
     }
 
     /// Voters that missed the install know no floor of the new set: one that

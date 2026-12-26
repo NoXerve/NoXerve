@@ -2,7 +2,8 @@
 //! listed, also from one that is away and declared dead meanwhile: that one
 //! may come back holding a write that no other worker kept. And while a
 //! worker catches up, its hold voter cannot vote yet: it keeps what it is
-//! asked, and decides it once it can.
+//! asked, and decides it once it can, or refuses it once it cannot come to
+//! with the workers in reach.
 
 use super::*;
 use crate::machines::pins;
@@ -144,6 +145,63 @@ fn an_attempt_that_voters_catching_up_keep_gets_the_hold_once_they_vote() {
             assert!(matches!(got, Some(Ok(_))), "seed {seed}: {got:?}");
             let asked = pre_votes.lock().unwrap().clone();
             assert_eq!(asked, BTreeMap::from([(2, 1), (3, 1)]), "seed {seed}");
+        });
+    }
+}
+
+/// Voter 3 of `{1, 2, 3}` loses its directory while 3 is down, and 1 goes
+/// down for good before 3 is back: 3 cannot vote yet, and cannot come to,
+/// as its worker's catch-up and its recovery wait for 1. It refuses 2's
+/// attempt with `recovering`, where one that may still come to vote says
+/// nothing: the attempt ends, without a deadline of its own, and the
+/// voter keeps nothing to decide later.
+#[test]
+fn a_voter_that_cannot_come_to_vote_with_the_workers_in_reach_refuses() {
+    for seed in 1..=4 {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            for machine in 1..=3 {
+                group.start(machine).await;
+            }
+            group.whole().await;
+            group.caught_up().await;
+            let lead = |m: u64| group.worker(m).unwrap().hold("lead").unwrap();
+            lead(1).acquire().await.unwrap();
+            lead(1).release().await.unwrap();
+            assert_eq!(lead(1).voters().map(|v| v.len()), Some(3), "seed {seed}");
+            // Worker 3 is declared dead before it comes back. A worker left
+            // alone accuses nobody, so 1's death is declared once 3 is back.
+            let (one, two) = (group.worker(1).unwrap(), group.worker(2).unwrap());
+            group.crash(3);
+            group.world.set_files(3, BTreeMap::new());
+            let pair = |w: &Worker, a: &Worker, b: &Worker| {
+                let mut ids = vec![a.id(), b.id()];
+                ids.sort_unstable();
+                w.peers() == ids
+            };
+            let apart = || pair(&one, &one, &two) && pair(&two, &one, &two);
+            group
+                .until("workers 1 and 2 declare worker 3 dead", apart)
+                .await;
+            group.crash(1);
+            group.start(3).await;
+            let three = group.worker(3).unwrap();
+            let both = || pair(&two, &two, &three) && pair(&three, &two, &three);
+            group
+                .until("workers 2 and 3 see each other alone", both)
+                .await;
+            let done = Arc::new(Mutex::new(None));
+            let (ends, hold) = (done.clone(), lead(2));
+            group.world.spawn(async move {
+                *ends.lock().unwrap() = Some(hold.try_acquire().await);
+            });
+            let ended = || done.lock().unwrap().is_some();
+            group.until("worker 2's attempt ends", ended).await;
+            let got = done.lock().unwrap().take();
+            assert!(matches!(got, Some(Err(_))), "seed {seed}: {got:?}");
+            let kept = three.mesh().holds["lead"].kept_requests();
+            assert!(kept.is_empty(), "seed {seed}: {kept:?}");
         });
     }
 }

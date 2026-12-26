@@ -77,7 +77,9 @@
 //!   without its state, as a worker whose disk was lost, in a new
 //!   incarnation: it answers no request while it recovers
 //!   ([`VoterRecovery`]), as the runtime's voter does, and decides the
-//!   newest of each candidate once it has; the other voters record the
+//!   newest of each candidate once it has, but refuses with `recovering`
+//!   while its recovery waits only for voters that are down, which it
+//!   cannot come to vote past; the other voters record the
 //!   recovery and name it in every reply from then on; each candidate
 //!   takes in the voter's incarnation and those recoveries before the
 //!   reply ([`HoldCandidate::lifetime_of`]).
@@ -129,6 +131,7 @@ use noxerve_replication::hold::{
     Certificate, Fence, FenceRefusal, HoldCandidate, HoldConfig, HoldEvent, HoldRequest, HoldVoter,
     Holder, Instance, Output, PeerMessage, Proof, RecoveryAnswer, RoundId, SignedReply, SinkFence,
     StopReason, Verdict, VoteSeal, VoterDurable, VoterRecovery, VoterSet, Wish, next_token,
+    recovering,
 };
 use stateright::{Fairness, Model, Property};
 
@@ -846,9 +849,13 @@ impl HoldModel {
                     self.outputs(w, c, out);
                     return;
                 }
-                if matches!(w.voters[v], Voter::Recovering(_)) {
+                if let Voter::Recovering(r) = &w.voters[v]
+                    && r.may_end(|x| self.reaches(w, x))
+                {
                     // It cannot vote yet: it answers nothing now, and
                     // decides the newest request once it has recovered.
+                    // One whose recovery waits only for voters that are
+                    // down cannot come to vote, and refuses below.
                     let kept = w.kept.entry((to, from)).or_insert_with(|| request.clone());
                     if kept.round() <= request.round() {
                         *kept = request;
@@ -856,7 +863,8 @@ impl HoldModel {
                     return;
                 }
                 let reply = match &mut w.voters[v] {
-                    Voter::Down(_) | Voter::Recovering(_) => return,
+                    Voter::Down(_) => return,
+                    Voter::Recovering(_) => recovering(&request),
                     Voter::Up(voter) => {
                         // The link names the sender's lifetime.
                         voter.lifetime(from, incarnation);
@@ -941,6 +949,9 @@ impl HoldModel {
                     w.recorded[v].extend(done.recorded);
                     w.recovered.insert(to);
                     self.answer_kept(w, to);
+                } else {
+                    // It may wait only for voters that are down now.
+                    self.refuse_kept(w);
                 }
             }
             Msg::Reply(reply, life, recovered) => {
@@ -1076,6 +1087,28 @@ impl HoldModel {
         }
         let out = w.candidates[c].candidate.link_closed(voter);
         self.outputs(w, c, out);
+    }
+
+    /// Whether voter `voter` can answer now: it is not down.
+    fn reaches(&self, w: &World, voter: WorkerId) -> bool {
+        self.voter_index(voter)
+            .is_some_and(|v| !matches!(w.voters[v], Voter::Down(_)))
+    }
+
+    /// Each recovering voter whose recovery waits only for voters that are
+    /// down cannot come to vote: it decides again the requests it kept,
+    /// and refuses them as `recovering`, as the runtime's voter does on the
+    /// events that may change that.
+    fn refuse_kept(&self, w: &mut World) {
+        let unable: Vec<WorkerId> = (self.voters().iter().zip(&w.voters))
+            .filter(
+                |(_, v)| matches!(v, Voter::Recovering(r) if !r.may_end(|x| self.reaches(w, x))),
+            )
+            .map(|(&id, _)| id)
+            .collect();
+        for voter in unable {
+            self.answer_kept(w, voter);
+        }
     }
 
     /// Voter `voter` recovered: it decides each request it kept, against
@@ -1470,6 +1503,8 @@ impl Model for HoldModel {
                     w.voters[v] = Voter::Down(d);
                     // What it kept to decide later is lost with it.
                     w.kept.retain(|&(voter, _), _| voter != id);
+                    // A recovery may wait only for voters that are down now.
+                    self.refuse_kept(&mut w);
                     // The candidates' links to it close.
                     for c in 0..w.candidates.len() {
                         let out = w.candidates[c].candidate.link_closed(id);

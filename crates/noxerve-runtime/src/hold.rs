@@ -1996,6 +1996,14 @@ impl HoldRt {
                 r.places(&self.placed_first(mesh, r.sets()));
                 let ask = r.unanswered();
                 st.recovery = Some(r);
+                // It may wait only for voters out of reach from the start:
+                // the requests kept meanwhile are answered so, once this
+                // round has let go of the state.
+                if let (Some(rt), mesh) = (self.this.upgrade(), mesh.clone()) {
+                    mesh.driver
+                        .clone()
+                        .spawn(async move { rt.refuse_kept_if_unable(&mesh) });
+                }
                 ask
             }
         };
@@ -2083,6 +2091,41 @@ impl HoldRt {
         change(of);
         if of.recovery.is_none() && of.look.is_none() && of.request.is_none() {
             waiting.remove(&from);
+        }
+    }
+
+    /// Whether the voter, which cannot vote yet, cannot come to vote with
+    /// the workers in reach now (docs/protocol.md, section 7.5): its
+    /// worker's catch-up waits only for workers out of the view or that
+    /// cannot answer in full, or its recovery only for voters that
+    /// membership has out of reach. It then answers `recovering`, which
+    /// ends the candidate's round, where one that may still come to vote
+    /// answers nothing yet and keeps the request.
+    fn unable(&self, mesh: &Mesh) -> bool {
+        if !mesh.state.catch_up_blocked(mesh).is_empty() {
+            return true;
+        }
+        if !self.desk.is_lost() {
+            return false;
+        }
+        let recovery = self.lock().recovery.clone();
+        let Some(r) = recovery else {
+            return false;
+        };
+        let out = |w: WorkerId| mesh.with_membership(|ms| ms.is_out_of_reach(w));
+        !r.may_end(|w| out(w) != Some(true))
+    }
+
+    /// Answers the requests the voter keeps, if it cannot come to vote with
+    /// the workers in reach now ([`HoldRt::unable`]): each is decided again
+    /// and refused as `recovering`. Called on the events that may change
+    /// that, never on a timer: the view, a link that closes, an answer to
+    /// the catch-up or the recovery, and a recovery that starts.
+    pub(crate) fn refuse_kept_if_unable(&self, mesh: &Arc<Mesh>) {
+        let kept =
+            (self.waiting.lock().expect("waiting lock").values()).any(|w| w.request.is_some());
+        if kept && self.unable(mesh) {
+            self.answer_waiting(mesh);
         }
     }
 
@@ -2193,7 +2236,9 @@ impl HoldRt {
         let done = r.done();
         self.ask_recovery(mesh, &st, ask);
         let Some(recovered) = done else {
-            return;
+            // It may wait only for voters out of reach now.
+            drop(st);
+            return self.refuse_kept_if_unable(mesh);
         };
         st.recovery = None;
         st.storing_recovery = true;
@@ -2583,6 +2628,8 @@ impl HoldRt {
             // once it can vote, and answers nothing until then.
             // A universe it cannot store is a store that failed.
             Decision::NotYet if unstored => recovering(request),
+            // Nor would it later, with the workers in reach now: it says so.
+            Decision::NotYet if self.unable(mesh) => recovering(request),
             Decision::NotYet => {
                 self.keep_request(from, link, voters, request);
                 if self.woken.load(std::sync::atomic::Ordering::SeqCst) != woken {
