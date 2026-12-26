@@ -257,15 +257,15 @@ fn a_hold_used_alone_moves_to_three_with_its_holder() {
         assert!(!w.voters[&v].0.moving().frozen(), "voter {v}");
     }
 
-    // The holder follows the move, confirms its epoch there, and its
-    // certificate carries the move.
-    for c in w.cands.values_mut() {
-        c.moved(chain.clone());
+    // The holder follows the move and confirms its epoch there at once,
+    // and its certificate carries the move.
+    w.events.clear();
+    let ids: Vec<WorkerId> = w.cands.keys().copied().collect();
+    for id in ids {
+        let out = w.cands.get_mut(&id).unwrap().moved(chain.clone());
+        w.run(id, out);
     }
     assert_eq!(w.cands[&1].config().voters(), [1, 2, 3]);
-    w.events.clear();
-    let out = w.cands.get_mut(&1).unwrap().confirm();
-    w.run(1, out);
     assert!(
         w.events
             .iter()
@@ -411,8 +411,10 @@ fn an_install_without_a_quorum_of_the_old_set_changes_nothing() {
 
 /// Voters 1, 2 and 3 move to five while worker 1 holds epoch 1 by the votes
 /// of 1 and 2. Worker 2 had asked for the same epoch, and voter 3 alone
-/// granted it. The voters of `seals` seal the move.
-fn moved_after_a_race(seals: [WorkerId; 2]) -> (Moves, Vec<MoveCertificate>) {
+/// granted it. The voters of `seals` seal the move. Every candidate takes
+/// the move; what the holder sends on it, its confirm on the new set, is
+/// returned, not sent.
+fn moved_after_a_race(seals: [WorkerId; 2]) -> (Moves, Vec<MoveCertificate>, Vec<Output>) {
     let mut w = Moves::new(&[1, 2, 3, 4, 5], &[1, 2, 3], &[1, 2]);
     w.signed.insert((3, token(1)), lifetime(2));
     let voter = &mut w.voters.get_mut(&3).unwrap().0;
@@ -430,10 +432,14 @@ fn moved_after_a_race(seals: [WorkerId; 2]) -> (Moves, Vec<MoveCertificate>) {
     let Some(MoveOutcome::Moved { chain }) = m.outcome() else {
         panic!("the move ended {:?}", m.outcome());
     };
-    for c in w.cands.values_mut() {
-        c.moved(chain.clone());
+    let mut confirm = Vec::new();
+    for (&id, c) in &mut w.cands {
+        let out = c.moved(chain.clone());
+        if id == 1 {
+            confirm = out;
+        }
     }
-    (w, chain)
+    (w, chain, confirm)
 }
 
 /// Whichever voters seal, the new set grants nothing while the epoch may be
@@ -442,7 +448,7 @@ fn moved_after_a_race(seals: [WorkerId; 2]) -> (Moves, Vec<MoveCertificate>) {
 #[test]
 fn a_holder_keeps_its_epoch_across_a_move_after_a_race() {
     for seals in [[1, 2], [1, 3], [2, 3]] {
-        let (mut w, chain) = moved_after_a_race(seals);
+        let (mut w, chain, confirm) = moved_after_a_race(seals);
         let held = chain[0].may_be_held(Faults::Crash);
         assert!(held.contains(&tenure(1, 1)), "{seals:?}: {held:?}");
         assert!(held.len() <= seals.len());
@@ -456,8 +462,7 @@ fn a_holder_keeps_its_epoch_across_a_move_after_a_race() {
         }
         let before = w.cands[&1].certificate().unwrap().clone();
         w.events.clear();
-        let out = w.cands.get_mut(&1).unwrap().confirm();
-        w.run(1, out);
+        w.run(1, confirm);
         assert_eq!(
             w.events,
             [(1, HoldEvent::Confirmed { token: token(1) })],
@@ -479,7 +484,7 @@ fn a_holder_keeps_its_epoch_across_a_move_after_a_race() {
 /// saw the certificate, and signs no second vote.
 #[test]
 fn a_voter_that_voted_for_a_rival_confirms_without_a_vote() {
-    let (mut w, _) = moved_after_a_race([1, 2]);
+    let (mut w, ..) = moved_after_a_race([1, 2]);
     let (voter, set) = w.voters.get_mut(&3).unwrap();
     let mut confirm = HoldRequest::Confirm {
         round: r(7),
@@ -552,7 +557,7 @@ fn a_contender_gets_past_every_open_tenure_that_nobody_holds() {
 /// above the floor: no quorum of the old set granted that after the seals.
 #[test]
 fn a_fence_takes_the_old_set_up_to_the_floor_only() {
-    let (w, chain) = moved_after_a_race([1, 2]);
+    let (w, chain, _) = moved_after_a_race([1, 2]);
     let old = VoterSet::new(Instance::default(), [1, 2, 3].map(|v| Key(v).bytes()));
     let vote = |t: Stamp| {
         let votes = [1, 2].map(|v| {

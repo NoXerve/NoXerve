@@ -800,11 +800,21 @@ PLANTS = {
             "                })\n",
         )
     ],
+    "tells-no-open-tenure": [
+        (
+            WAIT,
+            "    fn retell_tenure(&mut self) -> Option<(WorkerId, HoldReply)> {\n",
+            "    fn retell_tenure(&mut self) -> Option<(WorkerId, HoldReply)> {\n"
+            f"        if {on('tells-no-open-tenure')} {{\n"
+            "            return None;\n"
+            "        }\n",
+        )
+    ],
     "tells-waiters-no-holder": [
         (
             WAIT,
-            "        let holder = self.holding()?.worker;\n        let open: Vec<WorkerId>",
-            "        let holder = self.holding()?.worker;\n"
+            "            return self.retell_tenure();\n        };\n        let open: Vec<WorkerId>",
+            "            return self.retell_tenure();\n        };\n"
             f"        if {on('tells-waiters-no-holder')} {{\n"
             "            return None;\n"
             "        }\n"
