@@ -6,6 +6,9 @@ impl MoveModel {
     /// Voter `v` comes back without its state, and asks those of the old
     /// set, the one it is told of.
     pub(super) fn forget(&self, w: &mut World, v: usize) {
+        // What it kept to decide later is lost with its state.
+        let id = self.voters[v];
+        w.kept.retain(|&(to, _), _| to != id);
         w.lives[v] += 1;
         w.recorded[v].clear();
         let (recovery, ask) = self.recovery(v);

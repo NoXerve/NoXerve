@@ -23,6 +23,12 @@ impl MoveModel {
         }
     }
 
+    /// Whether a voter that can vote keeps a request it has not decided.
+    pub(super) fn kept_past_able(&self, w: &World) -> bool {
+        let able = |v: usize| !self.cannot_vote(w, v);
+        (w.kept.keys()).any(|(to, _)| self.voter_index(*to).is_some_and(able))
+    }
+
     /// Takes `request` of candidate `from`, on `set`, at voter `to` if it
     /// cannot answer it now: a voter that is down is out of reach, and one
     /// that cannot vote yet keeps it. Returns whether it took it.
