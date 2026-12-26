@@ -114,7 +114,7 @@ async fn a_dial_that_hangs_holds_up_no_path_a_worker_holds() {
     assert!(!x.worker.mesh().unlinked().contains(&t.worker.id()));
     // T, which no relay takes a stream from, dials X itself for its
     // catch-up, and that dial hangs: it is the only one, however often T
-    // asks.
+    // asks, and whatever else of T wants a link to X shares it.
     let dials = t.worker.mesh().outstanding_dials(x.worker.id());
     assert!(dials <= 1, "{dials} dials of t to x");
 
