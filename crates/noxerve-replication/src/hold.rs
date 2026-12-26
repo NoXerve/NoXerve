@@ -725,6 +725,15 @@ pub struct HoldCandidate {
     /// recovery ended is asked nothing more.
     #[cfg(test)]
     asks_no_fenced: bool,
+    /// A planted bug, for the test that finds it: a member that gives up
+    /// withdraws nowhere, though a release with `waits` kept its place.
+    #[cfg(test)]
+    leaves_no_place: bool,
+    /// A planted bug, for the test that finds it: a release sent again to
+    /// a voter that is back says that its member waits, as when first
+    /// sent, though the member wants the hold no more.
+    #[cfg(test)]
+    stale_waits: bool,
 }
 
 impl HoldCandidate {
@@ -773,6 +782,10 @@ impl HoldCandidate {
             state: State::Idle,
             #[cfg(test)]
             asks_no_fenced: false,
+            #[cfg(test)]
+            leaves_no_place: false,
+            #[cfg(test)]
+            stale_waits: false,
         }
     }
 
@@ -1371,6 +1384,10 @@ impl HoldCandidate {
     /// closes, and keep every worse-ranked waiter there waiting.
     fn leave_place(&mut self) -> Vec<Output> {
         if !std::mem::take(&mut self.kept_place) {
+            return Vec::new();
+        }
+        #[cfg(test)]
+        if self.leaves_no_place {
             return Vec::new();
         }
         let newest = RoundId {
