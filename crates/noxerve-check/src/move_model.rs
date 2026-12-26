@@ -684,7 +684,13 @@ impl MoveModel {
                     self.outputs(w, c, out);
                 }
             }
-            Msg::Move(request) => self.move_request(w, from, to, &request),
+            Msg::Move(request) => {
+                self.move_request(w, from, to, &request);
+                // An install may give a voter that had none its set.
+                if let Some(v) = self.voter_index(to) {
+                    self.answer_kept(w, v);
+                }
+            }
             Msg::Recover(life, asked) => self.recover(w, from, to, life, asked),
             Msg::Recovery(life, asked, answer) => self.recovered(w, from, to, life, &asked, answer),
             Msg::MoveReply(MoveReply::Moved { chain }, ..) if self.mover_index(to).is_none() => {
