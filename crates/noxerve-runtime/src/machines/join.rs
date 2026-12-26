@@ -644,7 +644,8 @@ impl Join {
     /// otherwise it waits, and never fails, as its group lives on in it,
     /// and tells the program on what. A start that claims by an earlier
     /// report than another's so waits until every other claimant of its
-    /// set gave way.
+    /// set gave way, and until no start of its set names a start that is
+    /// passed: a give-way to that start may lapse.
     fn claim(
         &mut self,
         set: &BTreeSet<Start>,
@@ -700,7 +701,16 @@ impl Join {
             self.yields = to;
         }
         let free = self.yields.is_none();
-        let alone = others.is_empty();
+        // A start of the set that names a passed start, or an earlier one
+        // of this worker, may have given way to it, and that give-way may
+        // lapse: nobody starts a group by its word until it names the
+        // start that passed it.
+        let gone = |y: &Start| (y.worker == me.worker && *y != me) || passed(y);
+        let lapsing = set.iter().any(|s| {
+            *s != me
+                && (known.get(s).and_then(|r| r.on.as_ref())).is_some_and(|on| on.iter().any(gone))
+        });
+        let alone = others.is_empty() && !lapsing;
         #[cfg(test)]
         let alone = alone || (rule == model::Rule::Twice && self.config.stored);
         let depended = || {
@@ -712,7 +722,7 @@ impl Join {
             out.push(Output::Resumed);
             return;
         }
-        if founder && closed && free && others.is_empty() {
+        if founder && closed && free && others.is_empty() && !lapsing {
             self.end = Some(End::InGroup);
             out.push(Output::Found);
             return;
