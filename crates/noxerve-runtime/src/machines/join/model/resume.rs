@@ -241,28 +241,6 @@ fn two_hold_the_state(rule: Rule, joiner: bool, crashes: u32) -> Vec<Setting> {
     settings
 }
 
-/// Members 0 and 1 come back with their state, and worker 2, set to wait,
-/// joins through 1, which may admit it before it crashes: 1 gives way to
-/// 0, which ranks first, and 0 may stop for good before it resumes. 1's
-/// address of 0 is settled then: its give-way lapses, and it resumes with
-/// 2.
-fn the_first_stops_for_good(rule: Rule) -> Vec<Setting> {
-    vec![Setting {
-        downs: 1,
-        one: false,
-        ..setting(
-            vec![
-                BTreeSet::from([1]),
-                BTreeSet::from([0, 2]),
-                BTreeSet::from([1]),
-            ],
-            vec![MEMBER, MEMBER, WAIT],
-            (2, WAIT, false),
-            rule,
-        )
-    }]
-}
-
 /// Members 0 and 1 come back with their state, and joining worker 2 knows
 /// both, but 1 knows only 2: 1 may resume before it hears of 0.
 fn a_resumer_that_does_not_reach_the_first(rule: Rule) -> Vec<Setting> {
@@ -291,8 +269,8 @@ fn a_resumer_that_does_not_reach_the_first(rule: Rule) -> Vec<Setting> {
 /// member alive, the start that comes back enters through it. Of two
 /// members that come back with their state, or one with and one without,
 /// at most one resumes, the other joins it, also when one crashes after
-/// the other gave way to it, and the other resumes once the first stops
-/// for good. With a joining worker between two, three members that come
+/// the other gave way to it. With a joining worker between two, three
+/// members that come
 /// back with their state, and a resumer that does not reach the first,
 /// the sweeps of protocol.yml.
 #[test]
@@ -324,10 +302,6 @@ fn a_start_that_holds_its_groups_state_resumes_it_and_nobody_starts_a_second() {
     ));
     if full() {
         holds(&run(
-            &the_first_stops_for_good(Rule::Closed),
-            "the first stops for good",
-        ));
-        holds(&run(
             &two_hold_the_state(Rule::Closed, true, 0),
             "two hold the state, and a worker joins through both",
         ));
@@ -354,8 +328,10 @@ fn a_start_that_holds_its_groups_state_resumes_it_and_nobody_starts_a_second() {
 /// the worker in limbo that waits for it; one that leaves out the
 /// addresses of its record resumes apart from a member alive; and, in the
 /// sweeps of protocol.yml, one that resumes while another still says it
-/// does resumes next to it, and one whose give-way to a start that stopped
-/// for good holds waits for ever.
+/// does resumes next to it. A give-way that never lapses is found by the
+/// unit tests of the machine: a stop for good of a worker that admitted
+/// another leaves that one in limbo for ever in this composite, which has
+/// no group left to convict it.
 #[test]
 fn a_start_that_holds_its_groups_state_and_does_not_resume_is_found() {
     let found = |settings: Vec<Setting>, label: &str, law: &str| {
@@ -381,11 +357,6 @@ fn a_start_that_holds_its_groups_state_and_does_not_resume_is_found() {
             a_resumer_that_does_not_reach_the_first(Rule::Twice),
             "Twice",
             "resumes, and",
-        );
-        found(
-            the_first_stops_for_good(Rule::Sticky),
-            "Sticky",
-            "waits for ever with",
         );
     }
 }

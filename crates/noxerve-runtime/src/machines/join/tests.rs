@@ -600,3 +600,60 @@ fn the_addresses_of_the_record_are_asked_once_the_others_cannot_admit() {
         Some(&Output::Joined(1))
     );
 }
+
+/// A give-way to a resumer lapses once its address is settled without it,
+/// as when it stopped for good: the start resumes with the one that
+/// depends on it. Planted, the give-way holds, and it waits for ever.
+#[test]
+fn a_give_way_to_a_resumer_that_goes_silent_lapses() {
+    for (rule, resumes) in [(model::Rule::Closed, true), (model::Rule::Sticky, false)] {
+        let config = Config {
+            stored: true,
+            rule,
+            ..config(1, Founding::Fail)
+        };
+        let mut join = Join::new(config, vec![0, 1]);
+        let first = Report {
+            resumes: true,
+            ..report(0, 1, Some(&[1]))
+        };
+        let answers = [
+            (start(0, 1), vec![first]),
+            (start(2, 1), vec![report(2, 1, Some(&[1]))]),
+        ];
+        let mut inputs = VecDeque::from([Input::Start]);
+        let (mut gave_way, mut end, mut asked, mut stopped) = (false, None, 0, false);
+        loop {
+            // Once nothing else comes, 0 stops for good: its link drops.
+            let Some(input) = inputs.pop_front().or_else(|| {
+                let stops = gave_way && !stopped;
+                stopped |= stops;
+                stops.then(|| silent(0))
+            }) else {
+                break;
+            };
+            for o in step(&mut join, input) {
+                match o {
+                    // The first answer of each, and none from 0 after.
+                    Output::Ask(i) if asked < 100 => {
+                        asked += 1;
+                        inputs.push_back(match (i, stopped) {
+                            (0, true) => silent(0),
+                            _ => Input::Joining {
+                                at: i,
+                                from: answers[i].0,
+                                reports: answers[i].1.clone(),
+                            },
+                        });
+                    }
+                    Output::Pause(i) => inputs.push_back(Input::Paused(i)),
+                    Output::Ask(_) | Output::Drop(_) | Output::Answer(..) | Output::Waits(_) => {}
+                    o => end = Some(o),
+                }
+            }
+            gave_way |= join.yields.is_some();
+        }
+        assert!(gave_way, "{rule:?}");
+        assert_eq!(end == Some(Output::Resumed), resumes, "{rule:?}: {end:?}");
+    }
+}
