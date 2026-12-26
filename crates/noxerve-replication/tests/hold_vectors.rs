@@ -395,7 +395,8 @@ fn proofs() -> Json {
     let mut forged = proof.clone();
     forged.second.holder = proof.first.holder;
     // Voter 2 lost its state, and voted again in epoch 4 in its next
-    // incarnation: that is no lie.
+    // incarnation: without a certificate that counts its first vote, that
+    // shows no lie.
     let again = SignedVote::sign(
         &instance(),
         0,
@@ -408,27 +409,42 @@ fn proofs() -> Json {
         second: again,
         ..proof.clone()
     };
+    // With the certificate that counts its first vote, they do: a vote in a
+    // certificate is one that every recovery sees.
+    let certified = Proof {
+        certificate: Some(a.clone()),
+        ..across.clone()
+    };
+    let valid = |c: &Certificate| c.verify(&voters(), Scheme::ED25519).is_ok();
     json!([
         {
             "name": "voter 2 voted for two holders in epoch 4",
             "first": vote_json(&proof.first),
             "second": vote_json(&proof.second),
-            "valid": proof.verify(Scheme::ED25519),
+            "valid": proof.verify(Scheme::ED25519, |_| false),
             "liar": hex(&proof.liar()),
         },
         {
             "name": "two votes for one holder prove nothing",
             "first": vote_json(&forged.first),
             "second": vote_json(&forged.second),
-            "valid": forged.verify(Scheme::ED25519),
+            "valid": forged.verify(Scheme::ED25519, |_| true),
             "liar": null,
         },
         {
             "name": "votes of two incarnations of one voter prove nothing",
             "first": vote_json(&across.first),
             "second": vote_json(&across.second),
-            "valid": across.verify(Scheme::ED25519),
+            "valid": across.verify(Scheme::ED25519, |_| true),
             "liar": null,
+        },
+        {
+            "name": "a vote counted in a certificate and a vote of a later incarnation prove a lie",
+            "first": vote_json(&certified.first),
+            "second": vote_json(&certified.second),
+            "certificate": certificate_json(&a),
+            "valid": certified.verify(Scheme::ED25519, valid),
+            "liar": hex(&certified.liar()),
         },
     ])
 }

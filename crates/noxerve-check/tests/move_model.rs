@@ -109,7 +109,7 @@ const SAFETY: [&str; 12] = [
     "a voter that can vote keeps no request",
     "a holder that runs keeps its epoch",
     "no voter signs two votes in one epoch within one incarnation",
-    "two incarnations of one voter never count for one epoch",
+    "a voter whose vote is counted signs no other in that epoch",
     "a holder has the moves to show",
     "a frozen voter votes on nothing",
     "a set moves to one set",
@@ -715,7 +715,9 @@ fn votes_again_in_a_forgotten_epoch(mutant: Mutant) -> (bool, Vec<Holder>) {
     }
     eprintln!("{}", m.describe(&w));
     assert!(between.next().is_none(), "the order ran to its end");
-    (w.lied, w.signed_for(2, e2))
+    // Neither law reads it as a lie: the two votes are of two
+    // incarnations, and no certificate counts the first.
+    (w.lied || w.against_counted, w.signed_for(2, e2))
 }
 
 /// A voter that lost its state may vote again in an epoch whose only vote

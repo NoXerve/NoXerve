@@ -14,18 +14,40 @@ impl World {
 }
 
 impl MoveModel {
+    /// Voter `voter` signed, in its incarnation `incarnation`, a vote for
+    /// `holder` in epoch `token`: one for another lifetime in that epoch
+    /// and incarnation is a lie, and so is one in any incarnation while a
+    /// certificate counts its vote for another lifetime.
+    pub(super) fn signed(
+        w: &mut World,
+        voter: WorkerId,
+        incarnation: u64,
+        token: Stamp,
+        holder: Holder,
+    ) {
+        let entry = w.signed.entry((voter, incarnation, token));
+        w.lied |= *entry.or_insert(holder) != holder;
+        let counted = w.counted.get(&(token, ModelKey(voter).public()));
+        w.against_counted |= counted.is_some_and(|c| c.iter().any(|&(h, _)| h != holder));
+    }
+
     /// Takes in the votes of a certificate that a holder acquired or
-    /// showed.
+    /// showed: a voter that signed a vote for another lifetime in its
+    /// epoch, in any incarnation, lied.
     pub(super) fn count(w: &mut World, certificate: &Certificate) {
+        let (token, holder) = (certificate.token, certificate.holder);
         for seal in &certificate.votes {
-            let (holder, incarnation) = (certificate.holder, seal.incarnation);
-            let before = w.counted.entry((certificate.token, seal.key)).or_default();
+            let voter = crate::owner(&seal.key);
+            let other = |((v, _, e), h): (&(WorkerId, u64, Stamp), &Holder)| {
+                *v == voter && *e == token && *h != holder
+            };
+            w.against_counted |= w.signed.iter().any(other);
             // A holder renews its certificate from confirm votes, so one
             // lifetime's certificates may carry a voter's vote of one
             // incarnation and later of the next: one lifetime holds the
-            // epoch all the same, and only two lifetimes count.
-            w.two_lives |= (before.iter()).any(|&(h, i)| h != holder && i != incarnation);
-            before.insert((holder, incarnation));
+            // epoch all the same.
+            let before = w.counted.entry((token, seal.key)).or_default();
+            before.insert((holder, seal.incarnation));
         }
     }
 

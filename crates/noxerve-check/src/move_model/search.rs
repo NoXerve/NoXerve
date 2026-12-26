@@ -66,7 +66,7 @@ impl Model for MoveModel {
             signed: BTreeMap::new(),
             lied: false,
             counted: BTreeMap::new(),
-            two_lives: false,
+            against_counted: false,
             heard: false,
             frozen_voted: false,
             frozen_unready: false,
@@ -299,8 +299,8 @@ impl Model for MoveModel {
                 |_, w: &World| !w.lied,
             ),
             Property::always(
-                "two incarnations of one voter never count for one epoch",
-                |_, w: &World| !w.two_lives,
+                "a voter whose vote is counted signs no other in that epoch",
+                |_, w: &World| !w.against_counted,
             ),
             Property::always("a holder has the moves to show", |_, w: &World| !w.bare),
             Property::always("a frozen voter votes on nothing", |_, w: &World| {

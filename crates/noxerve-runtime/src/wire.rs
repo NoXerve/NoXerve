@@ -1337,6 +1337,10 @@ pub struct HoldProof {
     pub first: HoldVote,
     /// The other.
     pub second: HoldVote,
+    /// A certificate that counts `first`, where the votes are of two
+    /// incarnations of the voter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<HoldCertificate>,
 }
 
 /// The epoch of a hold, as a stamp: a grant's is `(epoch, 0)`; a voter's

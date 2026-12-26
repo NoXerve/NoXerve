@@ -407,6 +407,7 @@ fn frames_round_trip() {
                 },
                 seal: seal(3),
             },
+            certificate: None,
         }),
     }));
     round_trip(Frame::Hold(HoldFrame {

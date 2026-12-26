@@ -568,7 +568,9 @@ impl HoldModel {
     fn convict_liar(&self, proofs: &[Proof]) -> bool {
         !proofs.is_empty()
             && proofs.iter().all(|p| {
-                p.verify(MODEL) && self.liar.is_some_and(|l| p.liar() == ModelKey(l).public())
+                let certified = |c: &Certificate| c.verify(&self.voter_set(), MODEL).is_ok();
+                p.verify(MODEL, certified)
+                    && self.liar.is_some_and(|l| p.liar() == ModelKey(l).public())
             })
     }
 
@@ -958,11 +960,14 @@ impl HoldModel {
                 let Some(c) = self.candidate_index(to) else {
                     return;
                 };
-                if self.mutant != Mutant::UnfencedRecovery {
-                    w.candidates[c]
-                        .candidate
-                        .lifetime_of(from, life, &recovered);
-                }
+                // The planted bug drops the recoveries that the reply
+                // names, not the incarnation it comes from: a vote counts
+                // only in that one.
+                let recovered = match self.mutant {
+                    Mutant::UnfencedRecovery => Vec::new(),
+                    _ => recovered,
+                };
+                (w.candidates[c].candidate).lifetime_of(from, life, &recovered);
                 let out = w.candidates[c].candidate.handle(from, reply);
                 self.outputs(w, c, out);
             }

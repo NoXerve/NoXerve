@@ -1009,7 +1009,12 @@ impl Bus {
     fn convicts_liar(&self, proofs: &[Proof]) -> bool {
         !proofs.is_empty()
             && proofs.iter().all(|p| {
-                p.verify(MODEL) && self.liar.is_some_and(|l| p.liar() == ModelKey(l).public())
+                let (voters, faults) = (self.hold.voters(), self.hold.faults());
+                let at = Instance::default();
+                let certified =
+                    |c: &Certificate| c.verify_by_worker(&at, voters, faults, MODEL).is_ok();
+                p.verify(MODEL, certified)
+                    && self.liar.is_some_and(|l| p.liar() == ModelKey(l).public())
             })
     }
 

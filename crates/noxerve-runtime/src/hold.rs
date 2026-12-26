@@ -2406,7 +2406,10 @@ impl HoldRt {
     /// longer count, it is kept and sent to the hold's members, and the
     /// program hears of it.
     fn convict(&self, mesh: &Arc<Mesh>, st: &mut RtState, proof: Proof) {
-        if proof.instance != self.instance(mesh) || !proof.verify(Scheme::ED25519) {
+        // A proof across incarnations counts a vote in a certificate, which
+        // this worker checks as any it is shown.
+        let certified = |c: &Certificate| (st.candidate.as_ref()).is_some_and(|k| k.certified(c));
+        if proof.instance != self.instance(mesh) || !proof.verify(Scheme::ED25519, certified) {
             return;
         }
         let key = proof.liar();
@@ -3342,8 +3345,14 @@ fn load_evidence(dir: &StoragePath) -> std::io::Result<BTreeSet<VoterKey>> {
         let Ok(record) = wire::from_cbor::<Evidence>(&bytes) else {
             continue;
         };
+        // A certificate was checked against the voter set when its proof
+        // was kept: its votes are checked again.
+        let votes = |p: &Proof, c: &Certificate| {
+            c.signed_votes()
+                .all(|v| v.verify(&p.instance, Scheme::ED25519))
+        };
         if let Some(proof) = proof_from_wire(Instance::from_bytes(record.instance), record.proof)
-            && proof.verify(Scheme::ED25519)
+            && proof.verify(Scheme::ED25519, |c| votes(&proof, c))
         {
             keys.insert(proof.liar());
         }

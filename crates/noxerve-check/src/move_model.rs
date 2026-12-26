@@ -56,13 +56,16 @@
 //!   one incarnation, which would prove that it lied. A voter that lost
 //!   its state may sign again in an epoch whose only vote it forgot: no
 //!   quorum took that vote, as a recovery reads a voter of every quorum,
-//!   so it made no holder, and votes of two incarnations prove nothing;
-//! - always: two incarnations of one voter never count for one epoch in
-//!   certificates for two lifetimes. Certificates for one lifetime are
-//!   left out: a holder renews its certificate from confirm votes, so after
-//!   a voter recovered one epoch's certificate may carry its vote of the
-//!   first incarnation and later one of the next, and one lifetime holds
-//!   the epoch all the same;
+//!   so it made no holder, and votes of two incarnations prove nothing
+//!   unless a certificate counts the first (next law);
+//! - always: a voter whose vote is counted in a certificate signs no vote
+//!   for another lifetime in that epoch, in any incarnation: the two are a
+//!   proof that it lied. A recovery reads a voter of every quorum, and a
+//!   move carries the epochs a quorum granted in its floor, so the vote it
+//!   may sign again is one that no certificate counts. Certificates for one
+//!   lifetime are left out: a holder renews its certificate from confirm
+//!   votes, so after a voter recovered one epoch's certificate may carry
+//!   its vote of the first incarnation and later one of the next;
 //! - always: a holder on a set that a move made has the moves to show;
 //! - always: a voter frozen by a move grants and confirms nothing on its
 //!   old set: a holder's confirm during the freeze is refused (`Moving`),
@@ -355,9 +358,9 @@ pub struct World {
     /// incarnation of a vote in a certificate that a holder acquired or
     /// showed.
     counted: BTreeMap<(Stamp, VoterKey), BTreeSet<(Holder, u64)>>,
-    /// Two incarnations of one voter counted for one epoch in certificates
-    /// for two lifetimes.
-    pub two_lives: bool,
+    /// A voter whose vote a certificate counts signed one for another
+    /// lifetime in that epoch.
+    pub against_counted: bool,
     /// A voter or a candidate that awaited moves got them.
     pub heard: bool,
     /// A voter frozen by a move voted on its old set.
@@ -844,8 +847,7 @@ impl MoveModel {
         };
         let signed = SignedReply::sign(reply, from, &Instance::default(), 0, signs, &ModelKey(to));
         if let HoldReply::Granted { token, holder, .. } = reply {
-            let entry = w.signed.entry((to, signed.incarnation, token));
-            w.lied |= *entry.or_insert(holder) != holder;
+            Self::signed(w, to, signed.incarnation, token, holder);
         }
         w.net.insert(Envelope {
             from: to,

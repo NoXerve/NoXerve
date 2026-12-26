@@ -546,6 +546,7 @@ pub(super) fn frames() -> Vec<(&'static str, Frame)> {
                         incarnation: 1,
                     },
                 ),
+                certificate: None,
             })),
         ),
         (

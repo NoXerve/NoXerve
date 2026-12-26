@@ -35,10 +35,12 @@
 //! and two holders prove that the key's owner lied. Such a pair is a
 //! [`Proof`], and anyone checks it from the public key alone. A voter that
 //! lost its state starts a new incarnation, and may sign again in an epoch
-//! whose only vote it forgot: two votes of two incarnations prove nothing.
-//! Two certificates for one epoch with different holders hold such a pair
-//! for every voter that signed both in one incarnation, since two quorums
-//! meet. Under the default fault model, crash-tolerant
+//! whose only vote it forgot, but never in one where a certificate counts
+//! its vote: its recovery sees every such epoch. So two votes of two
+//! incarnations prove a lie only with a valid certificate that counts the
+//! first, which the proof carries. Two certificates for one epoch with
+//! different holders hold a proof for every voter that signed both, since
+//! two quorums meet. Under the default fault model, crash-tolerant
 //! majorities, a lying voter in the meet can make two certificates for one
 //! epoch, but not without signing the proof that evicts it.
 
@@ -794,12 +796,16 @@ impl VoterSet {
     }
 }
 
-/// Two votes signed by one key in one incarnation for one epoch of one
-/// instance, for two holders: no voter that keeps its rules signs both, so
-/// the key's owner lied. Anyone checks it from the key alone. Votes of two
-/// incarnations are none: a voter that lost its state may sign again in an
-/// epoch whose vote it forgot, which no quorum took (protocol.md, section
-/// 7.5).
+/// Two votes signed by one key for one epoch of one instance, for two
+/// holders, of which no voter that keeps its rules signs both: so the
+/// key's owner lied (protocol.md, section 7.5, equivocation). Either both
+/// are of one incarnation, and anyone checks the proof from the key alone,
+/// or the first is counted in a valid certificate, which the proof
+/// carries. A voter that lost its state may sign again in an epoch whose
+/// vote it forgot, in its next incarnation, but only one that no quorum
+/// took: it recovers from enough voters that every quorum holds one of
+/// them, and a move carries every epoch a quorum granted to the next set
+/// in its floor. So a vote in a certificate is one it never signs against.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Proof {
     /// The instance both votes are about.
@@ -808,13 +814,16 @@ pub struct Proof {
     pub first: SignedVote,
     /// The other, for another holder.
     pub second: SignedVote,
+    /// A certificate that counts `first`, where the two votes are of two
+    /// incarnations; `None` where they are of one.
+    pub certificate: Option<Certificate>,
 }
 
 impl Proof {
     /// The proofs that two certificates for one epoch of `instance`, with
-    /// different holders, hold: one for every key that signed both in one
-    /// incarnation. Empty if they are for different epochs or the same
-    /// holder.
+    /// different holders, hold: one for every key that signed both, which
+    /// carries `a` where the two votes are of two incarnations. Empty if
+    /// they are for different epochs or the same holder.
     pub fn between(instance: &Instance, a: &Certificate, b: &Certificate) -> Vec<Proof> {
         if a.token != b.token || a.holder == b.holder {
             return Vec::new();
@@ -824,13 +833,12 @@ impl Proof {
         a.signed_votes()
             .filter_map(|first| {
                 let second = *theirs.get(&first.seal.key)?;
-                if second.seal.incarnation != first.seal.incarnation {
-                    return None;
-                }
+                let across = second.seal.incarnation != first.seal.incarnation;
                 Some(Proof {
                     instance: instance.clone(),
                     first,
                     second,
+                    certificate: across.then(|| a.clone()),
                 })
             })
             .collect()
@@ -841,15 +849,22 @@ impl Proof {
         self.first.seal.key
     }
 
-    /// Whether the proof holds: one key, one incarnation, one epoch, two
-    /// holders, both signatures valid.
-    pub fn verify(&self, scheme: Scheme) -> bool {
+    /// Whether the proof holds: one key, one epoch, two holders, both
+    /// signatures valid, and the votes of one incarnation, or the first
+    /// counted in the certificate the proof carries, which `certified`
+    /// says is valid where the verifier checks it, as against the voter
+    /// set it knows.
+    pub fn verify(&self, scheme: Scheme, certified: impl FnOnce(&Certificate) -> bool) -> bool {
+        let counted = || {
+            (self.certificate.as_ref())
+                .is_some_and(|c| c.signed_votes().any(|v| v == self.first) && certified(c))
+        };
         self.first.seal.key == self.second.seal.key
-            && self.first.seal.incarnation == self.second.seal.incarnation
             && self.first.token == self.second.token
             && self.first.holder != self.second.holder
             && self.first.verify(&self.instance, scheme)
             && self.second.verify(&self.instance, scheme)
+            && (self.first.seal.incarnation == self.second.seal.incarnation || counted())
     }
 }
 
@@ -1290,14 +1305,47 @@ mod tests {
         let proofs = Proof::between(&instance(), &a, &b);
         assert_eq!(proofs.len(), 1);
         assert_eq!(proofs[0].liar(), key(2).key());
-        assert!(proofs[0].verify(Scheme::ED25519));
+        assert_eq!(proofs[0].certificate, None, "one incarnation");
+        assert!(proofs[0].verify(Scheme::ED25519, |_| false));
         // No proof between epochs, or for one holder.
         assert!(Proof::between(&instance(), &a, &certificate(5, 20, &[2, 3])).is_empty());
         assert!(Proof::between(&instance(), &a, &certificate(4, 10, &[2, 3])).is_empty());
         // A proof with a forged half does not hold.
         let mut bad = proofs[0].clone();
         bad.second.holder = holder(30);
-        assert!(!bad.verify(Scheme::ED25519));
+        assert!(!bad.verify(Scheme::ED25519, |_| true));
+    }
+
+    /// Voter 2's vote for 10 is counted in a certificate, and it votes for
+    /// 20 in epoch 4 in its next incarnation: a lie, which a voter that
+    /// lost its state never tells, as its recovery reads a voter of every
+    /// quorum. The proof carries the certificate; without it, or with one
+    /// the verifier does not take, the two votes prove nothing.
+    #[test]
+    fn a_vote_counted_in_a_certificate_and_another_of_a_later_incarnation_prove_a_lie() {
+        let s = Scheme::ED25519;
+        let a = certificate(4, 10, &[1, 2]);
+        let again = SignedVote::sign(&instance(), 0, token(4), holder(20), 2, &key(2));
+        let three = SignedVote::sign(&instance(), 0, token(4), holder(20), 1, &key(3));
+        let b = Certificate::from_votes(token(4), holder(20), [again, three]);
+        let proofs = Proof::between(&instance(), &a, &b);
+        assert_eq!(proofs.len(), 1);
+        let proof = &proofs[0];
+        assert_eq!(proof.certificate.as_ref(), Some(&a));
+        let valid = |c: &Certificate| c.verify(&voters(), s).is_ok();
+        assert!(proof.verify(s, valid));
+        assert!(!proof.verify(s, |_| false));
+        let bare = Proof {
+            certificate: None,
+            ..proof.clone()
+        };
+        assert!(!bare.verify(s, valid));
+        // A certificate that does not count the first vote shows nothing.
+        let other = Proof {
+            certificate: Some(certificate(4, 10, &[1, 3])),
+            ..proof.clone()
+        };
+        assert!(!other.verify(s, valid));
     }
 
     #[test]

@@ -392,14 +392,20 @@ pub(super) fn proof_to_wire(p: &Proof) -> HoldProof {
     HoldProof {
         first: vote_to_wire(&p.first),
         second: vote_to_wire(&p.second),
+        certificate: p.certificate.as_ref().map(certificate_to_wire),
     }
 }
 
 pub(super) fn proof_from_wire(instance: Instance, p: HoldProof) -> Option<Proof> {
+    let certificate = match p.certificate {
+        Some(c) => Some(certificate_from_wire(c)?),
+        None => None,
+    };
     Some(Proof {
         instance,
         first: vote_from_wire(p.first)?,
         second: vote_from_wire(p.second)?,
+        certificate,
     })
 }
 

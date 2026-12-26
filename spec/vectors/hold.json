@@ -1482,6 +1482,67 @@
         }
       },
       "valid": false
+    },
+    {
+      "certificate": {
+        "holder": {
+          "incarnation": 1,
+          "worker": 9023524803390210049
+        },
+        "token": {
+          "epoch": 4,
+          "sequence": 0
+        },
+        "votes": [
+          {
+            "incarnation": 1,
+            "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+            "signature": "d60d428cc2b4712978eb1bd758afa3d0580916573606d49308ce338e9ae2a6dd8302441eb72a2d60f8fc8c1a6b7e0aeefd4df5c26c362b7f2a1c29de0244fb01",
+            "trust": 0
+          },
+          {
+            "incarnation": 1,
+            "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+            "signature": "c8eb3e14aaffd0d9d5e5ff56b3b84ffdbf78b9e756465f5c44c90436f497c2314629c658f5178eb1157b295461b10cd6940e9576a8cfce99f97c7b7b480d7503",
+            "trust": 0
+          }
+        ]
+      },
+      "first": {
+        "holder": {
+          "incarnation": 1,
+          "worker": 9023524803390210049
+        },
+        "seal": {
+          "incarnation": 1,
+          "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+          "signature": "d60d428cc2b4712978eb1bd758afa3d0580916573606d49308ce338e9ae2a6dd8302441eb72a2d60f8fc8c1a6b7e0aeefd4df5c26c362b7f2a1c29de0244fb01",
+          "trust": 0
+        },
+        "token": {
+          "epoch": 4,
+          "sequence": 0
+        }
+      },
+      "liar": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+      "name": "a vote counted in a certificate and a vote of a later incarnation prove a lie",
+      "second": {
+        "holder": {
+          "incarnation": 1,
+          "worker": 9023524803390210050
+        },
+        "seal": {
+          "incarnation": 2,
+          "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+          "signature": "d9031e100d71458cdf1f8b80dd1d683a70f260974c2164e313fda011f5255aabab3483b957544e9675f7932ffb54a357b4f00cacb7b746598ab1f30ecb97ad0f",
+          "trust": 0
+        },
+        "token": {
+          "epoch": 4,
+          "sequence": 0
+        }
+      },
+      "valid": true
     }
   ],
   "statements": {
