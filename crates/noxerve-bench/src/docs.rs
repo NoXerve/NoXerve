@@ -368,6 +368,15 @@ fn forms(counts: &Counts) -> String {
             "rounds from then until the group is quiet",
             "rounds after whole",
         ),
+        (
+            "catch-up questions a worker sends as it joins",
+            "kinds/pins.query/frames",
+        ),
+        ("catch-up questions of all joins", "catch-up/questions"),
+        (
+            "bytes of the catch-up questions of all joins",
+            "catch-up/bytes",
+        ),
     ];
     for (name, metric) in rows {
         let _ = writeln!(s, "| {name} | {} |", cells(&counts.series(FORMS, metric)));
