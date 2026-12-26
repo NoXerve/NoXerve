@@ -644,8 +644,8 @@ impl Mesh {
     }
 
     /// A link to member `id` that opens no direct link of its own: one in
-    /// the pool, else one through relays, and a direct link only if no
-    /// relay can take it: in a group too small for one, or where every
+    /// the pool or another that may serve it, else one through relays,
+    /// and a direct link only if no relay can take it: in a group too small for one, or where every
     /// relay refuses for the hop limit. A catch-up asks every worker it
     /// hears of (machines/pins.rs); over this, a join adds no direct link
     /// per worker of the group to the pool.
@@ -654,6 +654,10 @@ impl Mesh {
         id: WorkerId,
     ) -> Result<Arc<Link>, Failure> {
         if let Some(link) = self.pool.lock().expect("pool lock").open(id) {
+            return Ok(link);
+        }
+        // One that `id` opened, through relays or not, carries it too.
+        if let Some(link) = self.serving_link(id) {
             return Ok(link);
         }
         let status = self.with_membership(|m| m.status(id)).flatten();
