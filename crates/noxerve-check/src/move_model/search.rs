@@ -34,6 +34,7 @@ impl Model for MoveModel {
                     ticked: false,
                     acted: BTreeSet::new(),
                     installs: BTreeMap::new(),
+                    own: Default::default(),
                 })
                 .collect(),
             movers: self
@@ -200,6 +201,7 @@ impl Model for MoveModel {
                     out.extend(cand.resume());
                     self.outputs(&mut w, c, out);
                 }
+                self.own_move_round(&mut w, c);
             }
             Action::TickMover(id) => {
                 let m = self.mover_index(id)?;
