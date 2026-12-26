@@ -340,6 +340,23 @@ impl Losses {
     }
 }
 
+/// One run of `seed` with `replicas` replicas, `first` machines started
+/// first.
+fn one_run(seed: u64, replicas: u64, first: u64) -> Met {
+    let world = World::new(seed);
+    let mut group = Group::new(seed, replicas, &world);
+    group.hold = true;
+    let losses = Losses {
+        group,
+        dirs: Arc::default(),
+        held: Arc::default(),
+        starts: Arc::default(),
+        told: Arc::new(watch::channel(None).0),
+        calm: Arc::new(watch::channel(Duration::ZERO).0),
+    };
+    world.run(losses.run(first))
+}
+
 /// A run takes as long as many of the other tests: without seeds asked for,
 /// as the nightly checks do, there is one, with `usual` replicas.
 fn lose_one_at_a_time(first: u64, usual: u64) {
@@ -350,18 +367,7 @@ fn lose_one_at_a_time(first: u64, usual: u64) {
             if few && replicas != usual {
                 continue;
             }
-            let world = World::new(seed);
-            let mut group = Group::new(seed, replicas, &world);
-            group.hold = true;
-            let losses = Losses {
-                group,
-                dirs: Arc::default(),
-                held: Arc::default(),
-                starts: Arc::default(),
-                told: Arc::new(watch::channel(None).0),
-                calm: Arc::new(watch::channel(Duration::ZERO).0),
-            };
-            let met = world.run(losses.run(first));
+            let met = one_run(seed, replicas, first);
             eprintln!("seed {seed}, {replicas} replicas: {met:?}");
             all.lost += met.lost;
             all.crossed += met.crossed;
@@ -388,4 +394,20 @@ fn losing_one_state_at_a_time_breaks_no_promise() {
 #[test]
 fn losing_one_state_at_a_time_while_workers_join_breaks_no_promise() {
     lose_one_at_a_time(1, ALL);
+}
+
+/// Seed 20813002 of three replicas, as a worker joins while others lose
+/// their state. Before a worker in limbo joined again once its admitter's
+/// start was gone, machine 2's later start, joining only through machine
+/// 1, and machine 1, admitted by machine 2's earlier start, waited for
+/// each other for ever, and the run grew until the runner ran out of
+/// memory. Once moves left tenures open at a voter, a waiting pre-vote
+/// that an open tenure blocked was told it was behind, asked again at the
+/// same instant, and so on for ever, while the clock stood still. It ends
+/// now, each start joined within the restoration bound in ticks after the
+/// group was last disturbed, which the run checks.
+#[test]
+fn seed_20813002_ends_with_every_start_joined_within_the_bound() {
+    let met = one_run(20_813_002, FIRST, 1);
+    assert!(met.lost > 0, "{met:?}");
 }
