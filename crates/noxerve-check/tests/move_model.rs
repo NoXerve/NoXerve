@@ -298,7 +298,8 @@ fn a_move_to_voters_that_cannot_vote_is_found() {
 /// missed its install and stopped, while voters 2 and 3 took it and granted
 /// a new epoch on the new set. Then voter 2, cut off from voter 3, loses
 /// its state, voter 1 is back, and voter 3 and the holder are cut off from
-/// everyone. Returns whether two candidates acquired one epoch.
+/// everyone; the installs to 1 wait until 2 has recovered. Returns whether
+/// two candidates acquired one epoch.
 fn loses_its_state_next_to_a_seal(mutant: Mutant) -> bool {
     let m = MoveModel {
         mutant,
@@ -335,10 +336,11 @@ fn loses_its_state_next_to_a_seal(mutant: Mutant) -> bool {
         }
         let mut actions = Vec::new();
         m.actions(&w, &mut actions);
-        // Until 1 is back, the installs to it wait: lost, one would close
-        // its link, and its sender would send it again at once.
+        // The installs to 1 wait until 2 has recovered: lost, one would
+        // close its link, and its sender would send it again at once.
+        let recovering = m.describe(&w).contains("v2 recovering");
         let missed = |a: &Action| match a {
-            Action::Postpone(e) if !back => {
+            Action::Postpone(e) if !back || recovering => {
                 e.to == 1 && matches!(e.msg, Msg::Move(MoveRequest::Install { .. }))
             }
             _ => false,
@@ -490,9 +492,9 @@ fn a_set_taken_without_its_moves_and_a_tenure_dropped_are_found() {
 
 /// Seed 3844's walk of the three-voter world, by script. Voter 2 grants
 /// epoch 2 to candidate 11, which is cut off from 1 and 3 as its grants
-/// go out; 11 starts again, the cut heals, and 2 comes back without its
-/// state. It recovers from 1 and 3, which never voted in epoch 2, and
-/// grants it again, to 11's new lifetime. Returns whether that reads as a
+/// go out. 2 comes back without its state and recovers from 1 and 3,
+/// which never voted in epoch 2; then 11 starts again, the cut heals, and
+/// 2 grants epoch 2 again, to 11's new lifetime. Returns whether that reads as a
 /// lie, with the lifetimes that 2 signed a vote in epoch 2 for.
 fn votes_again_in_a_forgotten_epoch(mutant: Mutant) -> (bool, Vec<Holder>) {
     let m = MoveModel {
@@ -506,7 +508,7 @@ fn votes_again_in_a_forgotten_epoch(mutant: Mutant) -> (bool, Vec<Holder>) {
         sequence: 0,
     };
     let mut w = m.init_states().remove(0);
-    let mut between = [Action::Release(10), Action::Again(11), Action::Forget(2)]
+    let mut between = [Action::Release(10), Action::Forget(2), Action::Again(11)]
         .into_iter()
         .peekable();
     let mut cut = false;
@@ -528,9 +530,9 @@ fn votes_again_in_a_forgotten_epoch(mutant: Mutant) -> (bool, Vec<Holder>) {
             continue;
         }
         let due = match between.peek() {
-            Some(Action::Release(_)) => true,
-            Some(_) => w.signed_for(2, e2).len() == 1,
-            None => false,
+            Some(Action::Forget(_)) => w.signed_for(2, e2).len() == 1,
+            Some(Action::Again(_)) => !m.describe(&w).contains("v2 recovering"),
+            _ => true,
         };
         let next = match between.peek() {
             Some(a) if due && actions.contains(a) => between.next().expect("an action"),
