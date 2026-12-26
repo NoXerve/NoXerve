@@ -2068,13 +2068,14 @@ impl HoldRt {
     }
 
     /// Keeps `request` of `from`, over link `link`, which names `voters`,
-    /// for the voter to decide once it can vote, unless it keeps a newer
-    /// one of that candidate: one request each.
+    /// for the voter to decide once it can vote, unless it keeps another
+    /// of that candidate that `request` does not take the place of
+    /// ([`takes_the_place`]): one request each.
     fn keep_request(&self, from: WorkerId, link: u64, voters: &[WorkerId], request: &HoldRequest) {
         self.waits(from, |w| {
             if w.request
                 .as_ref()
-                .is_none_or(|k| k.request.round() <= request.round())
+                .is_none_or(|k| takes_the_place(&k.request, request))
             {
                 let (voters, request) = (voters.to_vec(), request.clone());
                 w.request = Some(Kept {
@@ -3311,6 +3312,18 @@ fn most_named(named: impl Iterator<Item = (WorkerId, Vec<WorkerId>)>) -> Vec<Vec
     counts.into_iter().map(|(s, _)| s).collect()
 }
 
+/// Whether `new`, of the candidate whose `kept` request a voter keeps,
+/// takes its place: one of a later round does, but a probe for the
+/// voter's key takes the place of no request other than a probe. A probe
+/// waits nowhere and counts toward nothing, while the round of a release
+/// or a confirm kept here ends only with this voter's answer: the
+/// candidate asks it once, and a probe of a later round, as a link to the
+/// voter opens, must not drop it.
+fn takes_the_place(kept: &HoldRequest, new: &HoldRequest) -> bool {
+    let probe = |r: &HoldRequest| matches!(r, HoldRequest::PreVote { probe: true, .. });
+    kept.round() <= new.round() && (probe(kept) || !probe(new))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3336,6 +3349,37 @@ mod tests {
         assert_eq!(most_telling(&told), Some(held(2)));
         assert_eq!(most_telling(&told[..1]), Some(Refusal::Recovering));
         assert_eq!(most_telling(&[]), None);
+    }
+
+    /// A voter that cannot vote yet keeps a candidate's release; the
+    /// candidate's probe of a later round does not take its place, and a
+    /// pre-vote of a later attempt does.
+    #[test]
+    fn a_probe_takes_the_place_of_no_kept_release() {
+        let round = |seq| RoundId {
+            incarnation: 7,
+            seq,
+        };
+        let pre_vote = |seq, probe| HoldRequest::PreVote {
+            round: round(seq),
+            version: 0,
+            probe,
+        };
+        let release = HoldRequest::Release {
+            round: round(4),
+            token: Token {
+                epoch: 1,
+                sequence: 0,
+            },
+            successor: None,
+            version: 0,
+            waits: false,
+        };
+        assert!(!takes_the_place(&release, &pre_vote(6, true)));
+        assert!(takes_the_place(&release, &pre_vote(6, false)));
+        assert!(takes_the_place(&pre_vote(3, true), &pre_vote(6, true)));
+        assert!(takes_the_place(&pre_vote(3, true), &release));
+        assert!(!takes_the_place(&pre_vote(6, true), &release));
     }
 
     #[test]
