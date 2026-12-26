@@ -1614,6 +1614,15 @@ impl Worker {
         let _ = restored.wait_for(|&r| r).await;
     }
 
+    /// The catch-up questions that no link took: no link to the worker was
+    /// held, and no relay passed it on. How many, in all, and by worker why
+    /// the last one to it did not go, if none went since. Each is asked
+    /// again once a link to it opens or the view changes.
+    pub fn unsent(&self) -> (u64, BTreeMap<WorkerId, String>) {
+        let unsent = &self.mesh().unsent;
+        (unsent.count(), unsent.why())
+    }
+
     /// Whether this worker is restored; see [`restored`](Self::restored).
     pub fn is_restored(&self) -> bool {
         *self.mesh().state.restored().borrow()
