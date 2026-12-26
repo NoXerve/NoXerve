@@ -607,3 +607,36 @@ fn an_install_reaches_a_voter_that_knows_the_set_alone() {
     assert_eq!(w.ask(3, &install), MoveReply::Installed);
     assert_eq!(w.voters[&3].0, before);
 }
+
+/// A mover's freeze reaches the old set's voter, which promises, and the
+/// promise is lost. The mover sends the freeze again, and the voter
+/// promises again: the move is made. Planted, the voter refuses the very
+/// ballot it promised, and the mover gives the move up, the voter frozen.
+#[test]
+fn a_freeze_sent_again_is_promised_again() {
+    for plant in [false, true] {
+        crate::hold::moving::REFUSES_ITS_OWN_FREEZE.with(|p| p.set(plant));
+        let mut w = Moves::new(&[1, 2, 3], &[1], &[]);
+        let (mut m, mut queue) = w.mover(ballot(1, 9), &[1], &[1, 2, 3]);
+        let mut lost = false;
+        for _ in 0..40 {
+            while !queue.is_empty() {
+                let (to, req) = queue.remove(0);
+                let reply = w.ask(to, &req);
+                if !lost && matches!(reply, MoveReply::Promised { .. }) {
+                    lost = true;
+                    continue;
+                }
+                queue.extend(m.handle(to, reply));
+            }
+            if m.outcome().is_some() {
+                break;
+            }
+            queue = m.tick();
+        }
+        crate::hold::moving::REFUSES_ITS_OWN_FREEZE.with(|p| p.set(false));
+        assert!(lost, "planted {plant}");
+        let moved = matches!(m.outcome(), Some(MoveOutcome::Moved { .. }));
+        assert_eq!(moved, !plant, "planted {plant}: {:?}", m.outcome());
+    }
+}

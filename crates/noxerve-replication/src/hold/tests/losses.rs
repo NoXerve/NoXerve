@@ -103,3 +103,58 @@ fn a_move_waits_for_the_new_set_before_it_freezes_the_old_one() {
     w.deliver(&mut m, out, |to, _| to != 3);
     assert!(matches!(m.outcome(), Some(MoveOutcome::Moved { .. })));
 }
+
+/// The requests among `out`, each with its voter.
+fn requests(out: Vec<Output>) -> Vec<(WorkerId, HoldRequest)> {
+    (out.into_iter())
+        .filter_map(|o| match o {
+            Output::Request(v, r) => Some((v, r)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Voter `v`, in its lifetime `life` and with the recoveries `recorded`,
+/// answers `req` of candidate `c`: the requests that follow.
+fn answers(
+    c: &mut HoldCandidate,
+    voters: &mut BTreeMap<WorkerId, HoldVoter>,
+    (v, life, recorded): (WorkerId, Incarnation, &[(WorkerId, Incarnation)]),
+    req: &HoldRequest,
+) -> Vec<(WorkerId, HoldRequest)> {
+    c.lifetime_of(v, life, recorded);
+    let reply = voters.get_mut(&v).unwrap().handle(10, req);
+    requests(c.handle(v, sign(v, 10, reply)))
+}
+
+/// A candidate's grant round counts voter 2's grant, and voter 3 is out of
+/// reach. Voter 2 then loses its state and starts again, and voter 1's
+/// answer says so: the grant no longer counts. The candidate asks voter 2
+/// again, in its new lifetime, and holds once it grants. Planted, it asks
+/// nothing more, and never holds: nothing else would ask voter 2.
+#[test]
+fn a_voter_whose_grant_a_recovery_ended_is_asked_again() {
+    for plant in [false, true] {
+        let mut c = HoldCandidate::new(10, 1, config(), 0);
+        c.asks_no_fenced = plant;
+        let mut voters: BTreeMap<WorkerId, HoldVoter> =
+            [1, 2].into_iter().map(|v| (v, HoldVoter::new())).collect();
+        let mut grants = Vec::new();
+        for (v, req) in requests(c.resume()).into_iter().filter(|(v, _)| *v != 3) {
+            grants.extend(answers(&mut c, &mut voters, (v, 1, &[]), &req));
+        }
+        let grant = |v| grants.iter().find(|(w, _)| *w == v).unwrap().1.clone();
+        let (to_1, to_2) = (grant(1), grant(2));
+        answers(&mut c, &mut voters, (2, 1, &[]), &to_2);
+        // Voter 2 starts again without its state, as voter 1 recorded.
+        voters.insert(2, HoldVoter::new());
+        let again = answers(&mut c, &mut voters, (1, 1, &[(2, 2)]), &to_1);
+        assert!(c.holding().is_none(), "planted {plant}");
+        let asked: Vec<_> = again.into_iter().filter(|(v, _)| *v == 2).collect();
+        assert_eq!(asked.is_empty(), plant, "planted {plant}");
+        for (v, req) in asked {
+            answers(&mut c, &mut voters, (v, 2, &[]), &req);
+        }
+        assert_eq!(c.holding().is_some(), !plant, "planted {plant}");
+    }
+}

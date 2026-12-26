@@ -910,6 +910,24 @@ struct Evidence {
 /// after a refused or given-up move.
 const MOVE_STEP: u64 = 2;
 
+#[cfg(test)]
+thread_local! {
+    /// A planted bug, for the test that finds it: a worker whose move
+    /// ended unmade does not move again.
+    pub(crate) static MOVES_NOT_AGAIN: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Whether a worker whose move ended unmade moves again, after its wait:
+/// always, but for the bug a test plants.
+fn moves_again() -> bool {
+    #[cfg(test)]
+    let planted = MOVES_NOT_AGAIN.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let planted = false;
+    !planted
+}
+
 /// One declared hold on one worker: its voter, its candidate and its
 /// rounds.
 pub(crate) struct HoldRt {
@@ -3026,11 +3044,11 @@ impl HoldRt {
             MoveOutcome::Refused { promised } => {
                 st.move_round = st.move_round.max(promised.round);
                 st.move_wait = self.move_wait(st);
-                st.frozen = true;
+                st.frozen = moves_again();
             }
             MoveOutcome::GaveUp => {
                 st.move_wait = self.move_wait(st);
-                st.frozen = true;
+                st.frozen = moves_again();
             }
         }
     }
