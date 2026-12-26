@@ -71,7 +71,7 @@ impl Signer for Key {
 
 /// `reply`, signed by voter `voter`, to candidate `to`.
 fn sign(voter: WorkerId, to: WorkerId, reply: HoldReply) -> SignedReply {
-    SignedReply::sign(reply, to, &Instance::default(), 0, &Key(voter))
+    SignedReply::sign(reply, to, &Instance::default(), 0, 0, &Key(voter))
 }
 
 fn lifetime(worker: WorkerId) -> Holder {
@@ -1990,7 +1990,7 @@ fn a_successor_refuses_a_handover_it_cannot_act_on() {
             holder,
             [1, 2, 3]
                 .iter()
-                .map(|&v| SignedVote::sign(&Instance::default(), 0, token, holder, &Key(v))),
+                .map(|&v| SignedVote::sign(&Instance::default(), 0, token, holder, 0, &Key(v))),
         )
     };
     let take = |c: &mut HoldCandidate, version| {

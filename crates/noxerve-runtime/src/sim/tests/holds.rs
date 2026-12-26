@@ -820,7 +820,7 @@ impl Group {
         };
         let instance = Instance::new(SERVICE, "lead", "group", None);
         let key = World::key(voter);
-        let signed = SignedReply::sign(reply, one.id(), &instance, 0, &PeerSigner(&key));
+        let signed = SignedReply::sign(reply, one.id(), &instance, 0, 1, &PeerSigner(&key));
         let frame = HoldFrame {
             name: "lead".into(),
             key: None,
@@ -829,6 +829,7 @@ impl Group {
                 seal: HoldSeal {
                     key: signed.key.to_vec(),
                     trust: signed.trust,
+                    incarnation: signed.incarnation,
                     signature: signed.signature.to_vec(),
                 },
                 recovered: Vec::new(),

@@ -40,7 +40,7 @@ def certificate(j) -> Certificate:
         j["holder"]["worker"],
         j["holder"]["incarnation"],
         tuple(
-            Seal(bytes.fromhex(v["key"]), v["trust"], bytes.fromhex(v["signature"]))
+            Seal(bytes.fromhex(v["key"]), v["trust"], v["incarnation"], bytes.fromhex(v["signature"]))
             for v in j["votes"]
         ),
         tuple(move(m) for m in j.get("moves", [])),
@@ -98,7 +98,12 @@ def test_voter_set():
 @pytest.mark.parametrize("v", HOLD["statements"]["votes"], ids=lambda v: str(v["voter"]))
 def test_votes(v):
     message = vote_message(
-        voters().instance, v["trust"], token(v["token"]), v["holder"]["worker"], v["holder"]["incarnation"]
+        voters().instance,
+        v["trust"],
+        token(v["token"]),
+        v["holder"]["worker"],
+        v["holder"]["incarnation"],
+        v["incarnation"],
     )
     assert message.hex() == v["message"]
     signature = bytes.fromhex(v["signature"])
@@ -129,7 +134,12 @@ def test_a_certificate_from_the_wire():
         "token": c["token"],
         "holder": c["holder"],
         "votes": [
-            {"key": bytes.fromhex(v["key"]), "trust": v["trust"], "signature": bytes.fromhex(v["signature"])}
+            {
+                "key": bytes.fromhex(v["key"]),
+                "trust": v["trust"],
+                "incarnation": v["incarnation"],
+                "signature": bytes.fromhex(v["signature"]),
+            }
             for v in c["votes"]
         ],
     }

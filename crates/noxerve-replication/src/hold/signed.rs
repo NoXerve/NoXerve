@@ -28,13 +28,17 @@
 //!
 //! # Proofs
 //!
-//! A voter that keeps its rules never votes for two holders in one epoch:
-//! it grants an epoch only above every epoch it granted, and stores it
-//! before it answers. Two votes by one key for one epoch and two holders
-//! therefore prove that the key's owner lied. Such a pair is a [`Proof`],
-//! and anyone checks it from the public key alone. Two certificates for one
-//! epoch with different holders hold such a pair for every voter in both,
-//! since two quorums meet. Under the default fault model, crash-tolerant
+//! A voter that keeps its rules never votes for two holders in one epoch
+//! within one incarnation: it grants an epoch only above every epoch it
+//! granted, and stores it before it answers. Each vote signs the voter's
+//! incarnation, so two votes by one key and one incarnation for one epoch
+//! and two holders prove that the key's owner lied. Such a pair is a
+//! [`Proof`], and anyone checks it from the public key alone. A voter that
+//! lost its state starts a new incarnation, and may sign again in an epoch
+//! whose only vote it forgot: two votes of two incarnations prove nothing.
+//! Two certificates for one epoch with different holders hold such a pair
+//! for every voter that signed both in one incarnation, since two quorums
+//! meet. Under the default fault model, crash-tolerant
 //! majorities, a lying voter in the meet can make two certificates for one
 //! epoch, but not without signing the proof that evicts it.
 
@@ -47,7 +51,7 @@ use super::{
     HoldReply, HoldRequest, Holder, MoveCertificate, Refusal, RoundId, SinkFence, SinkRefusal,
     follow,
 };
-use crate::Stamp;
+use crate::{Incarnation, Stamp};
 
 /// A voter's public key: a 32-byte Ed25519 public key (RFC 8032).
 pub type VoterKey = [u8; 32];
@@ -259,16 +263,22 @@ pub(super) fn u64s(out: &mut Vec<u8>, values: &[u64]) {
     }
 }
 
-/// The bytes a voter signs to vote for `holder` in epoch `token` of
-/// `instance`, under trust epoch `trust`:
+/// The bytes a voter in its incarnation `voter` signs to vote for `holder`
+/// in epoch `token` of `instance`, under trust epoch `trust`:
 ///
 /// ```text
 /// "noxerve hold vote" 0x00 ‖ lp(instance) ‖ trust ‖ token.epoch ‖ token.sequence
-///   ‖ holder.worker ‖ holder.incarnation
+///   ‖ holder.worker ‖ holder.incarnation ‖ voter
 /// ```
 ///
 /// every integer as 8 bytes, big-endian.
-pub fn vote_message(instance: &Instance, trust: u64, token: Stamp, holder: Holder) -> Vec<u8> {
+pub fn vote_message(
+    instance: &Instance,
+    trust: u64,
+    token: Stamp,
+    holder: Holder,
+    voter: Incarnation,
+) -> Vec<u8> {
     let mut out = VOTE_CONTEXT.to_vec();
     lp(&mut out, instance.as_bytes());
     u64s(
@@ -279,6 +289,7 @@ pub fn vote_message(instance: &Instance, trust: u64, token: Stamp, holder: Holde
             token.sequence,
             holder.worker,
             holder.incarnation,
+            voter,
         ],
     );
     out
@@ -368,13 +379,15 @@ pub struct VoteSeal {
     pub key: VoterKey,
     /// The trust epoch the vote was made under.
     pub trust: u64,
+    /// The voter's incarnation when it voted.
+    pub incarnation: Incarnation,
     /// The signature of the vote.
     pub signature: Signature,
 }
 
 impl fmt::Debug for VoteSeal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "VoteSeal({}..", hex(&self.key[..4]))?;
+        write!(f, "VoteSeal({}..@{}", hex(&self.key[..4]), self.incarnation)?;
         if self.trust != 0 {
             write!(f, " trust {}", self.trust)?;
         }
@@ -398,21 +411,24 @@ pub struct SignedVote {
 }
 
 impl SignedVote {
-    /// Signs a vote for `holder` in epoch `token` of `instance`.
+    /// Signs, as a voter in its incarnation `voter`, a vote for `holder`
+    /// in epoch `token` of `instance`.
     pub fn sign(
         instance: &Instance,
         trust: u64,
         token: Stamp,
         holder: Holder,
+        voter: Incarnation,
         signer: &dyn Signer,
     ) -> Self {
-        let signature = signer.sign(&vote_message(instance, trust, token, holder));
+        let signature = signer.sign(&vote_message(instance, trust, token, holder, voter));
         Self {
             token,
             holder,
             seal: VoteSeal {
                 key: signer.key(),
                 trust,
+                incarnation: voter,
                 signature,
             },
         }
@@ -420,7 +436,8 @@ impl SignedVote {
 
     /// Whether the signature is valid for `instance`.
     pub fn verify(&self, instance: &Instance, scheme: Scheme) -> bool {
-        let message = vote_message(instance, self.seal.trust, self.token, self.holder);
+        let (trust, voter) = (self.seal.trust, self.seal.incarnation);
+        let message = vote_message(instance, trust, self.token, self.holder, voter);
         scheme.verify(&self.seal.key, &message, &self.seal.signature)
     }
 }
@@ -434,6 +451,9 @@ pub struct SignedReply {
     pub key: VoterKey,
     /// The trust epoch the answer was made under.
     pub trust: u64,
+    /// The voter's incarnation, which a vote signs; an answer other than a
+    /// vote does not.
+    pub incarnation: Incarnation,
     /// The signature: of the vote ([`vote_message`]) for a grant, of the
     /// answer ([`answer_message`]) otherwise.
     pub signature: Signature,
@@ -446,17 +466,19 @@ impl fmt::Debug for SignedReply {
 }
 
 impl SignedReply {
-    /// Signs `reply`, an answer to candidate `to`, for `instance`.
+    /// Signs `reply`, an answer to candidate `to`, for `instance`, as a
+    /// voter in its incarnation `voter`.
     pub fn sign(
         reply: HoldReply,
         to: WorkerId,
         instance: &Instance,
         trust: u64,
+        voter: Incarnation,
         signer: &dyn Signer,
     ) -> Self {
         let message = match reply {
             HoldReply::Granted { token, holder, .. } => {
-                vote_message(instance, trust, token, holder)
+                vote_message(instance, trust, token, holder, voter)
             }
             _ => answer_message(instance, trust, to, &reply).expect("not a vote"),
         };
@@ -464,6 +486,7 @@ impl SignedReply {
             reply,
             key: signer.key(),
             trust,
+            incarnation: voter,
             signature: signer.sign(&message),
         }
     }
@@ -473,7 +496,7 @@ impl SignedReply {
     pub fn verify(&self, to: WorkerId, instance: &Instance, scheme: Scheme) -> bool {
         let message = match self.reply {
             HoldReply::Granted { token, holder, .. } => {
-                vote_message(instance, self.trust, token, holder)
+                vote_message(instance, self.trust, token, holder, self.incarnation)
             }
             _ => match answer_message(instance, self.trust, to, &self.reply) {
                 Some(m) => m,
@@ -492,6 +515,7 @@ impl SignedReply {
                 seal: VoteSeal {
                     key: self.key,
                     trust: self.trust,
+                    incarnation: self.incarnation,
                     signature: self.signature,
                 },
             }),
@@ -770,9 +794,12 @@ impl VoterSet {
     }
 }
 
-/// Two votes signed by one key for one epoch of one instance, for two
-/// holders: no voter that keeps its rules signs both, so the key's owner
-/// lied. Anyone checks it from the key alone.
+/// Two votes signed by one key in one incarnation for one epoch of one
+/// instance, for two holders: no voter that keeps its rules signs both, so
+/// the key's owner lied. Anyone checks it from the key alone. Votes of two
+/// incarnations are none: a voter that lost its state may sign again in an
+/// epoch whose vote it forgot, which no quorum took (protocol.md, section
+/// 7.5).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Proof {
     /// The instance both votes are about.
@@ -785,8 +812,9 @@ pub struct Proof {
 
 impl Proof {
     /// The proofs that two certificates for one epoch of `instance`, with
-    /// different holders, hold: one for every key that signed both. Empty
-    /// if they are for different epochs or the same holder.
+    /// different holders, hold: one for every key that signed both in one
+    /// incarnation. Empty if they are for different epochs or the same
+    /// holder.
     pub fn between(instance: &Instance, a: &Certificate, b: &Certificate) -> Vec<Proof> {
         if a.token != b.token || a.holder == b.holder {
             return Vec::new();
@@ -796,6 +824,9 @@ impl Proof {
         a.signed_votes()
             .filter_map(|first| {
                 let second = *theirs.get(&first.seal.key)?;
+                if second.seal.incarnation != first.seal.incarnation {
+                    return None;
+                }
                 Some(Proof {
                     instance: instance.clone(),
                     first,
@@ -810,10 +841,11 @@ impl Proof {
         self.first.seal.key
     }
 
-    /// Whether the proof holds: one key, one epoch, two holders, both
-    /// signatures valid.
+    /// Whether the proof holds: one key, one incarnation, one epoch, two
+    /// holders, both signatures valid.
     pub fn verify(&self, scheme: Scheme) -> bool {
         self.first.seal.key == self.second.seal.key
+            && self.first.seal.incarnation == self.second.seal.incarnation
             && self.first.token == self.second.token
             && self.first.holder != self.second.holder
             && self.first.verify(&self.instance, scheme)
@@ -1072,7 +1104,7 @@ mod tests {
             holder(to),
             voters
                 .iter()
-                .map(|&i| SignedVote::sign(&instance(), 0, token(epoch), holder(to), &key(i))),
+                .map(|&i| SignedVote::sign(&instance(), 0, token(epoch), holder(to), 1, &key(i))),
         )
     }
 
@@ -1099,7 +1131,7 @@ mod tests {
     #[test]
     fn votes_and_answers_verify_under_their_key_alone() {
         let k = key(1);
-        let vote = SignedVote::sign(&instance(), 0, token(4), holder(10), &k);
+        let vote = SignedVote::sign(&instance(), 0, token(4), holder(10), 1, &k);
         assert!(vote.verify(&instance(), Scheme::ED25519));
         // Another instance, trust epoch, epoch or holder: not this vote.
         assert!(!vote.verify(
@@ -1129,6 +1161,13 @@ mod tests {
                 },
                 ..vote
             },
+            SignedVote {
+                seal: VoteSeal {
+                    incarnation: 2,
+                    ..vote.seal
+                },
+                ..vote
+            },
         ] {
             assert!(!other.verify(&instance(), Scheme::ED25519));
         }
@@ -1145,6 +1184,7 @@ mod tests {
             10,
             &instance(),
             0,
+            1,
             &k,
         );
         assert!(answer.verify(10, &instance(), Scheme::ED25519));
@@ -1169,6 +1209,7 @@ mod tests {
             10,
             &instance(),
             0,
+            1,
             &k,
         );
         assert!(granted.verify(10, &instance(), Scheme::ED25519));

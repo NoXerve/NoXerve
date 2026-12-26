@@ -875,7 +875,14 @@ impl HoldModel {
                 {
                     w.recovered_voted = true;
                 }
-                let signed = SignedReply::sign(reply, from, &Instance::default(), 0, &ModelKey(to));
+                let signed = SignedReply::sign(
+                    reply,
+                    from,
+                    &Instance::default(),
+                    0,
+                    w.lives[v],
+                    &ModelKey(to),
+                );
                 let recorded = w.recorded[v].iter().map(|(&w, &i)| (w, i)).collect();
                 w.net.insert(Envelope {
                     from: to,
@@ -1039,7 +1046,14 @@ impl HoldModel {
         };
         let id = self.voters()[v];
         while let Some((to, reply)) = voter.due() {
-            let signed = SignedReply::sign(reply, to, &Instance::default(), 0, &ModelKey(id));
+            let signed = SignedReply::sign(
+                reply,
+                to,
+                &Instance::default(),
+                0,
+                w.lives[v],
+                &ModelKey(id),
+            );
             let recorded = w.recorded[v].iter().map(|(&w, &i)| (w, i)).collect();
             w.net.insert(Envelope {
                 from: id,
@@ -1407,6 +1421,7 @@ impl Model for HoldModel {
                         .map(|&v| VoteSeal {
                             key: ModelKey(v).public(),
                             trust: 0,
+                            incarnation: 0,
                             signature: [7; 64],
                         })
                         .collect(),

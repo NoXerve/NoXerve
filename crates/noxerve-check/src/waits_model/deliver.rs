@@ -64,7 +64,7 @@ impl WaitsModel {
                 w.second[c] = w.second[c].saturating_add(1);
             }
             say(w, id, to, &reply);
-            let signed = SignedReply::sign(reply, to, &Instance::default(), 0, &ModelKey(id));
+            let signed = SignedReply::sign(reply, to, &Instance::default(), 0, 0, &ModelKey(id));
             send(w, id, to, Msg::Reply(signed, 0, Vec::new()));
         }
     }
@@ -107,7 +107,8 @@ impl WaitsModel {
                 // reaches it: the model's links never change.
                 let reply = voter.handle_on(from, link, &request, false, |m| self.reaches(m, to));
                 say(w, to, from, &reply);
-                let signed = SignedReply::sign(reply, from, &Instance::default(), 0, &ModelKey(to));
+                let signed =
+                    SignedReply::sign(reply, from, &Instance::default(), 0, 0, &ModelKey(to));
                 send(w, to, from, Msg::Reply(signed, 0, Vec::new()));
                 self.due(w, v);
             }

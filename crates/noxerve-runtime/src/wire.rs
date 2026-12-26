@@ -1291,6 +1291,10 @@ pub struct HoldSeal {
     /// The trust epoch the statement was made under; 0 for now.
     #[serde(default)]
     pub trust: u64,
+    /// The voter's incarnation, which a vote signs (protocol.md, section
+    /// 7.5).
+    #[serde(default)]
+    pub incarnation: u64,
     /// The 64-byte signature.
     #[serde(with = "plain_bytes")]
     pub signature: Vec<u8>,

@@ -13,13 +13,15 @@
         },
         "votes": [
           {
+            "incarnation": 1,
             "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
-            "signature": "8c403f02e876ec4d25101427c210d6aadbe712562059b361d7b1565510305135b2eff8acf05461fc53f365687dec974059ff0248a4e97d5bfc35211da28e1804",
+            "signature": "d60d428cc2b4712978eb1bd758afa3d0580916573606d49308ce338e9ae2a6dd8302441eb72a2d60f8fc8c1a6b7e0aeefd4df5c26c362b7f2a1c29de0244fb01",
             "trust": 0
           },
           {
+            "incarnation": 1,
             "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
-            "signature": "9f0f3508d505bdcd6c49316e86779256bc8eb06c3dd3c780ba0c0ec225b59c607198784abc0145eb0bbae94c7dc89eb9a426f55f65c4a9425ef5931b72c1f705",
+            "signature": "c8eb3e14aaffd0d9d5e5ff56b3b84ffdbf78b9e756465f5c44c90436f497c2314629c658f5178eb1157b295461b10cd6940e9576a8cfce99f97c7b7b480d7503",
             "trust": 0
           }
         ]
@@ -39,18 +41,21 @@
         },
         "votes": [
           {
+            "incarnation": 1,
             "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
-            "signature": "8c403f02e876ec4d25101427c210d6aadbe712562059b361d7b1565510305135b2eff8acf05461fc53f365687dec974059ff0248a4e97d5bfc35211da28e1804",
+            "signature": "d60d428cc2b4712978eb1bd758afa3d0580916573606d49308ce338e9ae2a6dd8302441eb72a2d60f8fc8c1a6b7e0aeefd4df5c26c362b7f2a1c29de0244fb01",
             "trust": 0
           },
           {
+            "incarnation": 1,
             "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
-            "signature": "9f0f3508d505bdcd6c49316e86779256bc8eb06c3dd3c780ba0c0ec225b59c607198784abc0145eb0bbae94c7dc89eb9a426f55f65c4a9425ef5931b72c1f705",
+            "signature": "c8eb3e14aaffd0d9d5e5ff56b3b84ffdbf78b9e756465f5c44c90436f497c2314629c658f5178eb1157b295461b10cd6940e9576a8cfce99f97c7b7b480d7503",
             "trust": 0
           },
           {
+            "incarnation": 1,
             "key": "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1",
-            "signature": "a0dccf86a6a0736efc364df4d9dfef422926f165495ba41e8e7192f90f685d9dc4ba99bf8e37bed739c7265781773f6242748d076bd3cf3835c4a76d39677206",
+            "signature": "abb1f68a83144b48450ba89a1ee7f7d19a63fe09a108c847c45aea0512abedf8f903ad7e595cb627a0323b5e5939c562015a6322e1b4fa5e46338e7ff9a72c0f",
             "trust": 0
           }
         ]
@@ -70,8 +75,9 @@
         },
         "votes": [
           {
+            "incarnation": 1,
             "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
-            "signature": "9f0f3508d505bdcd6c49316e86779256bc8eb06c3dd3c780ba0c0ec225b59c607198784abc0145eb0bbae94c7dc89eb9a426f55f65c4a9425ef5931b72c1f705",
+            "signature": "c8eb3e14aaffd0d9d5e5ff56b3b84ffdbf78b9e756465f5c44c90436f497c2314629c658f5178eb1157b295461b10cd6940e9576a8cfce99f97c7b7b480d7503",
             "trust": 0
           }
         ]
@@ -91,13 +97,15 @@
         },
         "votes": [
           {
+            "incarnation": 1,
             "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
-            "signature": "9f0f3508d505bdcd6c49316e86779256bc8eb06c3dd3c780ba0c0ec225b59c607198784abc0145eb0bbae94c7dc89eb9a426f55f65c4a9425ef5931b72c1f705",
+            "signature": "c8eb3e14aaffd0d9d5e5ff56b3b84ffdbf78b9e756465f5c44c90436f497c2314629c658f5178eb1157b295461b10cd6940e9576a8cfce99f97c7b7b480d7503",
             "trust": 0
           },
           {
+            "incarnation": 1,
             "key": "fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618",
-            "signature": "7d7dcb2d8b08e0fe3d5e46b1be32955755f94cfce08403544dfd191e5e7b38d9b78efa2fe2a3a89612621f3fa8ed79d6cca7de90ad1cc2ac91a1cec23ff03f0c",
+            "signature": "e9ce0460623ab70923a5aa49cf6b5f0e15c7ec5083acececa3bca31e151dd0279ed8fc4a70d38aef98211337fafa8df77db09ba2dc97aa301d6f2343b89eb90a",
             "trust": 0
           }
         ]
@@ -117,13 +125,15 @@
         },
         "votes": [
           {
+            "incarnation": 1,
             "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
-            "signature": "9f0f3508d505bdcd6c49316e86779256bc8eb06c3dd3c780ba0c0ec225b59c607198784abc0145eb0bbae94c7dc89eb9a426f55f65c4a9425ef5931b72c1f705",
+            "signature": "c8eb3e14aaffd0d9d5e5ff56b3b84ffdbf78b9e756465f5c44c90436f497c2314629c658f5178eb1157b295461b10cd6940e9576a8cfce99f97c7b7b480d7503",
             "trust": 0
           },
           {
+            "incarnation": 1,
             "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
-            "signature": "9f0f3508d505bdcd6c49316e86779256bc8eb06c3dd3c780ba0c0ec225b59c607198784abc0145eb0bbae94c7dc89eb9a426f55f65c4a9425ef5931b72c1f705",
+            "signature": "c8eb3e14aaffd0d9d5e5ff56b3b84ffdbf78b9e756465f5c44c90436f497c2314629c658f5178eb1157b295461b10cd6940e9576a8cfce99f97c7b7b480d7503",
             "trust": 0
           }
         ]
@@ -143,13 +153,15 @@
         },
         "votes": [
           {
+            "incarnation": 1,
             "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
-            "signature": "8c403f02e876ec4d25101427c210d6aadbe712562059b361d7b1565510305135b2eff8acf05461fc53f365687dec974059ff0248a4e97d5bfc35211da28e1804",
+            "signature": "d60d428cc2b4712978eb1bd758afa3d0580916573606d49308ce338e9ae2a6dd8302441eb72a2d60f8fc8c1a6b7e0aeefd4df5c26c362b7f2a1c29de0244fb01",
             "trust": 0
           },
           {
+            "incarnation": 1,
             "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
-            "signature": "9e0f3508d505bdcd6c49316e86779256bc8eb06c3dd3c780ba0c0ec225b59c607198784abc0145eb0bbae94c7dc89eb9a426f55f65c4a9425ef5931b72c1f705",
+            "signature": "c9eb3e14aaffd0d9d5e5ff56b3b84ffdbf78b9e756465f5c44c90436f497c2314629c658f5178eb1157b295461b10cd6940e9576a8cfce99f97c7b7b480d7503",
             "trust": 0
           }
         ]
@@ -169,13 +181,15 @@
         },
         "votes": [
           {
+            "incarnation": 1,
             "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
-            "signature": "8c403f02e876ec4d25101427c210d6aadbe712562059b361d7b1565510305135b2eff8acf05461fc53f365687dec974059ff0248a4e97d5bfc35211da28e1804",
+            "signature": "d60d428cc2b4712978eb1bd758afa3d0580916573606d49308ce338e9ae2a6dd8302441eb72a2d60f8fc8c1a6b7e0aeefd4df5c26c362b7f2a1c29de0244fb01",
             "trust": 0
           },
           {
+            "incarnation": 1,
             "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
-            "signature": "9f0f3508d505bdcd6c49316e86779256bc8eb06c3dd3c780ba0c0ec225b59c607198784abc0145eb0bbae94c7dc89eb9a426f55f65c4a9425ef5931b72c1f705",
+            "signature": "c8eb3e14aaffd0d9d5e5ff56b3b84ffdbf78b9e756465f5c44c90436f497c2314629c658f5178eb1157b295461b10cd6940e9576a8cfce99f97c7b7b480d7503",
             "trust": 0
           }
         ]
@@ -195,13 +209,15 @@
         },
         "votes": [
           {
+            "incarnation": 1,
             "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
-            "signature": "9db84060c7ec19114af2791fc1a4d0c79a4245d20c81e0973f180272cdacf84c1f286c8bf1a30d8cac63f4e5e599c5680aab473d33c6720d561a7d000e63af00",
+            "signature": "4928fd68d33cbec41d5e32bf0c9219c918e5b1fc35ae8fbb1b7248e690c3eef4791dd14b399e6c803f2e8e6aa1e2c26e6971cbd4a00d7e0bb4e312cd461fe20a",
             "trust": 0
           },
           {
+            "incarnation": 1,
             "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
-            "signature": "14fd78247abf7a00cf34288dd567fac2fcaeb39c3aca4b25f51ab0b3a4685c767b69f1352eba963f999f1026da140da9cf402acbcd1a5e46f57eb53c0050370b",
+            "signature": "8acb85f04548e670dbc7d82b60916915695edb246358196b28d2ff9df593484327b93a32dbc05474f7816596d82c06bed07d9a6211c35eb3a76ff374f8130408",
             "trust": 0
           }
         ]
@@ -223,13 +239,15 @@
         },
         "votes": [
           {
+            "incarnation": 1,
             "key": "1398f62c6d1a457c51ba6a4b5f3dbd2f69fca93216218dc8997e416bd17d93ca",
-            "signature": "81db6a7ce1a9d23caa988399f19cc7c868c03730f70a7ce2819c9d0059982919df3831dfca853fb5722f19633d85487649d5beecff56b785d2ec758fda29c80c",
+            "signature": "75bdf694c60e644c78b1f67fb758b98558f5a88cc9cddf0c2d5ad839467178ae0cd166fe992c5271cb8bf1391dfd1a680c1dc697dad55dd566db56839fe71c03",
             "trust": 0
           },
           {
+            "incarnation": 1,
             "key": "fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618",
-            "signature": "31224f72ae82c50ce50598f4330bdfd259bad9efaf92bcfa554a3a0c44442fbd78f7860150c92ab78698015fdc87be3bf749316dc0e1cad9bb9fde81452ab603",
+            "signature": "4e46168ce74861f2efdecce4c66cbe2a4026c7cced1bc02aad40d9f32d6b13e66375f1c794b7818dba7989500e05f7ad32a4c7f9cac99f80a9a93199771b7d03",
             "trust": 0
           }
         ]
@@ -256,13 +274,15 @@
         },
         "votes": [
           {
+            "incarnation": 1,
             "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
-            "signature": "8c403f02e876ec4d25101427c210d6aadbe712562059b361d7b1565510305135b2eff8acf05461fc53f365687dec974059ff0248a4e97d5bfc35211da28e1804",
+            "signature": "d60d428cc2b4712978eb1bd758afa3d0580916573606d49308ce338e9ae2a6dd8302441eb72a2d60f8fc8c1a6b7e0aeefd4df5c26c362b7f2a1c29de0244fb01",
             "trust": 0
           },
           {
+            "incarnation": 1,
             "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
-            "signature": "9f0f3508d505bdcd6c49316e86779256bc8eb06c3dd3c780ba0c0ec225b59c607198784abc0145eb0bbae94c7dc89eb9a426f55f65c4a9425ef5931b72c1f705",
+            "signature": "c8eb3e14aaffd0d9d5e5ff56b3b84ffdbf78b9e756465f5c44c90436f497c2314629c658f5178eb1157b295461b10cd6940e9576a8cfce99f97c7b7b480d7503",
             "trust": 0
           }
         ]
@@ -287,13 +307,15 @@
         },
         "votes": [
           {
+            "incarnation": 1,
             "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
-            "signature": "8c403f02e876ec4d25101427c210d6aadbe712562059b361d7b1565510305135b2eff8acf05461fc53f365687dec974059ff0248a4e97d5bfc35211da28e1804",
+            "signature": "d60d428cc2b4712978eb1bd758afa3d0580916573606d49308ce338e9ae2a6dd8302441eb72a2d60f8fc8c1a6b7e0aeefd4df5c26c362b7f2a1c29de0244fb01",
             "trust": 0
           },
           {
+            "incarnation": 1,
             "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
-            "signature": "9f0f3508d505bdcd6c49316e86779256bc8eb06c3dd3c780ba0c0ec225b59c607198784abc0145eb0bbae94c7dc89eb9a426f55f65c4a9425ef5931b72c1f705",
+            "signature": "c8eb3e14aaffd0d9d5e5ff56b3b84ffdbf78b9e756465f5c44c90436f497c2314629c658f5178eb1157b295461b10cd6940e9576a8cfce99f97c7b7b480d7503",
             "trust": 0
           }
         ]
@@ -318,13 +340,15 @@
         },
         "votes": [
           {
+            "incarnation": 1,
             "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
-            "signature": "8c403f02e876ec4d25101427c210d6aadbe712562059b361d7b1565510305135b2eff8acf05461fc53f365687dec974059ff0248a4e97d5bfc35211da28e1804",
+            "signature": "d60d428cc2b4712978eb1bd758afa3d0580916573606d49308ce338e9ae2a6dd8302441eb72a2d60f8fc8c1a6b7e0aeefd4df5c26c362b7f2a1c29de0244fb01",
             "trust": 0
           },
           {
+            "incarnation": 1,
             "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
-            "signature": "9f0f3508d505bdcd6c49316e86779256bc8eb06c3dd3c780ba0c0ec225b59c607198784abc0145eb0bbae94c7dc89eb9a426f55f65c4a9425ef5931b72c1f705",
+            "signature": "c8eb3e14aaffd0d9d5e5ff56b3b84ffdbf78b9e756465f5c44c90436f497c2314629c658f5178eb1157b295461b10cd6940e9576a8cfce99f97c7b7b480d7503",
             "trust": 0
           }
         ]
@@ -349,13 +373,15 @@
         },
         "votes": [
           {
+            "incarnation": 1,
             "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
-            "signature": "8c403f02e876ec4d25101427c210d6aadbe712562059b361d7b1565510305135b2eff8acf05461fc53f365687dec974059ff0248a4e97d5bfc35211da28e1804",
+            "signature": "d60d428cc2b4712978eb1bd758afa3d0580916573606d49308ce338e9ae2a6dd8302441eb72a2d60f8fc8c1a6b7e0aeefd4df5c26c362b7f2a1c29de0244fb01",
             "trust": 0
           },
           {
+            "incarnation": 1,
             "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
-            "signature": "9f0f3508d505bdcd6c49316e86779256bc8eb06c3dd3c780ba0c0ec225b59c607198784abc0145eb0bbae94c7dc89eb9a426f55f65c4a9425ef5931b72c1f705",
+            "signature": "c8eb3e14aaffd0d9d5e5ff56b3b84ffdbf78b9e756465f5c44c90436f497c2314629c658f5178eb1157b295461b10cd6940e9576a8cfce99f97c7b7b480d7503",
             "trust": 0
           }
         ]
@@ -382,13 +408,15 @@
         },
         "votes": [
           {
+            "incarnation": 1,
             "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
-            "signature": "e6a46e158a9de0b391563d47bc8a0f3e678d36eab16e79c781246e795d265399400de3cb513fa1b36406cc0bc71cca3f89f03828ba3803b25b1ecb1eee470002",
+            "signature": "c7f9f89f1f9d4247a0971d3092c04e83029778eda1ef4430a36947fed1d7b8891d93af5d023045ff5f26ff6ceddfdfdd74b00a8650d47f543a7a287a376bc00d",
             "trust": 0
           },
           {
+            "incarnation": 1,
             "key": "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1",
-            "signature": "3d49b045031764331c2a4ec965f88d3dd012723ff34c7f7e9e33dbfc9925e77f9d73462ea2647717a3b8f6f844470e066f7d797958e8bf5b7aaac042f5711003",
+            "signature": "9e2175a62be664e9ece1258dae2f87a024208225b0107a603b18cafe7f76a946d021f98f0cfa07ae5a6deb02f3ff41fdbd47a580a0a1299b96b2921371709e08",
             "trust": 0
           }
         ]
@@ -417,13 +445,15 @@
         },
         "votes": [
           {
+            "incarnation": 1,
             "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
-            "signature": "0726c3271b6c64ead0fa6575b6fe53146853ac622ef8bb411be705c86946419b0ae489846ad1417f8140002b967e28517dfed4d463c9e56fee6198ba010bdb00",
+            "signature": "225491b0a621a5535b06ff29d2c3fbf26a8334b755545c2da78398ada3ab12e0b71c3d95376ab735ee6bcbb64d99c99ab4ce72c72390aa5f41e9f505e8a1be0e",
             "trust": 0
           },
           {
+            "incarnation": 1,
             "key": "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1",
-            "signature": "b559289519ca81fbb3c6423d8bf541211d1b29427f4edc20c527e16b4aeb5a34a0bb1aa0209bc912a7b4d8c92994aca898a274a078dee1b1cd61a4765f6bb30e",
+            "signature": "098fb3eddad45a2340370933a0f46f88a1527ab547cd5f8c6caec49f7e7c5d429e8e2687f576ef5807db910e248c835ad458adc47da407a06fd6f7194759da02",
             "trust": 0
           }
         ]
@@ -448,13 +478,15 @@
         },
         "votes": [
           {
+            "incarnation": 1,
             "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
-            "signature": "8c403f02e876ec4d25101427c210d6aadbe712562059b361d7b1565510305135b2eff8acf05461fc53f365687dec974059ff0248a4e97d5bfc35211da28e1804",
+            "signature": "d60d428cc2b4712978eb1bd758afa3d0580916573606d49308ce338e9ae2a6dd8302441eb72a2d60f8fc8c1a6b7e0aeefd4df5c26c362b7f2a1c29de0244fb01",
             "trust": 0
           },
           {
+            "incarnation": 1,
             "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
-            "signature": "9f0f3508d505bdcd6c49316e86779256bc8eb06c3dd3c780ba0c0ec225b59c607198784abc0145eb0bbae94c7dc89eb9a426f55f65c4a9425ef5931b72c1f705",
+            "signature": "c8eb3e14aaffd0d9d5e5ff56b3b84ffdbf78b9e756465f5c44c90436f497c2314629c658f5178eb1157b295461b10cd6940e9576a8cfce99f97c7b7b480d7503",
             "trust": 0
           }
         ]
@@ -536,13 +568,15 @@
         },
         "votes": [
           {
+            "incarnation": 1,
             "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
-            "signature": "74b960b1927fa5c44542036c64edae192d121e095e46a7fc3c75064c7d29ee08a5d32f140d3180a2655945af13eeadc425dccfc41146da90461706dcfbf7a40b",
+            "signature": "9aac7cd182696e6c6c0560b9906d8f471f97e186862830b2a4118580531c023edc9fec2db4b5c02c5e92a1d258963fe3eb93f64dc3a25a708121025a783c1a02",
             "trust": 0
           },
           {
+            "incarnation": 1,
             "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
-            "signature": "4783e23baccd979a7e5f9bf23a27341a1c6ec8e6cf260f0ab8879030234cf2b619185df49299cfc9defecf018b26ed34e4ad9fb42b4bc899b271a0b86f896d0e",
+            "signature": "36fe76ba2e08aafacc287cb67fdcf3064076c9bc2e8169a6f9557c6221f2172cd4ecd110418407bf97f19b26179b1005c9bf23929798d049f1b623dfbc883702",
             "trust": 0
           }
         ]
@@ -567,18 +601,21 @@
         },
         "votes": [
           {
+            "incarnation": 1,
             "key": "1398f62c6d1a457c51ba6a4b5f3dbd2f69fca93216218dc8997e416bd17d93ca",
-            "signature": "24f1da0d4420181320b87969ccc9c48853d14b5676ef1b9cdc4477231a92eec24b67fedfb823e53a1b8182d8a931f791888a0a46363ad6dd191edc3ae210a000",
+            "signature": "ab6df784b82b5b227020f10ccad33477612a8af0e6ce390555f42b84f1c696d7cf8a75f31f27f4bfcb08acd27c0e16f267dbb61d969cffea664510c8865bf905",
             "trust": 0
           },
           {
+            "incarnation": 1,
             "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
-            "signature": "1c9b00ab12b10142ddb786d7c90978e421d79c23bb6695dba6b7362b30f7e1445961448dad3f0d37b3fc34090feff260cbead48e0b49605f0cbdab623e2b3d00",
+            "signature": "b96eec69f578134cd31ae22342d708ec9346943c56e2dc68b0d9edb1090b25c8f5a464bc92420fce1b656a84bcf54edbd1107ca9eb9072a8491acb2897590c0e",
             "trust": 0
           },
           {
+            "incarnation": 1,
             "key": "fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618",
-            "signature": "ab8f644fbe5b7ac3bdfffe88929b413720934448f819a63bd72922a75e5712e4b5b7a300848e68d7ee7c02accdedad5ca38a7785bb0405429f60d578864a7d0a",
+            "signature": "9630909cb2648ad574c1463ea54a6cdf659782ea746ab8207362cb0def73d657d5bd70ad4e13ea2b0100a183b8ee844c0d19254a9bb204e9a44181bd01231f00",
             "trust": 0
           }
         ]
@@ -654,18 +691,21 @@
         },
         "votes": [
           {
+            "incarnation": 1,
             "key": "1398f62c6d1a457c51ba6a4b5f3dbd2f69fca93216218dc8997e416bd17d93ca",
-            "signature": "24f1da0d4420181320b87969ccc9c48853d14b5676ef1b9cdc4477231a92eec24b67fedfb823e53a1b8182d8a931f791888a0a46363ad6dd191edc3ae210a000",
+            "signature": "ab6df784b82b5b227020f10ccad33477612a8af0e6ce390555f42b84f1c696d7cf8a75f31f27f4bfcb08acd27c0e16f267dbb61d969cffea664510c8865bf905",
             "trust": 0
           },
           {
+            "incarnation": 1,
             "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
-            "signature": "1c9b00ab12b10142ddb786d7c90978e421d79c23bb6695dba6b7362b30f7e1445961448dad3f0d37b3fc34090feff260cbead48e0b49605f0cbdab623e2b3d00",
+            "signature": "b96eec69f578134cd31ae22342d708ec9346943c56e2dc68b0d9edb1090b25c8f5a464bc92420fce1b656a84bcf54edbd1107ca9eb9072a8491acb2897590c0e",
             "trust": 0
           },
           {
+            "incarnation": 1,
             "key": "fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618",
-            "signature": "ab8f644fbe5b7ac3bdfffe88929b413720934448f819a63bd72922a75e5712e4b5b7a300848e68d7ee7c02accdedad5ca38a7785bb0405429f60d578864a7d0a",
+            "signature": "9630909cb2648ad574c1463ea54a6cdf659782ea746ab8207362cb0def73d657d5bd70ad4e13ea2b0100a183b8ee844c0d19254a9bb204e9a44181bd01231f00",
             "trust": 0
           }
         ]
@@ -744,13 +784,15 @@
         },
         "votes": [
           {
+            "incarnation": 1,
             "key": "1398f62c6d1a457c51ba6a4b5f3dbd2f69fca93216218dc8997e416bd17d93ca",
-            "signature": "883f37fc1518144a01d00c9abcb53285db68fffdd5d26b84c5e2f99c7dd033a451f6ddb8811b3c61c7d14e187b030fcd6500b34c7f7bedcfd96c91c96b78640d",
+            "signature": "e6c994ae726a3d5a7cb172d3b458f4bd6fb63b030c2ba5428e6a8d359aa1f1e6cc228037a84c195c74c650027239809c9e9ff5fa3332345df91f56418ee05e0c",
             "trust": 0
           },
           {
+            "incarnation": 1,
             "key": "fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618",
-            "signature": "fd7c1b252a0a38e70efa4ddfa82b36fa413c43f010d3283fa0b03b9f7265b415cf7438fe0fe719a744969534e9e8060b8ae3e3b25bcc1c53348dd75edc2bc609",
+            "signature": "79dbd99615e58b683d938abe2e40c6358e0aa777b1abfceb96cca16f022376962e96f35d8475b160122e191745556e4ff9deeeaf1f45941967ebee22ef4b020e",
             "trust": 0
           }
         ]
@@ -777,13 +819,15 @@
         },
         "votes": [
           {
+            "incarnation": 1,
             "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
-            "signature": "8e4e8c61548ad730b28205c73c54576c7b005f78a9b473a673f5365d4b5c5b6f7a7f0c464b960e008588703747c077b1a23b26f204102e4618f88f6861442809",
+            "signature": "4a85a614212fa49635cd35273c1ca0c7e758cc7ff7d4d5d752f7eccdcc5aa5185e8463c6f0ddb754fde4c906d8079ab602c5aaed5eaa0b6a91b0d38ab39ced0a",
             "trust": 0
           },
           {
+            "incarnation": 1,
             "key": "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1",
-            "signature": "ca55e38313766ad3afd2824c2ca20ca71118f27fa61c374fc1ae9b0ae931ea1179b65b8c077c6a7ec66dbeb1bd98e628b6c88d90a54d03bdeeb98cb517d69803",
+            "signature": "65bd3f8202d98eaf100675e01ce7118dec4d7c0b6d7a1be167b2114ee29543163aee88eb5b59506e6729f1645871bbca2478bc819e3e09d8756eab308184f00c",
             "trust": 0
           }
         ]
@@ -808,13 +852,15 @@
         },
         "votes": [
           {
+            "incarnation": 1,
             "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
-            "signature": "5cbd7aa3e9f107599589e6c9e5525bea488dbf8e73aeb244fbbe7c12432e3573d4723555f91443eb853c1ac4e9e741f8d31296910310b49a55694d2763e2330c",
+            "signature": "83d210e40afc9bed083ac260d3bb4835c8d2903e4f78edca8e2b21f55b520289a3610836f2c1549663d497b270b542db1d0daec6ff4cc23ba78c660a4a76a601",
             "trust": 0
           },
           {
+            "incarnation": 1,
             "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
-            "signature": "1c9b00ab12b10142ddb786d7c90978e421d79c23bb6695dba6b7362b30f7e1445961448dad3f0d37b3fc34090feff260cbead48e0b49605f0cbdab623e2b3d00",
+            "signature": "b96eec69f578134cd31ae22342d708ec9346943c56e2dc68b0d9edb1090b25c8f5a464bc92420fce1b656a84bcf54edbd1107ca9eb9072a8491acb2897590c0e",
             "trust": 0
           }
         ]
@@ -893,18 +939,21 @@
         },
         "votes": [
           {
+            "incarnation": 1,
             "key": "1398f62c6d1a457c51ba6a4b5f3dbd2f69fca93216218dc8997e416bd17d93ca",
-            "signature": "24f1da0d4420181320b87969ccc9c48853d14b5676ef1b9cdc4477231a92eec24b67fedfb823e53a1b8182d8a931f791888a0a46363ad6dd191edc3ae210a000",
+            "signature": "ab6df784b82b5b227020f10ccad33477612a8af0e6ce390555f42b84f1c696d7cf8a75f31f27f4bfcb08acd27c0e16f267dbb61d969cffea664510c8865bf905",
             "trust": 0
           },
           {
+            "incarnation": 1,
             "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
-            "signature": "1c9b00ab12b10142ddb786d7c90978e421d79c23bb6695dba6b7362b30f7e1445961448dad3f0d37b3fc34090feff260cbead48e0b49605f0cbdab623e2b3d00",
+            "signature": "b96eec69f578134cd31ae22342d708ec9346943c56e2dc68b0d9edb1090b25c8f5a464bc92420fce1b656a84bcf54edbd1107ca9eb9072a8491acb2897590c0e",
             "trust": 0
           },
           {
+            "incarnation": 1,
             "key": "fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618",
-            "signature": "ab8f644fbe5b7ac3bdfffe88929b413720934448f819a63bd72922a75e5712e4b5b7a300848e68d7ee7c02accdedad5ca38a7785bb0405429f60d578864a7d0a",
+            "signature": "9630909cb2648ad574c1463ea54a6cdf659782ea746ab8207362cb0def73d657d5bd70ad4e13ea2b0100a183b8ee844c0d19254a9bb204e9a44181bd01231f00",
             "trust": 0
           }
         ]
@@ -929,13 +978,15 @@
         },
         "votes": [
           {
+            "incarnation": 1,
             "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
-            "signature": "8e4e8c61548ad730b28205c73c54576c7b005f78a9b473a673f5365d4b5c5b6f7a7f0c464b960e008588703747c077b1a23b26f204102e4618f88f6861442809",
+            "signature": "4a85a614212fa49635cd35273c1ca0c7e758cc7ff7d4d5d752f7eccdcc5aa5185e8463c6f0ddb754fde4c906d8079ab602c5aaed5eaa0b6a91b0d38ab39ced0a",
             "trust": 0
           },
           {
+            "incarnation": 1,
             "key": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
-            "signature": "21d4e973fab0aa269b2ab765356e109b72412d38e4ded2bd83b0f2482c3d1cb2b861057736313a7753915984b1d78d0c7a1c9d9a7e432e25fb58516609ae2501",
+            "signature": "6dcd4de6d8c2e3d0f555a4ea6bc7795550741a25effdaa5782b2e2765cd4a2b40054b27521d622e28ce4a2f6c7926a66c0d4b336cb7f9babf7d3b80d19c75d0a",
             "trust": 0
           }
         ]
@@ -1328,8 +1379,9 @@
           "worker": 9023524803390210049
         },
         "seal": {
+          "incarnation": 1,
           "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
-          "signature": "8c403f02e876ec4d25101427c210d6aadbe712562059b361d7b1565510305135b2eff8acf05461fc53f365687dec974059ff0248a4e97d5bfc35211da28e1804",
+          "signature": "d60d428cc2b4712978eb1bd758afa3d0580916573606d49308ce338e9ae2a6dd8302441eb72a2d60f8fc8c1a6b7e0aeefd4df5c26c362b7f2a1c29de0244fb01",
           "trust": 0
         },
         "token": {
@@ -1345,8 +1397,9 @@
           "worker": 9023524803390210050
         },
         "seal": {
+          "incarnation": 1,
           "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
-          "signature": "e6a46e158a9de0b391563d47bc8a0f3e678d36eab16e79c781246e795d265399400de3cb513fa1b36406cc0bc71cca3f89f03828ba3803b25b1ecb1eee470002",
+          "signature": "c7f9f89f1f9d4247a0971d3092c04e83029778eda1ef4430a36947fed1d7b8891d93af5d023045ff5f26ff6ceddfdfdd74b00a8650d47f543a7a287a376bc00d",
           "trust": 0
         },
         "token": {
@@ -1363,8 +1416,9 @@
           "worker": 9023524803390210049
         },
         "seal": {
+          "incarnation": 1,
           "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
-          "signature": "8c403f02e876ec4d25101427c210d6aadbe712562059b361d7b1565510305135b2eff8acf05461fc53f365687dec974059ff0248a4e97d5bfc35211da28e1804",
+          "signature": "d60d428cc2b4712978eb1bd758afa3d0580916573606d49308ce338e9ae2a6dd8302441eb72a2d60f8fc8c1a6b7e0aeefd4df5c26c362b7f2a1c29de0244fb01",
           "trust": 0
         },
         "token": {
@@ -1380,8 +1434,46 @@
           "worker": 9023524803390210049
         },
         "seal": {
+          "incarnation": 1,
           "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
-          "signature": "e6a46e158a9de0b391563d47bc8a0f3e678d36eab16e79c781246e795d265399400de3cb513fa1b36406cc0bc71cca3f89f03828ba3803b25b1ecb1eee470002",
+          "signature": "c7f9f89f1f9d4247a0971d3092c04e83029778eda1ef4430a36947fed1d7b8891d93af5d023045ff5f26ff6ceddfdfdd74b00a8650d47f543a7a287a376bc00d",
+          "trust": 0
+        },
+        "token": {
+          "epoch": 4,
+          "sequence": 0
+        }
+      },
+      "valid": false
+    },
+    {
+      "first": {
+        "holder": {
+          "incarnation": 1,
+          "worker": 9023524803390210049
+        },
+        "seal": {
+          "incarnation": 1,
+          "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+          "signature": "d60d428cc2b4712978eb1bd758afa3d0580916573606d49308ce338e9ae2a6dd8302441eb72a2d60f8fc8c1a6b7e0aeefd4df5c26c362b7f2a1c29de0244fb01",
+          "trust": 0
+        },
+        "token": {
+          "epoch": 4,
+          "sequence": 0
+        }
+      },
+      "liar": null,
+      "name": "votes of two incarnations of one voter prove nothing",
+      "second": {
+        "holder": {
+          "incarnation": 1,
+          "worker": 9023524803390210050
+        },
+        "seal": {
+          "incarnation": 2,
+          "key": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+          "signature": "d9031e100d71458cdf1f8b80dd1d683a70f260974c2164e313fda011f5255aabab3483b957544e9675f7932ffb54a357b4f00cacb7b746598ab1f30ecb97ad0f",
           "trust": 0
         },
         "token": {
@@ -1489,8 +1581,9 @@
           "incarnation": 1,
           "worker": 9023524803390210049
         },
-        "message": "6e6f786572766520686f6c6420766f7465000000002b000000106f72672e6578616d706c652e6a6f6273000000097363686564756c65720000000567726f7570000000000000000000000000000000000400000000000000007d3a0000000000010000000000000001",
-        "signature": "9f0f3508d505bdcd6c49316e86779256bc8eb06c3dd3c780ba0c0ec225b59c607198784abc0145eb0bbae94c7dc89eb9a426f55f65c4a9425ef5931b72c1f705",
+        "incarnation": 1,
+        "message": "6e6f786572766520686f6c6420766f7465000000002b000000106f72672e6578616d706c652e6a6f6273000000097363686564756c65720000000567726f7570000000000000000000000000000000000400000000000000007d3a00000000000100000000000000010000000000000001",
+        "signature": "c8eb3e14aaffd0d9d5e5ff56b3b84ffdbf78b9e756465f5c44c90436f497c2314629c658f5178eb1157b295461b10cd6940e9576a8cfce99f97c7b7b480d7503",
         "token": {
           "epoch": 4,
           "sequence": 0
@@ -1503,8 +1596,9 @@
           "incarnation": 1,
           "worker": 9023524803390210049
         },
-        "message": "6e6f786572766520686f6c6420766f7465000000002b000000106f72672e6578616d706c652e6a6f6273000000097363686564756c65720000000567726f7570000000000000000000000000000000000400000000000000007d3a0000000000010000000000000001",
-        "signature": "8c403f02e876ec4d25101427c210d6aadbe712562059b361d7b1565510305135b2eff8acf05461fc53f365687dec974059ff0248a4e97d5bfc35211da28e1804",
+        "incarnation": 1,
+        "message": "6e6f786572766520686f6c6420766f7465000000002b000000106f72672e6578616d706c652e6a6f6273000000097363686564756c65720000000567726f7570000000000000000000000000000000000400000000000000007d3a00000000000100000000000000010000000000000001",
+        "signature": "d60d428cc2b4712978eb1bd758afa3d0580916573606d49308ce338e9ae2a6dd8302441eb72a2d60f8fc8c1a6b7e0aeefd4df5c26c362b7f2a1c29de0244fb01",
         "token": {
           "epoch": 4,
           "sequence": 0
@@ -1517,8 +1611,9 @@
           "incarnation": 1,
           "worker": 9023524803390210049
         },
-        "message": "6e6f786572766520686f6c6420766f7465000000002b000000106f72672e6578616d706c652e6a6f6273000000097363686564756c65720000000567726f7570000000000000000000000000000000000400000000000000007d3a0000000000010000000000000001",
-        "signature": "a0dccf86a6a0736efc364df4d9dfef422926f165495ba41e8e7192f90f685d9dc4ba99bf8e37bed739c7265781773f6242748d076bd3cf3835c4a76d39677206",
+        "incarnation": 1,
+        "message": "6e6f786572766520686f6c6420766f7465000000002b000000106f72672e6578616d706c652e6a6f6273000000097363686564756c65720000000567726f7570000000000000000000000000000000000400000000000000007d3a00000000000100000000000000010000000000000001",
+        "signature": "abb1f68a83144b48450ba89a1ee7f7d19a63fe09a108c847c45aea0512abedf8f903ad7e595cb627a0323b5e5939c562015a6322e1b4fa5e46338e7ff9a72c0f",
         "token": {
           "epoch": 4,
           "sequence": 0

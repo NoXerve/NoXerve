@@ -540,6 +540,7 @@ fn a_successor_away_from_its_handover_clears_it_on_back() {
             0,
             next_token(old),
             lifetime(30),
+            0,
             &Key(v),
         ));
     }
@@ -658,7 +659,7 @@ fn a_take_over_needs_a_valid_certificate_for_this_lifetime() {
             holder,
             voters
                 .iter()
-                .map(|&v| SignedVote::sign(&Instance::default(), 0, token, holder, &Key(v))),
+                .map(|&v| SignedVote::sign(&Instance::default(), 0, token, holder, 0, &Key(v))),
         )
     };
     let take = |c: &mut HoldCandidate, certificate: Certificate| {

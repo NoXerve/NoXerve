@@ -278,7 +278,7 @@ impl Model for VotesModel {
                         voter.lifetime(ASKS, 1);
                         let reply = answer(self.mutant, voter, ASKS, 0, &request, false);
                         let (instance, key) = (Instance::default(), ModelKey(e.to));
-                        let signed = SignedReply::sign(reply, ASKS, &instance, 0, &key);
+                        let signed = SignedReply::sign(reply, ASKS, &instance, 0, 0, &key);
                         w.net.insert(Envelope {
                             from: e.to,
                             to: ASKS,

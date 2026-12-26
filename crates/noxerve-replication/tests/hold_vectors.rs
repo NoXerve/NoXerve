@@ -26,6 +26,9 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The incarnation the voters of these vectors vote in.
+const VOTER_LIFE: u64 = 1;
+
 /// The fixed seed of voter `i`: 32 bytes of `i`.
 fn seed(i: u8) -> [u8; 32] {
     [i; 32]
@@ -59,7 +62,12 @@ fn holder_json(h: Holder) -> Json {
 }
 
 fn seal_json(s: &VoteSeal) -> Json {
-    json!({ "key": hex(&s.key), "trust": s.trust, "signature": hex(&s.signature) })
+    json!({
+        "key": hex(&s.key),
+        "trust": s.trust,
+        "incarnation": s.incarnation,
+        "signature": hex(&s.signature),
+    })
 }
 
 fn certificate_json(c: &Certificate) -> Json {
@@ -196,7 +204,7 @@ fn certificate(epoch: u64, to: Holder, voters: &[u8]) -> Certificate {
         to,
         voters
             .iter()
-            .map(|&i| SignedVote::sign(&instance(), 0, token(epoch), to, &key(i))),
+            .map(|&i| SignedVote::sign(&instance(), 0, token(epoch), to, VOTER_LIFE, &key(i))),
     )
 }
 
@@ -234,6 +242,7 @@ fn certificates() -> Vec<(&'static str, Certificate)> {
                 0,
                 token(4),
                 a,
+                VOTER_LIFE,
                 &key(i),
             )
         }),
@@ -262,13 +271,15 @@ fn statements() -> Json {
     let votes: Vec<Json> = [1u8, 2, 3]
         .iter()
         .map(|&i| {
-            let v = SignedVote::sign(&instance(), 0, token(4), a, &key(i));
+            let v = SignedVote::sign(&instance(), 0, token(4), a, VOTER_LIFE, &key(i));
+            let message = vote_message(&instance(), 0, v.token, v.holder, VOTER_LIFE);
             json!({
                 "voter": i,
                 "token": token_json(v.token),
                 "holder": holder_json(v.holder),
                 "trust": 0,
-                "message": hex(&vote_message(&instance(), 0, v.token, v.holder)),
+                "incarnation": VOTER_LIFE,
+                "message": hex(&message),
                 "signature": hex(&v.seal.signature),
             })
         })
@@ -363,7 +374,7 @@ fn statements() -> Json {
     ]
     .into_iter()
     .map(|(name, reply)| {
-        let signed = SignedReply::sign(reply, to, &instance(), 0, &key(1));
+        let signed = SignedReply::sign(reply, to, &instance(), 0, VOTER_LIFE, &key(1));
         json!({
             "name": name,
             "voter": 1,
@@ -383,6 +394,20 @@ fn proofs() -> Json {
     let proof = &Proof::between(&instance(), &a, &b)[0];
     let mut forged = proof.clone();
     forged.second.holder = proof.first.holder;
+    // Voter 2 lost its state, and voted again in epoch 4 in its next
+    // incarnation: that is no lie.
+    let again = SignedVote::sign(
+        &instance(),
+        0,
+        token(4),
+        proof.second.holder,
+        VOTER_LIFE + 1,
+        &key(2),
+    );
+    let across = Proof {
+        second: again,
+        ..proof.clone()
+    };
     json!([
         {
             "name": "voter 2 voted for two holders in epoch 4",
@@ -396,6 +421,13 @@ fn proofs() -> Json {
             "first": vote_json(&forged.first),
             "second": vote_json(&forged.second),
             "valid": forged.verify(Scheme::ED25519),
+            "liar": null,
+        },
+        {
+            "name": "votes of two incarnations of one voter prove nothing",
+            "first": vote_json(&across.first),
+            "second": vote_json(&across.second),
+            "valid": across.verify(Scheme::ED25519),
             "liar": null,
         },
     ])

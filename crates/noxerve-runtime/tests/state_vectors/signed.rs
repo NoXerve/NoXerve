@@ -26,24 +26,28 @@ pub(super) fn holder() -> Holder {
     }
 }
 
+/// The incarnation every voter of these vectors signs in.
+pub(super) const VOTER_LIFE: u64 = 1;
+
 pub(super) fn seal(key: &SigningKey, signature: [u8; 64]) -> HoldSeal {
     HoldSeal {
         key: key.key().to_vec(),
         trust: 0,
+        incarnation: VOTER_LIFE,
         signature: signature.to_vec(),
     }
 }
 
 /// Voter `i`'s signed answer `reply` to worker 10.
 pub(super) fn signed(i: u8, reply: machine::HoldReply) -> HoldSeal {
-    let s = SignedReply::sign(reply, HOLDER.worker, &instance(), 0, &voter(i));
+    let s = SignedReply::sign(reply, HOLDER.worker, &instance(), 0, VOTER_LIFE, &voter(i));
     seal(&voter(i), s.signature)
 }
 
 /// Voter `i`'s vote for `to` in epoch `epoch`.
 pub(super) fn vote(i: u8, epoch: u64, to: Holder) -> HoldVote {
     let token = Stamp { epoch, sequence: 0 };
-    let v = SignedVote::sign(&instance(), 0, token, to, &voter(i));
+    let v = SignedVote::sign(&instance(), 0, token, to, VOTER_LIFE, &voter(i));
     HoldVote {
         token: grant(epoch),
         holder: HoldHolder {

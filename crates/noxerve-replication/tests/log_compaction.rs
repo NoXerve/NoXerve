@@ -89,7 +89,8 @@ impl World {
                 Output::Request(v, req) if !self.down.contains(&v) => {
                     let reply = self.voters.get_mut(&v).unwrap().handle(from, &req);
                     queue.extend(self.due(v));
-                    let signed = SignedReply::sign(reply, from, &Instance::default(), 0, &Key(v));
+                    let signed =
+                        SignedReply::sign(reply, from, &Instance::default(), 0, 0, &Key(v));
                     (from, self.cands.get_mut(&from).unwrap().handle(v, signed))
                 }
                 Output::Withdraw(v, round) if !self.down.contains(&v) => {
@@ -118,7 +119,7 @@ impl World {
             if self.down.contains(&to) {
                 continue;
             }
-            let signed = SignedReply::sign(reply, to, &Instance::default(), 0, &Key(v));
+            let signed = SignedReply::sign(reply, to, &Instance::default(), 0, 0, &Key(v));
             let next = self.cands.get_mut(&to).unwrap().handle(v, signed);
             out.extend(next.into_iter().map(|o| (to, o)));
         }

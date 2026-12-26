@@ -2599,7 +2599,12 @@ impl HoldRt {
         };
         let (instance, signer) = (self.instance(mesh), PeerSigner(mesh.peer_key()));
         Some(Answer::Reply(SignedReply::sign(
-            reply, from, &instance, 0, &signer,
+            reply,
+            from,
+            &instance,
+            0,
+            self.incarnation,
+            &signer,
         )))
     }
 
@@ -2614,7 +2619,7 @@ impl HoldRt {
         }
         let (instance, signer) = (self.instance(mesh), PeerSigner(mesh.peer_key()));
         for ((to, link), reply) in due {
-            let signed = SignedReply::sign(reply, to, &instance, 0, &signer);
+            let signed = SignedReply::sign(reply, to, &instance, 0, self.incarnation, &signer);
             if to == self.me {
                 own.push(signed);
                 continue;
@@ -2627,6 +2632,7 @@ impl HoldRt {
                 seal: HoldSeal {
                     key: signed.key.to_vec(),
                     trust: signed.trust,
+                    incarnation: signed.incarnation,
                     signature: signed.signature.to_vec(),
                 },
                 recovered: recoveries_to_wire(&self.desk.recorded()),
@@ -2695,6 +2701,7 @@ impl HoldRt {
                     seal: HoldSeal {
                         key: signed.key.to_vec(),
                         trust: signed.trust,
+                        incarnation: signed.incarnation,
                         signature: signed.signature.to_vec(),
                     },
                     recovered: recoveries_to_wire(&rt.desk.recorded()),
@@ -2745,6 +2752,7 @@ impl HoldRt {
                     reply: reply_from_wire(reply),
                     key: seal.key,
                     trust: seal.trust,
+                    incarnation: seal.incarnation,
                     signature: seal.signature,
                 };
                 let mut st = self.lock();

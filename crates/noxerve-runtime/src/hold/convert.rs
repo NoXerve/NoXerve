@@ -131,6 +131,7 @@ pub(super) fn seal_to_wire(s: &VoteSeal) -> HoldSeal {
     HoldSeal {
         key: s.key.to_vec(),
         trust: s.trust,
+        incarnation: s.incarnation,
         signature: s.signature.to_vec(),
     }
 }
@@ -141,6 +142,7 @@ pub(super) fn seal_from_wire(s: HoldSeal) -> Option<VoteSeal> {
     Some(VoteSeal {
         key: s.key.try_into().ok()?,
         trust: s.trust,
+        incarnation: s.incarnation,
         signature: s.signature.try_into().ok()?,
     })
 }

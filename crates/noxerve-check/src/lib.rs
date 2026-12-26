@@ -232,6 +232,11 @@ pub enum Mutant {
     /// Candidates that do not drop replies from a voter's lifetime that a
     /// recovery ended.
     UnfencedRecovery,
+    /// Voters that sign their votes without their incarnation: every vote
+    /// names the first, so a voter that lost its state and votes again in
+    /// an epoch whose vote it forgot signs what reads as a proof that it
+    /// lied.
+    UnsignedIncarnation,
     /// A voter that lost its state and has not recovered says that it can
     /// vote, so a move freezes the old set for a new one that cannot.
     UnreadyMove,
