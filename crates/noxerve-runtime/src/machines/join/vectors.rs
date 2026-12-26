@@ -106,18 +106,18 @@ fn cases() -> Vec<Case> {
             vec![resumer()],
         ),
         case(
-            "with stored membership, and the start of a larger worker id resumes as well: the smaller waits for it to give way",
+            "with stored membership, and a start of a larger rank resumes as well: it waits for that start to give way",
             1,
             Fail,
             true,
             vec![resumer()],
         ),
         case(
-            "with stored membership, and the start of a smaller worker id resumes as well: it gives way",
-            3,
+            "with stored membership, and a start of a smaller rank resumes as well: it gives way",
+            2,
             Fail,
             true,
-            vec![Joining(vec![of(2, &[3], true)])],
+            vec![Joining(vec![of(3, &[2], true)])],
         ),
         case(
             "with stored membership, and a start of its set that does not depend on it: it waits",

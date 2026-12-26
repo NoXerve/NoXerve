@@ -330,16 +330,17 @@ fn records_that_differ(rule: Rule) -> Vec<Setting> {
     settings
 }
 
-/// Members 1 and 2 restart together, and joining worker 0 knows both;
-/// 1 knows 2, but 2 knows nobody, and neither's record holds the other.
-/// 1 ranks first: it sees 2 claim, and waits until 2 is in its group.
+/// Members 0, 1 and 2 restart together, and no record holds another: 0
+/// knows 1, 1 knows 2, and 2 knows nobody. Of the three, 1 ranks first,
+/// then 2, then 0: 1 sees 2 claim, and waits until 2 is in its group,
+/// while 0 gives way to 1.
 fn one_way(rule: Rule) -> Vec<Setting> {
     vec![Setting {
         whole: true,
         recorded: vec![BTreeSet::new(); 3],
         ..setting(
-            vec![BTreeSet::from([1, 2]), BTreeSet::from([2]), BTreeSet::new()],
-            vec![WAIT, MEMBER, MEMBER],
+            vec![BTreeSet::from([1]), BTreeSet::from([2]), BTreeSet::new()],
+            vec![MEMBER; 3],
             (0, WAIT, false),
             rule,
         )
@@ -366,7 +367,8 @@ fn neither_holds_the_other(s: &Setting) -> bool {
 /// at most one resumes, the other joins it, also when one crashes after
 /// the other gave way to it. The whole group restarts, also with one
 /// member's data directory lost, and the records' reports stay out of
-/// every set. With records that differ, only two whose records hold
+/// every set; three that restart, each knowing only the next, end in one
+/// group. With records that differ, only two whose records hold
 /// neither ever resume apart, and they do. With a joining worker between
 /// two, three members that come back with their state, without and with
 /// a crash after one gave way, four that restart together, and a resumer
@@ -448,10 +450,9 @@ fn a_start_that_holds_its_groups_state_resumes_it_and_nobody_starts_a_second() {
 /// the worker in limbo that waits for it; one that leaves out the
 /// addresses of its record resumes apart from a member alive; one that
 /// takes no census of its record waits for ever, given no address; one
-/// that follows nobody resumes apart from one whose record holds it; and,
-/// in the sweeps of protocol.yml, one that resumes while another still
-/// says it does resumes next to it. A give-way that never lapses is found by the
-/// unit tests of the machine: a stop for good of a worker that admitted
+/// that follows nobody resumes apart from one whose record holds it; and
+/// one that resumes while another still says it does resumes next to it.
+/// A give-way that never lapses is found by the unit tests of the machine: a stop for good of a worker that admitted
 /// another leaves that one in limbo for ever in this composite, which has
 /// no group left to convict it.
 #[test]
@@ -485,5 +486,5 @@ fn a_start_that_holds_its_groups_state_and_does_not_resume_is_found() {
         "Following: {:?}",
         following.broken.first()
     );
-    found(one_way(Rule::Twice), "Twice", "apart from");
+    found(one_way(Rule::Twice), "Twice", "resumes");
 }

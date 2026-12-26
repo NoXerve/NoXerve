@@ -674,20 +674,22 @@ fn a_give_way_to_a_resumer_that_goes_silent_lapses() {
         let config = Config {
             stored: true,
             rule,
-            ..config(1, Founding::Fail)
+            ..config(0, Founding::Fail)
         };
         let mut join = Join::new(config, vec![0, 1]);
+        // Worker 1 ranks before 0.
         let first = Report {
             resumes: true,
-            ..report(0, 1, Some(&[1]))
+            ..report(1, 1, Some(&[0]))
         };
         let answers = [
-            (start(0, 1), vec![first]),
-            (start(2, 1), vec![report(2, 1, Some(&[1]))]),
+            (start(1, 1), vec![first]),
+            (start(2, 1), vec![report(2, 1, Some(&[0]))]),
         ];
         let mut inputs = VecDeque::from([Input::Start]);
         let (mut gave_way, mut end, mut asked, mut stopped) = (false, None, 0, false);
-        // Once nothing else comes, 0 stops for good: its link drops.
+        // Once nothing else comes, the resumer stops for good: the link of
+        // its address, 0, drops.
         while let Some(input) = inputs.pop_front().or_else(|| {
             let stops = gave_way && !stopped;
             stopped |= stops;
@@ -695,7 +697,7 @@ fn a_give_way_to_a_resumer_that_goes_silent_lapses() {
         }) {
             for o in step(&mut join, input) {
                 match o {
-                    // The first answer of each, and none from 0 after.
+                    // The first answer of each, and none from address 0 after.
                     Output::Ask(i) if asked < 100 => {
                         asked += 1;
                         inputs.push_back(match (i, stopped) {

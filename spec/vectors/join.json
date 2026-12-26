@@ -205,7 +205,7 @@
       "end": null,
       "founding": "fail",
       "founds": false,
-      "name": "with stored membership, and the start of a larger worker id resumes as well: the smaller waits for it to give way",
+      "name": "with stored membership, and a start of a larger rank resumes as well: it waits for that start to give way",
       "record": [],
       "resumes": true,
       "start": {
@@ -221,12 +221,12 @@
             "number": 1,
             "of": {
               "incarnation": 1,
-              "worker": 2
+              "worker": 3
             },
             "on": [
               {
                 "incarnation": 1,
-                "worker": 3
+                "worker": 2
               }
             ],
             "resumes": true
@@ -236,12 +236,12 @@
       "end": null,
       "founding": "fail",
       "founds": false,
-      "name": "with stored membership, and the start of a smaller worker id resumes as well: it gives way",
+      "name": "with stored membership, and a start of a smaller rank resumes as well: it gives way",
       "record": [],
       "resumes": false,
       "start": {
         "incarnation": 1,
-        "worker": 3
+        "worker": 2
       },
       "stored": true
     },
