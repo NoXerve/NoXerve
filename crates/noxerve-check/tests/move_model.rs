@@ -297,13 +297,15 @@ fn a_move_to_voters_that_cannot_vote_is_found() {
 /// voter holds: voter 1 alone made the set that moves. It sealed the move,
 /// missed its install and stopped, while voters 2 and 3 took it and granted
 /// a new epoch on the new set. Then voter 2, cut off from voter 3, loses
-/// its state, voter 1 is back, and voter 3 and the holder are cut off from
-/// everyone; the installs to 1 wait until 2 has recovered. Returns whether
-/// two candidates acquired one epoch.
+/// its state, voter 1 is back, candidate 10 starts again and contends, and
+/// voter 3 and the holder are cut off from everyone; the installs to 1 wait
+/// until 2 has recovered. Returns whether two candidates acquired one
+/// epoch.
 fn loses_its_state_next_to_a_seal(mutant: Mutant) -> bool {
     let m = MoveModel {
         mutant,
         losses: 1,
+        restarts: 1,
         movers: vec![(20, vec![1, 2, 3])],
         ..MoveModel::new(&[1, 2, 3], 20, u8::MAX)
     };
@@ -314,6 +316,7 @@ fn loses_its_state_next_to_a_seal(mutant: Mutant) -> bool {
         Action::Release(10),
         Action::Forget(2),
         Action::Restart(1),
+        Action::Again(10),
     ]
     .into_iter()
     .peekable();
