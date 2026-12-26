@@ -623,15 +623,12 @@ fn a_give_way_to_a_resumer_that_goes_silent_lapses() {
         ];
         let mut inputs = VecDeque::from([Input::Start]);
         let (mut gave_way, mut end, mut asked, mut stopped) = (false, None, 0, false);
-        loop {
-            // Once nothing else comes, 0 stops for good: its link drops.
-            let Some(input) = inputs.pop_front().or_else(|| {
-                let stops = gave_way && !stopped;
-                stopped |= stops;
-                stops.then(|| silent(0))
-            }) else {
-                break;
-            };
+        // Once nothing else comes, 0 stops for good: its link drops.
+        while let Some(input) = inputs.pop_front().or_else(|| {
+            let stops = gave_way && !stopped;
+            stopped |= stops;
+            stops.then(|| silent(0))
+        }) {
             for o in step(&mut join, input) {
                 match o {
                     // The first answer of each, and none from 0 after.
