@@ -181,6 +181,15 @@ jobs:
         env:
           NOXERVE_MODEL_FAULTS: "1"
         run: cargo test --release --locked -p noxerve-check --test move_model -- --nocapture --test-threads 1
+      # Each world's walks take about 45 s, 46 s and 95 s at 100,000 seeds
+      # (run 51965345175).
+      - name: Moves of a hold, 100,000 walks of each world where workers join
+        if: ${{ matrix.check == 'move model' }}
+        env:
+          NOXERVE_MOVE_SEEDS: "100000"
+        run: |
+          cargo test --release --locked -p noxerve-check --test move_model -- --exact \
+            a_hold_moves_while_its_workers_join_and_start_again --nocapture
       # The checks that take two faults leave themselves out with one, above:
       # here, run with two, none may. The set of three voters that moves
       # takes 16 GB with two, and stays at one.
