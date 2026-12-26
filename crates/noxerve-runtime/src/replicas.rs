@@ -2324,6 +2324,13 @@ fn undeclared(name: &str) -> Failure {
     )
 }
 
+/// Tells the catch-up that its question to `to` was not sent: it asks
+/// again once a link to `to` opens or the view changes.
+fn unsent(mesh: &Arc<Mesh>, to: WorkerId) -> crate::mesh::post::Failed {
+    let mesh = mesh.clone();
+    Box::new(move || mesh.step_pins(pins::Input::Unsent(to)))
+}
+
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod tests {
@@ -2614,11 +2621,4 @@ mod tests {
         };
         assert_eq!(from_entries(&to_entries(&delta)), delta);
     }
-}
-
-/// Tells the catch-up that its question to `to` was not sent: it asks
-/// again once a link to `to` opens or the view changes.
-fn unsent(mesh: &Arc<Mesh>, to: WorkerId) -> crate::mesh::post::Failed {
-    let mesh = mesh.clone();
-    Box::new(move || mesh.step_pins(pins::Input::Unsent(to)))
 }
