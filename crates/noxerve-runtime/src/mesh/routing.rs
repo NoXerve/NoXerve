@@ -101,6 +101,15 @@ async fn ends(attempts: &mut Vec<Attempt>) -> Ended {
 }
 
 impl Mesh {
+    /// Whether a `timeout` answered now for a call with `deadline` is the
+    /// callee's own, as a native function or a call it made may give: the
+    /// call's deadline is more than [`SKEW`] ticks away, so the callee did
+    /// not see it pass. Such a call may go to another worker, as after
+    /// `unavailable`; any other `timeout` ends it.
+    pub(crate) fn early(&self, deadline: Deadline) -> bool {
+        deadline.tick().saturating_sub(self.driver.now()) > SKEW
+    }
+
     /// The members that calls from here go to last.
     #[cfg(test)]
     pub(crate) fn doubted(&self) -> Vec<WorkerId> {
@@ -236,8 +245,7 @@ impl Mesh {
                     // A sooner `timeout` is the callee's own, as a native
                     // function or a call it made gives, and is tried again.
                     let timeout = failure.as_ref().is_some_and(|f| f.kind == FailureKind::Timeout);
-                    let near = deadline.tick().saturating_sub(self.driver.now()) <= SKEW;
-                    let late = ended.sent && timeout && near;
+                    let late = ended.sent && timeout && !self.early(deadline);
                     answer = Some(ended.answer);
                     let ended = calls::Input::Attempted {
                         id: call.id,

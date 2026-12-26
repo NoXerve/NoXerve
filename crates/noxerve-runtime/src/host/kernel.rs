@@ -207,7 +207,15 @@ async fn send(
             .await;
         sent += 1;
         match answer {
-            Err(f) if more && f.is_retryable() => last = Err(f),
+            // A `timeout` near the deadline is the deadline's: it ends the
+            // call. An earlier one is the callee's own.
+            Err(f)
+                if more
+                    && f.is_retryable()
+                    && (f.kind != FailureKind::Timeout || mesh.early(deadline)) =>
+            {
+                last = Err(f)
+            }
             other => return (other, Some(link), sent),
         }
     }

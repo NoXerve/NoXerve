@@ -172,17 +172,42 @@ async fn a_stuck_call_renews_the_instance_and_the_worker_keeps_its_place() {
     let park = Arc::new(Park::default());
     let dir = tempfile::tempdir().unwrap();
     let workers = group_with(&host(&park), dir.path(), 3, &with_hold(), true).await;
-    // The guest of the worker that holds `lead` hears it.
-    park.until(|s| s.notes.iter().any(|(_, n)| n == "held:lead"))
+    // The hold may pass between workers while the group forms; it settles
+    // on the first candidate of its succession, which keeps it.
+    let order = crate::replication::hold::succession(
+        &crate::placement::GroupSalt::derive(b"org.noxerve.test.calls"),
+        &workers[0].view(),
+        b"lead",
+    );
+    let a = workers.iter().find(|w| w.id() == order[0]).unwrap().clone();
+    let b = workers.iter().find(|w| w.id() != a.id()).unwrap().clone();
+    let lead = a.hold("lead").unwrap();
+    let mut changes = lead.watch();
+    while lead.held().is_none() {
+        let _ = changes.recv().await;
+    }
+    let token = lead.held().unwrap();
+    // Every guest has heard what it holds: `a`'s once more `held` than
+    // `lost`, each other's as many of both.
+    let others: Vec<WorkerId> = (workers.iter().map(Worker::id))
+        .filter(|&w| w != a.id())
+        .collect();
+    let told =
+        |s: &Seen, w: WorkerId| heard(s, w, "held:lead").saturating_sub(heard(s, w, "lost:lead"));
+    park.until(|s| told(s, a.id()) == 1 && others.iter().all(|&w| told(s, w) == 0))
         .await;
-    let holder = {
+    let (held, lost, theirs) = {
         let seen = park.seen.lock().unwrap();
-        let (by, _) = seen.notes.iter().find(|(_, n)| n == "held:lead").unwrap();
-        *by
+        let theirs: Vec<usize> = others
+            .iter()
+            .map(|&w| heard(&seen, w, "held:lead"))
+            .collect();
+        (
+            heard(&seen, a.id(), "held:lead"),
+            heard(&seen, a.id(), "lost:lead"),
+            theirs,
+        )
     };
-    let a = workers.iter().find(|w| w.id() == holder).unwrap().clone();
-    let b = workers.iter().find(|w| w.id() != holder).unwrap().clone();
-    let token = a.hold("lead").unwrap().held().expect("a holds lead");
     // Each stuck call ends the instance, and a new one serves in its
     // place, however many there are: the worker stays in its group, keeps
     // its hold, and tells each new instance once that it holds it.
@@ -190,25 +215,29 @@ async fn a_stuck_call_renews_the_instance_and_the_worker_keeps_its_place() {
         stuck(&workers, &a, &format!("s{round}"), &park).await;
         let after = call(&a, "probe.whoami", vec![Value::Text("x".into())]).await;
         assert!(after.is_ok(), "{after:?}");
-        park.until(|s| heard(s, a.id(), "held:lead") > round).await;
+        park.until(|s| heard(s, a.id(), "held:lead") >= held + round)
+            .await;
         let seen = park.seen.lock().unwrap();
-        assert_eq!(heard(&seen, a.id(), "held:lead"), round + 1);
-        assert_eq!(heard(&seen, a.id(), "lost:lead"), 0);
+        assert_eq!(heard(&seen, a.id(), "held:lead"), held + round);
+        assert_eq!(heard(&seen, a.id(), "lost:lead"), lost);
         drop(seen);
-        assert_eq!(a.hold("lead").unwrap().held(), Some(token));
+        assert_eq!(lead.held(), Some(token));
         assert!(b.peers().contains(&a.id()));
         assert!(a.peers().contains(&b.id()));
     }
     // One more call goes through the last instance, after which no news of
-    // the hold is left to come: each instance heard `held` once.
+    // the hold is left to come: each instance heard `held` once, and no
+    // other worker heard anything more.
     let after = call(&a, "probe.whoami", vec![Value::Text("y".into())]).await;
     assert!(after.is_ok(), "{after:?}");
     let seen = park.seen.lock().unwrap();
-    assert_eq!(heard(&seen, a.id(), "held:lead"), 5);
-    assert_eq!(heard(&seen, a.id(), "lost:lead"), 0);
-    for w in workers.iter().filter(|w| w.id() != a.id()) {
-        assert_eq!(heard(&seen, w.id(), "held:lead"), 0);
-    }
+    assert_eq!(heard(&seen, a.id(), "held:lead"), held + 4);
+    assert_eq!(heard(&seen, a.id(), "lost:lead"), lost);
+    let now: Vec<usize> = others
+        .iter()
+        .map(|&w| heard(&seen, w, "held:lead"))
+        .collect();
+    assert_eq!(now, theirs);
 }
 
 #[tokio::test(flavor = "multi_thread")]
