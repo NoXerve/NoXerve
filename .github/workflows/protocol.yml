@@ -363,13 +363,14 @@ jobs:
   # worker 1, which are the most, through worker 4, 2 and 3 (the shares of
   # the search say how); those through 4 and 3 in two parts each, as each
   # ran past 27 minutes whole. About 1.5 times the longest share; it ran
-  # 18.7 minutes with the losses of worker 4, build included.
+  # 30 minutes with the second part of worker 1's losses through 4, build
+  # included, on a cold cache.
   lost-set-down-shares:
     needs: pick
     if: ${{ !inputs.repeat && needs.pick.outputs.down == 'true' }}
     name: Protocol checks (lost set while down, share ${{ matrix.share }})
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:

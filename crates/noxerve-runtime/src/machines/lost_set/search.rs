@@ -151,8 +151,9 @@ pub(super) fn search_share(rank: &[WorkerId], rules: Rules, limit: usize, share:
     );
     assert!(rules.workers <= 4, "workers 1 to 4, for the shares");
     let first = World::new(rules);
-    let mut seen = BTreeSet::from([print(&first)]);
-    let mut left = vec![(first, print(&first), Rc::new(Way(None)))];
+    let fingerprint = print(&first);
+    let mut seen = BTreeSet::from([fingerprint]);
+    let mut left = vec![(first, fingerprint, Rc::new(Way(None)))];
     let mut found = Found::default();
     while let Some((w, from, way)) = left.pop() {
         found.states += 1;
