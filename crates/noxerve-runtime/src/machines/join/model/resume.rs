@@ -177,10 +177,11 @@ fn the_admitter_comes_back(rule: Rule, crashes: u32, raises: u32) -> Vec<Setting
 /// The case of protocol.md, section 2.5, with member 2 alive: 0's own
 /// addresses lead only to the worker in limbo, and its record holds 2's
 /// address too, which it asks once that worker cannot admit it. Any one of
-/// the members may crash and come back.
+/// the members may crash and come back. Worker 1 knows only 0's address,
+/// so it is not set to found: it would found apart from 2 by its setting.
 fn a_member_lives_on(rule: Rule) -> Vec<Setting> {
     let mut settings = Vec::new();
-    for joins in [FAIL, WAIT, FOUND] {
+    for joins in [FAIL, WAIT] {
         for rising in [FAIL, WAIT, FOUND] {
             for amnesia in [false, true] {
                 settings.push(Setting {
