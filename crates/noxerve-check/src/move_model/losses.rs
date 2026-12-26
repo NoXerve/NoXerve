@@ -4,11 +4,11 @@ use super::*;
 
 impl MoveModel {
     /// Voter `v` comes back without its state, and asks those of the old
-    /// set, the one it is told of, and of the set the others name.
+    /// set, the one it is told of, and of the set the others name. It is a
+    /// new start of its worker: its links close, with what was in flight
+    /// on them and what it kept to decide later, and open again.
     pub(super) fn forget(&self, w: &mut World, v: usize) {
-        // What it kept to decide later is lost with its state.
-        let id = self.voters[v];
-        w.kept.retain(|&(to, _), _| to != id);
+        self.went_down(w, v);
         w.lives[v] += 1;
         w.recorded[v].clear();
         let (mut recovery, mut ask) = self.recovery(v);
@@ -16,6 +16,7 @@ impl MoveModel {
         ask.extend(recovery.name(&set, &from));
         self.ask(w, v, &recovery, ask);
         w.voters[v] = Voter::Recovering(recovery);
+        self.came_back(w, v);
     }
 
     /// A round of each voter that recovers and is awake: as the runtime's
