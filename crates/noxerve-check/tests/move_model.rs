@@ -556,6 +556,20 @@ fn a_set_taken_without_its_moves_and_a_tenure_dropped_are_found() {
     }
 }
 
+/// An action as the recorded walks show it: each signature as `sg`, each
+/// seal as `S`.
+fn shown(a: &Action) -> String {
+    let mut out = format!("{a:?}");
+    for (from, to) in [("signed ", ".."), ("MoveSeal(", ")")] {
+        let short = if from == "signed " { "sg" } else { "S" };
+        while let Some(i) = out.find(from) {
+            let end = i + out[i..].find(to).expect("an end") + to.len();
+            out.replace_range(i..end, short);
+        }
+    }
+    out
+}
+
 /// A walk of the five-voter world, as a random walk found it: 10 starts
 /// again and holds epoch 2 by the votes of 2 and 3, while its grant to 1
 /// is overtaken by its withdrawal there. 1 then grants epoch 3 to 11,
@@ -579,7 +593,7 @@ fn replays_a_stray_epoch(mutant: Mutant) -> (usize, Option<&'static str>) {
     for (i, line) in path.lines().enumerate() {
         let mut actions = Vec::new();
         m.actions(&w, &mut actions);
-        let Some(a) = actions.iter().find(|a| format!("{a:?}") == line).cloned() else {
+        let Some(a) = actions.iter().find(|a| shown(a) == line).cloned() else {
             eprintln!(
                 "{}\nnot offered: {line}\noffered: {actions:?}",
                 m.describe(&w)
