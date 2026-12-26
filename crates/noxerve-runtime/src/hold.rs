@@ -1077,7 +1077,8 @@ struct RtState {
     /// Rounds until this worker may move the voter set again.
     move_wait: u64,
     /// A voter said it promised a move of the set: this worker completes
-    /// it.
+    /// it. A move of its own that ended unmade keeps it so: the freeze it
+    /// or another mover left stays until a move is made.
     frozen: bool,
     /// The recovery of this worker's voter, which lost its state, while it
     /// reads the others of its set.
@@ -3020,11 +3021,17 @@ impl HoldRt {
         st.mover = None;
         match outcome {
             MoveOutcome::Moved { chain } => self.take_moves(mesh, st, chain),
+            // A move not made may leave voters frozen, which nothing else
+            // ends: this worker moves again after its wait.
             MoveOutcome::Refused { promised } => {
                 st.move_round = st.move_round.max(promised.round);
                 st.move_wait = self.move_wait(st);
+                st.frozen = true;
             }
-            MoveOutcome::GaveUp => st.move_wait = self.move_wait(st),
+            MoveOutcome::GaveUp => {
+                st.move_wait = self.move_wait(st);
+                st.frozen = true;
+            }
         }
     }
 

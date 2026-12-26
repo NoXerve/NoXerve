@@ -496,7 +496,10 @@ pub fn decide(
                     chain: moving.moves.clone(),
                 });
             }
-            if *ballot <= moving.promised {
+            // The ballot it promised is promised again: the mover's
+            // freeze went again, as one whose promise was lost does, and
+            // a refusal of its own ballot would leave it waiting.
+            if *ballot < moving.promised {
                 return answer(MoveReply::Refused {
                     promised: moving.promised,
                 });
@@ -512,7 +515,7 @@ pub fn decide(
                     moves: moving.moves.clone(),
                 },
                 store: None,
-                moving: Some(next),
+                moving: (next != *moving).then_some(next),
                 pin: None,
             }
         }
