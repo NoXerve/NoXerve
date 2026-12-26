@@ -671,3 +671,187 @@ fn a_newer_epoch_alone_ends_no_tenure() {
     };
     assert_eq!(may_be_held(&[word], 3, 3), [tenure(2, 10), later]);
 }
+
+/// The round of the first request of `kind` in `out`.
+fn round_of(out: &[Output], kind: fn(&HoldRequest) -> bool) -> Option<RoundId> {
+    out.iter().find_map(|o| match o {
+        Output::Request(_, req) if kind(req) => Some(req.round()),
+        _ => None,
+    })
+}
+
+fn is_pre_vote(req: &HoldRequest) -> bool {
+    matches!(req, HoldRequest::PreVote { .. })
+}
+
+fn is_grant(req: &HoldRequest) -> bool {
+    matches!(req, HoldRequest::Grant { .. })
+}
+
+/// Voters 1, 2 and 3, and 4 to come, with candidate 2 on the first three:
+/// 1, better ranked, wants nothing. 2's pre-vote is answered yes by each,
+/// and its grant goes out; returns the grant round's outputs.
+fn grant_of_2(keeps_ways: bool) -> (Moves, Vec<Output>) {
+    let mut w = Moves::new(&[1, 2, 3, 4], &[1, 2, 3], &[1, 2]);
+    w.cands.get_mut(&1).unwrap().set_wish(Wish::Nothing);
+    let c = w.cands.get_mut(&2).unwrap();
+    c.keeps_ways_on_move = keeps_ways;
+    let out = c.resume();
+    let round = round_of(&out, is_pre_vote).expect("a pre-vote");
+    let mut grants = Vec::new();
+    for v in [1, 2, 3] {
+        let yes = HoldReply::PreVote {
+            round,
+            refusal: None,
+            highest: token(0),
+        };
+        grants.extend(c.handle(v, sign(v, 2, yes)));
+    }
+    assert!(round_of(&grants, is_grant).is_some(), "its grant goes out");
+    (w, grants)
+}
+
+/// Voter `v`'s refusal of 2's grant `round`, naming 1.
+fn named(v: WorkerId, round: RoundId) -> SignedReply {
+    let reply = HoldReply::Refused {
+        round,
+        refusal: Refusal::Named { holder: 1 },
+        highest: token(0),
+    };
+    sign(v, 2, reply)
+}
+
+/// The set moves from 1, 2 and 3 to all four voters.
+fn move_to_four(w: &mut Moves) -> Vec<MoveCertificate> {
+    let (mut m, out) = w.mover(ballot(1, 9), &[1, 2, 3], &[1, 2, 3, 4]);
+    w.deliver(&mut m, out, |_, _| true);
+    let out = m.tick();
+    let out = if out.is_empty() { m.tick() } else { out };
+    w.deliver(&mut m, out, |_, _| true);
+    let Some(MoveOutcome::Moved { chain }) = m.outcome() else {
+        panic!("the move ended {:?}", m.outcome());
+    };
+    chain
+}
+
+/// Candidate 2 makes way at every voter that names 1, and is idle; then
+/// the set moves. Its pre-votes waited on the old set's word, which
+/// counts no more: it asks again on the new set, and holds. Planted, it
+/// keeps making way across the move, and waits for good.
+fn makes_way_then_moves(keeps_ways: bool) -> Option<Stamp> {
+    let (mut w, grants) = grant_of_2(keeps_ways);
+    let round = round_of(&grants, is_grant).unwrap();
+    let c = w.cands.get_mut(&2).unwrap();
+    for v in [1, 2, 3] {
+        c.handle(v, named(v, round));
+    }
+    assert!(c.is_idle(), "the grant failed");
+    assert!(!c.made_way_at().is_empty(), "it made way");
+    assert!(c.resume().is_empty(), "it waits for a voter's word");
+    let chain = move_to_four(&mut w);
+    let out = w.cands.get_mut(&2).unwrap().moved(chain);
+    w.run(2, out);
+    w.rounds(3);
+    w.cands[&2].holding()
+}
+
+#[test]
+fn a_move_ends_the_wait_of_an_idle_member_that_made_way() {
+    assert!(makes_way_then_moves(false).is_some(), "2 holds");
+    assert_eq!(makes_way_then_moves(true), None, "planted, 2 waits");
+}
+
+/// Candidate 2's grant is refused by voter 1, which names 1; voter 1 then
+/// answers 2's pre-vote again, which says more already. The set moves
+/// during the grant round, which starts again on the new set and fails
+/// there, each voter saying that 1 holds. 2 makes way nowhere, asks again
+/// and holds. Planted, the move keeps where it made way, the answer is
+/// lost with the old round, and 2 waits for a word from voter 1 that came
+/// already. Returns what 2 holds.
+fn answered_then_moves(keeps_ways: bool) -> Option<Stamp> {
+    let (mut w, grants) = grant_of_2(keeps_ways);
+    let round = round_of(&grants, is_grant).unwrap();
+    let pre_vote = RoundId {
+        seq: round.seq - 1,
+        ..round
+    };
+    let c = w.cands.get_mut(&2).unwrap();
+    c.handle(1, named(1, round));
+    assert_eq!(c.made_way_at(), &BTreeSet::from([1]));
+    let again = HoldReply::PreVote {
+        round: pre_vote,
+        refusal: None,
+        highest: token(0),
+    };
+    c.handle(1, sign(1, 2, again));
+    let chain = move_to_four(&mut w);
+    let c = w.cands.get_mut(&2).unwrap();
+    let out = c.moved(chain);
+    let round = round_of(&out, is_grant).expect("the grant goes on, anew");
+    let mut after = Vec::new();
+    for v in [1, 2, 3, 4] {
+        let held = HoldReply::Refused {
+            round,
+            refusal: Refusal::Held { holder: 1 },
+            highest: token(0),
+        };
+        after.extend(c.handle(v, sign(v, 2, held)));
+    }
+    assert!(!c.is_attempting(), "the grant failed");
+    w.run(2, after);
+    w.rounds(3);
+    w.cands[&2].holding()
+}
+
+#[test]
+fn a_move_during_a_grant_round_ends_the_wait_where_a_voter_answered() {
+    assert!(
+        answered_then_moves(false).is_some(),
+        "2 asks again, and holds"
+    );
+    assert_eq!(answered_then_moves(true), None, "planted, 2 waits");
+}
+
+/// Holder 1 releases while voter 3 has promised a move: 1 and 2 take the
+/// release, and 3 refuses it, keeping the epoch for 1. Once the move is
+/// installed and 1 takes it, the release goes to 3 again. Planted, it does
+/// not, and 3 keeps an epoch its holder let go. Returns whether 3 keeps it.
+fn release_refused_for_a_move(leaves: bool) -> bool {
+    let mut w = Moves::new(&[1, 2, 3, 4], &[1, 2, 3], &[1, 2]);
+    w.cands.get_mut(&2).unwrap().set_wish(Wish::Nothing);
+    w.rounds(3);
+    let t = w.cands[&1].holding().expect("1 holds");
+    let (mut m, out) = w.mover(ballot(1, 9), &[1, 2, 3], &[1, 2, 3, 4]);
+    w.deliver(&mut m, out, |v, r| {
+        v == 3 && matches!(r, MoveRequest::Look { .. } | MoveRequest::Freeze { .. })
+    });
+    let c = w.cands.get_mut(&1).unwrap();
+    c.leaves_frozen_releases = leaves;
+    c.set_wish(Wish::Nothing);
+    let out = c.release();
+    w.events.clear();
+    w.run(1, out);
+    assert!(w.cands[&1].is_idle(), "a quorum took the release");
+    for v in [1, 2] {
+        assert!(w.voters[&v].0.durable().released, "voter {v}");
+    }
+    assert!(!w.voters[&3].0.durable().released, "3 refused it");
+    let out = m.tick();
+    let out = if out.is_empty() { m.tick() } else { out };
+    w.deliver(&mut m, out, |_, _| true);
+    let Some(MoveOutcome::Moved { chain }) = m.outcome() else {
+        panic!("the move ended {:?}", m.outcome());
+    };
+    assert_eq!(w.voters[&3].1, [1, 2, 3, 4]);
+    let out = w.cands.get_mut(&1).unwrap().moved(chain);
+    w.run(1, out);
+    let d = w.voters[&3].0.durable();
+    assert_eq!(d.highest, t);
+    !d.released
+}
+
+#[test]
+fn a_release_refused_for_a_move_goes_again_once_the_move_is_taken() {
+    assert!(!release_refused_for_a_move(false), "3 takes the release");
+    assert!(release_refused_for_a_move(true), "planted, 3 keeps it");
+}
