@@ -409,7 +409,7 @@ impl Bus {
                     .catch_up_list
                     .insert(to);
                 if !self.reaches(id, to) {
-                    return;
+                    return self.unsent(id, to);
                 }
                 if self.lost() {
                     return self.close(id, to);
@@ -429,15 +429,19 @@ impl Bus {
             pins::Output::AskWorkers {
                 id: listing, to, ..
             } => {
-                if self.reaches(id, to) && !self.lost() {
-                    let delay = 1 + self.rng.below(30);
-                    let asks = Event::WorkersQuery {
-                        from: id,
-                        to,
-                        id: listing,
-                    };
-                    self.at(delay, asks);
+                if !self.reaches(id, to) {
+                    return self.unsent(id, to);
                 }
+                if self.lost() {
+                    return self.close(id, to);
+                }
+                let delay = 1 + self.rng.below(30);
+                let asks = Event::WorkersQuery {
+                    from: id,
+                    to,
+                    id: listing,
+                };
+                self.at(delay, asks);
             }
             // The voter takes the set named, then the worker has caught up.
             pins::Output::Learned(_) => {

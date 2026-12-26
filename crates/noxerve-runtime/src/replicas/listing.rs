@@ -11,8 +11,9 @@
 //! objects. One that does asks for the names. One that does not declare an
 //! object serves no request for it, and still answers for it, with the pins
 //! that an earlier start, which declared the object, left in its data
-//! directory. It stays silent if it cannot read them: an answer that leaves
-//! a pin out would be wrong.
+//! directory. If it cannot read them, it answers that its answer is not
+//! complete, naming nothing: an answer that leaves a pin out would be
+//! wrong.
 
 use std::ops::Bound;
 
@@ -453,7 +454,7 @@ impl Replicas {
                 incarnation,
             });
             if !this.record_losses(&mesh, of.as_slice()).await || !this.keeps_lists(&mesh) {
-                return;
+                return Self::cannot_answer(&mesh, &link, &question);
             }
             // A worker that lost its state may have held pins it cannot
             // list. One that joined without state held none.
@@ -468,7 +469,10 @@ impl Replicas {
                 };
                 let part = match part {
                     Ok(part) => part,
-                    Err(e) => return mesh.fault(format!("cannot read the pins: {e}")),
+                    Err(e) => {
+                        mesh.fault(format!("cannot read the pins: {e}"));
+                        return Self::cannot_answer(&mesh, &link, &question);
+                    }
                 };
                 let losses = digest_of(&this.losses());
                 let (knows, waits, now) = mesh.pins(|p| {
@@ -506,6 +510,21 @@ impl Replicas {
                 }
             }
         });
+    }
+
+    /// Answers `question` that this worker cannot answer, as it cannot
+    /// read or store what it answers with: the answer is not complete,
+    /// names nothing, and no push follows. The asker asks again as a link
+    /// opens or closes, as to this worker's next start.
+    fn cannot_answer(mesh: &Mesh, link: &Link, question: &Question) {
+        let asker = link.worker;
+        mesh.state.kept.forget(asker);
+        let losses = digest_of(&mesh.state.losses());
+        let knows = mesh.pins(|p| p.digests(asker, losses));
+        let lost = mesh.state.is_amnesic();
+        let after = question.after.clone();
+        let answer = Part::default().answer(question.id, after, knows, lost, true, None);
+        let _ = link.post(&Frame::Pins(answer));
     }
 
     /// Answers again the question of `asker` whose answer was not

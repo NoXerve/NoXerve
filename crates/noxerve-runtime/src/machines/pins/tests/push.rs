@@ -10,9 +10,10 @@ fn pushes(out: &[Output]) -> Vec<WorkerId> {
     out.iter().filter_map(pushed).collect()
 }
 
-/// The asker does not ask again a worker whose answer was not complete,
-/// on the pacer or otherwise, and takes its push. A link to it that
-/// closes asks it again: the question it kept went over that link.
+/// The asker asks a worker again only on an event: not one whose answer
+/// was not complete, which pushes the rest, nor one that has not answered
+/// yet, until a link to it closes. The question it kept went over that
+/// link.
 #[test]
 fn an_answer_not_complete_waits_for_its_push() {
     let mut m = Pins::new(1, 7);
@@ -21,21 +22,21 @@ fn an_answer_not_complete_waits_for_its_push() {
     m.step(catch_up(vec![], false), &mut out);
     assert_eq!(asks(&out), vec![2, 3]);
     m.step(answer(2, &[1, 2, 3], false), &mut Vec::new());
-    // 3 says nothing: the pacer asks it again, and not 2.
     let mut out = Vec::new();
-    for _ in 0..RESEND_TICKS {
-        m.step(Input::Tick, &mut out);
+    for worker in [2, 3] {
+        m.step(Input::Linked(worker), &mut out);
     }
-    assert_eq!(asks(&out), vec![3]);
+    assert_eq!(asks(&out), Vec::<WorkerId>::new());
     let mut out = Vec::new();
     m.step(Input::Closed(2), &mut out);
-    assert_eq!(asks(&out), vec![2]);
-    // The push completes the answer of 2.
+    m.step(Input::Closed(3), &mut out);
+    assert_eq!(asks(&out), vec![2, 3]);
+    // The push completes the answer of 2: a link that closes then asks
+    // only 3.
     m.step(answer(2, &[1, 2, 3], true), &mut Vec::new());
     let mut out = Vec::new();
-    for _ in 0..RESEND_TICKS {
-        m.step(Input::Tick, &mut out);
-    }
+    m.step(Input::Closed(2), &mut out);
+    m.step(Input::Closed(3), &mut out);
     assert_eq!(asks(&out), vec![3]);
 }
 

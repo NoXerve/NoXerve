@@ -357,7 +357,6 @@ impl Machine for Core {
                 self.now = now;
                 self.view(view::Input::Tick, out);
                 self.tick_blobs(out);
-                self.pins(pins::Input::Tick, out);
             }
             Input::Links(i) => self.links(i, out),
             Input::View(i) => self.view(i, out),

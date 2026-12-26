@@ -381,10 +381,8 @@ fn an_answer_waits_for_every_list_it_names() {
     }];
     assert_eq!(out, lists);
     out.clear();
-    for _ in 0..RESEND_TICKS {
-        m.step(Input::Tick, &mut out);
-    }
-    assert_eq!(out, lists, "the question may be lost");
+    m.step(Input::Closed(2), &mut out);
+    assert_eq!(out, lists, "the question may be lost with the link");
 }
 
 /// A worker that asks everyone for all pins counts none of the answers it
@@ -565,9 +563,6 @@ fn a_list_of_pins_comes_in_parts() {
     m.step(part(Some(b"b"), &[b"c"], false, false, false), &mut out);
     assert_eq!(next(&mut out), None, "asked again by the pacer");
     m.step(part(Some(b"c"), &[], false, false, true), &mut out);
-    for _ in 0..RESEND_TICKS {
-        m.step(Input::Tick, &mut out);
-    }
     assert_eq!(next(&mut out), None, "its answer comes as a push");
     m.step(part(None, &[b"a"], true, false, false), &mut out);
     assert_eq!(next(&mut out), Some(Some(b"a".to_vec())));
@@ -685,25 +680,6 @@ fn a_worker_that_catches_up_settles_once_every_worker_answered_and_it_stored() {
     assert!(!m.is_catching_up());
 }
 
-/// A worker that could not read or store what it answers with says
-/// nothing, and no event follows: the pacer asks it again.
-#[test]
-fn a_catch_up_asks_again_on_the_pacer_until_answered() {
-    let mut m = Pins::new(1, 7);
-    m.restore([2], true);
-    let mut out = Vec::new();
-    m.step(catch_up(vec![], false), &mut out);
-    assert_eq!(out.len(), 1);
-    let ticks: Vec<usize> = (0..2 * RESEND_TICKS)
-        .map(|_| {
-            let mut out = Vec::new();
-            m.step(Input::Tick, &mut out);
-            out.len()
-        })
-        .collect();
-    assert_eq!(ticks.iter().sum::<usize>(), 2);
-}
-
 #[test]
 fn a_question_no_link_took_goes_again_once_a_link_opens_or_the_view_changes() {
     let mut m = Pins::new(1, 7);
@@ -770,7 +746,7 @@ fn inputs(seed: u64, n: usize) -> Vec<Input> {
             },
             8 => Input::Asked(next(5) + 1),
             9 => Input::Gone(next(5) + 1),
-            3 => Input::Tick,
+            3 => Input::Closed(next(5) + 1),
             10 => Input::Took(next(5) + 1),
             11 => Input::Lost(next(5) + 1, 1 + next(3)),
             4 => Input::Stored,

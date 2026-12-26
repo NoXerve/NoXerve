@@ -35,7 +35,6 @@ impl Pins {
         if lost && !lost_too {
             // It pushes its answer, from the start, once it caught up.
             self.answers.remove(&from);
-            self.awaits_push.insert(from);
             return;
         }
         let answer = self.answers.entry(from).or_default();
@@ -49,11 +48,8 @@ impl Pins {
         if answer.whole || answer.after != after {
             return;
         }
-        // One that is not complete is completed by a push, of what follows.
-        match !more && !complete && !lost_too {
-            true => self.awaits_push.insert(from),
-            false => self.awaits_push.remove(&from),
-        };
+        // One that is not complete is completed by a push, of what follows:
+        // nothing asks that worker again.
         if let Some((place, _)) = pins.last() {
             answer.after = Some(place.clone());
         }
