@@ -297,13 +297,16 @@ fn loses_its_state_next_to_a_seal(mutant: Mutant) -> bool {
         m.actions(&w, &mut actions);
         let back = between.peek().is_none();
         let holder = w.epochs.values().last();
-        let missed = |a: &Action| {
-            let Action::Lose(e) = a else { return false };
-            let installs = matches!(e.msg, Msg::Move(MoveRequest::Install { .. }));
-            match back {
-                true => e.from == 3 || e.to == 3 || Some(e.from) == holder.map(|h| h.worker),
-                false => e.to == 1 && installs,
+        // Until 1 is back, the installs to it wait: lost, one would close
+        // its link, and its sender would send it again at once.
+        let missed = |a: &Action| match (a, back) {
+            (Action::Lose(e), true) => {
+                e.from == 3 || e.to == 3 || Some(e.from) == holder.map(|h| h.worker)
             }
+            (Action::Postpone(e), false) => {
+                e.to == 1 && matches!(e.msg, Msg::Move(MoveRequest::Install { .. }))
+            }
+            _ => false,
         };
         let due = between.peek().is_some_and(|a| match a {
             Action::Crash(_) => w.moved,
