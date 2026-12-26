@@ -181,6 +181,25 @@ jobs:
         env:
           NOXERVE_MODEL_FAULTS: "1"
         run: cargo test --release --locked -p noxerve-check --test move_model -- --nocapture --test-threads 1
+      # The checks that take two faults leave themselves out with one, above:
+      # here, run with two, none may. The set of three voters that moves
+      # takes 16 GB with two, and stays at one.
+      - name: Moves of a hold, two faults
+        if: ${{ matrix.check == 'move model' }}
+        env:
+          NOXERVE_MODEL_FAULTS: "2"
+        run: |
+          set -o pipefail
+          cargo test --release --locked -p noxerve-check --test move_model -- --exact \
+            the_sink_refuses_a_new_sets_certificate_until_it_took_the_moves \
+            two_movers_with_different_sets_move_the_hold_to_one \
+            a_move_without_its_floor_is_found \
+            --nocapture --test-threads 1 2>&1 | tee "$RUNNER_TEMP/moves"
+          grep -q "test result: ok. 3 passed" "$RUNNER_TEMP/moves"
+          if grep -q "left out" "$RUNNER_TEMP/moves"; then
+            echo "a check that takes two faults was left out"
+            exit 1
+          fi
       - name: Stem set model, one fault
         if: ${{ matrix.check == 'stem model' }}
         env:
