@@ -282,3 +282,71 @@ fn a_grant_refused_named_waits_after_its_pre_vote_was_told_it_is_behind() {
     );
     assert_eq!(v.kept_round(20), Some(r(5)), "its grant's round waits");
 }
+
+/// Which plant the test of a member that gives up while voters are down
+/// sets.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum GivesUp {
+    Honest,
+    LeavesNoPlace,
+    StaleWaits,
+}
+
+/// Voters 2 and 3 are down as 10's grant goes out: its attempt fails, and
+/// its release, with `waits`, reaches voter 1 alone, which names it. 10's
+/// program then gives up. Voter 2 comes back and takes the release, which
+/// ends: 10 withdraws at every voter, and 1 names it no more; 3 is still
+/// down and hears nothing. Voter 3 comes back, and takes the release
+/// again, without `waits` now. With voter 2 down, 20 asks, and gets the
+/// hold from 1 and 3. Planted, one of them names 10 still, and 20 waits
+/// on it for good: 10 withdraws nowhere, or the release goes to 3 again
+/// with the `waits` it was first sent with. Returns who holds at the end.
+fn gives_up_while_voters_are_down(plant: GivesUp) -> Vec<(WorkerId, Stamp)> {
+    let mut w = World::new(&[(10, 0), (20, 1)]);
+    let c = w.cands.get_mut(&20).unwrap();
+    c.set_wish(Wish::Nothing);
+    let c = w.cands.get_mut(&10).unwrap();
+    c.leaves_no_place = plant == GivesUp::LeavesNoPlace;
+    c.stale_waits = plant == GivesUp::StaleWaits;
+    // The pre-votes, each answered yes; the grants are held back.
+    let mut grants = Vec::new();
+    for o in c.resume() {
+        if let Output::Request(v, req) = o {
+            let reply = w.voters.get_mut(&v).unwrap().handle(10, &req);
+            let c = w.cands.get_mut(&10).unwrap();
+            grants.extend(c.handle(v, sign(v, 10, reply)));
+        }
+    }
+    assert!(
+        grants
+            .iter()
+            .any(|o| matches!(o, Output::Request(1, HoldRequest::Grant { .. })))
+    );
+    w.down.extend([2, 3]);
+    w.run(10, grants);
+    assert!(w.cands[&10].waits_for_release(), "it releases");
+    assert_eq!(w.voters[&1].named(), Some(10), "its place is kept");
+    w.cands.get_mut(&10).unwrap().set_wish(Wish::Nothing);
+    act(&mut w, HoldCandidate::abandon);
+    w.down.remove(&2);
+    act(&mut w, |c| c.voter_back(2));
+    assert!(w.cands[&10].is_idle(), "the release ended");
+    w.down.remove(&3);
+    act(&mut w, |c| c.voter_back(3));
+    w.down.insert(2);
+    w.cands.get_mut(&20).unwrap().set_wish(Wish::Hold);
+    w.rounds(4);
+    w.holders()
+}
+
+#[test]
+fn a_member_that_gives_up_while_voters_are_down_leaves_its_place() {
+    assert_eq!(
+        gives_up_while_voters_are_down(GivesUp::Honest),
+        vec![(20, token(2))]
+    );
+    for plant in [GivesUp::LeavesNoPlace, GivesUp::StaleWaits] {
+        let holders = gives_up_while_voters_are_down(plant);
+        assert!(holders.is_empty(), "{plant:?}: {holders:?}");
+    }
+}
