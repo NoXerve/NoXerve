@@ -2,8 +2,7 @@
 //!
 //! A [`Gather`] holds the parts that came back and the failures. Its second
 //! type parameter says whether the parts have an order: the replies of a
-//! broadcast or a task group ([`scope`](crate::scope)) are [`Unordered`],
-//! because they arrive in any order. Reducing unordered parts therefore needs a
+//! broadcast are [`Unordered`], because they arrive in any order. Reducing unordered parts therefore needs a
 //! combiner whose result does not depend on the order, a
 //! [`CommutativeMonoid`](crate::algebra::CommutativeMonoid);
 //! [`Gather::ordered`] puts the parts in the order the calls were made, and
@@ -13,8 +12,7 @@
 //! ```ignore
 //! let hits: Sum<u64> = functions::index::COUNT
 //!     .broadcast(args)
-//!     .within(Duration::from_millis(300))
-//!     .send()
+//!     .await
 //!     .at_least(2)?
 //!     .try_map(|p| match p.decode()? {
 //!         Value::Int(n) => Ok(Sum(n as u64)),
@@ -122,12 +120,15 @@ impl<T, O> Gather<T, O> {
     }
 
     /// The gather, if at least `k` calls answered; otherwise the first
-    /// failure, or `timeout` if there was none.
+    /// failure, or `unavailable` if there was none.
     pub fn at_least(mut self, k: usize) -> Result<Self, Error> {
         if self.parts.len() >= k {
             Ok(self)
         } else if self.failures.is_empty() {
-            Err(Error::Timeout)
+            Err(Error::Unavailable(format!(
+                "{} of the {k} parts asked for came back",
+                self.parts.len()
+            )))
         } else {
             Err(self.failures.swap_remove(0))
         }
@@ -144,7 +145,12 @@ impl<T, O> Gather<T, O> {
             .into_iter()
             .next()
             .map(|(_, part)| part)
-            .ok_or_else(|| failures.drain(..).next().unwrap_or(Error::Timeout))
+            .ok_or_else(|| {
+                failures
+                    .drain(..)
+                    .next()
+                    .unwrap_or_else(|| Error::Unavailable("no part to gather".into()))
+            })
     }
 
     /// Each part through `f`. The order stays what it was.
@@ -208,18 +214,18 @@ mod tests {
     fn keeps_ranks_and_failures() {
         let g = Gather::from_results([
             Ok(1),
-            Err(Error::Timeout),
+            Err(Error::Cancelled),
             Ok(3),
             Err(Error::Unavailable("gone".into())),
         ]);
         assert_eq!((g.len(), g.failures().len()), (2, 2));
         let g = g.at_least(2).unwrap();
-        assert!(matches!(g.all(), Err(Error::Timeout)));
+        assert!(matches!(g.all(), Err(Error::Cancelled)));
 
         let g = Gather::from_results([Err(Error::Denied("no".into())), Ok(7)]);
         assert!(matches!(g.at_least(2), Err(Error::Denied(_))));
 
-        let g = Gather::from_results([Ok("b"), Err(Error::Timeout), Ok("c")]);
+        let g = Gather::from_results([Ok("b"), Err(Error::Cancelled), Ok("c")]);
         assert_eq!(
             g.map(str::to_uppercase).ordered().into_vec(),
             vec!["B".to_string(), "C".to_string()]
@@ -234,6 +240,6 @@ mod tests {
         assert_eq!(parsed.failures().len(), 1);
         assert_eq!(parsed.first().unwrap(), Sum(1));
         let none: Gather<u8> = Gather::from_results([]);
-        assert!(matches!(none.first(), Err(Error::Timeout)));
+        assert!(matches!(none.first(), Err(Error::Unavailable(_))));
     }
 }

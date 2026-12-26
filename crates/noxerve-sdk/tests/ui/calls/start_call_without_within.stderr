@@ -1,0 +1,20 @@
+error[E0277]: `noxerve::calls::Call<'_, ReadOnly, u64, noxerve::calls::Unbounded>` is not a future
+  --> tests/ui/calls/start_call_without_within.rs:12:42
+   |
+12 |         let _ = self.price("tea".into()).await?;
+   |                                          ^^^^^ `noxerve::calls::Call<'_, ReadOnly, u64, noxerve::calls::Unbounded>` is not a future
+   |
+   = help: the trait `IntoFuture` is not implemented for `noxerve::calls::Call<'_, ReadOnly, u64, noxerve::calls::Unbounded>`
+   = note: noxerve::calls::Call<'_, ReadOnly, u64, noxerve::calls::Unbounded> must be a future or must implement `IntoFuture` to be awaited
+help: the trait `IntoFuture` is conditionally implemented for `noxerve::calls::Call<'_, L, R, B>`
+  --> src/calls.rs
+   |
+   | impl<'call, L: Law, R: 'call, B: Bounded> IntoFuture for Call<'call, L, R, B> {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^-------^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |                                  |
+   |                                  unsatisfied requirement introduced here: `noxerve::calls::Unbounded: Bounded`
+help: remove the `.await`
+   |
+12 -         let _ = self.price("tea".into()).await?;
+12 +         let _ = self.price("tea".into())?;
+   |

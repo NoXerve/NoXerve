@@ -6,8 +6,8 @@ license = "Apache-2.0"
 publish = false
 
 # A service that uses its storage spaces, for the runtime library's tests:
-# `make testdata` builds it for wasm32-wasip2 and copies the component to
-# crates/noxerve-runtime/testdata/files.wasm.
+# CI and `make testdata` build it for wasm32-wasip2 and name the component
+# in NOXERVE_FILES_WASM.
 
 [lib]
 crate-type = ["cdylib"]

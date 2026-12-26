@@ -5,6 +5,7 @@
 id = "org.noxerve.test.keyed"
 name = "Keyed cases"
 version = "0.1.0"
+min-level = 2
 world = "example:keyed/service@0.1.0"
 
 [interfaces]

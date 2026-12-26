@@ -1,0 +1,5 @@
+error[E0599]: no method named `hedge_after` found for struct `noxerve::Call<L>` in the current scope
+  --> tests/ui/hedge_removed.rs:12:32
+   |
+12 |     let _ = GET.call_any(args).hedge_after(Duration::from_millis(20));
+   |                                ^^^^^^^^^^^ method not found in `noxerve::Call<ReadOnly>`

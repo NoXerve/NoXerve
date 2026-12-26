@@ -7,7 +7,7 @@ use wasmtime_wasi::clocks::WasiClocksCtxView;
 use wasmtime_wasi::p2::bindings::clocks::{monotonic_clock, wall_clock};
 
 use super::*;
-use crate::host::tests::{HELLO_MANIFEST, HELLO_WASM};
+use crate::host::tests::HELLO_MANIFEST;
 use crate::host::{Host, sandbox};
 use crate::worker::{Wasm, WorkerError};
 
@@ -19,12 +19,15 @@ fn hello_as(id: &str) -> noxerve_pkg::Manifest {
 
 #[test]
 fn a_host_runs_workers_of_one_service_only() {
+    if crate::testdata::skip() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let host = Arc::new(Host::new(None).unwrap());
     let wasm = |id: &str, n: &str| {
         Wasm::new(
             host.clone(),
-            HELLO_WASM,
+            crate::testdata::hello(),
             hello_as(id),
             "test",
             dir.path().join(n),

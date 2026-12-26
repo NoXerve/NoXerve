@@ -1,9 +1,9 @@
 error[E0277]: a `read-only` function changes nothing: this writes, or calls a function that may write, and needs an `idempotent` or `once` function
-  --> tests/ui/calls/new_from_read_only.rs:17:13
+  --> tests/ui/calls/new_from_read_only.rs:16:13
    |
-16 |         let call: Call<'_, Idempotent, u64> = Call::__new(
+15 |         let call: Call<'_, Idempotent, u64> = Call::__new(
    |                                               ----------- required by a bound introduced by this call
-17 |             self,
+16 |             self,
    |             ^^^^ needs an `idempotent` or `once` function
    |
    = help: the trait `MayMerge` is not implemented for `ReadOnly`
@@ -17,11 +17,13 @@ help: the following other types implement trait `MayMerge`
    | ^^^^^^^^^^^^^^^^^^^^^^^ `Keyed`
    | impl MayMerge for Once {}
    | ^^^^^^^^^^^^^^^^^^^^^^ `noxerve::law::Once`
+   | impl MayMerge for Start {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^ `noxerve::law::Start`
    = note: required for `noxerve::law::Idempotent` to implement `CallableFrom<ReadOnly>`
 note: required by a bound in `noxerve::calls::Call::<'call, L, R>::__new`
   --> src/calls.rs
    |
-   | impl<'call, L: RunsHere, R: 'call> Call<'call, L, R> {
+   | impl<'call, L: Law, R: 'call> Call<'call, L, R> {
 ...
    |     pub fn __new<V: OfGrade>(
 ...

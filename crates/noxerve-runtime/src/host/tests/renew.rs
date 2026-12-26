@@ -5,12 +5,22 @@ use super::*;
 
 #[tokio::test]
 async fn a_callable_of_an_instance_that_ended_reaches_nothing_of_the_next() {
+    if crate::testdata::skip() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let host = Host::new(None).unwrap();
     let manifest = Manifest::parse(HELLO_MANIFEST).unwrap();
-    let mut w = spawn_on(&host, dir.path(), HELLO_WASM, manifest, None, None)
-        .await
-        .unwrap();
+    let mut w = spawn_on(
+        &host,
+        dir.path(),
+        crate::testdata::hello(),
+        manifest,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     w.start(&mut None).await.unwrap().unwrap();
     let mut handed = w.call_value("greet.greeter", &[]).await.unwrap();
     let old = handed.callables.remove(0);

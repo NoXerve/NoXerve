@@ -6,6 +6,9 @@ use crate::host::bindings::platform::manage;
 
 #[tokio::test]
 async fn kernel_mode_needs_the_manifest_and_the_grant() {
+    if crate::testdata::skip() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let grant = || Kernel::new(Services::default());
     // Declared but not granted.
@@ -153,6 +156,9 @@ fn the_package_store_refuses_undeclared_kernel_imports() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_worker_starts_in_kernel_mode_only_with_both() {
+    if crate::testdata::skip() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     // A host runs one service: the console and the hello service get one
     // each.
@@ -165,7 +171,7 @@ async fn a_worker_starts_in_kernel_mode_only_with_both() {
         };
         Wasm::new(
             host.clone(),
-            HELLO_WASM,
+            crate::testdata::hello(),
             manifest,
             "test",
             dir.path().join(root),

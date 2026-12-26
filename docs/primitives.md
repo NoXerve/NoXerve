@@ -55,8 +55,8 @@ A `once` function may name one of its parameters as its **effect key**. NoXerve 
 
 **What will not compile, or not pack:**
 
-1. a call without a deadline;
-2. a retry or a second copy of a `once` function without an effect key;
+1. a call made in `start`, which runs for no call, without a bound of its own (every other call ends by the deadline of the call it runs for);
+2. a retry or a second copy that the caller sets: there is no setting for either, and NoXerve sends a `once` function without an effect key once;
 3. a reduction over unordered results with a combiner that is not declared commutative;
 4. a fold over a stream that may repeat items, with a combiner that is not idempotent and items without keys;
 5. a read-modify-write on state that merges;
@@ -78,11 +78,11 @@ Cases 1, 2, 3, 5, 6, 8 and 9 do not compile today, each checked by a test; case 
 and the Rust SDK turns each law into the type of the function's handle:
 
 ```rust
-GET.call_key(&key, args).within(ms(50)).hedge_after(ms(20)).send()?;  // read-only
-PUT.call_any(args).within(ms(200)).retry(3).send()?;                    // idempotent
-CHARGE.call_key(&order_id, order).within(s(2)).retry(3).send()?;      // once, with an effect key
-REFUND.call_key(&order_id, order).within(s(2)).send()?;               // once: no .retry()
-let total: Sum<u64> = COUNT.broadcast(args).within(ms(300)).send().at_least(2)?.map(..).reduce();
+GET.call_key(&key, args).await?;             // read-only: NoXerve may send it again, or twice
+PUT.call_any(args).await?;                   // idempotent: the same
+CHARGE.call_key(&order_id, order).await?;    // once, with an effect key: a second copy replays the first
+REFUND.call_key(&order_id, order).await?;    // once: sent once
+let total: Sum<u64> = COUNT.broadcast(args).await.at_least(2)?.map(..).reduce();
 
 #[noxerve::laws(associative, commutative, identity = Mean::default(), tested_by = means)]
 struct Mean { sum: i64, count: u64 }   // a monoid; the mean itself is not
@@ -175,7 +175,7 @@ These are the third level of NoXerve's parallelism, inside a call. The first two
 - **What NoXerve may do:** split the input anywhere, combine in a tree, batch, and combine near the data; with a commutative combiner, combine parts as they arrive.
 - **Rules it enforces:** S8: a reduction exists only for a combiner whose type declares the laws it needs, and the declaration comes with its law tests.
 - **Built from:** [reduction](foundations.md#r2-reduction-planned), [merge](foundations.md#r1-merge).
-- **Today:** `Gather::reduce` in the Rust SDK, on the caller, one part after another, for a combiner whose type declares the laws the parts' order needs ([sdk.md](sdk.md#task-groups-and-gathers)). Scan, and reduction as a runtime primitive that combines in a tree or near the data, are planned.
+- **Today:** `Gather::reduce` in the Rust SDK, on the caller, one part after another, for a combiner whose type declares the laws the parts' order needs ([sdk.md](sdk.md#gathers)). Scan, and reduction as a runtime primitive that combines in a tree or near the data, are planned.
 - **Terms:** *combiner*, *identity*.
 
 ## Keeping state

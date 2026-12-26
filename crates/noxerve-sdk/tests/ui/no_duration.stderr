@@ -1,0 +1,27 @@
+error[E0433]: cannot find `Deadline` in `noxerve`
+  --> tests/ui/no_duration.rs:13:44
+   |
+13 |     let _ = GET.call_any(args).by(noxerve::Deadline::after(Duration::from_secs(1)));
+   |                                            ^^^^^^^^ could not find `Deadline` in `noxerve`
+
+error[E0425]: cannot find function `scope` in crate `noxerve`
+  --> tests/ui/no_duration.rs:14:22
+   |
+14 |     let _ = noxerve::scope(Duration::from_millis(300), |_| {});
+   |                      ^^^^^ not found in `noxerve`
+   |
+help: consider importing this function
+   |
+ 4 + use std::thread::scope;
+   |
+help: if you import `scope`, refer to it directly
+   |
+14 -     let _ = noxerve::scope(Duration::from_millis(300), |_| {});
+14 +     let _ = scope(Duration::from_millis(300), |_| {});
+   |
+
+error[E0599]: no method named `by` found for struct `noxerve::Call<L>` in the current scope
+  --> tests/ui/no_duration.rs:13:32
+   |
+13 |     let _ = GET.call_any(args).by(noxerve::Deadline::after(Duration::from_secs(1)));
+   |                                ^^ method not found in `noxerve::Call<ReadOnly>`

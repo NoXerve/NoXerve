@@ -80,7 +80,7 @@ const OWN_CALLABLE: &str = "own-callable:";
 /// If the callable belongs to this worker, its closure runs here, directly.
 /// Such a call cannot pass callables in `args`: the host refuses it.
 pub fn call(callable: &Callable, args: Payload) -> Result<Payload, Error> {
-    call_through(args, |args| callable.call(args))
+    call_through(args, |args| callable.call(args).map_err(Error::from))
 }
 
 /// [`call`], with the host's `callable.call` as `host`.
