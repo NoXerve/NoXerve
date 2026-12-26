@@ -593,7 +593,12 @@ fn replays_a_stray_epoch(mutant: Mutant) -> (usize, Option<&'static str>) {
     for (i, line) in path.lines().enumerate() {
         let mut actions = Vec::new();
         m.actions(&w, &mut actions);
-        let Some(a) = actions.iter().find(|a| shown(a) == line).cloned() else {
+        // The log cut its longest lines short: such a line names the one
+        // action it begins.
+        let exact = actions.iter().find(|a| shown(a) == line);
+        let mut begun = actions.iter().filter(|a| shown(a).starts_with(line));
+        let only = begun.next().filter(|_| begun.next().is_none());
+        let Some(a) = exact.or(only).cloned() else {
             eprintln!(
                 "{}\nnot offered: {line}\noffered: {actions:?}",
                 m.describe(&w)
