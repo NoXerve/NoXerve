@@ -74,11 +74,11 @@ fn a_worker_pushes_an_answer_once_it_can_be_complete() {
     );
     m.step(Input::Gone(4), &mut out);
     m.step(Input::Complete, &mut out);
-    assert_eq!(pushes(&out), [], "it awaits newcomers");
+    assert_eq!(pushes(&out), Vec::<WorkerId>::new(), "it awaits newcomers");
     let mut out = Vec::new();
     m.step(Input::View(vec![2, 3, 5, 6]), &mut out);
-    assert_eq!(pushes(&out), [3]);
+    assert_eq!(pushes(&out), vec![3]);
     let mut out = Vec::new();
     m.step(Input::View(vec![2, 3, 5, 6, 7]), &mut out);
-    assert_eq!(pushes(&out), [], "once");
+    assert_eq!(pushes(&out), Vec::<WorkerId>::new(), "once");
 }
