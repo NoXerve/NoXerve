@@ -577,6 +577,11 @@ CHECKS = {
     "mesh::pool::tests::a_link_opened_again_by_the_same_start_serves_it_at_once",
     "direct-not-asked-back": "! cargo test --release --locked -p noxerve-runtime --lib -- --exact "
     "mesh::pool::tests::a_direct_link_that_echoes_takes_its_place_back_from_a_relayed_one",
+    "tells-behind-past-an-open-tenure": "! cargo test --release --locked "
+    "-p noxerve-replication --lib -- --exact "
+    "hold::tests::waits::a_waiter_that_an_open_tenure_blocks_hears_no_behind && "
+    "! cargo test --release --locked -p noxerve-runtime --lib -- --exact "
+    "sim::growths::losses::seed_20813002_ends_with_every_start_joined_within_the_bound",
     "no-successor-answer": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
     "-p noxerve-runtime --lib -- --exact "
     "sim::tests::starts::members_that_come_back_without_state_through_a_worker_in_limbo_fail",

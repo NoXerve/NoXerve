@@ -787,6 +787,19 @@ PLANTS = {
             "            return self\n",
         )
     ],
+    # A waiter that a tenure still open blocks, while nobody holds, is
+    # told it is behind: it asks again at once, and the voter refuses it
+    # for that tenure and tells it so again, at one instant, for ever.
+    "tells-behind-past-an-open-tenure": [
+        (
+            WAIT,
+            "                .find(|&(&w, &(_, v))| matches!(self.check(w, v), Err(Refusal::Behind { .. })))\n",
+            "                .find(|&(&w, &(_, v))| {\n"
+            f"                    {on('tells-behind-past-an-open-tenure')}\n"
+            "                        || matches!(self.check(w, v), Err(Refusal::Behind { .. }))\n"
+            "                })\n",
+        )
+    ],
     "tells-waiters-no-holder": [
         (
             WAIT,
