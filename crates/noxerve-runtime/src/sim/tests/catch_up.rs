@@ -5,7 +5,8 @@
 //! asked, and decides it once it can.
 
 use super::*;
-use crate::wire::{Frame, HoldMessage, HoldRequest};
+use crate::machines::pins;
+use crate::wire::{Frame, HoldMessage, HoldRequest, PinsMessage};
 
 impl Group {
     async fn holder_comes_back(self) {
@@ -143,6 +144,50 @@ fn an_attempt_that_voters_catching_up_keep_gets_the_hold_once_they_vote() {
             assert!(matches!(got, Some(Ok(_))), "seed {seed}: {got:?}");
             let asked = pre_votes.lock().unwrap().clone();
             assert_eq!(asked, BTreeMap::from([(2, 1), (3, 1)]), "seed {seed}");
+        });
+    }
+}
+
+/// Worker 2's catch-up asks worker 1, whose answer is slow. A link to 1
+/// opens while 2's question still looks for a way, and only then does the
+/// send fail: the link came before the question was marked not sent. The
+/// question goes again over that link, with no other event; before, it
+/// waited for a link that had already come, and the catch-up never ended.
+#[test]
+fn a_question_whose_send_fails_after_a_link_opened_goes_over_that_link() {
+    for seed in 1..=4 {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            group.start(1).await;
+            let slow = group.worker(1).unwrap().mesh().state.slow_answers.clone();
+            slow.send_replace(true);
+            let queries = Arc::new(Mutex::new(0));
+            let counts = queries.clone();
+            group.world.hold(move |from, to, f| {
+                if (from, to) == (2, 1) && matches!(f, Frame::Pins(PinsMessage::Query { .. })) {
+                    *counts.lock().unwrap() += 1;
+                }
+                false
+            });
+            group.start(2).await;
+            let (one, two) = (group.worker(1).unwrap().id(), group.worker(2).unwrap());
+            let mesh = two.mesh().clone();
+            let waits = || mesh.pins(|p| p.awaited()) == [one] && two.peers().contains(&one);
+            group.until("worker 2's catch-up waits for 1", waits).await;
+            let asked = *queries.lock().unwrap();
+            // The link's event comes first: no question of 2 is unsent yet.
+            mesh.step_pins(pins::Input::Linked(one));
+            group.world.sleep(millis(1_000)).await;
+            assert_eq!(*queries.lock().unwrap(), asked, "seed {seed}");
+            // Then the send fails, as one that looked for a relay does.
+            crate::replicas::unsent(&mesh, one)();
+            let again = || *queries.lock().unwrap() > asked;
+            group
+                .until("worker 2 asks 1 again over the open link", again)
+                .await;
+            slow.send_replace(false);
+            group.caught_up().await;
         });
     }
 }
