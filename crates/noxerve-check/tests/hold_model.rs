@@ -572,6 +572,43 @@ fn a_voter_that_lost_its_state_keeps_every_epoch_to_one_holder() {
     );
 }
 
+/// As above, with the four faults that the search for candidates that
+/// ignore recoveries takes (below), for the safety rules alone: the bug
+/// found there counts only if, unplanted, they hold in the same search.
+#[test]
+fn a_voter_that_lost_its_state_keeps_every_epoch_to_one_holder_with_four_faults() {
+    let faults = faults();
+    if faults < 4 {
+        eprintln!("a voter that lost its state, with four faults, not {faults}: left out");
+        return;
+    }
+    let m = HoldModel {
+        amnesia: true,
+        liveness: false,
+        ..HoldModel::new(CALM_BY, 4)
+    };
+    let start = Instant::now();
+    let c = m.clone().checker().threads(threads()).spawn_bfs().join();
+    searched("a voter that lost its state, safety", &m, &c, start);
+    let failed: Vec<_> = [
+        "each epoch has one holder",
+        "epochs grow from tenure to tenure",
+        "the sink never takes an older token",
+        "the sink takes one holder per epoch",
+    ]
+    .into_iter()
+    .filter_map(|name| Some((name, c.discovery(name)?)))
+    .collect();
+    for (name, path) in &failed {
+        eprintln!("{name}: counterexample\n{}", trace(&m, path.clone()));
+    }
+    assert!(
+        failed.is_empty(),
+        "{:?}",
+        failed.iter().map(|(n, _)| n).collect::<Vec<_>>()
+    );
+}
+
 /// A planted bug: candidates that count the votes a voter gave before it
 /// lost its state, after it recovered. The vote of the earlier lifetime
 /// and one of the later complete two quorums for one epoch.
