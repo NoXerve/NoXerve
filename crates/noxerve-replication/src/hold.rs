@@ -740,7 +740,7 @@ pub struct HoldCandidate {
     #[cfg(test)]
     stale_waits: bool,
     /// A planted bug, for the test that finds it: a move keeps the voters
-    /// where the member made way, and an idle member does not ask again.
+    /// where the member made way, which it waits for still.
     #[cfg(test)]
     keeps_ways_on_move: bool,
     /// A planted bug, for the test that finds it: a release that a voter
@@ -942,7 +942,7 @@ impl HoldCandidate {
     /// If the chain moves on from this candidate's set, the candidate uses
     /// the set it ends at from now on, and sends the current round to its
     /// voters. It makes way at no voter of the old set: an idle member
-    /// asks again there. A voter that refused its last release as it
+    /// asks again there when it next may, as at the heartbeat. A voter that refused its last release as it
     /// promised the move, and that the new set keeps, is sent that release
     /// again. A holder keeps its epoch and confirms it there; its
     /// certificate carries the moves, so that a fence pinned to an earlier
@@ -979,10 +979,11 @@ impl HoldCandidate {
         // the old set's word, which counts no more, and one that a voter
         // answered during the grant round under way told so in that round,
         // which starts again below. An idle member asks again on the new
-        // set. It keeps `stays`: each says what a voter stored of this
-        // member, which a move changes nothing of, and a release that went
-        // past it no more would void there the grant of the member that
-        // voter named.
+        // set when it next may, as at the heartbeat: a caller that makes a
+        // candidate and hands it its moves sends nothing it returns. It
+        // keeps `stays`: each says what a voter stored of this member,
+        // which a move changes nothing of, and a release that went past it
+        // no more would void there the grant of the member that voter named.
         #[cfg(test)]
         let keeps = self.keeps_ways_on_move;
         #[cfg(not(test))]
@@ -1018,9 +1019,6 @@ impl HoldCandidate {
             *round = Round::new(id);
         }
         out.extend(self.send_round());
-        if self.is_idle() && !keeps {
-            out.extend(self.resume());
-        }
         out
     }
 
