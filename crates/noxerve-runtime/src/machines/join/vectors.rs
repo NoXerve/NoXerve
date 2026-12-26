@@ -191,7 +191,8 @@ fn end(output: Option<Output>) -> Json {
 }
 
 fn generated() -> Json {
-    let cases = cases().iter().map(|case| {
+    let cases = cases();
+    let cases = cases.iter().map(|case| {
         let (output, own) = decide(case);
         let answers = case.answers.iter().map(|a| match a {
             Answer::Silent => Json::Null,
