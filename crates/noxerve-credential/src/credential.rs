@@ -5,8 +5,10 @@ use std::fmt;
 
 use biscuit_auth::builder::{Algorithm, BlockBuilder, Term};
 use biscuit_auth::datalog::SymbolTable;
+use biscuit_auth::public_keys::PublicKeys;
 use biscuit_auth::{Biscuit, PrivateKey, UnverifiedBiscuit};
 
+use crate::issuance::{Field, fields_in};
 use crate::target::Form;
 use crate::{Action, CallHint, Error, Target};
 
@@ -521,9 +523,99 @@ impl Credential {
         self.0.print_block_source(index).ok()
     }
 
+    /// What block `index` holds beyond plain Datalog, or `None` if the
+    /// credential has no such block. Blocks that this crate issues and
+    /// attenuates hold none of it, but any holder can append a block that
+    /// does, and the check accepts it as Biscuit version 3 defines it. A
+    /// service that allows only plain blocks reads this before it trusts a
+    /// credential, with no need to read Biscuit's encoding itself.
+    ///
+    /// A block whose encoding this crate cannot read counts as having trust
+    /// scopes, so that a service that refuses them refuses it too.
+    pub fn block_features(&self, index: usize) -> Option<BlockFeatures> {
+        let public_keys = self.0.block_public_keys(index).ok()? != PublicKeys::default();
+        let external_signature = self.0.block_external_key(index).ok()?.is_some();
+        let trust_scopes = self
+            .0
+            .to_vec()
+            .ok()
+            .and_then(|token| has_trust_scopes(&token, index))
+            .unwrap_or(true);
+        Some(BlockFeatures {
+            trust_scopes,
+            public_keys,
+            external_signature,
+        })
+    }
+
     pub(crate) fn token(&self) -> &UnverifiedBiscuit {
         &self.0
     }
+}
+
+/// What a credential block holds beyond plain Datalog: the parts of Biscuit
+/// version 3 that let a block trust facts from blocks other than the
+/// authority block and its own. [`Credential::block_features`] reads them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct BlockFeatures {
+    /// A trust scope, such as `trusting previous` or `trusting` a public
+    /// key, on the block itself or on one of its rules or checks.
+    pub trust_scopes: bool,
+    /// Public keys in the block's own key table. Only scopes that trust a
+    /// key put one there.
+    pub public_keys: bool,
+    /// An external signature, which makes it a third-party block: a key
+    /// outside the credential's chain signed its contents.
+    pub external_signature: bool,
+}
+
+impl BlockFeatures {
+    /// Whether the block holds any of them.
+    pub fn any(&self) -> bool {
+        self.trust_scopes || self.public_keys || self.external_signature
+    }
+}
+
+/// Whether block `index` of the serialized token `token` has a trust scope,
+/// on the block or on one of its rules or checks, or `None` if its encoding
+/// cannot be read. Field numbers are those of Biscuit's schema: in a token,
+/// 2 is the authority block and 3 each later block; in a signed block, 1 is
+/// the block's bytes; in a block, 5 is a rule, 6 a check and 7 a scope; in a
+/// check, 1 is a query rule; in a rule, 4 is a scope.
+fn has_trust_scopes(token: &[u8], index: usize) -> Option<bool> {
+    fn inner(token: &[u8], field: &Field) -> Option<Vec<Field>> {
+        if field.wire != 2 {
+            return None;
+        }
+        fields_in(token, field.value.clone())
+    }
+    fn rule_scoped(token: &[u8], rule: &Field) -> Option<bool> {
+        Some(inner(token, rule)?.iter().any(|f| f.number == 4))
+    }
+    let top = fields_in(token, 0..token.len())?;
+    let signed = match index {
+        0 => top.iter().find(|f| f.number == 2)?,
+        i => top.iter().filter(|f| f.number == 3).nth(i - 1)?,
+    };
+    let block = inner(token, signed)?
+        .into_iter()
+        .find(|f| f.number == 1 && f.wire == 2)?;
+    let mut scoped = false;
+    for field in inner(token, &block)? {
+        match field.number {
+            5 => scoped |= rule_scoped(token, &field)?,
+            6 => {
+                for query in inner(token, &field)? {
+                    if query.number == 1 {
+                        scoped |= rule_scoped(token, &query)?;
+                    }
+                }
+            }
+            7 => scoped = true,
+            _ => {}
+        }
+    }
+    Some(scoped)
 }
 
 impl fmt::Debug for Credential {
@@ -532,5 +624,23 @@ impl fmt::Debug for Credential {
             .field("id", &self.id())
             .field("blocks", &self.blocks())
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unreadable_encodings_have_no_answer() {
+        for token in [&b""[..], &[0xff; 8], &[0x12, 0x05, 0x0a]] {
+            assert_eq!(has_trust_scopes(token, 0), None, "{token:?}");
+        }
+        // A scope field counts in any form.
+        let token = [0x12, 0x04, 0x0a, 0x02, 0x38, 0x01];
+        assert_eq!(has_trust_scopes(&token, 0), Some(true));
+        // A rule that is a varint, where the schema has a message, is not read.
+        let token = [0x12, 0x04, 0x0a, 0x02, 0x28, 0x01];
+        assert_eq!(has_trust_scopes(&token, 0), None);
     }
 }

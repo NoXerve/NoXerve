@@ -78,7 +78,8 @@ pub mod threshold;
 
 pub use check::{Allowed, Checker, MAX_BLOCKS, MAX_CREDENTIAL_SIZE, Refusal, TrustSet, Verified};
 pub use credential::{
-    Claims, Credential, CredentialId, IssuerKey, Restrictions, SigningKey, key_id, verify_signature,
+    BlockFeatures, Claims, Credential, CredentialId, IssuerKey, Restrictions, SigningKey, key_id,
+    verify_signature,
 };
 pub use issuance::{UNSIGNED_MAGIC, UnsignedCredential};
 pub use policy::{Action, CallHint, Policy, Principal, Request, Rule};
