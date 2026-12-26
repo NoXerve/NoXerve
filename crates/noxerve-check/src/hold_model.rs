@@ -181,19 +181,23 @@ pub struct Envelope {
 /// The messages in flight: a set in one fixed order (by a hash that is the
 /// same in every run), each marked if postponed to the next round. A peer
 /// message also has its place on its link, from the oldest: only the
-/// oldest of a link is handled next, as a link delivers in order.
+/// oldest of a link is handled next, as a link delivers in order. The
+/// second field picks the order ([`HoldModel::order`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) struct Net(Vec<(u64, Envelope, bool, u8)>);
+pub(crate) struct Net(Vec<(u64, Envelope, bool, u8)>, u64);
 
 impl Net {
-    fn key(e: &Envelope) -> u64 {
+    fn key(&self, e: &Envelope) -> u64 {
         let mut h = DefaultHasher::new();
+        if self.1 != 0 {
+            self.1.hash(&mut h);
+        }
         e.hash(&mut h);
         h.finish()
     }
 
     fn find(&self, e: &Envelope) -> Result<usize, usize> {
-        let key = Self::key(e);
+        let key = self.key(e);
         self.0.binary_search_by(|(k, x, _, _)| {
             k.cmp(&key).then_with(|| {
                 if x == e {
@@ -231,7 +235,8 @@ impl Net {
             .filter(|(_, x, _, _)| Self::same_link(x, &e))
             .count();
         let place = u8::try_from(place).unwrap_or(u8::MAX);
-        self.0.insert(at, (Self::key(&e), e, false, place));
+        let key = self.key(&e);
+        self.0.insert(at, (key, e, false, place));
     }
 
     /// Takes `e` out of flight: of copies on a peer link, the oldest.
@@ -517,6 +522,10 @@ pub struct HoldModel {
     pub wishes: u8,
     /// Count each round's messages against the allowance per event.
     pub allowance: bool,
+    /// Which of the net's orders the search takes: messages in flight are
+    /// handled in an order that is fixed but arbitrary, and a postponement
+    /// changes it. Zero is the default one; each other value is another.
+    pub order: u64,
 }
 
 impl HoldModel {
@@ -542,6 +551,7 @@ impl HoldModel {
             split: false,
             wishes: 0,
             allowance: false,
+            order: 0,
         }
     }
 
@@ -1130,7 +1140,7 @@ impl Model for HoldModel {
             candidates: (0..self.candidates.len())
                 .map(|i| self.new_candidate(i, 1))
                 .collect(),
-            net: Net::default(),
+            net: Net(Vec::new(), self.order),
             sink: self.new_sink(),
             faults: self.faults,
             crashed: false,
