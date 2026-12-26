@@ -107,6 +107,7 @@ use crate::{Error, Incarnation, Stamp};
 mod attempt;
 mod events;
 mod keep;
+mod mover;
 mod moving;
 mod named;
 mod recovery;
@@ -119,6 +120,7 @@ mod votes;
 mod wait;
 
 pub use events::{HoldEvent, Output, PeerMessage, StopReason, Verdict, Wish};
+pub use mover::*;
 pub use moving::*;
 pub use recovery::*;
 pub use signed::*;
