@@ -67,9 +67,10 @@ fn the_hold_is_safe_and_live() {
     // With voters that keep waiting pre-votes, a search of four faults
     // outgrows a runner's memory (over 15 GB). `HOLD_SEARCH_LIMIT=<minutes>`
     // (the nightly run) searches depth first within that limit, and a
-    // search that stops there says "incomplete"; every other run samples
-    // it by seeded random walks, which find bugs and pass nothing. Fewer
-    // faults are searched in full.
+    // search that stops there says "incomplete". Every other run searches
+    // three faults in full, the most that fits, and samples four by seeded
+    // random walks from seed 11, up to 20 million states, which find bugs
+    // and prove nothing.
     let limit = std::env::var("HOLD_SEARCH_LIMIT")
         .ok()
         .filter(|v| !v.is_empty())
@@ -90,6 +91,15 @@ fn the_hold_is_safe_and_live() {
             safe_and_live(&m, &c, what, start);
         }
         None => {
+            let three = HoldModel::new(CALM_BY, 3);
+            let c = three
+                .clone()
+                .checker()
+                .threads(threads())
+                .spawn_dfs()
+                .join();
+            safe_and_live(&three, &c, "a search", start);
+            let start = Instant::now();
             let c = checker
                 .target_state_count(20_000_000)
                 .spawn_simulation(11, stateright::UniformChooser)
