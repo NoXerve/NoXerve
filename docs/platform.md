@@ -239,7 +239,7 @@ The shared-memory link is clearly the fastest. Its median round trip is 7 to 20 
 
 NoXerve is designed not to assume:
 
-- **filesystem paths.** Services see fixed folders (`/data`, `/cache`, `/tmp`, `/assets`, `/spaces/<name>`), and the host maps the node's tree to the operating system's own directories. See [packages.md](packages.md#storage-fixed-places-not-arbitrary-paths).
+- **filesystem paths.** Services see fixed folders (`/data`, `/cache`, `/tmp`, `/assets`, `/spaces/<name>` and the read-only `/content/<kind>/<id>` of [content packages](content.md)), and the host maps the node's tree to the operating system's own directories. See [packages.md](packages.md#storage-fixed-places-not-arbitrary-paths).
 - **threads or processes inside WebAssembly.** NoXerve is a library, never a process, and inside it work is tasks that the host runs. The program decides how many processes and threads run its workers; NoXerve starts no processes itself; starting workers is the job of a service manager, through its host ([architecture.md](architecture.md#starting-services-the-service-managers-job)), and a process only ever starts through the kernel-mode `process` and `exec` capabilities (planned).
 - **DNS.** Services are found by id; peers are found by link address or through gossip.
 - **a synchronized wall clock.** Ordering uses logical clocks and stamps; the pacer reads a local monotonic clock, and every wait is a count of its ticks.
