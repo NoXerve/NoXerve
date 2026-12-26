@@ -221,6 +221,17 @@ jobs:
           cargo test --no-fail-fast --locked
           ${{ needs.pick.outputs.packages || '--workspace --exclude noxerve-example-pair --exclude noxerve-example-hold --exclude noxerve-example-host-wasm' }}
           ${{ !needs.pick.outputs.packages && runner.os != 'Linux' && '--exclude noxerve-check' || '' }}
+      # The package vectors, generated twice, each time in a process of its
+      # own, must be the committed file byte for byte. The tiny package's
+      # components are pinned in the file (crates/noxerve-pkg/tests/vectors.rs
+      # says why), so a regenerated file changes only where the code did.
+      - name: Package vectors, generated twice
+        if: ${{ runner.os == 'Linux' && (!needs.pick.outputs.packages || contains(needs.pick.outputs.packages, 'noxerve-pkg')) }}
+        run: |
+          for run in 1 2; do
+            cargo test --locked -p noxerve-pkg --test vectors -- --ignored --exact generate_vectors
+            git diff --exit-code spec/vectors/pkg.json || { echo "::error::generating spec/vectors/pkg.json gave other bytes than the committed file (run $run)"; exit 1; }
+          done
       # Design principle 16: the modules and the waits of each hot path, read
       # from the stack of the frames it causes, against a limit. The modules
       # of the runtime library are measured; the SDK and the WIT boundary
