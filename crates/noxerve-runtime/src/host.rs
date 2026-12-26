@@ -30,7 +30,7 @@ use noxerve_placement::WorkerId;
 use noxerve_version::ApiLevel;
 use tokio::sync::mpsc;
 use wasmtime::component::{Component, HasSelf, Instance, Linker, ResourceAny, ResourceTable};
-use wasmtime::{Engine, Store, StoreLimits, StoreLimitsBuilder};
+use wasmtime::{Engine, Store, StoreLimits};
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder};
 
 use crate::callables::Handle;
@@ -49,6 +49,7 @@ mod guest;
 mod holds;
 mod isolation;
 mod kernel;
+mod renew;
 mod tasks;
 
 #[cfg(test)]
@@ -56,6 +57,7 @@ pub(crate) use guest::MAX_WITHIN;
 pub use holds::{HoldingRef, TokenRef};
 pub use isolation::CLOCK_STEP;
 pub use kernel::SessionRef;
+pub(crate) use renew::Faults;
 pub(crate) use tasks::in_place_path;
 
 /// The bindings of the kernel world, which includes the user world: one
@@ -517,6 +519,12 @@ pub(crate) struct Hosted {
     backlog: VecDeque<Job>,
     /// What the runtime library tells the worker about its assigned holds.
     hold_news: mpsc::UnboundedReceiver<holds::HoldNews>,
+    /// Where that news comes from, to tell a new instance what it holds.
+    news: mpsc::UnboundedSender<holds::HoldNews>,
+    /// Where the worker's instance runs, to make it again.
+    place: renew::Place,
+    /// The calls and invocations the worker took to serve so far.
+    calls: u64,
 }
 
 /// The worker's next piece of work: a job from the mesh, or news of an
@@ -542,49 +550,13 @@ impl Hosted {
         host.claim(&manifest.service.id)?;
         let level = host.at(manifest.service.min_level);
         check_mode(&level.engine, component, &manifest, config.kernel.is_some())?;
-        let linker = if config.kernel.is_some() {
-            &level.kernel
-        } else {
-            &level.user
+        let place = renew::Place {
+            root: config.root,
+            assets: config.assets,
+            kernel: config.kernel,
         };
-        let (wasi, spaces) = sandbox(&manifest.storage, &config.root, config.assets.as_deref())?;
-        let limits = StoreLimitsBuilder::new()
-            .memory_size(manifest.limits.memory_mb as usize * 1024 * 1024)
-            .build();
-        let level_two = manifest.service.min_level >= ApiLevel::SECOND;
-        let groups = Arc::new(std::sync::Mutex::new(tasks::Groups::new(level_two)));
-        let state = WorkerState {
-            wasi,
-            spaces,
-            table: ResourceTable::new(),
-            limits,
-            me: config.mesh.me(),
-            service: manifest.service.id.clone(),
-            mesh: config.mesh.clone(),
-            declared: manifest
-                .state
-                .iter()
-                .map(|(name, s)| (name.clone(), s.kind))
-                .collect(),
-            kernel: config.kernel.map(kernel::KernelState::new),
-            groups: groups.clone(),
-            counts: BTreeMap::new(),
-            sessions: BTreeMap::new(),
-            next_session: 0,
-            lends: Arc::default(),
-        };
-        let mut store = Store::new(&level.engine, state);
-        store.limiter(|s| &mut s.limits);
-        store.task_group_hook(tasks::Hook(groups));
-        // Level 2 bounds a task that never waits (`tasks::TICKS_TO_END`);
-        // level 1 only yields.
-        if level_two {
-            store.epoch_deadline_callback(|store| store.data().tick());
-        } else {
-            store.epoch_deadline_async_yield_and_update(1);
-        }
-
-        let instance = linker.instantiate_async(&mut store, component).await?;
+        let (mut store, instance) =
+            renew::instantiate(host, component, &manifest, &config.mesh, &place, None).await?;
         // A worker with assigned holds hears of them through its `holds`
         // export, which it must have.
         let driver = config.mesh.driver.clone();
@@ -619,6 +591,9 @@ impl Hosted {
             inbox: config.inbox,
             backlog: VecDeque::new(),
             hold_news,
+            news,
+            place,
+            calls: 0,
         })
     }
 

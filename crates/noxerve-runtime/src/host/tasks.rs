@@ -69,9 +69,10 @@ pub(crate) const WAITING: usize = TASK_SLOTS;
 /// instance, and the host cannot end one task, so past these ticks the
 /// instance ends, with every call on it. Those callers hear
 /// `unavailable`, and may send again as their laws allow. The worker
-/// leaves its group then, as it serves nothing more. A caller that goes
-/// away counts no tick: the waits of its call end, and its deadline still
-/// bounds it.
+/// makes a new instance in its place, and stays in its group with its
+/// holds; only repeated ends take it out (`renew`). A caller
+/// that goes away counts no tick: the waits of its call end, and its
+/// deadline still bounds it.
 pub(crate) const TICKS_TO_END: u32 = 10;
 
 /// The exports whose `start` and `stop` begin and end a worker. Level 2's
@@ -534,6 +535,7 @@ impl Hosted {
         let inbox = &mut self.inbox;
         let backlog = &mut self.backlog;
         let hold_news = &mut self.hold_news;
+        let calls = &mut self.calls;
         let mesh = &self.mesh;
         self.store
             .run_concurrent(async move |acc| {
@@ -624,8 +626,12 @@ impl Hosted {
                             slots.end(ended.held);
                             if let Err(e) = ended.outcome {
                                 // A trap ends the instance: nothing more
-                                // runs in it.
+                                // runs in it. The calls that wait for a
+                                // slot wait for the next instance.
                                 if e.trapped() {
+                                    while let Some(job) = waiting.pop_back() {
+                                        backlog.push_front(job);
+                                    }
                                     return Err(e);
                                 }
                                 fault(e);
@@ -637,6 +643,9 @@ impl Hosted {
                         }
                         Step::Work(Work::Hold(told)) => news.push_back(told),
                         Step::Work(Work::Job(job)) => {
+                            if matches!(job, Job::Call { .. } | Job::Invoke { .. }) {
+                                *calls += 1;
+                            }
                             if let Job::Call { function, path, .. } = &job
                                 && let Err(refusal) = chain(path, function)
                             {

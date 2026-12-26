@@ -112,10 +112,87 @@ async fn a_call_that_never_waits_ends_its_instance_once_its_deadline_passes() {
     let notes = park.seen.lock().unwrap().notes.clone();
     assert_eq!(notes, [(a.id(), "spin:s".to_string())]);
     assert_eq!(a.mesh().in_flight.budget.used(), 0);
-    // It serves nothing more, and has dropped the instance: a call to it
-    // fails at once, and does not wait for a deadline.
+    // A new instance serves in its place, in the same worker.
     let after = call(&a, "probe.whoami", vec![Value::Text("x".into())]).await;
-    assert_eq!(after.unwrap_err().kind, FailureKind::Unavailable);
+    assert!(after.is_ok(), "{after:?}");
+    assert!(a.peers().contains(&a.id()));
+}
+
+/// The calls guest's manifest with a hold that the runtime library keeps
+/// on one of two workers.
+fn with_hold() -> String {
+    format!("{MANIFEST}\n[holds.lead]\nassign = \"runtime\"\nvoters = 2\n")
+}
+
+/// How many times `w`'s guest noted `what`.
+fn heard(seen: &Seen, w: WorkerId, what: &str) -> usize {
+    seen.notes
+        .iter()
+        .filter(|(by, n)| *by == w && n == what)
+        .count()
+}
+
+/// Calls `spin` on `w`, which runs past its deadline, and waits until its
+/// instance ends.
+async fn stuck(workers: &[Worker], w: &Worker, tag: &str, park: &Park) {
+    let mut events = w.events();
+    hold(workers, true);
+    let spinning = {
+        let w = w.clone();
+        let args = vec![Value::Text(tag.into())];
+        tokio::spawn(async move {
+            call_within(&w, "probe.spin", args, Duration::from_millis(300)).await
+        })
+    };
+    let note = format!("spin:{tag}");
+    park.until(|s| s.notes.iter().any(|(_, n)| *n == note))
+        .await;
+    hold(workers, false);
+    assert!(spinning.await.unwrap().is_err());
+    let why = instance_ended(&mut events).await;
+    assert!(why.contains("its deadline passed"), "{why}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the calls guest, named by NOXERVE_CALLS_GUEST"]
+async fn a_stuck_call_renews_the_instance_and_only_repeated_ones_take_the_worker_out() {
+    let park = Arc::new(Park::default());
+    let dir = tempfile::tempdir().unwrap();
+    let workers = group_with(&host(&park), dir.path(), 2, &with_hold(), true).await;
+    // The guest of the worker that holds `lead` hears it.
+    park.until(|s| s.notes.iter().any(|(_, n)| n == "held:lead"))
+        .await;
+    let holder = {
+        let seen = park.seen.lock().unwrap();
+        let (by, _) = seen.notes.iter().find(|(_, n)| n == "held:lead").unwrap();
+        *by
+    };
+    let a = workers.iter().find(|w| w.id() == holder).unwrap().clone();
+    let b = workers.iter().find(|w| w.id() != holder).unwrap().clone();
+    let token = a.hold("lead").unwrap().held().expect("a holds lead");
+    // Each stuck call ends the instance, and a new one serves in its
+    // place: the worker stays in its group, keeps its hold, and tells the
+    // new instance that it holds it.
+    for round in 1..renew::FAULTS_TO_LEAVE {
+        stuck(&workers, &a, &format!("s{round}"), &park).await;
+        let after = call(&a, "probe.whoami", vec![Value::Text("x".into())]).await;
+        assert!(after.is_ok(), "{after:?}");
+        park.until(|s| heard(s, a.id(), "held:lead") > round).await;
+        assert_eq!(a.hold("lead").unwrap().held(), Some(token));
+        assert!(b.peers().contains(&a.id()));
+    }
+    assert_eq!(heard(&park.seen.lock().unwrap(), b.id(), "held:lead"), 0);
+    // So many ends within so few calls take the worker out of its group:
+    // the other sees it go, and holds `lead` in its place.
+    let mut news = b.events();
+    stuck(&workers, &a, "last", &park).await;
+    while b.peers().contains(&a.id()) {
+        let _ = news.recv().await;
+    }
+    park.until(|s| heard(s, b.id(), "held:lead") == 1).await;
+    let (now, next) = b.hold("lead").unwrap().holder().expect("a holder");
+    assert_eq!(now, b.id());
+    assert!(next > token, "{next:?} after {token:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -140,10 +217,14 @@ async fn a_caller_that_goes_away_ends_no_instance() {
     caller.abort();
     park.until(|s| s.notes.iter().any(|(_, n)| n == "settle:g"))
         .await;
-    // A caller that leaves counts no tick, so many more epoch ticks than
-    // the bound pass and the instance lives on. This waits a time to see
-    // that nothing happens, and decides nothing else by it.
-    tokio::time::sleep(EPOCH_TICK * tasks::TICKS_TO_END * 5).await;
+    // A caller that leaves counts no tick: the store sees many more epoch
+    // ticks than the bound while the task runs on, counts none of them,
+    // and the instance lives on.
+    let mut epochs = a.mesh().in_flight.epochs.subscribe();
+    let (seen, counted) = *epochs.borrow();
+    let past = seen + 5 * u64::from(tasks::TICKS_TO_END);
+    let (_, now) = *epochs.wait_for(|&(s, _)| s >= past).await.unwrap();
+    assert_eq!(now, counted, "a caller that left counted ticks");
     assert!(
         !ended_yet(&mut events),
         "a caller that left ended the instance"

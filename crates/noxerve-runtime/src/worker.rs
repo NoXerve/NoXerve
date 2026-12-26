@@ -1355,7 +1355,7 @@ impl WorkerBuilder {
                     let _ = forward.send(());
                 });
                 worker.mesh().driver.spawn(async move {
-                    run_wasm(hosted, events, began, forwarded).await;
+                    run_wasm(hosted, &host, events, began, forwarded).await;
                     drop(host);
                     drop(ended);
                 });
@@ -2135,8 +2135,14 @@ async fn run_native(
 /// Calls a hosted component's `lifecycle.start`, and tells `began` what it
 /// gave. If it started, runs its jobs, many at once in its one instance,
 /// until the worker stops; then calls `lifecycle.stop`.
+///
+/// An instance that ends, as a stuck task ends it, is made again in place
+/// and started again, and the worker serves on in its group with its
+/// holds. One whose instance ends [`crate::host::Faults`] too often leaves
+/// its group.
 async fn run_wasm(
     mut hosted: Hosted,
+    host: &crate::host::Host,
     events: Events,
     began: oneshot::Sender<Result<(), WorkerError>>,
     stopped: oneshot::Receiver<()>,
@@ -2161,22 +2167,44 @@ async fn run_wasm(
     if failed {
         return;
     }
+    let mut faults = crate::host::Faults::default();
     // Told to stop while `start` ran, it serves nothing.
-    if stopped.is_some()
-        && let Err(e) = hosted.serve(&mut stopped, &fault).await
-    {
-        if e.trapped() {
-            // After a trap nothing runs in the instance, `stop` included.
+    while stopped.is_some() {
+        let Err(e) = hosted.serve(&mut stopped, &fault).await else {
+            break;
+        };
+        if !e.trapped() {
+            fault(e);
+            break;
+        }
+        // After a trap nothing runs in the instance, `stop` included.
+        fault(e);
+        let renewed = if faults.too_many(hosted.calls()) {
+            Err(None)
+        } else {
+            match hosted.renew(host).await {
+                Ok(()) => match hosted.start(&mut stopped).await {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(f)) => Err(Some(crate::host::HostError::Wasm(wasmtime::Error::msg(
+                        format!("the component did not start again: {f:?}"),
+                    )))),
+                    Err(e) => Err(Some(e)),
+                },
+                Err(e) => Err(Some(e)),
+            }
+        };
+        if let Err(why) = renewed {
             // A worker that serves nothing leaves its group: the calls
             // queued for it end with `unavailable` as it drops them, and
             // later ones go to the workers that stay.
+            if let Some(e) = why {
+                fault(e);
+            }
             let mesh = hosted.mesh().clone();
             drop(hosted);
-            fault(e);
             mesh.leave().await;
             return;
         }
-        fault(e);
     }
     if let Err(e) = hosted.stop().await {
         fault(e);

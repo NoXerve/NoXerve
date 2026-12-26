@@ -10,10 +10,10 @@ wit_bindgen::generate!({
 
 use std::collections::BTreeSet;
 
-use exports::noxerve::platform0_1_0::callables;
+use exports::noxerve::platform0_1_0::{callables, holds};
 use exports::noxerve::platform1_2_0::lifecycle;
 use exports::test::calls::probe::{self, Item};
-use noxerve::platform0_1_0::group;
+use noxerve::platform0_1_0::{group, hold};
 use noxerve::platform0_1_0::types::{Error, Payload};
 use noxerve::platform1_2_0::call::Failure;
 use noxerve::platform1_2_0::call::{self, Gather, Route};
@@ -411,6 +411,16 @@ impl callables::Guest for Guest {
     }
 
     fn drop(_local_id: u64) {}
+}
+
+impl holds::Guest for Guest {
+    fn held(name: String, _key: Option<Vec<u8>>, _token: hold::Token) {
+        park::note(&format!("held:{name}"));
+    }
+
+    fn lost(name: String, _key: Option<Vec<u8>>, _token: hold::Token) {
+        park::note(&format!("lost:{name}"));
+    }
 }
 
 export!(Guest);

@@ -170,6 +170,10 @@ pub(crate) struct InFlight {
     pub(crate) budget: crate::budget::Budget,
     /// How many admitted calls wait for a slot of a hosted worker.
     pub(crate) waiting: watch::Sender<usize>,
+    /// The epoch ticks a hosted worker's store saw, and how many of them
+    /// counted toward the bound of a task that never waits.
+    #[cfg(test)]
+    pub(crate) epochs: watch::Sender<(u64, u64)>,
 }
 
 impl Default for InFlight {
@@ -178,6 +182,8 @@ impl Default for InFlight {
             running: Arc::new(watch::channel(0).0),
             budget: Default::default(),
             waiting: watch::channel(0).0,
+            #[cfg(test)]
+            epochs: watch::channel((0, 0)).0,
         }
     }
 }

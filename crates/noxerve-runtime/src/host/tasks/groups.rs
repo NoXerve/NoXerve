@@ -78,6 +78,12 @@ impl Groups {
             level_two,
         }
     }
+
+    /// Shares the flag `stopping` of the instance that this one replaces,
+    /// which the worker sets when it stops.
+    pub(crate) fn share_stopping(&mut self, stopping: Cancel) {
+        self.stopping = stopping;
+    }
 }
 
 /// Why an instance ended: a task ran [`TICKS_TO_END`] epoch ticks once
@@ -247,7 +253,14 @@ impl WorkerState {
         let stopping = *groups.stopping.borrow();
         let running = groups.running();
         let late = (running.context.deadline).is_some_and(|d| self.mesh.driver.passed(d));
-        if stopping || late {
+        let counts = stopping || late;
+        // A test waits on the ticks the store saw, and on what they counted.
+        #[cfg(test)]
+        (self.mesh.in_flight.epochs).send_modify(|(seen, counted)| {
+            *seen += 1;
+            *counted += u64::from(counts);
+        });
+        if counts {
             running.ticks += 1;
             if running.ticks > TICKS_TO_END {
                 let function = running.context.path.last().cloned();

@@ -4,15 +4,23 @@
 //! A call waits for every attempt that is under way, and for the machine to
 //! move it on when the worker it waits for is in doubt. The first
 //! answer is the call's. An attempt that a worker answers with `timeout`
-//! ends the call, as every attempt shares the deadline it saw pass. The attempts still under way then end on their
-//! own: they finish the records of an effect key, and say how the worker
-//! they went to is doing.
+//! when the call's own deadline is at most [`SKEW`] ticks away ends the
+//! call: the worker saw the deadline that every attempt shares pass. One
+//! that comes sooner is the callee's own, and the call is tried again as
+//! its law allows. The attempts still under way then end on their own:
+//! they finish the records of an effect key, and say how the worker they
+//! went to is doing.
 
 use std::future::poll_fn;
 use std::task::Poll;
 
 use super::*;
 use crate::driver::BoxFuture;
+
+/// How many ticks of this worker's pacer the pacer of a worker that
+/// answers `timeout` may run ahead of it, for the answer to say that the
+/// call's deadline passed.
+pub(super) const SKEW: u64 = 2;
 
 /// The calls that this worker routes, by the number the machine gave them:
 /// where each hears of an attempt that none of its own steps gave.
@@ -221,11 +229,15 @@ impl Mesh {
                 biased;
                 ended = ends(&mut attempts), if !attempts.is_empty() => {
                     let failure = ended.answer.as_ref().err().cloned();
-                    // A worker that answers `timeout` saw the deadline pass,
-                    // and every attempt shares that deadline: the call ends
-                    // with it, and goes to no other worker. The worker's
-                    // pacer may be a tick ahead of this one's.
-                    let late = ended.sent && failure.as_ref().is_some_and(|f| f.kind == FailureKind::Timeout);
+                    // A worker that answers `timeout` when the deadline is
+                    // near saw it pass, and every attempt shares it: the
+                    // call ends with it, and goes to no other worker. Its
+                    // pacer may run up to `SKEW` ticks ahead of this one's.
+                    // A sooner `timeout` is the callee's own, as a native
+                    // function or a call it made gives, and is tried again.
+                    let timeout = failure.as_ref().is_some_and(|f| f.kind == FailureKind::Timeout);
+                    let near = deadline.tick().saturating_sub(self.driver.now()) <= SKEW;
+                    let late = ended.sent && timeout && near;
                     answer = Some(ended.answer);
                     let ended = calls::Input::Attempted {
                         id: call.id,

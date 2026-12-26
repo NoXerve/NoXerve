@@ -28,22 +28,25 @@ struct Runs {
     once: AtomicUsize,
     idempotent: AtomicUsize,
     read_only: AtomicUsize,
+    early: AtomicUsize,
 }
 
 /// Counts the run; the first run of all fails with `unavailable`.
 fn run(count: &AtomicUsize) -> Result<Reply, Failure> {
+    run_failing(count, FailureKind::Unavailable)
+}
+
+/// Counts the run; the first run of all fails with `kind`.
+fn run_failing(count: &AtomicUsize, kind: FailureKind) -> Result<Reply, Failure> {
     if count.fetch_add(1, Ordering::SeqCst) == 0 {
-        Err(Failure::new(
-            FailureKind::Unavailable,
-            "the first run fails",
-        ))
+        Err(Failure::new(kind, "the first run fails"))
     } else {
         Ok(Reply::new(Value::Text("done".into())))
     }
 }
 
 fn functions(runs: &Arc<Runs>) -> Functions {
-    let (a, b, c) = (runs.clone(), runs.clone(), runs.clone());
+    let (a, b, c, d) = (runs.clone(), runs.clone(), runs.clone(), runs.clone());
     Functions::new()
         // No law: `once`.
         .add("laws.charge", move |_| {
@@ -57,6 +60,12 @@ fn functions(runs: &Arc<Runs>) -> Functions {
         .add_with("laws.get", Law::ReadOnly, move |_| {
             let runs = c.clone();
             async move { run(&runs.read_only) }
+        })
+        // Its first run answers `timeout` for a reason of its own, long
+        // before the call's deadline.
+        .add_with("laws.early", Law::ReadOnly, move |_| {
+            let runs = d.clone();
+            async move { run_failing(&runs.early, FailureKind::Timeout) }
         })
 }
 
@@ -127,6 +136,41 @@ async fn the_callee_law_decides_retries() {
     assert_eq!(runs.read_only.load(Ordering::SeqCst), 2);
 
     for w in [a, b, c] {
+        w.shutdown().await;
+    }
+}
+
+/// A worker that answers `timeout` long before the call's deadline did
+/// not see that deadline pass: the call is tried again, as its law
+/// allows, and succeeds. Only a `timeout` that comes when the caller's own
+/// deadline is near ends the call.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_early_timeout_is_tried_again() {
+    let runs = Arc::new(Runs::default());
+    let a = worker(&runs, None).await.unwrap();
+    let at = a.addrs()[0].clone();
+    let b = worker(&runs, Some(&at)).await.unwrap();
+    for _ in 0..200 {
+        if [&a, &b].iter().all(|w| w.peers().len() == 2) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!([&a, &b].iter().all(|w| w.peers().len() == 2));
+
+    let mut client = Client::connect(&at, &Connect::default()).await.unwrap();
+    let options = Options {
+        deadline: Duration::from_secs(5),
+        ..Options::default()
+    };
+    let got = client
+        .call_with("laws.early", vec![], &[], &options)
+        .await
+        .unwrap();
+    assert_eq!(got.value, Value::Text("done".into()));
+    assert_eq!(runs.early.load(Ordering::SeqCst), 2);
+
+    for w in [a, b] {
         w.shutdown().await;
     }
 }

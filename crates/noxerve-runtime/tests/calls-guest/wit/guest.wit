@@ -106,4 +106,7 @@ world guest {
     include noxerve:platform/service-worker@1.2.0;
     import park;
     export probe;
+    /// Notes `held:<name>` and `lost:<name>` for an assigned hold, which
+    /// a test's manifest may declare.
+    export noxerve:platform/holds@0.1.0;
 }

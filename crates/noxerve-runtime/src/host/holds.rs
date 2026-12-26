@@ -240,6 +240,22 @@ pub(super) fn assigned(mesh: &Mesh) -> Vec<(String, Arc<HoldRt>)> {
         .collect()
 }
 
+/// The news of each assigned hold that the worker holds now, for a new
+/// instance that has heard of none.
+pub(super) fn held_now(mesh: &Mesh) -> Vec<HoldNews> {
+    assigned(mesh)
+        .into_iter()
+        .filter_map(|(name, rt)| {
+            let certificate = rt.certificate()?;
+            let token = TokenRef {
+                stamp: certificate.token,
+                certificate,
+            };
+            Some(HoldNews::Held(name, token))
+        })
+        .collect()
+}
+
 /// Forwards the events of the assigned hold `rt` to the worker, until the
 /// worker stops listening.
 pub(super) fn forward(

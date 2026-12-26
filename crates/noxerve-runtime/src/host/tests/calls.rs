@@ -256,16 +256,31 @@ fn guest() -> Vec<u8> {
 /// Starts `n` workers of the guest in one group, and waits until each
 /// sees all of them. `dir` holds their directories.
 pub(crate) async fn group(host: &Arc<Host>, dir: &Path, n: usize) -> Vec<Worker> {
+    group_with(host, dir, n, MANIFEST, false).await
+}
+
+/// The same, with `manifest`, and with data directories if `data`, as the
+/// voters of a hold need.
+pub(crate) async fn group_with(
+    host: &Arc<Host>,
+    dir: &Path,
+    n: usize,
+    manifest: &str,
+    data: bool,
+) -> Vec<Worker> {
     let wasm = guest();
-    let manifest = Manifest::parse(MANIFEST).unwrap();
+    let manifest = Manifest::parse(manifest).unwrap();
     let mut workers: Vec<Worker> = Vec::new();
     for i in 0..n {
         let root = dir.join(format!("w{i}"));
         std::fs::create_dir_all(&root).unwrap();
-        let w = Wasm::new(host.clone(), &wasm, manifest.clone(), "calls", root).unwrap();
+        let w = Wasm::new(host.clone(), &wasm, manifest.clone(), "calls", &root).unwrap();
         let mut b = Worker::builder("org.noxerve.test.calls")
             .admit_any()
             .wasm(w);
+        if data {
+            b = b.data_dir(root.join("voter"));
+        }
         if let Some(first) = workers.first() {
             b = b.join(first.addrs()[0].clone());
         }
