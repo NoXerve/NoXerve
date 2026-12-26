@@ -249,6 +249,9 @@ pub(crate) struct Mesh {
     /// it takes no link and acts on no frame.
     over: AtomicBool,
     dials: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// By address, how many wait for a dial or dial now (tests only).
+    #[cfg(test)]
+    reaching: Arc<Mutex<BTreeMap<String, usize>>>,
     /// A later start of this worker is known, and this one ends.
     passed: AtomicBool,
     /// Held while the data directory is marked with that.
@@ -377,6 +380,8 @@ impl Mesh {
             links: Mutex::new(BTreeMap::new()),
             over: AtomicBool::new(false),
             dials: Mutex::new(BTreeMap::new()),
+            #[cfg(test)]
+            reaching: Arc::default(),
             passed: AtomicBool::new(false),
             marking: Arc::default(),
 
@@ -1146,6 +1151,17 @@ impl Mesh {
         self.reach(addr).await.map_err(|u| u.failure)
     }
 
+    /// How many wait for a dial to member `id`, or dial it now (tests
+    /// only).
+    #[cfg(test)]
+    pub(crate) fn outstanding_dials(&self, id: WorkerId) -> usize {
+        let addr = self.with_membership(|m| m.member(id).map(|m| m.addr.to_string()));
+        let reaching = self.reaching.lock().expect("reaching lock");
+        addr.flatten()
+            .and_then(|a| reaching.get(&a).copied())
+            .unwrap_or(0)
+    }
+
     /// As [`dial`](Self::dial), and says whether a failure means that the
     /// address cannot be reached.
     pub(crate) async fn reach(self: &Arc<Self>, addr: &str) -> Result<Arc<Link>, Unreached> {
@@ -1158,6 +1174,8 @@ impl Mesh {
             failure,
             unreachable: true,
         };
+        #[cfg(test)]
+        let _counted = Reaching::new(&self.reaching, addr);
         let gate = self
             .dials
             .lock()
@@ -2332,6 +2350,33 @@ fn remaining_ms(driver: &Driver, deadline: Deadline) -> u64 {
         .as_millis()
         .try_into()
         .unwrap_or(u64::MAX)
+}
+
+/// Counts a wait for a dial, or a dial, to an address, while it lasts
+/// (tests only).
+#[cfg(test)]
+struct Reaching(Arc<Mutex<BTreeMap<String, usize>>>, String);
+
+#[cfg(test)]
+impl Reaching {
+    fn new(reaching: &Arc<Mutex<BTreeMap<String, usize>>>, addr: &str) -> Self {
+        *reaching
+            .lock()
+            .expect("reaching lock")
+            .entry(addr.into())
+            .or_default() += 1;
+        Self(reaching.clone(), addr.into())
+    }
+}
+
+#[cfg(test)]
+impl Drop for Reaching {
+    fn drop(&mut self) {
+        let mut reaching = self.0.lock().expect("reaching lock");
+        if let Some(n) = reaching.get_mut(&self.1) {
+            *n -= 1;
+        }
+    }
 }
 
 #[cfg(test)]

@@ -209,6 +209,10 @@ fn two_movers_with_different_sets_move_the_hold_to_one() {
 /// may miss the freeze or the seal, and two movers with different sets may
 /// each reach some of them first. The hold moves to one set alone, and no
 /// epoch is held twice.
+///
+/// It runs in the run with one fault (protocol.yml), and not in the run
+/// with two: with two faults it took 563 s and 15.8 GB, more than the
+/// runner's 16 GB leave room for.
 #[test]
 fn a_hold_moves_from_three_voters_to_one_set_of_more() {
     let m = MoveModel::of_three(&[1, 2, 3, 4], HORIZON, faults(0));

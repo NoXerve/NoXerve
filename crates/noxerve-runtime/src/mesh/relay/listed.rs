@@ -69,6 +69,8 @@ async fn a_worker_reaches_a_member_through_one_it_links_to_when_it_reaches_none_
 /// it before any dial, and X passes it to a member T lists, which it holds
 /// a link to, before it dials T: no deadline of a dial or of an attempt
 /// decides it.
+/// T, whose streams no relay passes on, dials X for its catch-up, one dial
+/// at a time.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dial_that_hangs_holds_up_no_path_a_worker_holds() {
     let [ks, kx, k1, k2, k3, kt] = keys();
@@ -110,6 +112,11 @@ async fn a_dial_that_hangs_holds_up_no_path_a_worker_holds() {
     let unlinked = s.worker.mesh().unlinked();
     assert!(listed.iter().all(|v| !unlinked.contains(v)), "{unlinked:?}");
     assert!(!x.worker.mesh().unlinked().contains(&t.worker.id()));
+    // T, which no relay takes a stream from, dials X itself for its
+    // catch-up, and that dial hangs: it is the only one, however often T
+    // asks.
+    let dials = t.worker.mesh().outstanding_dials(x.worker.id());
+    assert!(dials <= 1, "{dials} dials of t to x");
 
     for m in [t, v3, v2, v1, x, s] {
         m.worker.shutdown().await;
