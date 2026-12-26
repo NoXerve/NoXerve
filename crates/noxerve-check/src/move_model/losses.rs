@@ -126,7 +126,7 @@ impl MoveModel {
         let Some(done) = recovery.done() else {
             self.ask(w, v, &recovery, ask);
             w.voters[v] = Voter::Recovering(recovery);
-            return;
+            return self.refuse_kept(w);
         };
         for (worker, inc) in done.recorded.into_iter().chain([(to, life)]) {
             let known = w.recorded[v].entry(worker).or_default();

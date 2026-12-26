@@ -30,6 +30,9 @@ impl HoldRt {
             MemberEvent::Refuted { .. } => self.step(mesh, HoldCandidate::suspected),
             MemberEvent::Updated(_) => {}
         }
+        // The view changed: requests the voter keeps may be ones it can no
+        // longer come to decide.
+        self.refuse_kept_if_unable(mesh);
         #[cfg(test)]
         self.heard();
     }

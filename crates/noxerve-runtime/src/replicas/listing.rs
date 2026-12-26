@@ -392,6 +392,11 @@ impl Replicas {
                         complete,
                         lost,
                     });
+                    // The catch-up may wait only for workers that cannot
+                    // answer now, which a voter's kept requests hear.
+                    for hold in mesh.holds.values() {
+                        hold.refuse_kept_if_unable(mesh);
+                    }
                 }
             }
             PinsMessage::WorkersQuery {
