@@ -21,11 +21,11 @@
 <path d="M237.3,189.2 L358.6,131.6 L422.0,103.1" fill="none" stroke="#8c959f" stroke-width="1.5" stroke-dasharray="5 4"/>
 <path d="M116.0,253.2 L237.3,189.2" fill="none" stroke="#f8c02c" stroke-width="2.5"/>
 <path d="M237.3,189.2 L358.6,133.6" fill="none" stroke="#f8c02c" stroke-width="2.5"/>
-<path d="M358.6,133.6 L422.0,101.4" fill="none" stroke="#fc9c18" stroke-width="2.5"/>
+<path d="M358.6,133.6 L422.0,101.3" fill="none" stroke="#fc9c18" stroke-width="2.5"/>
 <circle cx="116.0" cy="253.2" r="4.5" fill="#f8c02c"/>
 <circle cx="237.3" cy="189.2" r="4.5" fill="#f8c02c"/>
 <circle cx="358.6" cy="133.6" r="4.5" fill="#f8c02c"/>
-<path d="M422.0,94.4 l7,7 l-7,7 l-7,-7 z" fill="#fc9c18"/>
+<path d="M422.0,94.3 l7,7 l-7,7 l-7,-7 z" fill="#fc9c18"/>
 <text x="10.0" y="282.0" text-anchor="start">workers</text>
 <text x="116.0" y="282.0" text-anchor="middle">3</text>
 <text x="237.3" y="282.0" text-anchor="middle">30</text>
