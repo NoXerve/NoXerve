@@ -167,13 +167,18 @@ impl Mesh {
         // failed otherwise: if all that answered refused so, no event will
         // give a path, and only a direct link reaches `to`.
         let (mut past_hops, mut otherwise) = (false, false);
+        // Whether a relay refused it for now, as one whose view does not
+        // hold this worker yet: then no relay is dialled, as a dial that
+        // hangs would hold up the attempt for good, while the paths this
+        // worker holds may take it on a later event.
+        let mut for_now = false;
         for c in self.relay_candidates(to, &[], hops) {
             // Once the attempt has ended, no candidate is asked any more.
             if self.ended(&ends) {
                 last = doubted(to);
                 break;
             }
-            if !budget.admits(&c) {
+            if (for_now && c.dial) || !budget.admits(&c) {
                 continue;
             }
             let relay = c.worker;
@@ -212,6 +217,7 @@ impl Mesh {
                     }
                     match refusal.0 {
                         RelayRefusal::HopLimit => past_hops = true,
+                        RelayRefusal::Denied => (otherwise, for_now) = (true, true),
                         _ => otherwise = true,
                     }
                     answered = Some(refusal_failure(refusal, relay));

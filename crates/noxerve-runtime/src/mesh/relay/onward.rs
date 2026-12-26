@@ -137,10 +137,10 @@ impl Mesh {
         let mut end = Some(held);
         let mut budget = Budget::default();
         // Whether a candidate refused it for now, as one whose view does
-        // not hold the opener yet: then no dial to the end is tried. The
-        // opener asks again on its own events, and a dial that hangs would
-        // hold up the stream for good, while the paths this worker holds
-        // may take it soon.
+        // not hold the opener yet: then no dial is tried, to a candidate or
+        // to the end. The opener asks again on its own events, and a dial
+        // that hangs would hold up the stream for good, while the paths
+        // this worker holds may take it soon.
         let mut for_now = false;
         loop {
             // Once the open has ended, no candidate is asked any more.
@@ -167,7 +167,7 @@ impl Mesh {
                 let Some(c) = candidates.next() else {
                     break;
                 };
-                if !budget.admits(&c) {
+                if (for_now && c.dial) || !budget.admits(&c) {
                     continue;
                 }
                 let next = match self.relay_link(c.worker, &ends).await {
