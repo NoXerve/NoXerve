@@ -472,37 +472,45 @@ fn a_hold_moves_while_its_workers_join_and_start_again() {
     }
 }
 
-/// The hold on voter 1 moves to 1 to 3, while the mover and the holder are
-/// cut off from 2 and 3, which join: no install reaches them. Once 1 took
-/// the move, 2 and 3 catch up, and learn of the new set by its name. Then
-/// what comes by itself goes on, releases aside, until nothing does or a
-/// rule of [`SAFETY`] breaks: that one.
+/// The hold on voter 1 moves to 1 to 3. Voter 3 and the holder 10 are cut
+/// off from the mover and from 2 and 3 alike, and 2 is cut off from the
+/// mover once it said it is ready: no install reaches the two that join.
+/// Once 1 took the move, 2 and 3 catch up, and learn of the new set by its
+/// name. Then what comes by itself goes on, releases aside, until nothing
+/// does or a rule of [`SAFETY`] breaks: that one.
 fn catches_up_after_a_move(mutant: Mutant) -> Option<&'static str> {
     let [of_one, ..] = joining();
     let m = MoveModel { mutant, ..of_one };
     let mut w = m.init_states().remove(0);
-    for (a, b) in [(20, 2), (20, 3), (10, 2), (10, 3)] {
+    for (a, b) in [(20, 3), (10, 2), (10, 3)] {
         m.cut(&mut w, a, b);
     }
-    let mut between = [Action::Start(20), Action::CatchUp(2), Action::CatchUp(3)]
-        .into_iter()
-        .peekable();
+    let (mut started, mut ready, mut caught) = (false, false, 0);
     loop {
         let mut actions = Vec::new();
         m.actions(&w, &mut actions);
-        let due = between.peek().is_some_and(|a| match a {
-            Action::CatchUp(_) => w.moved,
-            _ => true,
-        });
-        let next = match due && actions.contains(between.peek().expect("an action")) {
-            true => between.next().expect("an action"),
-            false => match (actions.into_iter()).find(|a| !matches!(a, Action::Release(_))) {
+        let installed = m.describe(&w).contains("v1 [1, 2, 3] ");
+        let forced = match () {
+            _ if !started => Some(Action::Start(20)),
+            _ if installed && caught < 2 => Some(Action::CatchUp(2 + caught)),
+            _ => None,
+        };
+        let next = match forced.filter(|a| actions.contains(a)) {
+            Some(a) => a,
+            None => match (actions.into_iter()).find(|a| !matches!(a, Action::Release(_))) {
                 Some(next) => next,
                 None => break,
             },
         };
+        started |= next == Action::Start(20);
+        caught += u64::from(matches!(next, Action::CatchUp(_)));
+        let shown = format!("{next:?}");
         eprintln!("  {next:?}");
         w = m.next_state(&w, next).expect("an action that was offered");
+        if !ready && shown.contains("from: 2, to: 20, msg: MoveReply(Ready") {
+            ready = true;
+            m.cut(&mut w, 20, 2);
+        }
         eprintln!("{}", m.describe(&w));
         for p in m.properties() {
             if SAFETY.contains(&p.name) && !(p.condition)(&m, &w) {
@@ -510,7 +518,7 @@ fn catches_up_after_a_move(mutant: Mutant) -> Option<&'static str> {
             }
         }
     }
-    assert!(between.next().is_none(), "the order ran to its end");
+    assert!(ready && caught == 2, "2 was ready, and both caught up");
     None
 }
 
