@@ -106,6 +106,9 @@ pub(super) enum Plant {
     /// answers a move's `look` with `ready`, and the move goes into a set
     /// of its members.
     MovesIntoAHeldName,
+    /// A worker whose answer was not complete never sends the completed
+    /// one: the asker waits for it.
+    DropPush,
 }
 
 impl Bus {
@@ -405,8 +408,11 @@ impl Bus {
                     .expect("a worker")
                     .catch_up_list
                     .insert(to);
-                if !self.reaches(id, to) || self.lost() {
+                if !self.reaches(id, to) {
                     return;
+                }
+                if self.lost() {
+                    return self.close(id, to);
                 }
                 let delay = 1 + self.rng.below(30);
                 self.at(
@@ -454,6 +460,8 @@ impl Bus {
                 .catch_up_list
                 .clear(),
             pins::Output::Grown => {}
+            pins::Output::Push(asker) if self.plant != Plant::DropPush => self.push(id, asker),
+            pins::Output::Push(_) => {}
         }
     }
 }
@@ -568,7 +576,7 @@ fn run_one(seed: u64, n: u64, crashes: bool, plant: Plant) -> Option<String> {
 fn wrong_end(end: End, plant: Plant) -> Option<String> {
     match end {
         End::Split(why) | End::Item26(why) | End::Mistold(why) => Some(why),
-        End::Untold(why) if plant == Plant::None => Some(why),
+        End::Untold(why) if matches!(plant, Plant::None | Plant::DropPush) => Some(why),
         End::Told(why) | End::Untold(why) if plant == Plant::KeepDeadPin => Some(why),
         _ => None,
     }
@@ -625,6 +633,14 @@ fn joiners_that_skip_the_catch_up_place_sets_of_their_own() {
 #[test]
 fn a_worker_that_forgets_its_asker_pins_a_second_set() {
     assert!(!grown(0..60, 3, true, Plant::ForgetAsker).is_empty());
+}
+
+/// A worker whose answer was not complete and that never sends the
+/// completed one leaves its asker waiting, untold: the asker does not ask
+/// again, as no event says the answer is lost.
+#[test]
+fn an_answer_not_complete_is_completed_by_a_push() {
+    assert!(!grown(0..40, 3, false, Plant::DropPush).is_empty());
 }
 
 /// Two workers that join at once and do not hear of each other pin two

@@ -106,6 +106,12 @@ enum Event {
         knows: pins::Digests,
         complete: bool,
     },
+    /// A frame between `at` and `of` was lost, and the link it went over
+    /// closed: links are reliable, or close.
+    Closed {
+        at: WorkerId,
+        of: WorkerId,
+    },
     /// Worker `from` asks `to` whom it knows, for listing `id`.
     WorkersQuery {
         from: WorkerId,
@@ -263,6 +269,9 @@ struct Worker {
     /// Its voter's state beside the pin, kept across restarts, and its
     /// candidate's.
     vote: growth::Vote,
+    /// Per asker, its question whose answer was not complete: listing,
+    /// the place after what the answer named, and whether it asked for all.
+    kept: BTreeMap<WorkerId, (u64, Option<Place>, bool)>,
 }
 
 impl Worker {
@@ -286,6 +295,7 @@ impl Worker {
             asking: Default::default(),
             used: None,
             vote: growth::Vote::default(),
+            kept: BTreeMap::new(),
         }
     }
 }
@@ -409,6 +419,37 @@ impl Bus {
     /// Whether the bus loses the message it sends now.
     fn lost(&mut self) -> bool {
         self.now < self.calm && self.rng.chance(50)
+    }
+
+    /// The link between `asker` and `answerer` closed, as a frame on it
+    /// was lost: the answerer forgets the question it kept, and the asker
+    /// asks again.
+    fn close(&mut self, asker: WorkerId, answerer: WorkerId) {
+        let w = self.workers.get_mut(&answerer).expect("a worker");
+        w.kept.remove(&asker);
+        self.at(
+            1,
+            Event::Closed {
+                at: asker,
+                of: answerer,
+            },
+        );
+    }
+
+    /// Worker `id` answers again the question of `asker` it kept.
+    fn push(&mut self, id: WorkerId, asker: WorkerId) {
+        let w = self.workers.get_mut(&id).expect("a worker");
+        if let Some((listing, after, all)) = w.kept.remove(&asker) {
+            let (from, to) = (asker, id);
+            let again = Event::PinQuery {
+                from,
+                to,
+                id: listing,
+                after,
+                all,
+            };
+            self.at(0, again);
+        }
     }
 
     fn at(&mut self, after: u64, event: Event) {
@@ -609,7 +650,23 @@ impl Bus {
                     _ => (p.digests(from, none), p.answers_in_full(from)),
                 };
                 if self.lost() {
+                    self.close(from, to);
                     return;
+                }
+                // One not complete is completed by a push.
+                let w = self.workers.get_mut(&to).expect("a worker");
+                match complete {
+                    false => {
+                        let at = (Object::Hold(HOLD.into()), Vec::new());
+                        let next = set.as_ref().map(|_| at).or(after.clone());
+                        w.kept.insert(from, (id, next, all));
+                        let (asker, lost) = (from, false);
+                        let input = pins::Input::Incomplete { asker, lost };
+                        self.input(to, Input::Pins(input));
+                    }
+                    true => {
+                        w.kept.remove(&from);
+                    }
                 }
                 let delay = 1 + self.rng.below(30);
                 self.at(
@@ -689,8 +746,18 @@ impl Bus {
                     );
                 }
             }
+            Event::Closed { at, of } => {
+                if self.workers[&at].up {
+                    self.input(at, Input::Pins(pins::Input::Closed(of)));
+                }
+            }
             Event::Gone { at, gone } => {
                 // A link closes at both ends; the end that crashed is gone.
+                self.workers
+                    .get_mut(&at)
+                    .expect("a worker")
+                    .kept
+                    .remove(&gone);
                 if self.workers[&at].up {
                     self.input(at, Input::Pins(pins::Input::Gone(gone)));
                 }

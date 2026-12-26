@@ -254,7 +254,7 @@ Tasks that close gaps of the [hardening list](security.md#hardening-list) that n
 - [ ] `byzantine` declarations: masking quorum systems for declared state and holds (every two quorums share f + 1 of 3f + 1 replicas, on distinct nodes), and death verdicts that need more than f confirmations, each signed by a different worker
 - [ ] One set per key and per hold also when a worker joins while the only workers pinned to the set are down, and when two groups that formed apart merge: an agreed stem set that placement ranks, started as the founding worker and grown by certified moves ([protocol.md, section 13](protocol.md#13-open-questions), item 26)
 - [x] A signal that a worker which lost its state has caught up on every key and hold (`restored`, `Event::Restored`)
-- [ ] A catch-up that asks again only when a link to a worker it waits for opens, and an answer in part that is sent again once complete, in place of the catch-up's resend every 300 ms
+- [x] A catch-up that asks again only when a link to a worker it waits for opens or closes, and an answer in part that is pushed once complete, in place of the catch-up's resend every 300 ms, which stays only for a worker that has answered nothing
 - [ ] No admission by a degraded worker: a worker cut off alone admits no newcomer, so that it never forms a second group with them
 - [ ] Partitions that heal whatever their length: two sides that were apart for more than `lost_rounds` (3,600 rounds) merge without a restart
 - [ ] Checks that the workers of a group decide admission alike and run each hold with the same parameters (items 18 and 28)

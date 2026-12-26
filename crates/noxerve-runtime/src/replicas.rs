@@ -210,6 +210,8 @@ pub(crate) struct Replicas {
     /// This worker lost the state of its counter replicas: each one
     /// recovers before it answers.
     amnesia: AtomicBool,
+    /// The questions answered not complete, to answer again.
+    pub(crate) kept: listing::Kept,
     /// How this start's catch-up ended: `None` while it runs, `Some(true)`
     /// once it caught up (or if it had none), `Some(false)` if the start
     /// ended first.
@@ -385,6 +387,7 @@ impl Replicas {
             fences: Mutex::new(BTreeMap::new()),
             fencing: Mutex::new(BTreeMap::new()),
             amnesia: AtomicBool::new(false),
+            kept: listing::Kept::default(),
             caught_up: tokio::sync::watch::channel(Some(true)).0,
             firsts: tokio::sync::RwLock::new(()),
             unresolved: Mutex::new(BTreeSet::new()),
@@ -747,6 +750,7 @@ impl Replicas {
                     hold.answer_waiting(mesh);
                 }
             }
+            pins::Output::Push(asker) => Self::push(mesh, asker),
             pins::Output::Settled | pins::Output::Grown => {
                 if o == pins::Output::Settled {
                     self.resolve_all(mesh);
