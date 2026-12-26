@@ -6,9 +6,11 @@ use super::*;
 impl MoveModel {
     /// The newest set that a voter which is up names, with the set it grew
     /// from: what a worker learns as it catches up. The voter names a set
-    /// it awaits as well.
+    /// it awaits as well. A voter named `but` hears only those it can
+    /// reach, as the runtime's takes in only sets named by workers it heard.
     pub(super) fn named(&self, w: &World, but: Option<usize>) -> (Vec<WorkerId>, Vec<WorkerId>) {
-        let others = w.voters.iter().enumerate().filter(|(v, _)| Some(*v) != but);
+        let heard = |v: usize| but.is_none_or(|b| !Self::is_cut(w, self.voters[b], self.voters[v]));
+        let others = (w.voters.iter().enumerate()).filter(|(v, _)| Some(*v) != but && heard(*v));
         let named = others.filter_map(|(_, voter)| match voter {
             Voter::Up(v, set) => {
                 let last = v.moving().moves.last().filter(|m| m.to == *set);

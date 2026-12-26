@@ -326,6 +326,9 @@ pub struct World {
     released: bool,
     /// The voters that have not caught up yet.
     newcomers: BTreeSet<WorkerId>,
+    /// Pairs of workers cut off from each other, the smaller first
+    /// (`links`).
+    cut: BTreeSet<(WorkerId, WorkerId)>,
     /// By voter and candidate, the request that the voter keeps (`links`).
     kept: BTreeMap<(WorkerId, WorkerId), (Vec<WorkerId>, HoldRequest)>,
     /// The lifetime that acquired each epoch.
@@ -692,6 +695,10 @@ impl MoveModel {
 
     fn deliver(&self, w: &mut World, e: Envelope) {
         let Envelope { from, to, msg } = e;
+        // Over a cut, a request finds no way (`not_now`); the rest is lost.
+        if Self::is_cut(w, from, to) && !matches!(msg, Msg::Request(..)) {
+            return;
+        }
         match msg {
             Msg::Request(set, request) => self.request(w, from, to, set, request),
             Msg::Reply(reply, life, recorded) => {
