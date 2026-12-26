@@ -459,19 +459,69 @@ fn a_hold_moves_while_its_workers_join_and_start_again() {
     }
 }
 
+/// The hold on voter 1 moves to 1 to 3, while the mover and the holder are
+/// cut off from 2 and 3, which join: no install reaches them. Once 1 took
+/// the move, 2 and 3 catch up, and learn of the new set by its name. Then
+/// what comes by itself goes on, releases aside, until nothing does or a
+/// rule of [`SAFETY`] breaks: that one.
+fn catches_up_after_a_move(mutant: Mutant) -> Option<&'static str> {
+    let [of_one, ..] = joining();
+    let m = MoveModel { mutant, ..of_one };
+    let mut w = m.init_states().remove(0);
+    for (a, b) in [(20, 2), (20, 3), (10, 2), (10, 3)] {
+        m.cut(&mut w, a, b);
+    }
+    let mut between = [Action::Start(20), Action::CatchUp(2), Action::CatchUp(3)]
+        .into_iter()
+        .peekable();
+    loop {
+        let mut actions = Vec::new();
+        m.actions(&w, &mut actions);
+        let due = between.peek().is_some_and(|a| match a {
+            Action::CatchUp(_) => w.moved,
+            _ => true,
+        });
+        let next = match due && actions.contains(between.peek().expect("an action")) {
+            true => between.next().expect("an action"),
+            false => match (actions.into_iter()).find(|a| !matches!(a, Action::Release(_))) {
+                Some(next) => next,
+                None => break,
+            },
+        };
+        eprintln!("  {next:?}");
+        w = m.next_state(&w, next).expect("an action that was offered");
+        eprintln!("{}", m.describe(&w));
+        for p in m.properties() {
+            if SAFETY.contains(&p.name) && !(p.condition)(&m, &w) {
+                return Some(p.name);
+            }
+        }
+    }
+    assert!(between.next().is_none(), "the order ran to its end");
+    None
+}
+
+/// A voter that learns the moved set by name waits for its moves, and so
+/// takes the floor and the holder's tenure. A planted bug takes the set
+/// for a first one: the voters that join vote there from nothing, and
+/// grant a contender the hold while its holder runs.
+#[test]
+fn a_set_taken_by_name_waits_for_its_moves() {
+    assert_eq!(catches_up_after_a_move(Mutant::None), None);
+    let broken = catches_up_after_a_move(Mutant::NamedAsFirst);
+    let rules = [
+        "each epoch has one holder",
+        "a holder that runs keeps its epoch",
+    ];
+    assert!(broken.is_some_and(|b| rules.contains(&b)), "{broken:?}");
+}
+
 /// Each planted bug is found by the same walks. A voter that drops the
 /// requests it kept, once it can vote, leaves a candidate waiting for an
 /// answer that never comes: nothing asks it again.
 #[test]
 fn a_set_taken_without_its_moves_and_a_tenure_dropped_are_found() {
     for (mutant, rules) in [
-        (
-            Mutant::NamedAsFirst,
-            &[
-                "each epoch has one holder",
-                "a holder that runs keeps its epoch",
-            ][..],
-        ),
         (Mutant::ForgottenMoves, &["a holder has the moves to show"]),
         (
             Mutant::RecoveredAsFree,
