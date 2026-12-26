@@ -10,6 +10,12 @@
 //! back. A voter that cannot vote yet (it recovers, awaits moves, or has
 //! not caught up) answers nothing, keeps the newest request of each
 //! candidate, and decides it once it can vote, against what it holds then.
+//!
+//! Two workers may be cut off from each other for good. A link between them
+//! closes once, as the runtime's does when it loses what it sends: a
+//! request sent over the cut then finds no way, as one to a voter that is
+//! down, and anything else sent over it is lost, without a fault. A voter
+//! takes in no set named by one cut off from it.
 
 use super::*;
 
@@ -42,7 +48,7 @@ impl MoveModel {
         let (Some(v), Some(c)) = (self.voter_index(to), self.candidate_index(from)) else {
             return false;
         };
-        if matches!(w.voters[v], Voter::Down(..)) {
+        if matches!(w.voters[v], Voter::Down(..)) || Self::is_cut(w, from, to) {
             let out = w.candidates[c].candidate.unreachable(to, request.round());
             self.outputs(w, c, out);
             return true;
@@ -93,12 +99,34 @@ impl MoveModel {
         }
     }
 
+    /// Whether `a` and `b` are cut off from each other.
+    pub(super) fn is_cut(w: &World, a: WorkerId, b: WorkerId) -> bool {
+        w.cut.contains(&(a.min(b), a.max(b)))
+    }
+
+    /// Cuts `a` and `b` off from each other for good: what is in flight
+    /// between them is lost, and a link between them closes.
+    pub fn cut(&self, w: &mut World, a: WorkerId, b: WorkerId) {
+        let pair = (a.min(b), a.max(b));
+        w.cut.insert(pair);
+        w.net
+            .0
+            .retain(|(_, e, _)| (e.from.min(e.to), e.from.max(e.to)) != pair);
+        self.closed(w, a, b);
+    }
+
     /// `e` was lost: if it went between a candidate and a voter, their link
     /// closed.
     pub(super) fn lost(&self, w: &mut World, e: &Envelope) {
-        let (candidate, voter) = match self.candidate_index(e.from) {
-            Some(_) => (e.from, e.to),
-            None => (e.to, e.from),
+        self.closed(w, e.from, e.to);
+    }
+
+    /// The link between `a` and `b` closed, if one is a candidate and the
+    /// other a voter.
+    fn closed(&self, w: &mut World, a: WorkerId, b: WorkerId) {
+        let (candidate, voter) = match self.candidate_index(a) {
+            Some(_) => (a, b),
+            None => (b, a),
         };
         let (Some(c), Some(v)) = (self.candidate_index(candidate), self.voter_index(voter)) else {
             return;

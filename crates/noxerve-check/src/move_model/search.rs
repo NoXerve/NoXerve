@@ -56,6 +56,7 @@ impl Model for MoveModel {
             restarts: self.restarts,
             released: false,
             newcomers: BTreeSet::new(),
+            cut: BTreeSet::new(),
             kept: BTreeMap::new(),
             epochs: BTreeMap::new(),
             shared: false,

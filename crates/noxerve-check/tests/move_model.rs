@@ -296,9 +296,9 @@ fn a_move_to_voters_that_cannot_vote_is_found() {
 /// The order in which a voter that recovers needs the seal that another
 /// voter holds: voter 1 alone made the set that moves. It sealed the move,
 /// missed its install and stopped, while voters 2 and 3 took it and granted
-/// a new epoch on the new set. Then voter 2 loses its state, voter 1 is
-/// back, and voter 3 and the holder are cut off. Returns whether two
-/// candidates acquired one epoch.
+/// a new epoch on the new set. Then voter 2, cut off from voter 3, loses
+/// its state, voter 1 is back, and voter 3 and the holder are cut off from
+/// everyone. Returns whether two candidates acquired one epoch.
 fn loses_its_state_next_to_a_seal(mutant: Mutant) -> bool {
     let m = MoveModel {
         mutant,
@@ -316,19 +316,29 @@ fn loses_its_state_next_to_a_seal(mutant: Mutant) -> bool {
     ]
     .into_iter()
     .peekable();
+    let mut cut = false;
     loop {
         eprintln!("{}", m.describe(&w));
+        let back = between.peek().is_none();
+        // Once 1 is back, 3 and the holder are cut off from everyone: the
+        // voter that recovers can count on 1 alone.
+        if back && !cut {
+            let holder = w.epochs.values().last().map(|h| h.worker);
+            for other in [0, 1, 2, 3, 10, 11, 20] {
+                for gone in [Some(3), holder].into_iter().flatten() {
+                    if gone != other {
+                        m.cut(&mut w, gone, other);
+                    }
+                }
+            }
+            cut = true;
+        }
         let mut actions = Vec::new();
         m.actions(&w, &mut actions);
-        let back = between.peek().is_none();
-        let holder = w.epochs.values().last();
         // Until 1 is back, the installs to it wait: lost, one would close
         // its link, and its sender would send it again at once.
-        let missed = |a: &Action| match (a, back) {
-            (Action::Lose(e), true) => {
-                e.from == 3 || e.to == 3 || Some(e.from) == holder.map(|h| h.worker)
-            }
-            (Action::Postpone(e), false) => {
+        let missed = |a: &Action| match a {
+            Action::Postpone(e) if !back => {
                 e.to == 1 && matches!(e.msg, Msg::Move(MoveRequest::Install { .. }))
             }
             _ => false,
@@ -349,6 +359,11 @@ fn loses_its_state_next_to_a_seal(mutant: Mutant) -> bool {
                 None => break,
             },
         };
+        // 2 recovers cut off from 3: it hears of no set from it, and reads
+        // only 1.
+        if next == Action::Forget(2) {
+            m.cut(&mut w, 2, 3);
+        }
         eprintln!("  {next:?}");
         w = m.next_state(&w, next).expect("an action that was offered");
     }
