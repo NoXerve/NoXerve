@@ -174,7 +174,8 @@ pub(super) fn workers_query(id: u64, lists: &BTreeSet<List>) -> PinsMessage {
 }
 
 /// What a worker that catches up asks.
-struct Question {
+#[derive(Clone, Debug)]
+pub(super) struct Question {
     id: u64,
     objects: Objects,
     after: Option<PinPlace>,
@@ -193,6 +194,46 @@ fn pin_place((object, key): Place) -> PinPlace {
     match object {
         Object::Register(name) => PinPlace::Register { name, key },
         Object::Hold(name) => PinPlace::Hold { name },
+    }
+}
+
+/// The place of the last pin of `pins`, if any.
+fn last_place(pins: &[ObjectPins]) -> Option<PinPlace> {
+    pins.iter().rev().find_map(|of| match of {
+        ObjectPins::Register { name, keys } => keys.last().map(|p| PinPlace::Register {
+            name: name.clone(),
+            key: p.key.clone(),
+        }),
+        ObjectPins::Hold { name, .. } => Some(PinPlace::Hold { name: name.clone() }),
+    })
+}
+
+/// The questions whose answers were not complete, by asker: the last of
+/// each, after what the answer named, and the link it came by. One is
+/// answered again once its answer can be complete
+/// ([`pins::Output::Push`]), and forgotten as its link closes.
+#[derive(Default)]
+pub(crate) struct Kept(Mutex<BTreeMap<WorkerId, (Arc<Link>, Question)>>);
+
+impl Kept {
+    fn keep(&self, asker: WorkerId, link: &Arc<Link>, question: Question) {
+        let mut kept = self.0.lock().expect("kept lock");
+        kept.insert(asker, (link.clone(), question));
+    }
+
+    fn forget(&self, asker: WorkerId) {
+        self.0.lock().expect("kept lock").remove(&asker);
+    }
+
+    fn take(&self, asker: WorkerId) -> Option<(Arc<Link>, Question)> {
+        let kept = self.0.lock().expect("kept lock").remove(&asker);
+        kept.filter(|(link, _)| !link.is_closed())
+    }
+
+    /// The link with id `link` closed.
+    pub(crate) fn closed(&self, link: u64) {
+        let mut kept = self.0.lock().expect("kept lock");
+        kept.retain(|_, (l, _)| l.id != link);
     }
 }
 
@@ -442,9 +483,38 @@ impl Replicas {
                 picked = now;
             };
             let nearby = this.nearby_named(&mesh);
+            // One not complete is completed by a push, after what it named;
+            // one of a worker that lost its state names nothing that counts.
+            let incomplete = !part.more && (lost || waits);
+            let after = last_place(&part.pins).or(question.after.clone());
+            let next = Question {
+                after: after.filter(|_| !lost),
+                ..question.clone()
+            };
+            match incomplete {
+                true => this.kept.keep(asker, &link, next),
+                false => this.kept.forget(asker),
+            }
             let answer = part.answer(question.id, question.after, knows, lost, waits, nearby);
             let _ = link.post(&Frame::Pins(answer));
+            if incomplete {
+                mesh.step_pins(pins::Input::Incomplete { asker, lost });
+                // It caught up meanwhile: its catch-up's end was before.
+                if lost && !this.is_amnesic() {
+                    let lost = false;
+                    mesh.step_pins(pins::Input::Incomplete { asker, lost });
+                }
+            }
         });
+    }
+
+    /// Answers again the question of `asker` whose answer was not
+    /// complete, over the link it came by, unless that closed: the asker
+    /// asks again then.
+    pub(crate) fn push(mesh: &Arc<Mesh>, asker: WorkerId) {
+        if let Some((link, question)) = mesh.state.kept.take(asker) {
+            Self::answer_query(mesh, &link, question);
+        }
     }
 
     /// The pins that `question` asks for, as many as a part holds.

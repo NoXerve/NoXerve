@@ -2,6 +2,8 @@ use noxerve_machine::run;
 
 use super::*;
 
+mod push;
+
 fn hold(name: &str) -> Object {
     Object::Hold(name.to_string())
 }
@@ -566,7 +568,7 @@ fn a_list_of_pins_comes_in_parts() {
     for _ in 0..RESEND_TICKS {
         m.step(Input::Tick, &mut out);
     }
-    assert_eq!(next(&mut out), Some(None));
+    assert_eq!(next(&mut out), None, "its answer comes as a push");
     m.step(part(None, &[b"a"], true, false, false), &mut out);
     assert_eq!(next(&mut out), Some(Some(b"a".to_vec())));
     m.step(Input::Gone(2), &mut out);
@@ -683,6 +685,8 @@ fn a_worker_that_catches_up_settles_once_every_worker_answered_and_it_stored() {
     assert!(!m.is_catching_up());
 }
 
+/// A worker that could not read or store what it answers with says
+/// nothing, and no event follows: the pacer asks it again.
 #[test]
 fn a_catch_up_asks_again_on_the_pacer_until_answered() {
     let mut m = Pins::new(1, 7);

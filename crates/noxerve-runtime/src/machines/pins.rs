@@ -31,10 +31,8 @@
 //!
 //! **Catching up.** Given [`Input::CatchUp`], the machine asks the members
 //! its join answer listed for their pins, then every worker that enters its
-//! view, and every worker in the view of one that answered, again every
-//! [`RESEND_TICKS`] ticks of the pacer, until each has answered (a resend
-//! that is to go: roadmap, hardening). One question covers every object. A worker
-//! that is asked adds the asker to its universe before it reads its pins,
+//! view, and every worker in the view of one that answered. One question
+//! covers every object. A worker that is asked adds the asker to its universe before it reads its pins,
 //! and answers with the pins it holds, its universe and its view. The
 //! answer is complete only once the worker's own first view is complete,
 //! and every **newcomer**, another worker that asked and is not in the
@@ -46,7 +44,10 @@
 //! the worker has caught up.
 //!
 //! A question that no link took stays unanswered, and is asked again once
-//! a link opens or the view changes (module `unsent`).
+//! a link opens or the view changes; an answer that is not complete is
+//! completed by a push of the worker that answered (module `unsent`). Only
+//! a worker that has answered nothing is asked again every
+//! [`RESEND_TICKS`] ticks of the pacer.
 //!
 //! **What it costs.** One question and one answer per worker, whatever the
 //! number of objects, and the pins.
@@ -86,7 +87,7 @@
 //!
 //! A crash does not break this. B settles only once its first view is
 //! complete, so D has B in view by then, and keeps it there until B is
-//! declared dead; C asks D until its answer is complete, and waits for an
+//! declared dead; C waits until D's answer is complete, and for an
 //! answer of B, also while B is down ([`Input::Gone`]).
 //!
 //! What this does not cover: a pin only workers hold that were declared
@@ -125,6 +126,7 @@ pub(crate) use named::{
 };
 
 mod choice;
+mod listed;
 mod named;
 mod unsent;
 
@@ -169,6 +171,18 @@ pub(crate) enum Input {
     Unsent(WorkerId),
     /// A link to `worker` opened.
     Linked(WorkerId),
+    /// A link to `worker` closed, and another is open still.
+    Closed(WorkerId),
+    /// This worker's answer to `asker` was not complete: it sends the
+    /// completed one once it can ([`Output::Push`]). `lost`: the answer
+    /// said that this worker lost its state, and it waits for this
+    /// worker's catch-up ([`Input::Stored`]).
+    Incomplete {
+        /// Who asked.
+        asker: WorkerId,
+        /// The answer said that this worker lost its state.
+        lost: bool,
+    },
     /// A tick of the pacer.
     Tick,
     /// Worker `from` answered listing `id`.
@@ -259,6 +273,9 @@ pub(crate) enum Output {
     /// These workers are not heard since this worker lost its state: store
     /// them.
     Unheard(Vec<WorkerId>),
+    /// The answer to `asker` that was not complete can be now: answer its
+    /// last question again, and send that once, if complete.
+    Push(WorkerId),
     /// The worker is settled: a first set may be chosen now.
     Settled,
     /// The universe grew after the worker settled.
@@ -340,8 +357,14 @@ pub(crate) struct Pins {
     /// The id of this worker's listings.
     listing: u64,
     /// The workers it waits for whose question was not sent
-    /// ([`Input::Unsent`]).
+    /// ([`Input::Unsent`]), or whose last link closed.
     unsent: BTreeSet<WorkerId>,
+    /// The workers whose answer was not complete: each sends the
+    /// completed one once it can, and is not asked again.
+    awaits_push: BTreeSet<WorkerId>,
+    /// The askers this worker's answer to was not complete
+    /// ([`Input::Incomplete`]), and whether that waits for its catch-up.
+    pushes: BTreeMap<WorkerId, bool>,
 }
 
 impl Pins {
@@ -370,6 +393,8 @@ impl Pins {
             resend: Every::new(RESEND_TICKS),
             listing,
             unsent: BTreeSet::new(),
+            awaits_push: BTreeSet::new(),
+            pushes: BTreeMap::new(),
         }
     }
 
@@ -597,11 +622,21 @@ impl Pins {
         self.ask_each(self.asked.iter(), out);
     }
 
-    /// Asks again whoever has not answered.
+    /// Asks again whoever has answered nothing, and has no event to come
+    /// that asks it: an answerer that could not store or read what it
+    /// answers with answers nothing, and nothing follows. One whose
+    /// question no link took, or whose last link closed, is asked once a
+    /// link opens or the view changes; one whose answer was not complete
+    /// sends the completed one.
     fn ask_again(&mut self, out: &mut Vec<Output>) {
+        let silent = |w: &&WorkerId| !self.unsent.contains(*w) && !self.awaits_push.contains(*w);
         match self.catch_up.as_ref().and_then(|c| c.pending.as_ref()) {
-            Some(pending) => self.ask_each(pending.iter(), out),
-            None => self.ask_unheard(&self.view, out),
+            Some(pending) => self.ask_each(pending.iter().filter(silent), out),
+            None if self.catch_up.is_none() && self.declares => {
+                let unheard = self.unheard.intersection(&self.view);
+                self.ask_each(unheard.filter(silent), out);
+            }
+            None => {}
         }
         self.wanted.clear();
         self.count(out);
@@ -788,9 +823,15 @@ impl Machine for Pins {
                 self.ask_unheard(&entered, out);
                 self.ask_unsent(out);
                 self.learned(out);
+                self.push(out);
             }
             Input::Unsent(worker) => self.unsent(worker),
             Input::Linked(worker) => self.linked(worker, out),
+            Input::Closed(worker) => self.closed(worker, out),
+            Input::Incomplete { asker, lost } => {
+                self.pushes.insert(asker, lost);
+                self.push(out);
+            }
             Input::Took(worker) => {
                 if self.unheard.remove(&worker) {
                     out.push(Output::Unheard(self.unheard()));
@@ -805,6 +846,8 @@ impl Machine for Pins {
             Input::Gone(worker) => {
                 self.newcomers.remove(&worker);
                 self.answers.remove(&worker);
+                self.pushes.remove(&worker);
+                self.awaits_push.remove(&worker);
                 self.wanted.retain(|_, w| *w != worker);
                 if self.declares
                     && let Some(c) = self.catch_up.as_mut().filter(|c| !c.learned)
@@ -819,10 +862,16 @@ impl Machine for Pins {
                 {
                     c.cannot.insert(worker);
                 }
+                // Asked again once a link to it opens.
+                if self.waits_for(worker) {
+                    self.unsent.insert(worker);
+                }
                 self.count(out);
+                self.push(out);
             }
             Input::Lost(worker, start) => {
                 self.losses.insert(worker, start);
+                self.pushes.remove(&worker);
                 let answer = self.answers.get(&worker).map(|a| a.start);
                 let heard = self.heard.get(&worker).copied().or(answer);
                 if heard.is_some_and(|h| h < start)
@@ -852,6 +901,7 @@ impl Machine for Pins {
                 self.complete = true;
                 self.learned(out);
                 self.settle(out);
+                self.push(out);
             }
             Input::CatchUp {
                 declares,
@@ -884,63 +934,7 @@ impl Machine for Pins {
                     self.ask_again(out);
                 }
             }
-            Input::Listed {
-                id,
-                from,
-                start,
-                after,
-                pins,
-                more,
-                knows,
-                complete,
-                lost,
-            } => {
-                let past = self.losses.get(&from).is_some_and(|s| start < *s);
-                if id != self.listing || !self.waits_for(from) || past {
-                    return;
-                }
-                let lost_too = lost && self.lost && self.catch_up.is_some();
-                if let Some(c) = self.catch_up.as_mut() {
-                    let waits = (lost && !lost_too) || (!more && !complete && !lost_too);
-                    if waits {
-                        c.cannot.insert(from)
-                    } else {
-                        c.cannot.remove(&from)
-                    };
-                }
-                if lost && !lost_too {
-                    self.answers.remove(&from);
-                    return;
-                }
-                let answer = self.answers.entry(from).or_default();
-                if answer.start < start {
-                    *answer = Answer {
-                        start,
-                        ..Answer::default()
-                    };
-                }
-                // Two answers to one question count once.
-                if answer.whole || answer.after != after {
-                    return;
-                }
-                if let Some((place, _)) = pins.last() {
-                    answer.after = Some(place.clone());
-                }
-                answer.pins.extend(pins);
-                answer.lost = lost_too;
-                answer.needs.insert((List::View, knows.view));
-                if more && answer.after != after {
-                    self.ask_each([from].iter(), out);
-                } else if !more && (complete || lost_too) {
-                    answer.needs.insert((List::Universe, knows.universe));
-                    answer.needs.insert((List::Losses, knows.losses));
-                    answer.whole = true;
-                    if lost_too && !self.all {
-                        self.ask_for_all(out);
-                    }
-                    self.count(out);
-                }
-            }
+            listed @ Input::Listed { .. } => self.listed(listed, out),
             Input::Workers {
                 id,
                 from,
@@ -986,7 +980,14 @@ impl Machine for Pins {
                 if self.catch_up.as_ref().is_some_and(|c| c.learned) {
                     self.catch_up = None;
                     self.answers.clear();
+                    // Those not heard are asked again from the start: a push
+                    // names what follows a place that is forgotten now.
+                    self.awaits_push.clear();
+                    self.ask_unheard(&self.view, out);
                     self.settle(out);
+                    // Its answers no longer say that it lost its state.
+                    self.pushes.values_mut().for_each(|lost| *lost = false);
+                    self.push(out);
                 }
             }
         }
