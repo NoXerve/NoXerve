@@ -3,7 +3,7 @@
 //! The searches of every state run with the nightly protocol checks, each
 //! as a test of its own: they take up to tens of millions of states.
 
-use super::search::{search, walks, walks_past};
+use super::search::{Found, search, search_from, walks, walks_past};
 use super::*;
 
 /// How many states the walks of one rule and one placement see.
@@ -126,7 +126,7 @@ fn in_order(
 ) -> World {
     let mut w = first;
     for _ in 0..100 {
-        let next = (w.steps(rules).into_iter())
+        let next = (w.steps(rank, rules).into_iter())
             .filter_map(|s| turn(&s).map(|t| (t, s)))
             .min_by_key(|(t, _)| *t);
         let Some((_, step)) = next else {
@@ -146,6 +146,87 @@ fn a_worker_that_forgets_its_asker_is_found() {
         ..ANY
     };
     finds(World::new(), &[2, 1, 3], rules);
+}
+
+/// Every world from [`World::one_pinned`], with one worker down at any
+/// step: the fewest workers and steps with the shape of the growth run's
+/// seed 208127638. Worker 1 asks the set of 3 alone, which 3 used and may
+/// refuse for its epoch, or may not answer at all, being down; 2 joins,
+/// and placement over three gives all three.
+const ONE_PINNED: Rules = Rules {
+    downs: 1,
+    history: true,
+    ..ANY
+};
+
+/// Every world from [`World::one_pinned`] under `rules`, counting the
+/// splits of item 26, case 1, apart, and going on with the other worlds.
+fn from_one_pinned(rules: Rules) -> Found {
+    let found = search_from(&World::one_pinned(), &[3, 1, 2], rules, World::item_26_away);
+    eprintln!(
+        "{} states, {} past the epochs searched, {} of item 26, the first: {:?}",
+        found.states, found.past_epochs, found.known, found.first_known
+    );
+    found
+}
+
+/// A planted bug: a worker takes a member's refusal of its epoch, which
+/// shows the member pinned to the set asked, as no sign of that pin. Worker
+/// 1 asks the set of 3 alone, which 3 promised and used already, and 3
+/// refuses it; 3 goes down, 2 joins, and 1 places all three, which 1 and 2
+/// grant beside the set of 3. Without the bug, the refusal names the set,
+/// and 1 asks it again; the search finds that split, which is not item
+/// 26's, as 1 had been shown the set of 3.
+#[test]
+fn a_worker_that_takes_a_refusal_of_its_epoch_as_no_pin_is_found() {
+    let found = from_one_pinned(Rules {
+        ignore_promised: true,
+        ..ONE_PINNED
+    });
+    let way = found.split.expect("two sets");
+    let refused = way
+        .iter()
+        .position(|s| matches!(s, Step::Grant { to: 1, member: 3 }));
+    let down = way.iter().position(|s| matches!(s, Step::Down(3)));
+    assert!(refused < down && refused.is_some(), "{way:#?}");
+}
+
+/// Without that bug, a worker splits from the set of 3 alone only as item
+/// 26, case 1, has it: 3, the only worker pinned to it, was down, or not
+/// listed, as the one that admitted the other set's grantor started, and
+/// no member ever showed the set to a worker that used the other one.
+/// That holds for a voter that never answers (it is down from the first
+/// request on), for one that refuses, and with workers that give an
+/// attempt up and place again, as the runtime's do once membership
+/// declares the members gone: a worker gives up only an attempt that no
+/// member granted or refused, which leaves it as before it placed. The
+/// split itself is reached, so the search does not pass by missing it.
+#[test]
+fn a_set_one_voter_pinned_is_left_only_as_item_26_has_it() {
+    let give_up = Rules {
+        give_up: true,
+        ..ONE_PINNED
+    };
+    for rules in [ONE_PINNED, give_up] {
+        only_item_26(from_one_pinned(rules));
+    }
+}
+
+/// The same with the worker that goes down starting again, its pin and
+/// promise kept: millions of states.
+#[test]
+#[ignore = "millions of states"]
+fn a_set_one_voter_pinned_is_left_only_as_item_26_has_it_with_a_restart() {
+    only_item_26(from_one_pinned(Rules {
+        give_up: true,
+        back: true,
+        ..ONE_PINNED
+    }));
+}
+
+fn only_item_26(found: Found) {
+    assert!(found.split.is_none(), "two sets: {:#?}", found.split);
+    assert!(found.known > 0, "item 26 is not reached");
 }
 
 /// A planted bug: a start that has not caught up asks only whom its own
@@ -189,7 +270,7 @@ fn scripted(way: &[Step], rank: &'static [WorkerId], rules: Rules) -> World {
     };
     for step in way.iter().cloned() {
         let same = |s: &Step| format!("{s:?}") == format!("{step:?}");
-        assert!(w.steps(any_turn).iter().any(same), "{step:?}: {w:#?}");
+        assert!(w.steps(rank, any_turn).iter().any(same), "{step:?}: {w:#?}");
         w = w.take(step, rank, rules).reduced(rules);
     }
     w
@@ -262,7 +343,7 @@ fn played(way: &[&str], rank: &'static [WorkerId], rules: Rules) -> World {
         let mut parts = text.split('|');
         let start = parts.next().expect("a step");
         let rest: Vec<&str> = parts.collect();
-        let step = (w.steps(any_turn).into_iter()).find(|s| {
+        let step = (w.steps(rank, any_turn).into_iter()).find(|s| {
             let s = format!("{s:?}");
             s.starts_with(start) && rest.iter().all(|r| s.contains(r))
         });
@@ -368,7 +449,11 @@ fn a_worker_that_joins_before_another_is_back_in_view_is_not_told_of_it() {
         all_in_view: false,
         ..IN_TURN
     };
-    let way = finds(World::new(), &[2, 1, 3], rules);
+    // Seed 16: the steps the model has for epochs, refusals and promises
+    // send seed 7, which found it before, on other walks that do not.
+    let way = walks(&World::new(), &[2, 1, 3], rules, 16, FINDS)
+        .split
+        .expect("two sets");
     // A worker joins through a member before one that came back is in
     // that member's view.
     let early = (0..way.len()).any(|i| {

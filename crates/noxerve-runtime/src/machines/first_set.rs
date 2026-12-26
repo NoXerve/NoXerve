@@ -62,6 +62,19 @@ struct Rules {
     grant_after_use: bool,
     /// A worker leaves out a set that it is not in, whoever is in its view.
     leave_out: bool,
+    /// A worker takes a member's refusal of its epoch, which shows the
+    /// member pinned to the set asked, as no sign of that pin: a set it
+    /// placed itself it places again.
+    ignore_promised: bool,
+    /// A worker that asks a set of its own choice gives its attempt up once
+    /// too few of its members are in its view to grant it, and places again
+    /// if that gives another set, as the runtime's does once membership
+    /// declares them gone.
+    give_up: bool,
+    /// Each worker keeps what it was shown and who was away as it started,
+    /// for [`World::item_26_away`]; else those are dropped, and the states
+    /// of a search are as many as without them.
+    history: bool,
     /// The object is pinned to worker 1 alone, and each worker that has
     /// caught up is to know it: one that does not counts as a split, and is
     /// one step from placing a set of its own. So no worker uses the object
@@ -95,6 +108,9 @@ const ANY: Rules = Rules {
     name_nobody: false,
     grant_after_use: false,
     leave_out: false,
+    ignore_promised: false,
+    give_up: false,
+    history: false,
     learn: false,
     downs: 0,
     back: false,
@@ -142,9 +158,24 @@ struct Node {
     pinned: Option<Vec<WorkerId>>,
     /// The set it asks for, and the members that granted it.
     asking: Option<(Vec<WorkerId>, BTreeSet<WorkerId>)>,
-    /// The set a member named instead.
+    /// The set a member named instead, or named by refusing an epoch.
     named: Option<Vec<WorkerId>>,
     used: Option<Vec<WorkerId>>,
+    /// The epoch of its attempt, or the latest it knows a member promised:
+    /// in memory, so a start begins again from none.
+    epoch: u8,
+    /// The latest epoch its member promised, kept with its pin.
+    promised: u8,
+    /// The sets members showed it they are pinned to: by naming one, or by
+    /// refusing an epoch of the one asked.
+    shown: BTreeSet<Vec<WorkerId>>,
+    /// What it had been shown as it used the object, and the members that
+    /// granted it.
+    knew: BTreeSet<Vec<WorkerId>>,
+    used_by: BTreeSet<WorkerId>,
+    /// The workers down, or not listed to it, as it last started without
+    /// having caught up: none of them could name a set to it.
+    joined_away: BTreeSet<WorkerId>,
     /// Whom its catch-up asks, as the runtime stores it while the worker
     /// has not caught up: those its admissions listed, and those it asked.
     /// A later start that has not caught up either asks them too, also if
@@ -224,6 +255,9 @@ enum Step {
         to: WorkerId,
         member: WorkerId,
     },
+    /// It gives its attempt up: too few members of the set are in its view
+    /// to grant it.
+    GiveUp(WorkerId),
     Down(WorkerId),
     Cut,
     Mend,
@@ -299,6 +333,36 @@ impl World {
         w
     }
 
+    /// Worker 3 used the object on itself alone, at epoch 1, and worker 1,
+    /// in its group, caught up before that and knows nothing of it. Worker
+    /// 2 joins later. Placement with 3 first gives 1 the same set over the
+    /// two of them, and all three over three: the shape of seed 208127638
+    /// of the growth runs, in the fewest workers and steps.
+    fn one_pinned() -> Self {
+        let mut w = World {
+            workers: 3,
+            ..World::default()
+        };
+        for id in [3, 1] {
+            w.start(1, 1, vec![]);
+            let mut node = w.up.remove(&1).expect("started");
+            node.pins = Pins::new(id, 1);
+            node.pins.restore([1, 3], false);
+            node.by = id;
+            w.up.insert(id, node);
+        }
+        for id in [1, 3] {
+            w.input(id, Input::View(vec![1, 3]));
+            w.input(id, Input::Complete);
+        }
+        let n = w.node(3);
+        n.pinned = Some(vec![3]);
+        n.used = Some(vec![3]);
+        n.used_by = BTreeSet::from([3]);
+        n.promised = 1;
+        w
+    }
+
     fn start(&mut self, id: WorkerId, by: WorkerId, listed: Vec<WorkerId>) {
         let mut pins = Pins::new(id, 1);
         pins.restore([], id != 1);
@@ -314,6 +378,12 @@ impl World {
                 asking: None,
                 named: None,
                 used: None,
+                epoch: 0,
+                promised: 0,
+                shown: BTreeSet::new(),
+                knew: BTreeSet::new(),
+                used_by: BTreeSet::new(),
+                joined_away: BTreeSet::new(),
                 asked: listed.clone(),
             },
         );
@@ -372,7 +442,7 @@ impl World {
         in_turn && all_up && in_view
     }
 
-    fn steps(&self, rules: Rules) -> Vec<Step> {
+    fn steps(&self, rank: &'static [WorkerId], rules: Rules) -> Vec<Step> {
         let mut steps = Vec::new();
         match self.links {
             Links::Whole if rules.cut && self.up.contains_key(&4) => steps.push(Step::Cut),
@@ -453,6 +523,16 @@ impl World {
                 match &n.asking {
                     None => steps.push(Step::Pick(id)),
                     Some((set, granted)) => {
+                        // It places again only a set of its own choice,
+                        // and only if that gives another.
+                        let out = set.iter().filter(|&&m| m != id && !self.views(id, m));
+                        let lost = set.len() - out.count() <= set.len() / 2;
+                        // None of them granted it, which names the set.
+                        let own = n.named.is_none() && n.pinned.is_none() && granted.is_empty();
+                        let other = || placed(rank, &n.pins.base(&[])) != *set;
+                        if rules.give_up && lost && own && other() {
+                            steps.push(Step::GiveUp(id));
+                        }
                         for &m in set {
                             if !granted.contains(&m)
                                 && self.reach(id, m)
@@ -479,7 +559,9 @@ impl World {
         match step {
             Step::Join { id, by } => {
                 let listed = w.up[&by].pins.view();
+                let away = w.away_from(&listed);
                 w.start(id, by, listed);
+                w.node(id).joined_away = away;
             }
             Step::Ask { from, to } => {
                 // Stored before the question.
@@ -600,6 +682,7 @@ impl World {
             }
             Step::Grant { to, member } => {
                 let (set, _) = w.up[&to].asking.clone().expect("a set it asks for");
+                let epoch = w.up[&to].epoch.saturating_add(1);
                 let m = w.node(member);
                 // Not pinned, a member stands on the set it used as on a pin.
                 let used = m.used.clone().filter(|_| !rules.grant_after_use);
@@ -611,20 +694,38 @@ impl World {
                     }
                 }
                 let pinned = m.pinned.clone().or(used);
+                let promised = m.promised;
+                if pinned.as_ref() == Some(&set) && epoch > promised {
+                    m.promised = epoch;
+                }
                 let n = w.node(to);
-                if pinned.as_ref() == Some(&set) {
+                // Pinned to the set, it refuses an epoch it promised past,
+                // which names the set as a pin of it (rule 3): the worker
+                // asks it again, at a later epoch.
+                if pinned.as_ref() == Some(&set) && epoch <= promised {
+                    n.epoch = n.epoch.max(promised);
+                    n.asking = None;
+                    n.shown.insert(set.clone());
+                    if !rules.ignore_promised {
+                        n.named = Some(set);
+                    }
+                } else if pinned.as_ref() == Some(&set) {
                     let (_, granted) = n.asking.as_mut().expect("a set it asks for");
                     granted.insert(member);
                     if granted.len() > set.len() / 2 {
+                        n.used_by = granted.clone();
+                        n.knew = n.shown.clone();
                         n.used = Some(set);
                         n.asking = None;
                         n.named = None;
                     }
                 } else {
+                    n.shown.extend(pinned.clone());
                     n.named = pinned;
                     n.asking = None;
                 }
             }
+            Step::GiveUp(id) => w.node(id).asking = None,
             Step::Cut => w.links = Links::Cut,
             Step::Mend => w.links = Links::Mended,
             Step::Down(id) => {
@@ -647,7 +748,13 @@ impl World {
                 n.down = false;
                 n.asking = None;
                 n.named = None;
+                n.epoch = 0;
+                n.shown.clear();
                 if catching_up {
+                    let mut away = w.away_from(&listed);
+                    away.remove(&id);
+                    let n = w.node(id);
+                    n.joined_away = away;
                     let asked = std::mem::take(&mut n.asked);
                     let asked = asked.into_iter().filter(|_| !rules.forget_asking);
                     let members = Pins::catch_up_asks(id, &n.listed, asked);
@@ -690,6 +797,17 @@ impl World {
                 n.asked.clear();
             }
             n.pins.forget_catch_up();
+            // A worker that used the object asks nothing more.
+            if n.used.is_some() {
+                n.epoch = 0;
+                n.shown.clear();
+            }
+            if !rules.history {
+                n.shown.clear();
+                n.knew.clear();
+                n.used_by.clear();
+                n.joined_away.clear();
+            }
             // Views count only while a worker catches up. That every view
             // then holds everyone at once is argued, not tested against a
             // search without it: done is reached by a step of one worker
@@ -729,6 +847,50 @@ impl World {
         // Another worker picked the other set while the member was away.
         let away = |p: &Picked| p.by != one[0] && p.away.contains(&one[0]);
         blind && picks.iter().any(|p| &&p.set == other && away(p))
+    }
+
+    /// The latest epoch a worker asks or a member promised.
+    fn epochs(&self) -> u8 {
+        let each = self.up.values().map(|n| n.epoch.max(n.promised));
+        each.max().unwrap_or(0)
+    }
+
+    /// The workers down, or not in `listed`: none of them can name a set
+    /// to a worker that starts with that list.
+    fn away_from(&self, listed: &[WorkerId]) -> BTreeSet<WorkerId> {
+        (self.up.iter())
+            .filter(|(k, n)| n.down || !listed.contains(k))
+            .map(|(&k, _)| k)
+            .collect()
+    }
+
+    /// Whether the split is item 26, case 1, as protocol.md states it: a
+    /// set whose members pinned to it were all down, or not listed, as a
+    /// worker started that granted the other set, so none of them could
+    /// name it to that worker; and no worker used the other set after a
+    /// member had shown it the first. A worker that places a set again,
+    /// or gives an attempt up and places again, splits only so.
+    fn item_26_away(&self) -> bool {
+        let used: BTreeSet<_> = self.up.values().filter_map(|n| n.used.clone()).collect();
+        let used: Vec<_> = used.into_iter().collect();
+        let [a, b] = &used[..] else {
+            return false;
+        };
+        let shape = |one: &Vec<WorkerId>, other: &Vec<WorkerId>| {
+            let pinners: BTreeSet<WorkerId> = (one.iter().copied())
+                .filter(|m| {
+                    self.up
+                        .get(m)
+                        .is_some_and(|n| n.pinned.as_ref() == Some(one))
+                })
+                .collect();
+            let users = self.up.values().filter(|n| n.used.as_ref() == Some(other));
+            let unknowing = users.clone().all(|n| !n.knew.contains(one));
+            let granters: BTreeSet<WorkerId> = users.flat_map(|n| n.used_by.clone()).collect();
+            let blind = (granters.iter()).any(|g| pinners.is_subset(&self.up[g].joined_away));
+            !pinners.is_empty() && unknowing && blind
+        };
+        shape(a, b) || shape(b, a)
     }
 
     fn split(&self, rules: Rules) -> bool {
