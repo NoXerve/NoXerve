@@ -785,8 +785,9 @@ impl Machine for Pins {
                 self.step(Input::Seen(members.clone()), out);
                 self.ask_also(&members, out);
                 self.ask_unheard(&entered, out);
-                self.ask_unsent(out);
                 self.learned(out);
+                // After the catch-up let go of those that left for good.
+                self.ask_unsent(out);
                 self.push(out);
             }
             Input::Unsent(worker) => self.unsent(worker),
