@@ -567,7 +567,13 @@ fn a_set_taken_without_its_moves_and_a_tenure_dropped_are_found() {
 /// [`SAFETY`] after each. Returns how many it took, and the rule broken.
 fn replays_a_stray_epoch(mutant: Mutant) -> (usize, Option<&'static str>) {
     let [.., world] = joining();
-    let m = MoveModel { mutant, ..world };
+    // As the walks set it for seed 56879, which found it.
+    let horizon = 2 + 56879 % world.horizon;
+    let m = MoveModel {
+        mutant,
+        horizon,
+        ..world
+    };
     let mut w = m.init_states().remove(0);
     let path = include_str!("move_model/stray_epoch.txt");
     for (i, line) in path.lines().enumerate() {

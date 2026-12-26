@@ -131,12 +131,13 @@ impl Model for MoveModel {
                 continue;
             };
             let set = c.candidate.config().voters().to_vec();
+            let releases = actions.len();
             for with_moves in [true, false] {
                 if !c.acted.contains(&(t, set.clone(), with_moves)) {
                     actions.push(Action::Act(id, with_moves));
                 }
             }
-            if !actions.is_empty() {
+            if actions.len() > releases {
                 return;
             }
             if !w.released {
