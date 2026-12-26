@@ -158,12 +158,20 @@ jobs:
           # The largest check, with liveness, takes most of the runner's
           # 16 GB of memory.
           ulimit -v 15000000
+          set -o pipefail
           failed=0
           for check in $(cargo test --release --locked -p noxerve-check --test hold_model -- --list --format terse 2>/dev/null | sed -n 's/: test$//p'); do
             echo "::group::$check"
             start=$(date +%s)
             timeout 20m cargo test --release --locked -p noxerve-check --test hold_model -- \
-              --exact "$check" --nocapture --test-threads=1 || { echo "$check failed: $?"; failed=1; }
+              --exact "$check" --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/check" \
+              || { echo "$check failed: $?"; failed=1; }
+            # A check that takes four faults leaves itself out with fewer:
+            # here, the one run with four, none may.
+            if grep -q "left out" "$RUNNER_TEMP/check"; then
+              echo "$check was left out"
+              failed=1
+            fi
             echo "$check: $(( $(date +%s) - start )) s"
             echo "::endgroup::"
           done
