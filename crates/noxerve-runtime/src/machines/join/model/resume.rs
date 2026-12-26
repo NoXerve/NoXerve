@@ -145,7 +145,6 @@ fn setting(
         remembered: Vec::new(),
         lost: None,
         recorded: Vec::new(),
-        bound: None,
         whole: false,
     }
 }
@@ -266,9 +265,7 @@ fn a_resumer_that_does_not_reach_the_first(rule: Rule) -> Vec<Setting> {
 /// The whole group restarts: members `0..n` all come back at once with
 /// their data directories, set to wait, or one of them without (`lost`).
 /// Worker 0 was given no address, the others only 0's; each one's record
-/// holds every other, whose addresses the census alone asks. A set holds
-/// at most `n - 1` reports: the census keeps the record's reports out of
-/// it.
+/// holds every other, whose addresses the census alone asks.
 fn a_group_restarts(n: usize, crashes: u32) -> Vec<Setting> {
     let others = |i: usize| (0..n).filter(|&j| j != i).collect::<BTreeSet<_>>();
     let given = |i: usize| match i {
@@ -278,7 +275,6 @@ fn a_group_restarts(n: usize, crashes: u32) -> Vec<Setting> {
     (std::iter::once(None).chain((0..n).map(Some)))
         .map(|lost| Setting {
             whole: true,
-            bound: Some(n - 1),
             crashes,
             lost,
             remembered: (0..n).map(|i| &others(i) - &given(i)).collect(),
@@ -370,8 +366,7 @@ fn neither_holds_the_other(s: &Setting) -> bool {
 /// members that come back with their state, or one with and one without,
 /// at most one resumes, the other joins it, also when one crashes after
 /// the other gave way to it. The whole group restarts, also with one
-/// member's data directory lost, and the records' reports stay out of
-/// every set; three that restart, each knowing only the next, end in one
+/// member's data directory lost; three that restart, each knowing only the next, end in one
 /// group. With records that differ, only two whose records hold
 /// neither ever resume apart, and they do. With a joining worker between
 /// two, three members that come back with their state, without and with

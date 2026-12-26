@@ -671,18 +671,8 @@ impl Join {
     }
 
     /// The newest reports of the starts this worker depends on, and its
-    /// own, with `on` in it. A start that holds stored membership keeps
-    /// only the own reports of the starts it asked: it decides by them and
-    /// by its census, so that its set stays as small as its addresses in a
-    /// group of any size.
+    /// own, with `on` in it.
     fn known(&self, on: Option<Vec<Start>>) -> Reports {
-        self.known_by(on, self.config.stored)
-    }
-
-    /// The newest reports of the starts this worker depends on, and its
-    /// own: of the starts it asked, only their own if `own`; else all they
-    /// sent.
-    fn known_by(&self, on: Option<Vec<Start>>, own: bool) -> Reports {
         let mut known = Reports::new();
         // Of the addresses the census alone asks, only the start it follows
         // counts: the others say only whether they hold the group's state.
@@ -694,10 +684,7 @@ impl Join {
             if let At::Waiting(start, reports) = &a.at
                 && (!self.counts(i) || follows == Some(i))
             {
-                match own {
-                    true => merge(&mut known, reports.get(start)),
-                    false => merge(&mut known, reports.values()),
-                }
+                merge(&mut known, reports.values());
             }
         }
         known.insert(
@@ -863,13 +850,6 @@ impl Join {
     fn decide(&mut self, known: &Reports, out: &mut Vec<Output>) {
         let me = self.config.me;
         let (set, closed) = closure(me, known);
-        // One that holds stored membership keeps only the own reports of
-        // the starts it asked: its set is closed once each of them, and
-        // itself, names the starts that can still admit it.
-        let closed = match self.config.stored {
-            true => known.values().all(|r| r.on.is_some()),
-            false => closed,
-        };
         #[cfg(test)]
         let closed = self.config.rule.closed(closed, me, known);
         if self.config.stored || self.config.founding == Founding::Found {
@@ -1012,17 +992,9 @@ impl Join {
             return;
         }
         // One that holds stored membership founds only once its census is
-        // done: never while it follows another; and, as a start that holds
-        // none, by every report its addresses sent.
+        // done: never while it follows another.
         let counted = matches!(census, Census::Off | Census::Done);
-        if founder
-            && closed
-            && free
-            && others.is_empty()
-            && !lapsing
-            && counted
-            && (!self.config.stored || self.unclaimed(known))
-        {
+        if founder && closed && free && others.is_empty() && !lapsing && counted {
             self.end = Some(End::InGroup);
             out.push(Output::Found);
             return;
@@ -1060,32 +1032,6 @@ impl Join {
             self.waits = waits;
             out.push(Output::Waits(waits));
         }
-    }
-
-    /// Whether, by every report its addresses sent, and not their own
-    /// alone, its set is closed and no other start of it claims or names a
-    /// passed start: a start that holds no stored membership founds only
-    /// so, and one that holds it founds so too.
-    fn unclaimed(&self, known: &Reports) -> bool {
-        let me = self.config.me;
-        let on = known.get(&me).and_then(|r| r.on.clone());
-        let full = self.known_by(on, false);
-        let (set, closed) = closure(me, &full);
-        let passed = |y: &Start| {
-            full.keys().any(|s| {
-                s.worker == y.worker
-                    && noxerve_replication::starts_after(s.incarnation, y.incarnation)
-            })
-        };
-        let quiet = |s: &Start| {
-            full.get(s).is_some_and(|r| {
-                !r.founds
-                    && !r.resumes
-                    && (r.on.iter().flatten())
-                        .all(|y| !((y.worker == me.worker && *y != me) || passed(y)))
-            })
-        };
-        closed && set.iter().all(|s| *s == me || passed(s) || quiet(s))
     }
 
     /// The rank of what `report` claims, if it claims anything.

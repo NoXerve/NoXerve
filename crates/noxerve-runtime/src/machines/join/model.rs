@@ -228,9 +228,6 @@ struct Setting {
     /// The members of each worker's record among the addresses it is
     /// given; if empty, every worker's record holds all its addresses.
     recorded: Vec<BTreeSet<usize>>,
-    /// The most reports a set holds, below [`crate::wire::MAX_REPORTS`] to
-    /// try the bound in a small group.
-    bound: Option<usize>,
     /// Whether the whole group restarts: every member begins fallen, and
     /// comes back with its data directory unless `amnesia` or `lost` say
     /// otherwise.
@@ -390,7 +387,7 @@ impl Setting {
             record: record.map(|j| (self.place(i, j), j as u64)).collect(),
             given: self.addresses[i].len() - self.census(i).count(),
             seed: SEED.to_vec(),
-            bound: self.bound.unwrap_or(crate::wire::MAX_REPORTS),
+            bound: crate::wire::MAX_REPORTS,
             attempts: self.attempts,
             rule: self.rule,
         };
@@ -1004,7 +1001,6 @@ fn sweep_settings(
             remembered: Vec::new(),
             lost: None,
             recorded: Vec::new(),
-            bound: None,
             whole: false,
         }));
     }

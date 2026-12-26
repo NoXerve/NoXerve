@@ -50,7 +50,6 @@ fn two_founders(rule: Rule) -> Setting {
         remembered: Vec::new(),
         lost: None,
         recorded: Vec::new(),
-        bound: None,
         whole: false,
     }
 }

@@ -1,6 +1,7 @@
 //! What it costs a whole group to come back: every worker crashes at once
-//! and starts again with its data directory, given the addresses of three
-//! others, as when it first started. Each resumes the group or joins it
+//! and starts again with its data directory, given the addresses of the
+//! first three workers, as a program commonly gives every worker the same
+//! few. Each resumes the group or joins it
 //! (protocol.md, section 2.5): its census asks the members of its record,
 //! and the first of them that holds the group's state resumes it.
 //!
@@ -33,9 +34,9 @@ impl Counted {
         let begun = self.world.now();
         let first: Arc<Mutex<Option<Duration>>> = Arc::default();
         for &machine in &machines {
-            let others: Vec<u64> = machines.iter().copied().filter(|&m| m != machine).collect();
-            let through: BTreeSet<u64> = (0..3.min(others.len() as u64))
-                .map(|i| others[((machine * 7 + i * 13) % others.len() as u64) as usize])
+            let through: BTreeSet<u64> = (machines.iter().copied())
+                .take(3)
+                .filter(|&m| m != machine)
                 .collect();
             let (group, first) = (self.clone(), first.clone());
             self.world.spawn(async move {
