@@ -106,11 +106,12 @@ enum Event {
         knows: pins::Digests,
         complete: bool,
     },
-    /// A frame between `at` and `of` was lost, and the link it went over
-    /// closed: links are reliable, or close.
-    Closed {
+    /// A link between `at` and `of` opened, or, as a frame on it was
+    /// lost, closed: links carry each frame, or close.
+    Link {
         at: WorkerId,
         of: WorkerId,
+        opened: bool,
     },
     /// Worker `from` asks `to` whom it knows, for listing `id`.
     WorkersQuery {
@@ -427,13 +428,16 @@ impl Bus {
     fn close(&mut self, asker: WorkerId, answerer: WorkerId) {
         let w = self.workers.get_mut(&answerer).expect("a worker");
         w.kept.remove(&asker);
-        self.at(
-            1,
-            Event::Closed {
-                at: asker,
-                of: answerer,
-            },
-        );
+        let (at, of, opened) = (asker, answerer, false);
+        self.at(1, Event::Link { at, of, opened });
+    }
+
+    /// No link took a question of `asker` to `to`, which is down or out of
+    /// reach: the asker asks again once its view changes.
+    fn unsent(&mut self, asker: WorkerId, to: WorkerId) {
+        if self.workers[&asker].up {
+            self.input(asker, Input::Pins(pins::Input::Unsent(to)));
+        }
     }
 
     /// Worker `id` answers again the question of `asker` it kept.
@@ -627,7 +631,7 @@ impl Bus {
                 all,
             } => {
                 if !self.workers[&to].up {
-                    return;
+                    return self.unsent(from, to);
                 }
                 // The asker is in the universe before the answer is read.
                 self.asked(to, from);
@@ -683,8 +687,11 @@ impl Bus {
                 );
             }
             Event::WorkersQuery { from, to, id } => {
-                if !self.workers[&to].up || self.lost() {
-                    return;
+                if !self.workers[&to].up {
+                    return self.unsent(from, to);
+                }
+                if self.lost() {
+                    return self.close(from, to);
                 }
                 let alone = Pins::new(to, 1);
                 let p = match self.plant {
@@ -746,9 +753,13 @@ impl Bus {
                     );
                 }
             }
-            Event::Closed { at, of } => {
+            Event::Link { at, of, opened } => {
                 if self.workers[&at].up {
-                    self.input(at, Input::Pins(pins::Input::Closed(of)));
+                    let input = match opened {
+                        true => pins::Input::Linked(of),
+                        false => pins::Input::Closed(of),
+                    };
+                    self.input(at, Input::Pins(input));
                 }
             }
             Event::Gone { at, gone } => {
@@ -856,6 +867,12 @@ impl Bus {
                     .collect();
                 for claim in over {
                     self.wake(claim);
+                }
+                // The others' links to the new start open as it joins.
+                let others: Vec<WorkerId> = self.workers.keys().copied().collect();
+                for at in others.into_iter().filter(|&w| w != id) {
+                    let (of, opened) = (id, true);
+                    self.at(40, Event::Link { at, of, opened });
                 }
                 self.join(id);
             }

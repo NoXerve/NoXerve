@@ -45,9 +45,8 @@
 //!
 //! A question that no link took stays unanswered, and is asked again once
 //! a link opens or the view changes; an answer that is not complete is
-//! completed by a push of the worker that answered (module `unsent`). Only
-//! a worker that has answered nothing is asked again every
-//! [`RESEND_TICKS`] ticks of the pacer.
+//! completed by a push of the worker that answered (module `unsent`).
+//! Nothing is asked again on the pacer.
 //!
 //! **What it costs.** One question and one answer per worker, whatever the
 //! number of objects, and the pins.
@@ -119,8 +118,6 @@ use noxerve_placement::WorkerId;
 use noxerve_replication::Incarnation;
 use noxerve_replication::sets::digest;
 
-use super::pacer::Every;
-
 pub(crate) use named::{
     Digest, Digests, Key, Learned, List, NamedSet, Object, PinnedSet, Place, leaves_out,
 };
@@ -129,10 +126,6 @@ mod choice;
 mod listed;
 mod named;
 mod unsent;
-
-/// The ticks of the pacer between two askings of a catch-up's listings:
-/// those between two resends of a register operation.
-pub(crate) const RESEND_TICKS: u64 = crate::replicas::RESEND_TICKS;
 
 /// One input to the `pins` state machine.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -183,8 +176,6 @@ pub(crate) enum Input {
         /// The answer said that this worker lost its state.
         lost: bool,
     },
-    /// A tick of the pacer.
-    Tick,
     /// Worker `from` answered listing `id`.
     Listed {
         /// The listing's id.
@@ -353,15 +344,11 @@ pub(crate) struct Pins {
     settled: bool,
     /// Per hold, the voter sets workers named as this worker caught up.
     named: BTreeMap<String, Vec<NamedSet>>,
-    resend: Every,
     /// The id of this worker's listings.
     listing: u64,
     /// The workers it waits for whose question was not sent
     /// ([`Input::Unsent`]), or whose last link closed.
     unsent: BTreeSet<WorkerId>,
-    /// The workers whose answer was not complete: each sends the
-    /// completed one once it can, and is not asked again.
-    awaits_push: BTreeSet<WorkerId>,
     /// The askers this worker's answer to was not complete
     /// ([`Input::Incomplete`]), and whether that waits for its catch-up.
     pushes: BTreeMap<WorkerId, bool>,
@@ -390,10 +377,8 @@ impl Pins {
             complete: false,
             settled: false,
             named: BTreeMap::new(),
-            resend: Every::new(RESEND_TICKS),
             listing,
             unsent: BTreeSet::new(),
-            awaits_push: BTreeSet::new(),
             pushes: BTreeMap::new(),
         }
     }
@@ -507,7 +492,7 @@ impl Pins {
         let none = self.named.is_empty() && self.asked.is_empty() && self.heard.is_empty();
         let none = none && self.losses.is_empty() && self.answers.is_empty();
         let none = none && self.taken.is_empty() && self.wanted.is_empty();
-        self.catch_up.is_none() && !(none && self.resend == Every::new(RESEND_TICKS))
+        self.catch_up.is_none() && !none
     }
 
     /// Forgets what this worker learned as it caught up, which nothing here
@@ -523,7 +508,6 @@ impl Pins {
             self.answers.clear();
             self.taken.clear();
             self.wanted.clear();
-            self.resend = Every::new(RESEND_TICKS);
         }
     }
 
@@ -620,26 +604,6 @@ impl Pins {
             }
         }
         self.ask_each(self.asked.iter(), out);
-    }
-
-    /// Asks again whoever has answered nothing, and has no event to come
-    /// that asks it: an answerer that could not store or read what it
-    /// answers with answers nothing, and nothing follows. One whose
-    /// question no link took, or whose last link closed, is asked once a
-    /// link opens or the view changes; one whose answer was not complete
-    /// sends the completed one.
-    fn ask_again(&mut self, out: &mut Vec<Output>) {
-        let silent = |w: &&WorkerId| !self.unsent.contains(*w) && !self.awaits_push.contains(*w);
-        match self.catch_up.as_ref().and_then(|c| c.pending.as_ref()) {
-            Some(pending) => self.ask_each(pending.iter().filter(silent), out),
-            None if self.catch_up.is_none() && self.declares => {
-                let unheard = self.unheard.intersection(&self.view);
-                self.ask_each(unheard.filter(silent), out);
-            }
-            None => {}
-        }
-        self.wanted.clear();
-        self.count(out);
     }
 
     /// Whether this worker waits for an answer of `worker`.
@@ -847,7 +811,6 @@ impl Machine for Pins {
                 self.newcomers.remove(&worker);
                 self.answers.remove(&worker);
                 self.pushes.remove(&worker);
-                self.awaits_push.remove(&worker);
                 self.wanted.retain(|_, w| *w != worker);
                 if self.declares
                     && let Some(c) = self.catch_up.as_mut().filter(|c| !c.learned)
@@ -917,8 +880,6 @@ impl Machine for Pins {
                 c.pending = Some(BTreeSet::new());
                 self.declares = declares;
                 self.lost = lost;
-                self.resend = Every::new(RESEND_TICKS);
-                self.resend.tick();
                 let mut first = if members.is_empty() {
                     self.universe()
                 } else {
@@ -928,11 +889,6 @@ impl Machine for Pins {
                 self.step(Input::Seen(members), out);
                 self.ask_also(&first, out);
                 self.learned(out);
-            }
-            Input::Tick => {
-                if self.resend.tick() {
-                    self.ask_again(out);
-                }
             }
             listed @ Input::Listed { .. } => self.listed(listed, out),
             Input::Workers {
@@ -982,7 +938,6 @@ impl Machine for Pins {
                     self.answers.clear();
                     // Those not heard are asked again from the start: a push
                     // names what follows a place that is forgotten now.
-                    self.awaits_push.clear();
                     self.ask_unheard(&self.view, out);
                     self.settle(out);
                     // Its answers no longer say that it lost its state.

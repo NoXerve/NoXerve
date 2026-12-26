@@ -1,10 +1,14 @@
 //! Questions and answers on events.
 //!
+//! Nothing is asked again on a timer: links carry each frame or close, so
+//! each question that may be lost has an event that asks it again.
+//!
 //! A question that no link took (no link to the worker was held, and no
 //! relay passed it on, [`Input::Unsent`]), or whose worker's last link
 //! closed ([`Input::Gone`]), stays asked and unanswered: the worker is
 //! asked again once a link to it opens ([`Input::Linked`]) or the view
-//! changes, as either may give a way to it. One whose link closed while
+//! changes, as either may give a way to it. So is a question for lists of
+//! workers ([`Output::AskWorkers`]). One whose link closed while
 //! another is open is asked again over that one ([`Input::Closed`]), also
 //! if it waits for a push: the kept question was the one that went over
 //! the closed link. A
@@ -18,14 +22,16 @@
 //! if it said it lost its state) it answers it again, once
 //! ([`Output::Push`]). A crash on
 //! either side closes the link: the asker asks again as a link opens, and
-//! the answerer, started again, kept nothing.
+//! the answerer, started again, kept nothing. A worker that cannot read or
+//! store what it answers with answers that its answer is not complete,
+//! and pushes nothing: its next start, whose links are new, is asked again.
 
 use super::*;
 
 impl Pins {
-    /// The question to `worker` was not sent.
+    /// The question to `worker`, or the question for lists, was not sent.
     pub(super) fn unsent(&mut self, worker: WorkerId) {
-        if self.waits_for(worker) {
+        if self.waits_for(worker) || self.wanted.values().any(|&w| w == worker) {
             self.unsent.insert(worker);
         }
     }
@@ -33,8 +39,8 @@ impl Pins {
     /// A link to `worker` opened: it is asked again if its question was
     /// not sent.
     pub(super) fn linked(&mut self, worker: WorkerId, out: &mut Vec<Output>) {
-        if self.unsent.remove(&worker) && self.waits_for(worker) {
-            self.ask_each([worker].iter(), out);
+        if self.unsent.remove(&worker) {
+            self.ask_again([worker].into(), out);
         }
     }
 
@@ -42,20 +48,26 @@ impl Pins {
     /// again.
     pub(super) fn ask_unsent(&mut self, out: &mut Vec<Output>) {
         let unsent = std::mem::take(&mut self.unsent);
-        let again: Vec<_> = (unsent.into_iter())
-            .filter(|&w| self.waits_for(w))
-            .collect();
-        self.ask_each(again.iter(), out);
+        self.ask_again(unsent, out);
     }
 
     /// A link to `worker` closed, and another is open: what went over the
-    /// closed one may be lost, so it is asked again, unless its answer
-    /// comes as a push.
+    /// closed one may be lost, so it is asked again. That is so also of a
+    /// question whose answer comes as a push: the push would have gone over
+    /// the closed link, and the question again replaces the one kept.
     pub(super) fn closed(&mut self, worker: WorkerId, out: &mut Vec<Output>) {
-        // A push waited for may have had only that link to go over: the
-        // question again replaces the one the worker kept.
-        if self.waits_for(worker) {
-            self.ask_each([worker].iter(), out);
+        self.ask_again([worker].into(), out);
+    }
+
+    /// Asks `workers` again for their pins if it waits for them, and for
+    /// the lists it wanted of them.
+    fn ask_again(&mut self, workers: BTreeSet<WorkerId>, out: &mut Vec<Output>) {
+        let waited = workers.iter().filter(|&&w| self.waits_for(w));
+        self.ask_each(waited, out);
+        let before = self.wanted.len();
+        self.wanted.retain(|_, w| !workers.contains(w));
+        if self.wanted.len() < before {
+            self.count(out);
         }
     }
 
