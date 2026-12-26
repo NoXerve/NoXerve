@@ -565,6 +565,14 @@ impl Bus {
         let first = !moves.into_iter().any(|(_, to)| *to == set);
         let w = self.workers.get_mut(&to).expect("a worker");
         if !w.up || w.asking.0 != set || w.used.is_some() {
+            // An answer to an attempt on another set names nothing of the
+            // set asked now. Planted, it names its voter pinned to that.
+            let pins = matches!(answer, VoterAnswer::Granted | VoterAnswer::Stale(_));
+            let now = w.asking.0.clone();
+            let planted = plant == Plant::NamesByCurrent && w.up && w.used.is_none();
+            if planted && pins && first && now.contains(&from) {
+                w.vote.named_by.entry(now).or_default().insert(from);
+            }
             return;
         }
         // A voter that grants a first set is pinned to it (rule 3).
@@ -602,6 +610,18 @@ impl Bus {
                 let current = epoch == w.vote.epoch;
                 if let Some(a) = w.vote.attempt.as_mut().filter(|_| current) {
                     a.stale.insert(from);
+                }
+                // A voter refuses an epoch of a first set only once it is
+                // pinned to it: the refusal names the set, as an answer
+                // with the set does, and the voter counts as pinned to it
+                // (rule 3). The candidate asks it again, at a later epoch,
+                // and places it no more.
+                if first && plant != Plant::IgnorePromised {
+                    w.vote.named_by.entry(set.clone()).or_default().insert(from);
+                    w.vote.heard.insert(set.clone());
+                    if !w.vote.refuses(&set) && !w.vote.dead(&set) {
+                        w.named = Some(set.clone());
+                    }
                 }
             }
             VoterAnswer::Voters {

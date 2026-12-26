@@ -19,6 +19,15 @@
 //! The list a worker joins with may name one that went down and that no
 //! one has declared dead yet. The first view is complete with it as with
 //! any other, or once the worker hears that it is gone.
+//!
+//! Not modelled: a member's answer to a request arrives as it is asked,
+//! for the set the worker asks then, so no answer is in flight once the
+//! worker asks another set; and the model counts no set in use that a
+//! worker knows of, only the sets used. A late answer for a set asked
+//! before, taken for a pin of the set asked now, is so out of its reach:
+//! the runtime's hold took one so, and knew two sets in use where one was,
+//! until each reply named the set its round asked. The growth sim checks
+//! that rule, with a planted bug that breaks it (`NamesByCurrent`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
