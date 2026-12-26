@@ -691,12 +691,14 @@ impl Replicas {
                         return;
                     }
                 }
+                // A catch-up asks every worker it hears of: over links held
+                // or relays, not a direct link to each.
                 let query = self.pins_query(mesh, id, after, all);
-                mesh.send_frame(to, Frame::Pins(query));
+                mesh.send_frame_held(to, Frame::Pins(query));
             }
             pins::Output::AskWorkers { id, to, lists } => {
                 let query = listing::workers_query(id, &lists);
-                mesh.send_frame(to, Frame::Pins(query));
+                mesh.send_frame_held(to, Frame::Pins(query));
             }
             pins::Output::Learned(listed) => {
                 let mesh = mesh.clone();

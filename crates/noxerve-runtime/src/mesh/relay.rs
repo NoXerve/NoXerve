@@ -593,6 +593,32 @@ impl Mesh {
         self.relayed_link(id, direct).await
     }
 
+    /// A link to member `id` that opens no direct link of its own: one in
+    /// the pool, else one through relays, and a direct link only if no
+    /// relay takes it, as in a group too small for one. A catch-up asks
+    /// every worker it hears of (machines/pins.rs); over this, a join adds
+    /// no direct link per worker of the group to the pool.
+    pub(crate) async fn held_or_relayed_link(
+        self: &Arc<Self>,
+        id: WorkerId,
+    ) -> Result<Arc<Link>, Failure> {
+        if let Some(link) = self.pool.lock().expect("pool lock").open(id) {
+            return Ok(link);
+        }
+        let status = self.with_membership(|m| m.status(id)).flatten();
+        if status.is_some_and(|s| !s.in_view()) {
+            return Err(not_in_view(id));
+        }
+        let held = Failure::new(
+            FailureKind::Unavailable,
+            format!("no open link to worker {id}"),
+        );
+        match self.relayed_link(id, held).await {
+            Ok(link) => Ok(link),
+            Err(_) => self.member_link(id).await,
+        }
+    }
+
     /// Calls `function` on worker `target` of this service, with no key.
     /// If the link is relayed and a relay fails during the call, a
     /// function whose law allows it (`repeat`) is called again through the
