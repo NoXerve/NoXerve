@@ -33,6 +33,7 @@ impl Model for MoveModel {
                     awaits: None,
                     ticked: false,
                     acted: BTreeSet::new(),
+                    installs: BTreeMap::new(),
                 })
                 .collect(),
             movers: self

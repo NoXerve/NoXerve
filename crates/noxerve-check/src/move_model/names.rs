@@ -52,6 +52,8 @@ impl MoveModel {
         let rank = u32::try_from(c).expect("few candidates");
         let new = |config| HoldCandidate::new(self.candidates[c], life, config, rank);
         let node = &mut w.candidates[c];
+        // Its worker starts again: it knows of no install it made.
+        node.installs.clear();
         (node.candidate, node.awaits) = match (kept.is_empty(), from.is_empty()) {
             _ if self.mutant == Mutant::ForgottenMoves => (new(Self::config_on(&set)), None),
             (false, _) => {
@@ -129,12 +131,7 @@ impl MoveModel {
     ) {
         let known = w.candidates[c].candidate.moves().to_vec();
         if chain.len() < known.len() && self.voter_index(from).is_some() {
-            w.net.insert(Envelope {
-                from: self.candidates[c],
-                to: from,
-                msg: Msg::Move(MoveRequest::Install { chain: known }),
-            });
-            return;
+            return self.install_behind(w, c, from, known);
         }
         if !chain.is_empty() && w.candidates[c].awaits.take().is_some() {
             w.heard = true;

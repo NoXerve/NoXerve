@@ -26,6 +26,28 @@ fn threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
 }
 
+/// One line on a search of `m` that `c` ran from `start`: its states, its
+/// time and the test process's peak memory so far.
+fn searched<C: Checker<HoldModel>>(name: &str, m: &HoldModel, c: &C, start: Instant) {
+    let peak = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmHWM"))
+                .map(str::to_owned)
+        })
+        .map_or("peak memory unknown".to_owned(), |l| {
+            l.split_whitespace().collect::<Vec<_>>()[1..].join(" ")
+        });
+    eprintln!(
+        "{name}, {} faults: {} states ({} unique), {:.1?}, peak memory {peak}",
+        m.faults,
+        c.state_count(),
+        c.unique_state_count(),
+        start.elapsed()
+    );
+}
+
 /// The steps of a path, one line each, with the state after it.
 fn trace(m: &HoldModel, path: Path<World, noxerve_check::hold_model::Action>) -> String {
     let mut out = String::new();
@@ -197,11 +219,14 @@ fn an_answer_before_the_store_is_found() {
 /// must be found; without it, `the_hold_is_safe_and_live` passes.
 #[test]
 fn the_missed_grant_bug_is_found() {
+    // Two faults: the grant that the voter misses is late or lost, and
+    // the order that brings the confirm first may take a fault of its own.
     let m = HoldModel {
         mutant: Mutant::MissedGrant,
-        ..HoldModel::new(CALM_BY, 1)
+        ..HoldModel::new(CALM_BY, 2)
     };
     let name = "once calm, no holder is superseded unless declared dead";
+    let start = Instant::now();
     let c = m
         .clone()
         .checker()
@@ -209,6 +234,7 @@ fn the_missed_grant_bug_is_found() {
         .finish_when(HasDiscoveries::AnyOf([name].into()))
         .spawn_bfs()
         .join();
+    searched("the missed grant", &m, &c, start);
     let path = c.discovery(name).expect("the planted bug is found");
     let trace = trace(&m, path);
     eprintln!("{name}, with the missed-grant bug:\n{trace}");
@@ -511,11 +537,16 @@ fn a_blind_handover_is_found() {
 /// that recovered votes again.
 #[test]
 fn a_voter_that_lost_its_state_keeps_every_epoch_to_one_holder() {
+    // Two faults: a crash that loses the state, and one more after the
+    // recovery, as only something that happens has a candidate ask again,
+    // and asked, the voter votes.
     let m = HoldModel {
         amnesia: true,
-        ..HoldModel::new(CALM_BY, faults().min(2))
+        ..HoldModel::new(CALM_BY, 2)
     };
+    let start = Instant::now();
     let c = m.clone().checker().threads(threads()).spawn_bfs().join();
+    searched("a voter that lost its state", &m, &c, start);
     let failed: Vec<_> = [
         "each epoch has one holder",
         "epochs grow from tenure to tenure",
@@ -552,7 +583,9 @@ fn candidates_that_ignore_recoveries_are_found() {
         liveness: false,
         ..HoldModel::new(CALM_BY, faults().clamp(2, 3))
     };
+    let start = Instant::now();
     let c = m.clone().checker().threads(threads()).spawn_bfs().join();
+    searched("candidates that ignore recoveries", &m, &c, start);
     let path = c
         .discovery("each epoch has one holder")
         .expect("an epoch held twice is found");
@@ -571,6 +604,7 @@ fn a_voter_that_votes_after_losing_its_state_is_found() {
         ..HoldModel::new(CALM_BY, 2)
     };
     let name = "each epoch has one holder";
+    let start = Instant::now();
     let c = m
         .clone()
         .checker()
@@ -578,6 +612,7 @@ fn a_voter_that_votes_after_losing_its_state_is_found() {
         .finish_when(HasDiscoveries::AnyOf([name].into()))
         .spawn_bfs()
         .join();
+    searched("a voter that votes after losing its state", &m, &c, start);
     let path = c.discovery(name).expect("one epoch, two holders");
     eprintln!("{name}, voted after losing its state:\n{}", trace(&m, path));
 }

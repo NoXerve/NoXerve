@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use noxerve_placement::WorkerId;
 
-use super::{HoldRt, MoveCertificate, MoveRequest, RtState, fault};
+use super::{HoldRt, MoveCertificate, RtState, fault};
 use crate::mesh::Mesh;
 
 /// What a voter that dropped its first pin uses next: the set a voter
@@ -212,15 +212,12 @@ impl HoldRt {
         }
         // A voter of this worker's set that missed the moves into it, still
         // pinned to a set they moved on from, or not pinned: it is
-        // installed now.
+        // installed now, and then asked again (see the module `installs`).
         let behind = st.moves.iter().any(|m| m.from == set)
             || (set.is_empty() && st.voters.as_ref().is_some_and(|v| v.contains(&from)));
         if behind {
             if !st.moves.is_empty() {
-                let install = MoveRequest::Install {
-                    chain: st.moves.clone(),
-                };
-                self.send_move(mesh, from, install);
+                self.install_behind(mesh, st, from);
             }
             return;
         }

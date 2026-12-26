@@ -165,6 +165,7 @@ mod calls;
 mod convert;
 pub(crate) mod desk;
 mod events;
+mod installs;
 mod order;
 mod peer;
 mod refusals;
@@ -1060,6 +1061,9 @@ struct RtState {
     storing_recovery: bool,
     /// [`Mesh::changes`] when the advertised voter sets were last read.
     looked: Option<u64>,
+    /// The voters installed as they put a request of the candidate aside
+    /// (see the module `installs`).
+    installs: installs::Installs,
 }
 
 /// The first sets of those named for a hold.
@@ -1313,6 +1317,7 @@ impl HoldRt {
                 recovery: None,
                 storing_recovery: false,
                 looked: None,
+                installs: Default::default(),
             }),
             certified: Mutex::default(),
             ticked: Notify::new(),
@@ -1504,7 +1509,10 @@ impl HoldRt {
         if !st.stopped {
             self.refresh(mesh, &mut st);
             self.kick(mesh, &mut st);
-            // A release is asked again each round until it ends.
+            // A release under way ends once too few voters are left in reach
+            // to take it: each round tells the candidate who is. It is not
+            // sent again here: a voter that a request did not reach gets it
+            // again once it counts as back.
             if (st.candidate.as_ref()).is_some_and(HoldCandidate::waits_for_release) {
                 self.tell_reach(mesh, &mut st);
             }
@@ -1732,6 +1740,12 @@ impl HoldRt {
     #[cfg(test)]
     pub(crate) fn pinned_set(&self) -> Option<Vec<WorkerId>> {
         self.desk.pinned()
+    }
+
+    /// The member this worker's voter names, if any.
+    #[cfg(test)]
+    pub(crate) fn voter_names(&self) -> Option<WorkerId> {
+        self.desk.names()
     }
 
     /// Pins the voter to the voter set the workers in scope named as this
@@ -2860,6 +2874,9 @@ impl HoldRt {
     ) {
         if let MoveReply::Refused { promised } = &reply {
             st.move_round = st.move_round.max(promised.round);
+        }
+        if reply == MoveReply::Installed {
+            self.installed(mesh, st, from);
         }
         let Some(m) = st.mover.as_mut() else {
             return;
