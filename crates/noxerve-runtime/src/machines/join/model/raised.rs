@@ -26,6 +26,8 @@ impl World {
             return self.input(s, i, Input::Refused { at, denied: false });
         }
         self.incarnations[i] = known + 1;
+        // Its line of starts was passed: what it stored is set aside.
+        self.stored[i] = false;
         self.held.retain(|&(w, _), _| w != i);
         let incarnation = known + 1;
         self.input(
@@ -159,6 +161,7 @@ fn members_that_crash(founding: Option<Founding>, rule: Rule) -> Vec<Setting> {
         frames: false,
         losses: 0,
         downs: 0,
+        one: false,
     };
     let mut settings = vec![setting(1, 0)];
     if full() {

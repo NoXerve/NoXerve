@@ -18,7 +18,7 @@ use crate::wire::Start;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Founding {
     /// It fails with [`JoinError`](super::JoinError), unless a worker it
-    /// waits for starts a group.
+    /// waits for starts or resumes a group.
     #[default]
     Fail,
     /// It waits, and keeps asking, until a worker admits it.

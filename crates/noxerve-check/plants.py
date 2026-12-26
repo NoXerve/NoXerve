@@ -263,6 +263,19 @@ PLANTS |= {
             f"if self.left || (!self.joined && !{on('lists-in-limbo')}) || digest == self.digest {{",
         ),
     ],
+    # A start that resumes its group takes the seed a start that founds
+    # would take: the worker in limbo that waits for it refuses the
+    # admission of another group, and waits for ever.
+    "resumes-afresh": [
+        (
+            RUNTIME + "worker.rs",
+            "            (None, Some(seed), _) | (None, None, Some(seed)) => seed,\n",
+            f"            (None, Some(_), None) if {on_runtime('resumes-afresh')} => {{\n"
+            "                self.service.as_bytes().to_vec()\n"
+            "            }\n"
+            "            (None, Some(seed), _) | (None, None, Some(seed)) => seed,\n",
+        )
+    ],
 }
 
 # Admission: the side that accepts a link says hello only once it has
@@ -549,6 +562,9 @@ CHECKS = {
     "a_raise_goes_ahead_of_failure_news_only_after_an_accusation",
     "admits-in-limbo": "! cargo test --release --locked -p noxerve-runtime --lib -- --exact "
     "mesh::admission::tests::a_worker_in_limbo_admits_nobody_and_says_it_is_joining",
+    "resumes-afresh": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
+    "-p noxerve-runtime --lib -- --exact "
+    "sim::tests::starts::a_member_with_its_state_whose_only_address_waits_for_it_in_limbo_resumes_the_group",
     "waits-in-limbo": "! NOXERVE_SIM_SEEDS=1 cargo test --release --locked "
     "-p noxerve-runtime --lib -- --exact "
     "sim::tests::starts::a_worker_whose_admitter_crashed_before_it_had_the_list_joins_again",

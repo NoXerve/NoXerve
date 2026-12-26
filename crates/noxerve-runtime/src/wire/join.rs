@@ -49,6 +49,11 @@ pub struct Report {
     /// Whether it starts a group when no admission can reach it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub founds: bool,
+    /// Whether it holds stored membership of its group, and resumes that
+    /// group once the starts that depend on it wait for it alone
+    /// (protocol.md, section 2.5).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resumes: bool,
     /// The starts that can still admit it, all of them joining themselves;
     /// `None` while anyone else can.
     #[serde(default, skip_serializing_if = "Option::is_none")]

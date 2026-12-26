@@ -72,6 +72,7 @@ impl World {
             ));
         }
         self.workers[i] = Worker::Member;
+        self.stored[i] = true;
         self.watches.retain(|&(w, _), _| w != i);
         Ok(())
     }
@@ -195,6 +196,7 @@ fn admitter_comes_back(rule: Rule) -> Vec<Setting> {
                 frames,
                 losses: 0,
                 downs: 0,
+                one: false,
             });
         }
     }
@@ -248,6 +250,7 @@ fn members_that_come_back(
                 frames: false,
                 losses: 0,
                 downs: 0,
+                one: false,
             });
         }
     }
@@ -268,8 +271,10 @@ fn three_in_a_ring(rule: Rule) -> Vec<Setting> {
 }
 
 /// A worker in limbo whose admitter crashed joins again, so that it and
-/// the later start of its admitter, set to found, end in one group; set to
-/// wait or fail, they wait or fail as their settings say.
+/// the later start of its admitter end in one group, which that start
+/// resumes with its state, or founds without it, set to found; without
+/// its state and set to wait or fail, they wait or fail as their settings
+/// say. [`super::resume`] has every setting.
 #[test]
 fn a_worker_whose_admitter_crashed_before_it_entered_joins_again() {
     holds(&run(
@@ -385,6 +390,7 @@ fn admitter_dies(waiter: bool, rule: Rule) -> Vec<Setting> {
                 frames: false,
                 losses: 1,
                 downs: 0,
+                one: false,
             });
         }
     }

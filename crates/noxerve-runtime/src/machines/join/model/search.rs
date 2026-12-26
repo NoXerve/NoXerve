@@ -40,6 +40,52 @@ impl Hasher for Fingerprint {
     }
 }
 
+impl World {
+    /// Calls `f` with every report in the world.
+    fn reports(&mut self, mut f: impl FnMut(&mut Report)) {
+        for w in &mut self.workers {
+            if let Worker::Joining(join) | Worker::Admitted(join, ..) = w {
+                f(&mut join.report);
+                let asked = join.askers.values_mut();
+                let asks = join.addresses.iter_mut().filter_map(|a| match &mut a.at {
+                    At::Waiting(_, reports) => Some(reports),
+                    _ => None,
+                });
+                asked
+                    .chain(asks)
+                    .flat_map(Reports::values_mut)
+                    .for_each(&mut f);
+            }
+        }
+        for link in self.links.values_mut() {
+            if let Link::Open(frames) = link {
+                let reports = frames.iter_mut().flat_map(|(_, reports)| reports);
+                reports.for_each(&mut f);
+            }
+        }
+    }
+
+    /// Numbers the reports of each start from 1 on. Only their order
+    /// counts, so that worlds that differ in the numbers are one.
+    pub(super) fn renumber(&mut self) {
+        let mut numbers: Vec<(Start, u64)> = Vec::new();
+        self.reports(|r| numbers.push((r.of, r.number)));
+        numbers.sort_unstable();
+        numbers.dedup();
+        self.reports(|r| {
+            let first = numbers.partition_point(|n| n.0 < r.of);
+            let at = numbers.binary_search(&(r.of, r.number)).expect("a number");
+            r.number = (at - first) as u64 + 1;
+        });
+    }
+
+    pub(super) fn fingerprint(&self) -> u128 {
+        let mut h = Fingerprint(0x9E37_79B9_7F4A_7C15, 0xC2B2_AE3D_27D4_EB4F);
+        self.hash(&mut h);
+        u128::from(h.0) << 64 | u128::from(h.finish())
+    }
+}
+
 /// Runs `s` through every order of events: the states, or the first law
 /// that broke, with the events that led there.
 pub(super) fn explore(s: &Setting) -> Result<usize, String> {

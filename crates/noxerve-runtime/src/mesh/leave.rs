@@ -128,6 +128,9 @@ impl Mesh {
                     .into(),
             );
         }
+        if !self.is_passed() {
+            self.unrecord_group();
+        }
         self.halt();
         // The group hears no goodbye from a start that a later one passed:
         // the worker did not leave.

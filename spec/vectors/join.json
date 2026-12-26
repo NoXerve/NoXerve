@@ -1,0 +1,280 @@
+{
+  "about": "The decisions of a start that joins (docs/protocol.md, sections 2.5 and 9.7). Each case is a start, its founding (`fail`, `wait` or `found`), whether its data directory holds stored membership of its group (`stored`), and what each of its addresses answers each time it is asked: nothing (null), or `joining` with these reports, the answering start's own first, in the fields of the `joining` frame. `end` is what the start does once nothing more comes: `resumed` its group, `found` a group, `unreachable` (its join fails), `joined` or `refused` at an address, or null, when it waits. `founds` and `resumes` are what its own report says then. A report names the starts that can still admit its start (`on`); a set of starts is closed once each one's report is known and names only starts of the set.",
+  "cases": [
+    {
+      "answers": [
+        [
+          {
+            "number": 1,
+            "of": {
+              "incarnation": 1,
+              "worker": 2
+            },
+            "on": [
+              {
+                "incarnation": 1,
+                "worker": 1
+              }
+            ]
+          }
+        ]
+      ],
+      "end": "resumed",
+      "founding": "fail",
+      "founds": false,
+      "name": "with stored membership, set to fail: a start that depends on it is its only address, and it resumes",
+      "resumes": true,
+      "start": {
+        "incarnation": 1,
+        "worker": 1
+      },
+      "stored": true
+    },
+    {
+      "answers": [
+        [
+          {
+            "number": 1,
+            "of": {
+              "incarnation": 1,
+              "worker": 2
+            },
+            "on": [
+              {
+                "incarnation": 1,
+                "worker": 1
+              }
+            ]
+          }
+        ]
+      ],
+      "end": "resumed",
+      "founding": "wait",
+      "founds": false,
+      "name": "with stored membership, set to wait: it resumes",
+      "resumes": true,
+      "start": {
+        "incarnation": 1,
+        "worker": 1
+      },
+      "stored": true
+    },
+    {
+      "answers": [
+        [
+          {
+            "number": 1,
+            "of": {
+              "incarnation": 1,
+              "worker": 2
+            },
+            "on": [
+              {
+                "incarnation": 1,
+                "worker": 1
+              }
+            ]
+          }
+        ]
+      ],
+      "end": "resumed",
+      "founding": "found",
+      "founds": true,
+      "name": "with stored membership, set to found: it resumes",
+      "resumes": true,
+      "start": {
+        "incarnation": 1,
+        "worker": 1
+      },
+      "stored": true
+    },
+    {
+      "answers": [
+        [
+          {
+            "number": 1,
+            "of": {
+              "incarnation": 1,
+              "worker": 2
+            },
+            "on": [
+              {
+                "incarnation": 1,
+                "worker": 1
+              }
+            ]
+          }
+        ]
+      ],
+      "end": "unreachable",
+      "founding": "fail",
+      "founds": false,
+      "name": "without stored membership, set to fail: it fails",
+      "resumes": false,
+      "start": {
+        "incarnation": 1,
+        "worker": 1
+      },
+      "stored": false
+    },
+    {
+      "answers": [
+        [
+          {
+            "number": 1,
+            "of": {
+              "incarnation": 1,
+              "worker": 2
+            },
+            "on": [
+              {
+                "incarnation": 1,
+                "worker": 1
+              }
+            ],
+            "resumes": true
+          }
+        ]
+      ],
+      "end": null,
+      "founding": "fail",
+      "founds": false,
+      "name": "without stored membership, set to fail, and the start it reaches resumes: it waits",
+      "resumes": false,
+      "start": {
+        "incarnation": 1,
+        "worker": 1
+      },
+      "stored": false
+    },
+    {
+      "answers": [
+        [
+          {
+            "number": 1,
+            "of": {
+              "incarnation": 1,
+              "worker": 2
+            },
+            "on": [
+              {
+                "incarnation": 1,
+                "worker": 1
+              }
+            ],
+            "resumes": true
+          }
+        ]
+      ],
+      "end": null,
+      "founding": "found",
+      "founds": false,
+      "name": "set to found, and a start of a larger worker id resumes: it gives way",
+      "resumes": false,
+      "start": {
+        "incarnation": 1,
+        "worker": 1
+      },
+      "stored": false
+    },
+    {
+      "answers": [
+        [
+          {
+            "number": 1,
+            "of": {
+              "incarnation": 1,
+              "worker": 2
+            },
+            "on": [
+              {
+                "incarnation": 1,
+                "worker": 1
+              }
+            ],
+            "resumes": true
+          }
+        ]
+      ],
+      "end": "resumed",
+      "founding": "fail",
+      "founds": false,
+      "name": "with stored membership, and the start of a larger worker id resumes as well: the smaller resumes",
+      "resumes": true,
+      "start": {
+        "incarnation": 1,
+        "worker": 1
+      },
+      "stored": true
+    },
+    {
+      "answers": [
+        [
+          {
+            "number": 1,
+            "of": {
+              "incarnation": 1,
+              "worker": 2
+            },
+            "on": [
+              {
+                "incarnation": 1,
+                "worker": 3
+              }
+            ],
+            "resumes": true
+          }
+        ]
+      ],
+      "end": null,
+      "founding": "fail",
+      "founds": false,
+      "name": "with stored membership, and the start of a smaller worker id resumes as well: it gives way",
+      "resumes": false,
+      "start": {
+        "incarnation": 1,
+        "worker": 3
+      },
+      "stored": true
+    },
+    {
+      "answers": [
+        [
+          {
+            "number": 1,
+            "of": {
+              "incarnation": 1,
+              "worker": 2
+            },
+            "on": []
+          }
+        ]
+      ],
+      "end": null,
+      "founding": "fail",
+      "founds": false,
+      "name": "with stored membership, and a start of its set that does not depend on it: it waits",
+      "resumes": true,
+      "start": {
+        "incarnation": 1,
+        "worker": 1
+      },
+      "stored": true
+    },
+    {
+      "answers": [
+        null
+      ],
+      "end": null,
+      "founding": "fail",
+      "founds": false,
+      "name": "with stored membership, and nobody answers: it waits, and does not fail",
+      "resumes": true,
+      "start": {
+        "incarnation": 1,
+        "worker": 1
+      },
+      "stored": true
+    }
+  ]
+}

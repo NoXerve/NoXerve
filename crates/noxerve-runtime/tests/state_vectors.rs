@@ -21,9 +21,10 @@ use noxerve_runtime::wire::{
     self, Asks, Drain, Echo, EffectClaim, EffectDone, EffectWait, EpochAnswer, EpochClaim,
     EpochReply, EpochRequest, EpochValue, Frame, Hello, HoldCertificate, HoldFrame, HoldHolder,
     HoldKey, HoldMessage, HoldPeer, HoldProof, HoldRefusal, HoldReply, HoldRequest, HoldRound,
-    HoldSeal, HoldToken, HoldVote, Invoke, LocalHold, LocalHoldAnswer, LocalHoldOp, LocalHoldReply,
-    MapEntry, Recovered, RegisterAnswer, RegisterId, RegisterReply, RegisterRequest, RegisterTag,
-    Root, Start, StartGone, StateFrame, StateMessage, Target, WatchStart,
+    HoldSeal, HoldToken, HoldVote, Invoke, Joining, LocalHold, LocalHoldAnswer, LocalHoldOp,
+    LocalHoldReply, MapEntry, Recovered, RegisterAnswer, RegisterId, RegisterReply,
+    RegisterRequest, RegisterTag, Report, Root, Start, StartGone, StateFrame, StateMessage, Target,
+    WatchStart,
 };
 use noxerve_runtime::{PROOF_LABEL, PeerId, SharedSecret, Side, Value};
 use serde_json::{Value as Json, json};
@@ -189,6 +190,19 @@ fn entries() -> Vec<MapEntry> {
         },
     ]
 }
+
+/// The later start of the admitter of the watch frames below, which
+/// resumes its group (docs/protocol.md, section 2.5).
+const RESUMER: Start = Start {
+    worker: 0xfedc_ba98_7654_3210,
+    incarnation: 0x8000_0000_0000_0002,
+};
+
+/// The worker in limbo that it admitted, and that depends on it.
+const IN_LIMBO: Start = Start {
+    worker: 0x0123_4567_89ab_cdef,
+    incarnation: 0x8000_0000_0000_0001,
+};
 
 fn frames() -> Vec<(&'static str, Frame)> {
     vec![
@@ -563,6 +577,28 @@ fn frames() -> Vec<(&'static str, Frame)> {
                     incarnation: 0x8000_0000_0000_0001,
                 },
                 later: Some(0x8000_0000_0000_0002),
+            }),
+        ),
+        (
+            "joining from a later start of that worker, which holds stored membership of its group and resumes it, with the report of the worker in limbo that depends on it",
+            Frame::Joining(Joining {
+                id: 1,
+                reports: vec![
+                    Report {
+                        of: RESUMER,
+                        number: 2,
+                        founds: false,
+                        resumes: true,
+                        on: Some(vec![IN_LIMBO]),
+                    },
+                    Report {
+                        of: IN_LIMBO,
+                        number: 3,
+                        founds: false,
+                        resumes: false,
+                        on: Some(vec![RESUMER]),
+                    },
+                ],
             }),
         ),
         (

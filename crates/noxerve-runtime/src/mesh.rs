@@ -37,6 +37,7 @@ mod admission;
 mod direct;
 mod gossip;
 mod greet;
+mod group;
 mod invoke;
 pub(crate) mod leave;
 pub(crate) mod limbo;
@@ -234,6 +235,9 @@ pub(crate) struct Mesh {
     routed: routing::Routed,
     /// Told once the first view is complete.
     complete: OnceLock<Arc<tokio::sync::watch::Sender<bool>>>,
+    /// The data directory, if the worker has one: it records there that it
+    /// is in its group ([`Mesh::record_group`]).
+    record: OnceLock<crate::storage::StoragePath>,
     /// Woken when this worker's own join completes or it leaves: joins it
     /// was asked to answer meanwhile wait for it.
     in_group: Notify,
@@ -367,6 +371,7 @@ impl Mesh {
             )),
             routed: routing::Routed::default(),
             complete: OnceLock::new(),
+            record: OnceLock::new(),
             in_group: Notify::new(),
             limbo: Mutex::new(None),
             watches: Mutex::default(),
@@ -1252,6 +1257,7 @@ impl Mesh {
                 }
                 view::Output::Event(e) => self.events.emit(e),
                 view::Output::InGroup => {
+                    self.record_group();
                     self.in_group.notify_waiters();
                     self.check_watches(None);
                 }

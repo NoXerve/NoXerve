@@ -84,6 +84,9 @@ pub(crate) enum Rule {
     /// Planted: a founder does not tell the program what its founding
     /// waits on.
     Untold,
+    /// Planted: a start that holds stored membership of its group does as
+    /// its founding says, as one without: it fails or waits.
+    Unresumed,
 }
 
 impl Rule {
@@ -104,7 +107,8 @@ impl Rule {
             | Rule::Eager
             | Rule::Loud
             | Rule::Either
-            | Rule::Untold => closed,
+            | Rule::Untold
+            | Rule::Unresumed => closed,
             Rule::Joining => on(me).is_some(),
             Rule::Waiting => on(me).is_some_and(|w| w.into_iter().all(|s| on(s).is_some())),
         }
@@ -115,6 +119,7 @@ pub(super) fn config(worker: u64, founding: Founding) -> Config {
     Config {
         me: start(worker, 1),
         founding,
+        stored: false,
         attempts: ATTEMPTS,
         rule: Rule::Closed,
     }
@@ -132,6 +137,7 @@ pub(super) fn report(worker: u64, number: u64, on: Option<&[u64]>) -> Report {
         of: start(worker, 1),
         number,
         founds: false,
+        resumes: false,
         on: on.map(|on| on.iter().map(|&w| start(w, 1)).collect()),
     }
 }
@@ -184,6 +190,9 @@ struct Setting {
     losses: u32,
     /// The crashes of joining workers that stay down.
     downs: u32,
+    /// Whether the addresses of every worker lead to every other: then no
+    /// worker resumes or founds a group while another is in one.
+    one: bool,
 }
 
 /// One worker of the composite.
@@ -264,6 +273,10 @@ struct World {
     watches: BTreeMap<(usize, usize), bool>,
     losses: u32,
     downs: u32,
+    /// Whether each worker's data directory holds stored membership of the
+    /// group: a member's, until it comes back without its state or a later
+    /// start passes its line, and a worker's once it is in the group.
+    stored: Vec<bool>,
 }
 
 /// One event of the composite.
@@ -321,10 +334,13 @@ impl Setting {
         }
     }
 
-    fn join(&self, i: usize, incarnation: u64) -> Join {
+    /// The join of worker `i` as the start `incarnation`, with stored
+    /// membership of the group if `stored`.
+    fn join(&self, i: usize, incarnation: u64, stored: bool) -> Join {
         let config = Config {
             me: start(i as u64, incarnation),
             founding: self.founding(i).expect("a joining worker"),
+            stored,
             attempts: self.attempts,
             rule: self.rule,
         };
@@ -344,7 +360,7 @@ impl Setting {
         let mut world = World {
             workers: (0..n)
                 .map(|i| match self.founding[i] {
-                    Some(_) => Worker::Joining(self.join(i, 1)),
+                    Some(_) => Worker::Joining(self.join(i, 1, false)),
                     None => Worker::Member,
                 })
                 .collect(),
@@ -368,6 +384,7 @@ impl Setting {
             watches: BTreeMap::new(),
             losses: self.losses,
             downs: self.downs,
+            stored: self.founding.iter().map(Option::is_none).collect(),
         };
         for i in 0..n {
             if self.founding[i].is_some() {
@@ -514,7 +531,7 @@ impl World {
                         link => *link = Link::Open(VecDeque::from([(of, reports)])),
                     }
                 }
-                Output::Joined(_) | Output::Found => {
+                Output::Joined(_) | Output::Found | Output::Resumed => {
                     if let Output::Joined(place) = o
                         && self.stale == Some((i, place))
                     {
@@ -523,11 +540,9 @@ impl World {
                         return Err(format!("{j} admits the start before of {i}, now {now}"));
                     }
                     match o {
-                        Output::Found => self.in_hand(i, "founds")?,
+                        Output::Found => self.starts_group(s, i, "founds")?,
+                        Output::Resumed => self.starts_group(s, i, "resumes")?,
                         _ => self.unpassed(s, i)?,
-                    }
-                    if o == Output::Found {
-                        self.unawaited(i, "founds")?;
                     }
                     let by = |place| self.held.get(&(i, to(place))).copied();
                     let by = match o {
@@ -535,13 +550,6 @@ impl World {
                         _ => None,
                     };
                     self.held.retain(|&(w, _), _| w != i);
-                    if o == Output::Found {
-                        let others = self.admitters(s, i, false);
-                        if let Some(m) = self.in_a_group(&others) {
-                            return Err(format!("{i} founds, and {m} can still admit it"));
-                        }
-                        self.abandons(s, i, "founds")?;
-                    }
                     let opened: Vec<usize> = self
                         .links
                         .keys()
@@ -564,6 +572,7 @@ impl World {
                         self.admitted_by.insert(i, (through, start, incarnation));
                     }
                     if self.workers[i] == Worker::Member {
+                        self.stored[i] = true;
                         // Its answers to those that asked follow.
                         return Ok(());
                     }
@@ -580,6 +589,7 @@ impl World {
                     {
                         return Err(format!("{i} fails, and {m} can still admit it"));
                     }
+                    self.fails(i, &others)?;
                     self.workers[i] = Worker::Failed;
                     self.close(i);
                     return Ok(());
@@ -698,7 +708,8 @@ impl World {
                 self.incarnations[i] += 1;
                 self.starts[i] += 1;
                 self.revived.remove(&i);
-                self.workers[i] = Worker::Joining(s.join(i, self.incarnations[i]));
+                let stored = self.stored[i];
+                self.workers[i] = Worker::Joining(s.join(i, self.incarnations[i], stored));
                 self.input(s, i, Input::Start)
             }
             Event::Raise(i, j, past) => {
@@ -725,7 +736,9 @@ impl World {
             Event::Rise(j) if s.rising.is_some() => {
                 self.incarnations[j] += u64::from(!s.amnesia);
                 self.starts[j] += 1;
-                self.workers[j] = Worker::Joining(s.join(j, self.incarnations[j]));
+                self.stored[j] &= !s.amnesia;
+                let stored = self.stored[j];
+                self.workers[j] = Worker::Joining(s.join(j, self.incarnations[j], stored));
                 self.input(s, j, Input::Start)
             }
             Event::Rise(j) => {
@@ -803,7 +816,8 @@ impl World {
 
     /// Where no event is left, nobody that can reach a group, or a worker
     /// that may found one, waits outside it, and nobody set to fail waits
-    /// but for an address that only an answer settles. A worker still in
+    /// but for an address that only an answer settles, or for a start that
+    /// holds its group's state; and [`World::resumes_where_it_can`]. A worker still in
     /// limbo then waits as [`World::waits_to_enter`] allows, for a group it
     /// cannot enter: it is in none.
     fn settled(&self, s: &Setting) -> Result<(), String> {
@@ -822,55 +836,12 @@ impl World {
             if let Some(j) = member.or_else(|| self.founder(s, &others)) {
                 return Err(format!("{i} waits for ever, and can reach {j}"));
             }
-            if s.founding[i] == Some(Founding::Fail) && !join.keeps() {
+            let state = others.iter().any(|&j| self.holds_state(j));
+            if s.founding[i] == Some(Founding::Fail) && !join.keeps() && !state {
                 return Err(format!("{i} is set to fail, and waits for ever"));
             }
         }
-        Ok(())
-    }
-
-    /// Calls `f` with every report in the world.
-    fn reports(&mut self, mut f: impl FnMut(&mut Report)) {
-        for w in &mut self.workers {
-            if let Worker::Joining(join) | Worker::Admitted(join, ..) = w {
-                f(&mut join.report);
-                let asked = join.askers.values_mut();
-                let asks = join.addresses.iter_mut().filter_map(|a| match &mut a.at {
-                    At::Waiting(_, reports) => Some(reports),
-                    _ => None,
-                });
-                asked
-                    .chain(asks)
-                    .flat_map(Reports::values_mut)
-                    .for_each(&mut f);
-            }
-        }
-        for link in self.links.values_mut() {
-            if let Link::Open(frames) = link {
-                let reports = frames.iter_mut().flat_map(|(_, reports)| reports);
-                reports.for_each(&mut f);
-            }
-        }
-    }
-
-    /// Numbers the reports of each start from 1 on. Only their order
-    /// counts, so that worlds that differ in the numbers are one.
-    fn renumber(&mut self) {
-        let mut numbers: Vec<(Start, u64)> = Vec::new();
-        self.reports(|r| numbers.push((r.of, r.number)));
-        numbers.sort_unstable();
-        numbers.dedup();
-        self.reports(|r| {
-            let first = numbers.partition_point(|n| n.0 < r.of);
-            let at = numbers.binary_search(&(r.of, r.number)).expect("a number");
-            r.number = (at - first) as u64 + 1;
-        });
-    }
-
-    fn fingerprint(&self) -> u128 {
-        let mut h = Fingerprint(0x9E37_79B9_7F4A_7C15, 0xC2B2_AE3D_27D4_EB4F);
-        self.hash(&mut h);
-        u128::from(h.0) << 64 | u128::from(h.finish())
+        self.resumes_where_it_can(s)
     }
 }
 
@@ -933,6 +904,7 @@ fn sweep_settings(
             frames: false,
             losses: 0,
             downs: 0,
+            one: false,
         }));
     }
     settings
@@ -942,6 +914,7 @@ mod found;
 mod raised;
 mod random;
 mod rejoin;
+mod resume;
 mod search;
 mod sweeps;
 mod watch;

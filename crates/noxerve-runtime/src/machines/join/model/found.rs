@@ -46,6 +46,7 @@ fn two_founders(rule: Rule) -> Setting {
         frames: false,
         losses: 0,
         downs: 0,
+        one: false,
     }
 }
 

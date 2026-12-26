@@ -390,3 +390,118 @@ fn a_worker_that_joins_again_on_a_members_word_keeps_its_admitters_address() {
         [Output::Pause(0), Output::Refused(0)]
     );
 }
+
+/// Worker 1, set to `founding` and holding stored membership of its group
+/// if `stored`, joins through one address, whose worker 2 answers that it
+/// joins, depends on 1, and resumes if `resumes`: the outputs after it.
+fn beside(founding: Founding, stored: bool, resumes: bool) -> Vec<Output> {
+    let config = Config {
+        stored,
+        ..config(1, founding)
+    };
+    let mut join = Join::new(config, vec![0]);
+    step(&mut join, Input::Start);
+    let reports = vec![Report {
+        resumes,
+        ..report(2, 1, Some(&[1]))
+    }];
+    let joining = Input::Joining {
+        at: 0,
+        from: start(2, 1),
+        reports,
+    };
+    step(&mut join, joining)
+}
+
+fn ends(out: &[Output]) -> Option<&Output> {
+    out.iter().find(|o| {
+        matches!(
+            o,
+            Output::Joined(_)
+                | Output::Found
+                | Output::Resumed
+                | Output::Unreachable(_)
+                | Output::Refused(_)
+        )
+    })
+}
+
+/// A start that holds stored membership of its group resumes it once its
+/// set is closed and a start of it depends on it, whatever its founding;
+/// one without fails, waits or founds by its founding, as before.
+#[test]
+fn a_start_with_stored_membership_resumes_its_group_with_a_start_that_depends_on_it() {
+    for founding in [Founding::Fail, Founding::Wait, Founding::Found] {
+        let out = beside(founding, true, false);
+        assert_eq!(ends(&out), Some(&Output::Resumed), "{founding:?}");
+    }
+    let out = beside(Founding::Fail, false, false);
+    assert!(
+        matches!(ends(&out), Some(Output::Unreachable(_))),
+        "{out:?}"
+    );
+    assert_eq!(ends(&beside(Founding::Wait, false, false)), None);
+    let out = beside(Founding::Found, false, false);
+    assert_eq!(ends(&out), Some(&Output::Found));
+}
+
+/// A start set to fail does not fail while a start of its set resumes: it
+/// waits to be admitted by it. One set to found gives way to it, though its
+/// worker id is the smaller: a resumer ranks before every founder. Of two
+/// resumers that depend on each other, the one of the smaller worker id
+/// resumes, and the other gives way.
+#[test]
+fn a_resumer_ranks_before_founders_and_the_smaller_of_two_resumes() {
+    assert_eq!(ends(&beside(Founding::Fail, false, true)), None);
+    assert_eq!(ends(&beside(Founding::Found, false, true)), None);
+    let out = beside(Founding::Fail, true, true);
+    assert_eq!(ends(&out), Some(&Output::Resumed));
+    // Worker 2 hears worker 1 resume, and gives way.
+    let config = Config {
+        stored: true,
+        ..config(2, Founding::Fail)
+    };
+    let mut join = Join::new(config, vec![0]);
+    step(&mut join, Input::Start);
+    let joining = Input::Joining {
+        at: 0,
+        from: start(1, 1),
+        reports: vec![Report {
+            resumes: true,
+            ..report(1, 1, Some(&[2]))
+        }],
+    };
+    assert_eq!(ends(&step(&mut join, joining)), None);
+    assert_eq!(join.yields, Some(start(1, 1)));
+}
+
+/// A start that holds stored membership of its group, and whose set holds
+/// no start that depends on it, neither resumes nor fails: it waits.
+#[test]
+fn a_start_with_stored_membership_and_nobody_that_depends_on_it_waits() {
+    let config = Config {
+        stored: true,
+        ..config(1, Founding::Fail)
+    };
+    let (asked, end) = {
+        let mut join = Join::new(config, vec![0, 1]);
+        let mut asked = 0;
+        let mut inputs = VecDeque::from([Input::Start]);
+        let mut end = None;
+        while let Some(input) = inputs.pop_front() {
+            for o in step(&mut join, input) {
+                match o {
+                    Output::Ask(i) if asked < 100 => {
+                        asked += 1;
+                        inputs.push_back(silent(i));
+                    }
+                    Output::Pause(i) => inputs.push_back(Input::Paused(i)),
+                    Output::Ask(_) | Output::Drop(_) | Output::Answer(..) | Output::Waits(_) => {}
+                    o => end = Some(o),
+                }
+            }
+        }
+        (asked, end)
+    };
+    assert_eq!((asked > 0, end), (true, None));
+}

@@ -343,8 +343,12 @@ impl Task {
                     self.entered(mesh, at, admitted, by);
                 }
                 join::Output::Waits(on) => self.config.founder.tell(on, Some(&mesh.events)),
-                join::Output::Found => {
+                // A start in limbo that holds stored membership of its
+                // group resumes it as one set to found founds a group: with
+                // the seed it was admitted with, which is that group's.
+                join::Output::Found | join::Output::Resumed => {
                     self.stop();
+                    mesh.record_group();
                     mesh.relist(None);
                     mesh.step_view_then(view::Input::Join(Vec::new()), || {
                         mesh.in_group.notify_waiters();

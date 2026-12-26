@@ -57,6 +57,7 @@ impl World {
             return Ok(());
         }
         self.incarnations[j] = incarnation + 1;
+        self.stored[j] = false;
         self.held.retain(|&(w, _), _| w != j);
         let incarnation = incarnation + 1;
         self.input(

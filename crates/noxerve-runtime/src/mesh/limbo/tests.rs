@@ -19,6 +19,7 @@ fn in_limbo(mesh: &Arc<Mesh>, admitter: wire::Start) -> Task {
         join::Config {
             me,
             founding: Founding::Wait,
+            stored: false,
             attempts: join::ATTEMPTS,
             rule: join::model::Rule::Closed,
         },
@@ -39,6 +40,7 @@ fn in_limbo(mesh: &Arc<Mesh>, admitter: wire::Start) -> Task {
         secret: None,
         credentials: None,
         founding: Founding::Wait,
+        stored: None,
         addrs: addrs.clone(),
         founder: Default::default(),
         draw: 0,

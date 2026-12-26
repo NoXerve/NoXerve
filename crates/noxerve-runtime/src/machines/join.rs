@@ -22,6 +22,17 @@
 //! all but one give way, for good, and one whose founding waits says on
 //! what, so that the program may force it ([`Input::Force`]).
 //!
+//! A start that holds stored membership of its group ([`Config::stored`])
+//! **resumes** that group instead, whatever its founding, once its set is
+//! closed and a start of its set depends on it: the group goes on through
+//! a start that was in it, so resuming founds nothing (protocol.md,
+//! section 2.5). Its report says that it resumes, so that the starts that
+//! depend on it wait for it rather than fail; it ranks before every start
+//! set to found, and of two that hold stored membership and reach each
+//! other the one of the smaller start resumes, the other gives way to it.
+//! It never fails by a closed set: it waits until it resumes or is
+//! admitted.
+//!
 //! A member that knows a later start of the worker refuses it
 //! (protocol.md, section 2.5). The worker then goes on as a start after
 //! that one, which it is from that step on: it asks that member again at
@@ -137,6 +148,10 @@ pub(crate) enum Output {
     Joined(usize),
     /// The join is over: this worker starts a group.
     Found,
+    /// The join is over: this worker resumes the group that its data
+    /// directory holds membership of, with the starts that depend on it
+    /// (protocol.md, section 2.5).
+    Resumed,
     /// The join is over: the worker at this address refused, and no other
     /// admits.
     Refused(usize),
@@ -191,6 +206,9 @@ pub(crate) struct Config {
     pub(crate) me: Start,
     /// What it does once its set is closed.
     pub(crate) founding: Founding,
+    /// Whether it holds stored membership of its group: it resumes that
+    /// group rather than fail or found, and never fails by a closed set.
+    pub(crate) stored: bool,
     /// The attempts that settle an address: [`ATTEMPTS`].
     pub(crate) attempts: u32,
     /// The rule the machine founds by, to plant a wrong one.
@@ -267,10 +285,18 @@ fn forget(root: Start, known: &mut Reports) {
 impl Join {
     /// A join through `addresses` addresses, asked in `order`.
     pub(crate) fn new(config: Config, order: Vec<usize>) -> Self {
+        // Planted: a start that holds stored membership of its group does
+        // as its founding says, as one without.
+        #[cfg(test)]
+        let config = Config {
+            stored: config.stored && config.rule != model::Rule::Unresumed,
+            ..config
+        };
         let report = Report {
             of: config.me,
             number: 1,
             founds: config.founding == Founding::Found,
+            resumes: config.stored,
             on: None,
         };
         Self {
@@ -407,10 +433,14 @@ impl Join {
             ..self.config.me
         };
         self.config.me = me;
+        // The state of the line of starts it was is set aside: it holds no
+        // stored membership any more.
+        self.config.stored = false;
         self.report = Report {
             of: me,
             number: 1,
             founds: self.report.founds,
+            resumes: false,
             on: None,
         };
         let asked = true;
@@ -498,48 +528,50 @@ impl Join {
         }
     }
 
-    /// Ends the join if nobody can admit this worker any more.
+    /// Ends the join if nobody can admit this worker any more: it resumes
+    /// its group, founds one, fails or waits.
     fn decide(&mut self, known: &Reports, out: &mut Vec<Output>) {
         let me = self.config.me;
         let (set, closed) = closure(me, known);
         #[cfg(test)]
         let closed = self.config.rule.closed(closed, me, known);
-        if self.config.founding == Founding::Found {
-            return self.found(&set, closed, known, out);
+        if self.config.stored || self.config.founding == Founding::Found {
+            return self.claim(&set, closed, known, out);
         }
-        if !closed {
+        if !closed || self.config.founding != Founding::Fail {
             return;
         }
-        let mut founders = set
+        // It waits while a start it depends on may still found or resume.
+        let claims = |r: &Report| r.founds || r.resumes;
+        let mut claimants = set
             .iter()
-            .filter(|&&s| s != me && known.get(&s).is_some_and(|r| r.founds));
-        match self.config.founding {
-            Founding::Found => {}
-            Founding::Fail => {
-                if founders.next().is_none() {
-                    self.end = Some(End::Failed);
-                    out.push(match self.refused {
-                        Some(i) => Output::Refused(i),
-                        None => Output::Unreachable(self.why()),
-                    });
-                }
-            }
-            Founding::Wait => {}
+            .filter(|&&s| s != me && known.get(&s).is_some_and(claims));
+        if claimants.next().is_none() {
+            self.end = Some(End::Failed);
+            out.push(match self.refused {
+                Some(i) => Output::Refused(i),
+                None => Output::Unreachable(self.why()),
+            });
         }
     }
 
-    /// A worker set to found gives way to the smallest start of its set
-    /// that says it founds, if that start is smaller than its own, and
-    /// from then on says itself that it does not found: others may have
-    /// founded by that word, so it never takes it back, and it founds only
-    /// if the program forces it. A start no later start of its worker
-    /// passes, as far as this worker knows, is counted; its own earlier
-    /// ones are not. It founds once its set is closed, it gives way to
-    /// nobody, and no other start of the set says it founds. A start gives
-    /// way only to a smaller one, in the order of worker id, then
-    /// incarnation: no start gives way to itself through others, and the
-    /// smallest of a set gives way to none.
-    fn found(
+    /// A start that holds stored membership of its group resumes it, and
+    /// one set to found founds a group (protocol.md, sections 2.5 and
+    /// 9.7). Each claims so in its report, and gives way to the first start
+    /// of its set that claims it too, if that start ranks before its own:
+    /// a start that resumes before one that founds, then in the order of
+    /// worker id and incarnation. From then on it claims nothing, for good:
+    /// others may have gone by that word. A start no later start of its
+    /// worker passes, as far as this worker knows, is counted; its own
+    /// earlier ones are not. As ranks only go down, no start gives way to
+    /// itself through others, and the first of a set gives way to none.
+    ///
+    /// Once its set is closed and it gave way to nobody, a start that holds
+    /// stored membership resumes if a start of its set depends on it,
+    /// directly or through others: it continues its group with them. Else,
+    /// set to found, it founds once no other start of its set claims to;
+    /// otherwise it waits, and never fails, as its group lives on in it.
+    fn claim(
         &mut self,
         set: &BTreeSet<Start>,
         closed: bool,
@@ -547,29 +579,36 @@ impl Join {
         out: &mut Vec<Output>,
     ) {
         let me = self.config.me;
+        let founder = self.config.founding == Founding::Found;
         let passed = |y: &Start| {
             known.keys().any(|s| {
                 s.worker == y.worker
                     && noxerve_replication::starts_after(s.incarnation, y.incarnation)
             })
         };
-        let others: BTreeSet<Start> = set
+        // The rank of a claim: resuming first.
+        let rank = |r: &Report| match (r.resumes, r.founds) {
+            (true, _) => Some(0),
+            (false, true) => Some(1),
+            (false, false) => None,
+        };
+        let others: BTreeSet<(u8, Start)> = set
             .iter()
             .filter(|&s| s.worker != me.worker && !passed(s))
-            .filter(|s| known.get(s).is_some_and(|r| r.founds))
-            .copied()
+            .filter_map(|s| Some((rank(known.get(s)?)?, *s)))
             .collect();
+        let mine = (u8::from(!self.config.stored), me);
         #[cfg(test)]
         let rule = self.config.rule;
         #[cfg(test)]
-        if rule == model::Rule::Eager {
+        if rule == model::Rule::Eager && !self.config.stored {
             // Planted: the rule before, by which of two founders that
             // depend on each other the smaller founds, and one that
             // depends on another in one direction alone waits for it.
             if closed
                 && others
                     .iter()
-                    .all(|&f| me < f && closure(f, known).0.contains(&me))
+                    .all(|&(_, f)| me < f && closure(f, known).0.contains(&me))
             {
                 self.end = Some(End::InGroup);
                 out.push(Output::Found);
@@ -577,25 +616,40 @@ impl Join {
             return;
         }
         if self.yields.is_none() {
-            let to = others.first().copied().filter(|&s| s < me);
+            let to = others.first().copied().filter(|&o| o < mine);
             #[cfg(test)]
             let to = match rule {
                 model::Rule::Either => others.first().copied(),
                 _ => to,
             };
-            self.yields = to;
+            self.yields = to.map(|(_, s)| s);
         }
-        if closed && self.yields.is_none() && others.is_empty() {
+        let free = self.yields.is_none();
+        let depended = || {
+            set.iter()
+                .any(|s| s.worker != me.worker && !passed(s) && closure(*s, known).0.contains(&me))
+        };
+        if self.config.stored && closed && free && depended() {
+            self.end = Some(End::InGroup);
+            out.push(Output::Resumed);
+            return;
+        }
+        if founder && closed && free && others.is_empty() {
             self.end = Some(End::InGroup);
             out.push(Output::Found);
             return;
         }
-        let founds = self.yields.is_none();
+        let founds = founder && free;
         #[cfg(test)]
-        let founds = founds || rule == model::Rule::Loud;
-        if founds != self.report.founds {
+        let founds = founds || (founder && rule == model::Rule::Loud);
+        let resumes = self.config.stored && free;
+        if (founds, resumes) != (self.report.founds, self.report.resumes) {
             self.report.founds = founds;
+            self.report.resumes = resumes;
             self.report.number += 1;
+        }
+        if !founder {
+            return;
         }
         let open = || {
             set.iter()
@@ -604,7 +658,7 @@ impl Join {
         };
         let waits = self
             .yields
-            .or_else(|| others.first().copied())
+            .or_else(|| others.first().map(|&(_, s)| s))
             .or_else(open);
         #[cfg(test)]
         let waits = waits.filter(|_| rule != model::Rule::Untold);
@@ -794,3 +848,5 @@ impl Machine for Join {
 pub(crate) mod model;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod vectors;

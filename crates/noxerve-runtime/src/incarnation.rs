@@ -189,6 +189,11 @@ fn set_aside(dir: &StoragePath, known: Incarnation) -> std::io::Result<()> {
             dir.join(name).rename(&aside.join(name))?;
         }
     }
+    // And the group it was in: it holds no membership of it any more.
+    let group = dir.join(crate::stored::FILE);
+    if group.read()?.is_some() {
+        group.rename(&aside.join(crate::stored::FILE))?;
+    }
     Ok(())
 }
 

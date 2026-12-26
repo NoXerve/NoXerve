@@ -104,6 +104,7 @@ mod sim;
 pub mod spaces;
 mod starts;
 mod storage;
+mod stored;
 #[cfg(test)]
 mod testdata;
 mod values;

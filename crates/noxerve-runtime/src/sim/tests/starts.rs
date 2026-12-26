@@ -153,6 +153,16 @@ fn start_in(
     (through, founding): (&[u64], Founding),
     then: impl FnOnce(&Group, &Worker) + Send + 'static,
 ) {
+    start_seeded(group, machine, (through, founding, None), then);
+}
+
+/// [`start_in`], with the placement seed `seed` for a group it starts.
+fn start_seeded(
+    group: &Group,
+    machine: u64,
+    (through, founding, seed): (&[u64], Founding, Option<&[u8]>),
+    then: impl FnOnce(&Group, &Worker) + Send + 'static,
+) {
     let world = &group.world;
     let key = World::key(machine);
     let home = world.home(machine, &key);
@@ -164,6 +174,9 @@ fn start_in(
         .data_dir("data")
         .register("marks")
         .driver(home.driver());
+    if let Some(seed) = seed {
+        builder = builder.seed(seed);
+    }
     for through in through {
         builder = builder.join(format!("quic://127.0.0.1:{through}"));
     }
@@ -190,8 +203,8 @@ fn in_limbo(group: &Group, worker: &Worker) {
 /// or with an empty one. Worker 2 admits nobody before it is in the group:
 /// once the start that admitted it is gone, it joins again through worker
 /// 1's address, and the two end in one group, which the later start of
-/// worker 1 founds. The start without its state passes the one worker 2
-/// knew.
+/// worker 1 resumes with its directory, and founds without. The start
+/// without its state passes the one worker 2 knew.
 #[test]
 fn a_worker_whose_admitter_crashed_before_it_had_the_list_joins_again() {
     let (seeds, _) = seeds();
@@ -487,6 +500,60 @@ fn a_founding_that_waits_on_a_founder_down_for_good_is_forced() {
             let mut ids = vec![id(large), id(3)];
             ids.sort_unstable();
             assert_eq!(group.worker(large).unwrap().peers(), ids, "seed {seed}");
+        });
+    }
+}
+
+/// The case of protocol.md, section 2.5. Worker 1 founds a group with a
+/// seed of its own, and worker 2 joins it; 2 loses its data directory and
+/// joins again through 1, set to fail, and 1 crashes once it has admitted
+/// it, before 2 has the group's list. 1 starts again with its directory,
+/// through 2 alone, set to fail and with no seed: it holds stored
+/// membership of the group, and 2 waits for it in limbo, so it resumes the
+/// group, with the group's seed. 2 takes no admission of another group:
+/// the two end in one group, and neither start fails.
+#[test]
+fn a_member_with_its_state_whose_only_address_waits_for_it_in_limbo_resumes_the_group() {
+    const SEED: &[u8] = b"a seed of its own";
+    let (seeds, _) = seeds();
+    for seed in seeds {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            let g = &group;
+            let up = move |machine: u64| move || g.worker(machine).is_some();
+            let sees = move |machines: &[u64]| {
+                let n = machines.len();
+                (machines.iter()).all(|&m| g.worker(m).is_some_and(|w| w.peers().len() == n))
+            };
+            start_seeded(g, 1, (&[], Founding::Fail, Some(SEED)), |_, _| {});
+            group.until("worker 1 is up", up(1)).await;
+            start_in(g, 2, (&[1], Founding::Fail), |_, _| {});
+            group
+                .until("workers 1 and 2 see each other", || sees(&[1, 2]))
+                .await;
+            let record = std::path::Path::new("data").join(crate::stored::FILE);
+            let hex = format!("{}\n", crate::hold::hex(SEED));
+            for m in [1, 2] {
+                let files = group.world.files(m);
+                assert_eq!(
+                    files.get(&record),
+                    Some(&hex.clone().into_bytes()),
+                    "seed {seed}"
+                );
+            }
+            group.crash(2);
+            group.world.set_files(2, BTreeMap::new());
+            start_in(g, 2, (&[1], Founding::Fail), |group, worker| {
+                group.crash(1);
+                in_limbo(group, worker);
+            });
+            group.until("worker 2 is up", up(2)).await;
+            start_in(g, 1, (&[2], Founding::Fail), |_, _| {});
+            group.until("worker 1 is up again", up(1)).await;
+            group
+                .until("workers 1 and 2 see each other again", || sees(&[1, 2]))
+                .await;
         });
     }
 }

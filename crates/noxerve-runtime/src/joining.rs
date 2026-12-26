@@ -59,6 +59,10 @@ pub(crate) struct Config {
     pub(crate) secret: Option<SharedSecret>,
     pub(crate) credentials: Option<Credentials>,
     pub(crate) founding: Founding,
+    /// The placement seed of the group that the data directory holds
+    /// membership of, if it does: the worker resumes that group rather
+    /// than fail or found (docs/protocol.md, section 2.5).
+    pub(crate) stored: Option<Vec<u8>>,
     /// The addresses to join through.
     pub(crate) addrs: Vec<String>,
     pub(crate) founder: Founder,
@@ -112,6 +116,8 @@ pub(crate) struct Joined {
     /// Admitted, the worker is in limbo until a worker of the group gives
     /// it the list: the mesh goes on with this join meanwhile.
     pub(crate) limbo: Option<Limbo>,
+    /// The seed of the group the worker resumes, if it does.
+    pub(crate) resumed: Option<Vec<u8>>,
 }
 
 /// How a join ended, or why it did not end well.
@@ -313,6 +319,7 @@ impl Task {
                     incarnation: taken.get(),
                 },
                 founding: config.founding,
+                stored: config.stored.is_some(),
                 attempts: ATTEMPTS,
                 #[cfg(test)]
                 rule: join::model::Rule::Closed,
@@ -472,7 +479,10 @@ impl Task {
         // worker has nothing to say.
         taken.raise(self.config.driver.platform(), known)?;
         let incarnation = taken.get();
-        Arc::make_mut(&mut self.config).hello.incarnation = Some(incarnation);
+        let config = Arc::make_mut(&mut self.config);
+        config.hello.incarnation = Some(incarnation);
+        // What the line of starts stored was set aside with its state.
+        config.stored = None;
         // Those of the start before count for nothing.
         self.admitted.clear();
         let asked = |l: &Taken| matches!(l.stage, Stage::Asked(_));
@@ -524,6 +534,16 @@ impl Task {
                     self.ended(Some((self.config.addrs[at].clone(), admitted)), from);
                 }
                 join::Output::Found => self.ended(None, None),
+                join::Output::Resumed => {
+                    let taken = self.taken.take().expect("a join ends once");
+                    let resumed = self.config.stored.clone();
+                    self.end(Ok(Joined {
+                        taken,
+                        through: None,
+                        limbo: None,
+                        resumed,
+                    }));
+                }
                 join::Output::Waits(on) => self.config.founder.tell(on, None),
                 join::Output::Refused(at) => {
                     let refused = self.refusals.remove(&at).expect("the refusal");
@@ -558,6 +578,7 @@ impl Task {
             taken,
             through,
             limbo,
+            resumed: None,
         }));
     }
 

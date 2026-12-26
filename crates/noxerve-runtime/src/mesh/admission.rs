@@ -154,6 +154,7 @@ mod tests {
         let config = join::Config {
             me,
             founding: crate::Founding::Wait,
+            stored: false,
             attempts: ATTEMPTS,
             rule: join::model::Rule::Closed,
         };
@@ -177,6 +178,7 @@ mod tests {
             secret: None,
             credentials: None,
             founding: crate::Founding::Wait,
+            stored: None,
             addrs: vec![addr.clone()],
             founder: Default::default(),
             draw: 0,

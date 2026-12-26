@@ -702,6 +702,12 @@ impl WorkerBuilder {
     /// for. Of several set to [`Founding::Found`] that reach each other,
     /// one starts the group, and one that gives way may wait: see
     /// [`Founder`]. If none reaches another, each starts its own.
+    ///
+    /// A worker whose [data directory](Self::data_dir) holds stored
+    /// membership of its group, as one that was in it and comes back with
+    /// its directory, resumes that group instead, whatever this says, once
+    /// a worker that waits for it can be admitted by nobody else; it never
+    /// fails for want of an admission (docs/protocol.md, section 2.5).
     pub fn founding(mut self, founding: Founding) -> Self {
         self.founding = founding;
         self
@@ -1076,6 +1082,9 @@ impl WorkerBuilder {
         }
         let taken = crate::incarnation::take(driver.platform(), data_dir.as_ref())?;
         let starts = Arc::new(KnownStarts::open(data_dir.as_ref())?);
+        // Read once the state of a line of starts that was passed is set
+        // aside, with this record.
+        let stored = crate::stored::read(data_dir.as_ref())?;
 
         if self.listen.is_empty() {
             self.listen
@@ -1123,6 +1132,7 @@ impl WorkerBuilder {
                 } else {
                     self.founding
                 },
+                stored,
                 addrs: std::mem::take(&mut self.join),
                 founder: self.tell_founder(),
                 draw,
@@ -1166,16 +1176,18 @@ impl WorkerBuilder {
             taken,
             through,
             limbo,
+            resumed,
         } = door.joined().await?;
         let incarnation = taken.get();
         let (seeds, admitted) = match through {
             Some((addr, answer)) => (vec![addr], Some(answer)),
             None => (Vec::new(), None),
         };
-        let seed = match (&admitted, self.seed.take()) {
-            (Some(a), _) => a.seed.clone(),
-            (None, Some(seed)) => seed,
-            (None, None) => self.service.as_bytes().to_vec(),
+        // A worker that resumes its group goes on with that group's seed.
+        let seed = match (&admitted, resumed, self.seed.take()) {
+            (Some(a), _, _) => a.seed.clone(),
+            (None, Some(seed), _) | (None, None, Some(seed)) => seed,
+            (None, None, None) => self.service.as_bytes().to_vec(),
         };
 
         let me = serve::worker_id(&key.peer_id());
@@ -1263,6 +1275,14 @@ impl WorkerBuilder {
             mesh.state.lost_state()?;
         }
         taken.settle()?;
+        // In its group from now on, as its founder or by resuming it; one
+        // that was admitted records it once it has the group's list.
+        if let Some(dir) = &data_dir {
+            mesh.record_in(dir.clone());
+        }
+        if admitted.is_none() {
+            mesh.record_group();
+        }
         if mesh.state.is_amnesic() {
             // One that joins nobody asks every worker it has heard of.
             let others = match &admitted {
