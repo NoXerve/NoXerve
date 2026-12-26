@@ -68,5 +68,6 @@ The checks go further than comparing outputs:
 ## Notes
 
 - The package digest in `pkg.json` is the hash of the tar stream, not of the compressed file, so an implementation with another Zstandard encoder matches it too.
+- The two components of the tiny package in `pkg.json` are pinned, and its generator takes them from the file instead of building them again. Built again from the platform WIT, they come out with other bytes whenever the WIT grows or wit-component's version changes, and that would move the package's digest and the signature in `signing.json` while packing stayed the same. CI generates `pkg.json` twice and checks that both runs give the committed file byte for byte.
 - `datatype.json` decode cases record what the reference decoder does with non-canonical input. Senders must produce the canonical `encode` bytes; matching the lenient decode cases is optional (specification, section 5.4).
 - Large values in JSON: worker and node identifiers in `placement.json` and `select.json` stay below 2^53, an infinite cost in `select.json` is the text `"infinite"`, and 128-bit weighted scores and 64-bit `h` values are hex strings, so that every JSON parser reads them exactly. `fencing.json` uses the full 64-bit range for stamps (up to 18446744073709551615); read it with a parser that keeps 64-bit integers.
