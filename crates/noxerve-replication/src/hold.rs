@@ -522,6 +522,9 @@ struct Round {
     votes: Vec<SignedVote>,
     /// The incarnation of each voter whose answer counts.
     lives: BTreeMap<WorkerId, Incarnation>,
+    /// Voters whose answer a recovery ended: they are asked again, in the
+    /// lifetime they run now. No other event would ask them.
+    fenced: BTreeSet<WorkerId>,
     /// The voters that asked for the certificate: what is sent to them
     /// carries it.
     shown: BTreeSet<WorkerId>,
@@ -547,6 +550,7 @@ impl Round {
             spoke: BTreeSet::new(),
             votes: Vec::new(),
             lives: BTreeMap::new(),
+            fenced: BTreeSet::new(),
             shown: BTreeSet::new(),
         }
     }
@@ -564,6 +568,7 @@ impl Round {
         self.lives.remove(&voter);
         self.yes.remove(&voter);
         self.no.remove(&voter);
+        self.fenced.insert(voter);
         if let Some(key) = key {
             self.votes.retain(|v| v.seal.key != key);
         }
@@ -869,7 +874,9 @@ impl HoldCandidate {
     /// that the voter recorded. A reply from a voter's lifetime that a
     /// known recovery ended counts for nothing, and one counted in the
     /// round under way is dropped: before it lost its state, the voter may
-    /// have answered what it no longer knows of. Callers that never pass
+    /// have answered what it no longer knows of. The voter is asked again
+    /// as the reply is handled ([`handle`](Self::handle)): nothing else
+    /// would ask it, and the round may need it. Callers that never pass
     /// lifetimes count every reply.
     pub fn lifetime_of(
         &mut self,
@@ -1490,6 +1497,9 @@ impl HoldCandidate {
         }
         self.take_word(from, &reply);
         out.extend(self.make_way_for_unreleased());
+        // A voter whose answer a recovery ended is asked again.
+        let fenced = self.round_mut().map(|r| std::mem::take(&mut r.fenced));
+        out.extend(self.ask(fenced.unwrap_or_default()));
         out
     }
 
