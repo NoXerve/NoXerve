@@ -1155,8 +1155,8 @@ impl Mesh {
         self.reach(addr).await.map_err(|u| u.failure)
     }
 
-    /// How many wait for a dial to member `id`, or dial it now (tests
-    /// only).
+    /// How many dials to member `id` are under way (tests only): those
+    /// that come meanwhile share one.
     #[cfg(test)]
     pub(crate) fn outstanding_dials(&self, id: WorkerId) -> usize {
         let addr = self.with_membership(|m| m.member(id).map(|m| m.addr.to_string()));
@@ -1178,8 +1178,6 @@ impl Mesh {
             failure,
             unreachable: true,
         };
-        #[cfg(test)]
-        let _counted = Reaching::new(&self.reaching, addr);
         let gate = self
             .dials
             .lock()
@@ -1187,12 +1185,24 @@ impl Mesh {
             .entry(addr.to_string())
             .or_default()
             .clone();
-        let _turn = gate.lock().await;
+        // One dial at a time per address, shared: one that comes while
+        // another is under way takes that one's outcome, and dials nothing.
+        let (_turn, shared) = match gate.try_lock() {
+            Ok(turn) => (turn, false),
+            Err(_) => (gate.lock().await, true),
+        };
         // It may have left while it waited for its turn.
         self.may_dial().map_err(not_now)?;
         if let Some(link) = self.pooled_at(addr) {
             return Ok(link);
         }
+        if shared {
+            return Err(not_now(unavailable(format!(
+                "the dial to {addr} under way failed"
+            ))));
+        }
+        #[cfg(test)]
+        let _counted = Reaching::new(&self.reaching, addr);
         if let [links::Output::Refuse(_)] = self.step_links(links::Input::Dial(addr.into()))[..] {
             return Err(not_now(unavailable(format!(
                 "{addr} did not answer just now"
