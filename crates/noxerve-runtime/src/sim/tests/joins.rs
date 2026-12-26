@@ -123,11 +123,36 @@ impl Group {
     /// worker 2 joined and before it caught up: worker 2 answers
     /// `recovering`, keeps the request, and answers it again once its
     /// catch-up is stored. The read ends on that answer: it sends its query
-    /// no more after the catch-up. Gives how many `recovering` answers
-    /// worker 2 sent, and how often the read sent its query again in all.
+    /// no more after the catch-up. Worker 1 holds back its answer to
+    /// worker 2's catch-up until worker 2 has answered the read
+    /// `recovering`: worker 2 asks only once worker 1 is in its view, and
+    /// without that its catch-up may end before worker 1 places keys on it.
+    /// Gives how many `recovering` answers worker 2 sent, and how often the
+    /// read sent its query again in all.
     async fn read_while_catching_up(self) -> (u64, u64) {
-        let (world, seed) = (&self.world, self.seed);
         let one = self.start_with(1, &["marks"]).await;
+        let slow = one.mesh().state.slow_answers.clone();
+        slow.send_replace(true);
+        self.read_placed_on_two(&one, Some(slow)).await
+    }
+
+    /// Worker 2 joins worker 1, and worker 1 reads key `k`, which nobody
+    /// wrote, right once it places keys on worker 2. Worker 1 places keys
+    /// on a worker as it is asked by it, before it reads the pins it
+    /// answers with, so worker 2 either still catches up and answers
+    /// `recovering`, or caught up on every pin worker 1 held: the read
+    /// gives none in either order. `slow`: worker 1 holds back its answer
+    /// to worker 2's catch-up until worker 2 has answered the read
+    /// `recovering`, so the read comes while worker 2 catches up, and the
+    /// read must end on worker 2's answer unasked.
+    async fn read_placed_on_two(
+        &self,
+        one: &Worker,
+        slow: Option<tokio::sync::watch::Sender<bool>>,
+    ) -> (u64, u64) {
+        let (world, seed) = (&self.world, self.seed);
+        let held_back = slow.is_some();
+        let release = slow.clone();
         let recovering = Arc::new(AtomicU64::new(0));
         world.hold({
             let recovering = recovering.clone();
@@ -140,6 +165,9 @@ impl Group {
                     && matches!(reply.answer, RegisterAnswer::Recovering {})
                 {
                     recovering.fetch_add(1, Ordering::Relaxed);
+                    if let Some(slow) = &slow {
+                        slow.send_replace(false);
+                    }
                 }
                 false
             }
@@ -148,6 +176,11 @@ impl Group {
         let id = two.id();
         let both = || one.mesh().pins(|p| p.base(&[])).contains(&id);
         self.until("worker 1 places keys on worker 2", both).await;
+        if !held_back {
+            let got = one.register("marks").unwrap().get(b"k").await;
+            assert!(matches!(got, Ok(None)), "seed {seed}: {got:?}");
+            return (recovering.load(Ordering::Relaxed), 0);
+        }
         assert!(
             two.is_catching_up(),
             "seed {seed}: caught up before the read"
@@ -165,8 +198,19 @@ impl Group {
                 }
             }
         });
+        // The read ends by the state deadline, whatever happens: if worker
+        // 2 never answered it `recovering`, nothing released worker 1's
+        // answer, and the test says so rather than waiting.
         let marks = one.register("marks").unwrap();
         let got = marks.get(b"k").await;
+        if let Some(release) = &release {
+            release.send_replace(false);
+        }
+        assert!(
+            recovering.load(Ordering::Relaxed) > 0,
+            "seed {seed}: worker 2 never answered the read recovering, so worker 1 held its \
+             answer back for good: {got:?}"
+        );
         assert!(matches!(got, Ok(None)), "seed {seed}: {got:?}");
         let at = *at_catch_up.lock().unwrap();
         assert_eq!(
@@ -175,6 +219,74 @@ impl Group {
             "seed {seed}: sent again after the catch-up"
         );
         (recovering.load(Ordering::Relaxed), resent(&one))
+    }
+}
+
+impl Group {
+    /// The read of [`Group::read_placed_on_two`] in the order the join's
+    /// frames come in, with nothing held back.
+    async fn read_placed_as_it_comes(self) {
+        let one = self.start_with(1, &["marks"]).await;
+        self.read_placed_on_two(&one, None).await;
+    }
+
+    /// Worker 1 writes key `a` alone, then worker 2 joins. Right once
+    /// worker 1 places keys on worker 2, each reads `a`, and a key nobody
+    /// wrote, and worker 1 writes key `b`, which each reads at once. A read
+    /// gives what was written, or none for a key nobody wrote, or fails as
+    /// unavailable while worker 2 catches up; never none or an older value
+    /// for a key that was written. Worker 2 learned `a`'s set from worker
+    /// 1's answer, which worker 1 read after it placed keys on worker 2;
+    /// `b`'s set is placed with worker 2, which takes part in its write.
+    async fn written_then_placed(self) {
+        let seed = self.seed;
+        let one = self.start_with(1, &["marks"]).await;
+        let marks = |w: &Worker| w.register("marks").unwrap();
+        marks(&one).put(b"a", &Value::Int(1), vec![]).await.unwrap();
+        let two = self.start_with(2, &["marks"]).await;
+        let id = two.id();
+        let both = || one.mesh().pins(|p| p.base(&[])).contains(&id);
+        self.until("worker 1 places keys on worker 2", both).await;
+        let reads = |key: &'static [u8], want: Option<Value>| {
+            let (one, two) = (one.clone(), two.clone());
+            async move {
+                for w in [&two, &one] {
+                    match marks(w).get(key).await {
+                        Ok(got) => {
+                            let got = got.map(|r| r.value);
+                            assert_eq!(got, want, "seed {seed}: {key:?} at {}", w.id());
+                        }
+                        Err(e) => {
+                            assert_eq!(e.kind, FailureKind::Unavailable, "seed {seed}: {e:?}")
+                        }
+                    }
+                }
+            }
+        };
+        reads(&b"a"[..], Some(Value::Int(1))).await;
+        reads(&b"never"[..], None).await;
+        marks(&one).put(b"b", &Value::Int(2), vec![]).await.unwrap();
+        reads(&b"b"[..], Some(Value::Int(2))).await;
+    }
+}
+
+/// Worker 1 reads a key nobody wrote right once it places keys on worker 2
+/// that joins, in whatever order the join's frames come: none.
+#[test]
+fn a_read_placed_on_a_joiner_gives_none_whichever_ends_first() {
+    for seed in seeds().0 {
+        let world = World::new(seed);
+        world.run(Group::new(seed, &world).read_placed_as_it_comes());
+    }
+}
+
+/// Keys written before and after a worker joins read as written right once
+/// they are placed on it.
+#[test]
+fn keys_read_right_once_placed_on_a_joiner_give_what_was_written() {
+    for seed in seeds().0 {
+        let world = World::new(seed);
+        world.run(Group::new(seed, &world).written_then_placed());
     }
 }
 
