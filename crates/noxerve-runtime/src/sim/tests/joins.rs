@@ -215,10 +215,10 @@ impl Group {
         let at = *at_catch_up.lock().unwrap();
         assert_eq!(
             at,
-            Some(resent(&one)),
+            Some(resent(one)),
             "seed {seed}: sent again after the catch-up"
         );
-        (recovering.load(Ordering::Relaxed), resent(&one))
+        (recovering.load(Ordering::Relaxed), resent(one))
     }
 }
 
