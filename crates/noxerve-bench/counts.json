@@ -138,27 +138,38 @@
     },
     "a tenth of the group crashes, all others drop it": {
       "1000": {
-        "rounds": 29.0
+        "least seed/rounds": 27.0,
+        "most seed/rounds": 29.0,
+        "rounds": 29.0,
+        "seeds": 5.0
       },
       "30": {
-        "rounds": 12.0
+        "rounds": 12.0,
+        "seeds": 5.0
       },
       "300": {
-        "rounds": 20.0
+        "rounds": 20.0,
+        "seeds": 5.0
       }
     },
     "almost half of the group crashes, all others drop it": {
       "1000": {
-        "rounds": 68.0
+        "least seed/rounds": 66.0,
+        "most seed/rounds": 70.0,
+        "rounds": 68.0,
+        "seeds": 5.0
       },
       "30": {
-        "rounds": 19.0
+        "rounds": 19.0,
+        "seeds": 5.0
       },
       "300": {
-        "rounds": 42.0
+        "rounds": 42.0,
+        "seeds": 5.0
       },
       "5": {
-        "rounds": 9.0
+        "rounds": 9.0,
+        "seeds": 5.0
       }
     },
     "blob, put of 1 MiB": {
@@ -1024,6 +1035,36 @@
         "kinds/hold.vote/frames": 6.0,
         "kinds/hold.withdraw/bytes": 69.0,
         "kinds/hold.withdraw/frames": 1.0,
+        "least seed/announced/bytes": 520960.0,
+        "least seed/announced/frames": 998.0,
+        "least seed/asked after/bytes": 834.0,
+        "least seed/asked after/frames": 3.0,
+        "least seed/asked until known by one other/frames": 0.0,
+        "least seed/asked until known/bytes": 472.0,
+        "least seed/asked until known/frames": 2.0,
+        "least seed/asked/bytes": 1873.0,
+        "least seed/asked/frames": 9.0,
+        "least seed/bytes": 522830.0,
+        "least seed/frames": 1007.0,
+        "least seed/rounds/held": 0.01,
+        "least seed/rounds/known": 14.95,
+        "least seed/syncs": 6.0,
+        "least seed/syncs at one worker": 2.0,
+        "most seed/announced/bytes": 520960.0,
+        "most seed/announced/frames": 998.0,
+        "most seed/asked after/bytes": 1637.0,
+        "most seed/asked after/frames": 8.0,
+        "most seed/asked until known by one other/frames": 4.0,
+        "most seed/asked until known/bytes": 2884.0,
+        "most seed/asked until known/frames": 14.0,
+        "most seed/asked/bytes": 3718.0,
+        "most seed/asked/frames": 17.0,
+        "most seed/bytes": 524670.0,
+        "most seed/frames": 1015.0,
+        "most seed/rounds/held": 0.03,
+        "most seed/rounds/known": 26.52,
+        "most seed/syncs": 6.0,
+        "most seed/syncs at one worker": 2.0,
         "rounds/held": 0.02,
         "rounds/known": 17.01,
         "seeds": 5.0,
@@ -1248,6 +1289,36 @@
         "kinds/hold.vote/frames": 5.0,
         "kinds/hold.withdraw/bytes": 69.0,
         "kinds/hold.withdraw/frames": 1.0,
+        "least seed/announced/bytes": 520960.0,
+        "least seed/announced/frames": 998.0,
+        "least seed/asked after/bytes": 347.0,
+        "least seed/asked after/frames": 2.0,
+        "least seed/asked until known by one other/frames": 0.0,
+        "least seed/asked until known/bytes": 640.0,
+        "least seed/asked until known/frames": 3.0,
+        "least seed/asked/bytes": 2041.0,
+        "least seed/asked/frames": 10.0,
+        "least seed/bytes": 523000.0,
+        "least seed/frames": 1008.0,
+        "least seed/rounds/held": 0.01,
+        "least seed/rounds/known": 15.37,
+        "least seed/syncs": 6.0,
+        "least seed/syncs at one worker": 2.0,
+        "most seed/announced/bytes": 520960.0,
+        "most seed/announced/frames": 998.0,
+        "most seed/asked after/bytes": 1401.0,
+        "most seed/asked after/frames": 7.0,
+        "most seed/asked until known by one other/frames": 0.0,
+        "most seed/asked until known/bytes": 1694.0,
+        "most seed/asked until known/frames": 8.0,
+        "most seed/asked/bytes": 2041.0,
+        "most seed/asked/frames": 10.0,
+        "most seed/bytes": 523000.0,
+        "most seed/frames": 1008.0,
+        "most seed/rounds/held": 0.02,
+        "most seed/rounds/known": 17.16,
+        "most seed/syncs": 6.0,
+        "most seed/syncs at one worker": 2.0,
         "rounds/held": 0.02,
         "rounds/known": 15.88,
         "seeds": 5.0,
@@ -1369,6 +1440,24 @@
         "kinds/hold.vote/frames": 20.0,
         "kinds/hold.withdraw/bytes": 414.0,
         "kinds/hold.withdraw/frames": 6.0,
+        "least seed/announced/bytes": 588410.0,
+        "least seed/announced/frames": 1998.0,
+        "least seed/asked/bytes": 8973.0,
+        "least seed/asked/frames": 40.0,
+        "least seed/bytes": 597380.0,
+        "least seed/frames": 2038.0,
+        "least seed/rounds/held": 0.02,
+        "least seed/syncs": 10.0,
+        "least seed/syncs at one worker": 2.0,
+        "most seed/announced/bytes": 588410.0,
+        "most seed/announced/frames": 1998.0,
+        "most seed/asked/bytes": 14829.0,
+        "most seed/asked/frames": 71.0,
+        "most seed/bytes": 603240.0,
+        "most seed/frames": 2069.0,
+        "most seed/rounds/held": 0.03,
+        "most seed/syncs": 10.0,
+        "most seed/syncs at one worker": 2.0,
         "rounds/held": 0.02,
         "seeds": 5.0,
         "share/out of order": 0.0,
@@ -1683,19 +1772,26 @@
     },
     "one worker crashes, all others drop it": {
       "1000": {
-        "rounds": 19.0
+        "least seed/rounds": 18.0,
+        "most seed/rounds": 21.0,
+        "rounds": 19.0,
+        "seeds": 5.0
       },
       "3": {
-        "rounds": 9.0
+        "rounds": 9.0,
+        "seeds": 5.0
       },
       "30": {
-        "rounds": 11.0
+        "rounds": 11.0,
+        "seeds": 5.0
       },
       "300": {
-        "rounds": 16.0
+        "rounds": 16.0,
+        "seeds": 5.0
       },
       "5": {
-        "rounds": 8.0
+        "rounds": 8.0,
+        "seeds": 5.0
       }
     },
     "register, compare-and-set": {

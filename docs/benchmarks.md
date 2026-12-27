@@ -340,6 +340,19 @@ At 1,000 workers each seed is one draw, so the table above stops at 300 workers,
 
 <!-- counted: replaced-1000 -->
 
+| At 1,000 workers, the median of the seeds (the least to the most) | after a crash | after a power loss | by plan |
+|---|---|---|---|
+| rounds until it is known to be lost | 17 (14.9 to 26.5) | 15.9 (15.4 to 17.2) | – |
+| rounds from then until the next one holds | 0.02 (0.01 to 0.03) | 0.02 (0.01 to 0.02) | 0.02 (0.02 to 0.03) |
+| frames of the hold until it is known | 5 (2 to 14) | 7 (3 to 8) | – |
+| frames of the hold after that | 4 (3 to 8) | 3 (2 to 7) | 42 (40 to 71) |
+| bytes of the hold until it is known | 982 (472 to 2,884) | 1,428 (640 to 1,694) | – |
+| bytes of the hold after that | 891 (834 to 1,637) | 613 (347 to 1,401) | 9,111 (8,973 to 14.8 k) |
+| frames to announce the new holder | 998 on every seed | 998 on every seed | 1,998 on every seed |
+| bytes to announce the new holder | 521 k on every seed | 521 k on every seed | 588 k on every seed |
+| syncs of all workers | 6 on every seed | 6 on every seed | 10 on every seed |
+| runs where the next one is the next in order, % | 100 | 100 | 100 |
+
 <!-- end -->
 
 Three seeds stand far from the others. Seed 4 asks 14 frames of the hold before a crash is known, against a median of 5, and 17 in all, against 10. Seed 3 knows a crash only after 26.5 rounds, against a median of 17. Seed 2 asks 71 frames in the planned handover, against a median of 42. The costs check prints the value of each seed at 1,000 workers in its log.
