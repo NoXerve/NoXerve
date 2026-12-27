@@ -261,6 +261,12 @@ pub(in crate::machines::sim) enum End {
     /// founder is up in the start that refounded, the untold workers are
     /// out of its view, and each began to wait after the refound.
     Refounded(String),
+    /// A worker never used it, in limbo: admitted by a start that ended
+    /// before the list of workers came, of a worker that never started
+    /// again, so that nothing tells it that start is gone and it never
+    /// joins again. Its program is told whom it waits for. The open limit
+    /// of docs/protocol.md, section 9.7, counted apart.
+    Limbo(String),
     /// A worker never used it, and nothing tells why.
     Untold(String),
     /// A program was told it cannot use the object until a person forces

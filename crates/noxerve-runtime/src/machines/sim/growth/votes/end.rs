@@ -221,7 +221,17 @@ impl Bus {
             let set = set.unwrap_or(&x.asking.0);
             !set.is_empty() && set.iter().all(|m| *m == 1 || !view.contains(m))
         };
-        if untold.is_empty() {
+        // In limbo on a start of the worker gone for good: no later start
+        // of it comes to say that start is gone.
+        let limbo = |w: &WorkerId| {
+            self.in_limbo(*w) && self.gone.is_some() && self.workers[w].admitted_by == self.gone
+        };
+        let in_limbo: Vec<WorkerId> = (self.workers.keys().copied())
+            .filter(|w| self.workers[w].used.is_none() && limbo(w))
+            .collect();
+        if untold.is_empty() && !in_limbo.is_empty() {
+            End::Limbo(format!("{what}, in limbo {in_limbo:?}"))
+        } else if untold.is_empty() {
             End::Told(what)
         } else if untold.iter().all(|w| after(w) && apart(w)) {
             End::Refounded(format!("{what}, a second group of the founder {untold:?}"))

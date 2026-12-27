@@ -10,6 +10,7 @@ use super::super::{pins, view};
 use super::{Bus, Event, Input, Rng, Worker, blobs};
 
 mod drops;
+mod join;
 #[cfg(test)]
 mod promised;
 mod votes;
@@ -147,116 +148,6 @@ impl Bus {
             bus.at(start + first, Event::Use(id));
         }
         bus
-    }
-
-    /// The worker that admits `id`: any that is up and in the group, or
-    /// worker 1.
-    pub(super) fn admitter(&mut self, id: WorkerId) -> WorkerId {
-        let up: Vec<WorkerId> = self
-            .workers
-            .iter()
-            .filter(|&(&w, x)| !self.calling && w != id && x.up && x.pins().view().len() > 1)
-            .map(|(&w, _)| w)
-            .collect();
-        match up.len() {
-            0 => 1,
-            n => up[self.rng.below(n as u64) as usize],
-        }
-    }
-
-    /// Starts worker `id`, or starts it again: as a worker that starts
-    /// without state, it catches up on the pins of the workers it hears
-    /// of, from those its admitter listed on; then it joins.
-    pub(super) fn join(&mut self, id: WorkerId) {
-        // The founder starts a group the first time; started again, it
-        // joins through a worker in the group, as an operator starts it with
-        // the address of one that runs. If no other is in a group, it starts
-        // the group again, as its founding rule says, and the others join it.
-        let by = match id {
-            1 => self.member_up(id),
-            _ => Some(self.admitter(id)),
-        };
-        // Started again, it starts a second group while others are up in a
-        // group of their own that it cannot see, until starting a group is
-        // explicit and happens once.
-        let again = self.workers[&id].incarnation > 1;
-        if id == 1 && by.is_none() && again && self.workers.iter().any(|(&x, w)| x != id && w.up) {
-            let (now, w) = (self.now, self.workers.get_mut(&id).expect("a worker"));
-            w.vote.refound(now, w.incarnation);
-        }
-        // Its data directory gives the start its universe and its mark of
-        // not having caught up before any admission: a start that waits
-        // for one grants as that mark says.
-        let skip = self.plant == Plant::SkipCatchUp;
-        let w = self.workers.get_mut(&id).expect("a worker");
-        w.vote.begin(self.now);
-        let (stored, catching_up) = (w.stored.clone(), w.catching_up && !skip);
-        if let Some(p) = w.core.machine.pins.as_mut() {
-            p.restore(stored, catching_up);
-        }
-        // Only a worker that runs admits: while the one it joins through is
-        // down, it asks again, as a worker's join does.
-        if let Some(b) = by.filter(|b| !self.workers[b].up) {
-            let w = self.workers.get_mut(&id).expect("a worker");
-            w.by = Some(b);
-            let start = w.incarnation;
-            // Not admitted, it is in no group: its first view is not
-            // complete.
-            w.core.machine.view = Some(super::view_machine(id, start, Some(vec![b])));
-            self.at(50, Event::Admit { id, start });
-            return;
-        }
-        let members = by.map(|by| self.workers[&by].pins().view());
-        let w = self.workers.get_mut(&id).expect("a worker");
-        w.by = by;
-        // As a worker's start does: its first view is complete only once it
-        // knows of every member its admission listed.
-        if let Some(members) = members.clone().filter(|_| !self.calling) {
-            w.core.machine.view = Some(super::view_machine(id, w.incarnation, Some(members)));
-        }
-        if let Some(members) = members.clone() {
-            self.input(id, Input::Pins(pins::Input::Seen(members)));
-        }
-        if catching_up {
-            // Stored before the first question: whom this admission lists,
-            // with whom earlier starts were listed and asked.
-            let w = self.workers.get_mut(&id).expect("a worker");
-            if self.plant == Plant::ForgetAsking {
-                w.catch_up_list.clear();
-            }
-            let listed = members.clone().unwrap_or_default();
-            let asked = w.catch_up_list.iter().copied();
-            let members = pins::Pins::catch_up_asks(id, &listed, asked);
-            w.catch_up_list = members.iter().copied().collect();
-            self.input(
-                id,
-                Input::Pins(pins::Input::CatchUp {
-                    declares: true,
-                    members,
-                    lost: false,
-                }),
-            );
-        }
-        // Its questions and its membership join are sent by two tasks, over
-        // links that open each at a time of its own: a member may be asked
-        // long before it has the asker in view.
-        let after = match self.calling {
-            true => 0,
-            false => self.rng.below(200),
-        };
-        let start = self.workers[&id].incarnation;
-        self.at(after, Event::EnterGroup { id, by, start });
-    }
-
-    /// A worker other than `id` that is up and in a group, if any.
-    fn member_up(&self, id: WorkerId) -> Option<WorkerId> {
-        let joined = |x: &Worker| {
-            let view = x.core.machine.view.as_ref();
-            view.is_some_and(|v| v.membership().is_joined())
-        };
-        let mut up = self.workers.iter().filter(|(w, x)| **w != id && x.up);
-        up.find(|(_, x)| joined(x) && !self.calling)
-            .map(|(w, _)| *w)
     }
 
     /// Whether the group keeps the rule of docs/runbook.md, "Growing the
@@ -684,6 +575,18 @@ fn a_set_of_one_beside_a_set_pinned_while_its_member_was_away_is_case_1() {
     assert!(matches!(end, End::Split(_)), "{end:?}");
 }
 
+/// Worker 1 crashes and starts again, and joins through worker 2, which
+/// crashes once it admitted it, before the list came: worker 1 is in
+/// limbo. Started again, worker 2 asks worker 1, which admits nobody
+/// while in limbo; worker 1 learns from that later start that the one
+/// that admitted it is gone, and as no other is in a group it starts the
+/// group again, as its founding rule says, and worker 2 joins it: seed
+/// 208131738 of two.
+#[test]
+fn a_worker_in_limbo_learns_from_a_later_start_of_its_admitter_and_joins_again() {
+    assert_eq!(ended(208_131_738, 2, true, Plant::None).end(), End::Whole);
+}
+
 /// A worker started again joins through a member whose view still lists
 /// one that then goes down for good; the group buries it before the
 /// worker's membership joins, which then has no record of it, and the
@@ -782,7 +685,7 @@ fn growth_counts() {
     let runs = (2..=5).flat_map(|n| plants.map(|p| (n, p)));
     for (n, plant) in runs.chain([(7, Plant::None), (9, Plant::None)]) {
         let (mut split, mut told, mut known, mut untold) = (Vec::new(), 0, Vec::new(), Vec::new());
-        let (mut item_26, mut refounded) = (Vec::new(), Vec::new());
+        let (mut item_26, mut refounded, mut limbo) = (Vec::new(), Vec::new(), Vec::new());
         let (mut dropped, mut mistold) = (0, Vec::new());
         // Seeds told for a catch-up, and for a dead set, apart from a
         // worker gone for good: some of each, to pin in tests.
@@ -806,6 +709,7 @@ fn growth_counts() {
                 }
                 End::Known(_) => known.push(seed),
                 End::Refounded(_) => refounded.push(seed),
+                End::Limbo(_) => limbo.push(seed),
                 End::Untold(_) => untold.push(seed),
                 End::Mistold(_) => mistold.push(seed),
             }
@@ -813,12 +717,13 @@ fn growth_counts() {
         println!(
             "COUNTS n {n} {plant:?}: split {} {split:?} split, known (item 26) {} {item_26:?} \
              told {told} untold, known (buried) {} {known:?} known (refounded) {} {refounded:?} \
-             untold {} {untold:?}, runs with a dropped pin {dropped}, mistold {} {mistold:?}, \
-             told for a catch-up {catching_up:?}, for a dead set {dead:?}",
+             known (limbo) {} {limbo:?} untold {} {untold:?}, runs with a dropped pin {dropped}, \
+             mistold {} {mistold:?}, told for a catch-up {catching_up:?}, for a dead set {dead:?}",
             split.len(),
             item_26.len(),
             known.len(),
             refounded.len(),
+            limbo.len(),
             untold.len(),
             mistold.len()
         );

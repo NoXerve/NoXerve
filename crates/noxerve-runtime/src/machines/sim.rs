@@ -37,6 +37,7 @@ use crate::worker::Health;
 mod blobs;
 mod calling;
 mod growth;
+mod restart;
 
 use growth::{HOLD, Plant};
 #[cfg(test)]
@@ -133,6 +134,15 @@ enum Event {
     /// Worker `id`, in the incarnation `start`, asks to be admitted again.
     Admit {
         id: WorkerId,
+        start: u64,
+    },
+    /// A link of worker `at` to a later start of worker `of`, which
+    /// admitted it, opened: if `at` is still in limbo in its start
+    /// `start`, it learns that the start that admitted it is gone, and is
+    /// admitted again (docs/protocol.md, section 9.7).
+    LaterStart {
+        at: WorkerId,
+        of: WorkerId,
         start: u64,
     },
     /// Worker `id`, in the incarnation `start`, joins the membership
@@ -261,6 +271,11 @@ struct Worker {
     catching_up: bool,
     /// The worker that admitted it: a link to it is open from then on.
     by: Option<WorkerId>,
+    /// The worker whose start admitted this start, once one did.
+    admitted_by: Option<WorkerId>,
+    /// Whether this start joins again, as it learned in limbo that the
+    /// start that admitted it is gone.
+    rejoins: bool,
     /// The set a member named when this worker asked it to grant another.
     named: Option<Vec<WorkerId>>,
     /// The set this worker asks for, and the members that granted it.
@@ -292,6 +307,8 @@ impl Worker {
             catch_up_list: BTreeSet::new(),
             catching_up: false,
             by: None,
+            admitted_by: None,
+            rejoins: false,
             named: None,
             asking: Default::default(),
             used: None,
@@ -791,7 +808,17 @@ impl Bus {
             Event::Admit { id, start } => {
                 let w = &self.workers[&id];
                 if w.up && w.incarnation == start {
-                    self.join(id);
+                    match w.rejoins {
+                        true => self.join_again(id),
+                        false => self.join(id),
+                    }
+                }
+            }
+            Event::LaterStart { at, of, start } => {
+                let w = &self.workers[&at];
+                if w.up && w.incarnation == start && w.admitted_by == Some(of) && self.in_limbo(at)
+                {
+                    self.join_again(at);
                 }
             }
             Event::EnterGroup { id, by, start } => {
@@ -835,47 +862,7 @@ impl Bus {
             }
             // A start after a crash is no step of an operator: it comes at
             // once, also of a worker that had not caught up.
-            Event::Restart(id) => {
-                let w = self.workers.get_mut(&id).expect("a worker");
-                // A new start: a fresh core, its lines kept after the
-                // earlier start's.
-                let lines = std::mem::take(&mut w.core.lines);
-                let knew = w.stored.iter().chain(&w.catch_up_list).copied();
-                let vote = w.vote.restarted(w.catching_up.then(|| knew.collect()));
-                let (chosen, used, stored, asking, catching_up) = (
-                    w.chosen.take(),
-                    w.used.take(),
-                    std::mem::take(&mut w.stored),
-                    std::mem::take(&mut w.catch_up_list),
-                    w.catching_up,
-                );
-                *w = Worker::new(id, w.incarnation + 1, w.pace, self.blobs.open(id));
-                w.core.lines = lines;
-                w.chosen = chosen;
-                w.used = used;
-                w.stored = stored;
-                w.catch_up_list = asking;
-                w.catching_up = catching_up;
-                w.vote = vote;
-                // The runs of the earlier starts are over: what waits for
-                // them wakes, as a change of the view wakes it.
-                let over: Vec<Claim> = self
-                    .waiting
-                    .keys()
-                    .copied()
-                    .filter(|c| c.worker == id)
-                    .collect();
-                for claim in over {
-                    self.wake(claim);
-                }
-                // The others' links to the new start open as it joins.
-                let others: Vec<WorkerId> = self.workers.keys().copied().collect();
-                for at in others.into_iter().filter(|&w| w != id) {
-                    let (of, opened) = (id, true);
-                    self.at(40, Event::Link { at, of, opened });
-                }
-                self.join(id);
-            }
+            Event::Restart(id) => self.restart(id),
             Event::Call(id, key) => {
                 if self.workers[&id].up {
                     if self.now >= self.calm {
