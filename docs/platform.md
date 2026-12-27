@@ -171,7 +171,7 @@ In the design, this driver is part of the host, as machine code on many threads,
 
 ### Unix sockets
 
-The Unix-socket driver (Unix only) links two processes on the same node: today two worker processes, and in the one method two programs, or a program outside WebAssembly and a host, as the [`local`](../examples/local) example's clients do. Its properties: reliable, ordered, authenticated, same node only, not encrypted. It relies on the operating system's process isolation, as described in [security.md](security.md); the socket's directory should be private to the account the processes run under. Dropping a listener removes its socket file.
+The Unix-socket driver (Unix only) links two processes on the same node: today two worker processes, and in the one method two programs, or a program outside WebAssembly and a host, as the [`local`](../examples/local) example's clients do. Its properties: reliable, ordered, authenticated, same node only, not encrypted. It relies on the operating system's process isolation, as described in [security.md](security.md); the socket's directory should be private to the operating-system account the processes run under. Dropping a listener removes its socket file.
 
 A socket proves nothing about the process at the other end, so the two sides prove their peer keys with a signed challenge before any frame:
 

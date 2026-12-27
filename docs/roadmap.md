@@ -55,7 +55,7 @@ The move follows fifteen steps, docs first and then code. Each code step ships a
 10. **NoXerve as a signed package:** the package format, a `libraries` signing role, verification in the host, compilation ahead of time, slots and tries, and activation by a rolling restart of workers ([packages.md](packages.md#noxerve-itself-as-a-package), [updates.md](updates.md#updating-noxerve-itself)). Updates work without a live swap.
     - *Today:* signatures, revocation lists and threshold keys are built for services' packages.
 11. **Live swap,** an optimization of step 10: a new release of NoXerve takes over a running worker's state in the same process.
-12. **Rollouts in NoxSystem:** NoXerve's package in the deployment, waves, gates, and levels shown in NoxShell. It uses steps 1 and 10.
+12. **Rollouts in NoxSystem:** NoXerve's package in the cluster record's platform entry, waves, gates, and levels shown in NoxShell. It uses steps 1 and 10.
 13. **Thin services.** The SDK becomes stubs over NoXerve's imports by level plus law types; encoding leaves the guest; level 1 runs beside level 2, so old packages keep running.
     - *Today:* the Rust SDK refuses at compile time a call without a deadline and code that relies on a law it was not given ([sdk.md](sdk.md#what-does-not-compile)), but still compiles retries, gathers, encoding and the callables registry into each component ([sdk.md](sdk.md#how-the-sdk-is-built)).
 14. **NoxSystem's process groupings.** NoxSystem's host groups workers into processes by worker, by service, by publisher, or with declared services isolated, as its policy, and NoXerve works the same under each ([security.md](security.md#process-groupings-the-programs-policy)).
@@ -158,10 +158,10 @@ The mechanisms of one worker and its calls, built in NoXerve's Rust code today; 
 
 ## M3: declarative install
 
-- [ ] `deployment.toml` listing the services to run, and `deployment.lock` pinning each package by BLAKE3 hash
-- [ ] Epochs of the deployment, with rollback
+- [ ] `deployment.toml` listing the services to run, and `deployment.lock` pinning each package by BLAKE3 hash, one pair for each user ([users.md](users.md#a-users-deployment))
+- [ ] Epochs of each user's deployment, signed by that user, with rollback, committed by compare-and-set on that user's own register
 - [ ] Self-hostable sources: any URL, a folder, or other nodes
-- [ ] Every node converges on the deployment, with no control plane
+- [ ] Every user's deployment, and the cluster record, converges on its own, with no control plane, and no node holds them all ([users.md](users.md#how-the-service-manager-reconciles-many-records))
 - [ ] Revocation lists passed on between hosts, with the packages they share
 - [ ] Limits on publishers: the service ids each publisher of the trust set may sign
 
@@ -228,6 +228,21 @@ The mechanisms of one worker and its calls, built in NoXerve's Rust code today; 
 - [ ] Clients in every language through the one client component, which client programs load through their own WebAssembly runtime, including clients that reach workers on other nodes (QUIC) (step 6 of [the move](#the-move-to-the-webassembly-library))
 - [ ] The kernel `exec` interface: run executables in an operating-system sandbox (namespaces and cgroups on Linux, the system sandbox on macOS) with declared files, devices, limits and outbound reach
 - [ ] Platforms: a Nix flake for the host, NoXerve and the examples; Linux, Windows, Raspberry Pi and macOS nodes
+
+## M6: many users
+
+The design is [users.md](users.md); none of it is built.
+
+- [ ] Accounts and compartments. Users, and machine accounts as delegated sub-accounts in their parent's compartment, with account ids fixed by their first key and made by compare-and-set, account key chains that only grow, an owning account recorded beside every object's owning service, in membership records and hellos, and group keys, paths and control sockets that carry the compartment; the reserved compartments `cluster` and `public`, with domain separation in every hash that mixes a compartment
+- [ ] One deployment per user and the cluster record. Each user's deployment as a register of the service manager, signed by its account key and moved by its own epochs; the cluster record's entries for accounts, account keys, nodes, shared services, the platform and roles, each with its own epochs; the bound of a deployment by its account entry; reconciliation per record; a worker that checks the signed epoch of its installation before it starts
+- [ ] Calls between accounts. Grants declared in the granting user's deployment and given to the grantee's workers at start; state kept for a caller keyed by the calling account, in every installation; revocation of one grant by its id
+- [ ] Budgets and credits. The credit ledger as the runtime primitive R15 with its law tests, allotments of bytes, reservations recorded ahead on a quorum and at a finer step in the worker's folder, every charge tagged with the ledger and start that paid it and every free returned there, gifts on asks, offers on frees, one mint register per installation, and claims after a death that close a row and take the rest from the folder; `quota` refusals
+- [ ] The call envelope's calling and originating accounts. The calling account checked against the handle at every worker, the originating account set from the checked calling account wherever the calling account changes
+- [ ] The caller pays. Carried credit in the call envelope, each function's most for one caller worked out by the packer and attached by NoXerve, `insufficient-credit` refusals at entry, credit held with each kept resource and given back when it ends, credit passed on along a chain never above what was received and only while the calling account stays the same, each worker's room for kept resources split by weighted shares, and credit lent to clients
+- [ ] Fair shares and admission. Four bands, a fair order by fuel and weight on every worker, nested by user, account and originating account, a fixed allowance per link, grants to a bounded number of waiting roots as room frees, `busy` at once for every sender that is not a root, as a definite failure; scenarios in `noxerve-sim` held to their laws
+- [ ] Caches and dedup per compartment. Store ids, effect records, read caches, the package store and the cache of compiled code; refusals that look like absence; `dynamic` listing only the caller's installations and the shared services
+- [ ] Administrators, owners and audit. The owner key as a trust set role, the roles entry, approvals and consents used once through each account's consent register, erasure by the owners or the user on the suspension epoch, key rotation by compare-and-set on the chain's tip, audit logs per account and for the cluster, declared `byzantine`, chained, never compacted, charged to whoever causes each record, and appended before any access or change
+- [ ] Processes of one compartment. No grouping puts workers of two accounts in one process
 
 ## Later
 

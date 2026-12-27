@@ -107,7 +107,7 @@ The owners in short are in [model.md](model.md#one-owner-per-mechanism); this ta
 | law monitoring, access lists, callers' credentials, checking signatures and BLAKE3 digests over public data | NoXerve, unless the `crypto-placement` benchmark shows a need for the host | W1, H4 |
 | the handle mechanism, which holds, passes, narrows and checks handles and revokes them by floors, ids and credential floors ([handles.md](handles.md)) | each worker's NoXerve, checking at the worker that hosts the object; the host keeps each store's table of resources | W1, S2 |
 | who gets a handle, by the credentials that prove accounts, each service's `[access]` lists, the grants of kernel interfaces and the handles a service gives to its own objects | the services: an identity service, the service manager, and each owning service and its owning account | W1 |
-| the deployment, and the policy of rollouts | a service manager's component | W1 |
+| each user's deployment, the cluster record, and the policy of rollouts | a service manager's component | W1 |
 | the service's code, combiners, merges of declared lattices | the service | W1 |
 | typed stubs, law types, level types | the SDK, compiled into each service | W1 |
 
@@ -242,17 +242,16 @@ Who does what:
 - **The package** asks: its manifest declares `[service] mode = "kernel"`. A package that imports a kernel interface without it does not pack or install.
 - **The protocol** defines the kernel interfaces as standard WIT interfaces, in a `kernel-worker` world next to the `service-worker` world ([protocol.md, sections 8.5, 9.9 and 9.10](protocol.md#85-the-component)).
 - **NoXerve and the host** provide the mechanism: the host links the kernel world only into a component that was granted kernel mode (`Wasm::kernel` in today's code), and whose manifest declares it. Without both the component does not start.
-- **The service manager** decides which services get kernel mode, for example those that the deployment grants it to, and the program that embeds the host passes the grant on. The grant also says where the root cluster's services are: the service manager's addresses, or a list the program keeps.
+- **The service manager** decides which services get kernel mode, for example those that a user's deployment granted within what the cluster record allows that user, or that the cluster record granted to a shared service ([users.md](users.md#how-it-bounds-the-users-records)), and the program that embeds the host passes the grant on. The grant also says where the root cluster's services are: the service manager's addresses, or a list the program keeps.
 
-Kernel mode is a mode of a service, not a user. A deployment grants it to services by name, and who may change a deployment is designed with accounts (planned, see [concepts.md](concepts.md#permissions)); a service started by whoever may change the deployment still runs in user mode unless it is granted. Kernel mode is the grant of the kernel interfaces' handles ([handles.md](handles.md)). Code outside WebAssembly, the host and the program that embeds it, is not sandboxed at all: it has whatever its operating-system process has, and it is the trusted base ([security.md](security.md)).
+Kernel mode is a mode of a service, not of an account. There is no root user. Each user grants kernel interfaces to their own installations, within what their account entry in the cluster record allows, and interfaces that act on a whole node are granted only to installations the cluster record allows them to ([users.md](users.md)). Kernel mode is the grant of the kernel interfaces' handles ([handles.md](handles.md)). Code outside WebAssembly, the host and the program that embeds it, is not sandboxed at all: it has whatever its operating-system process has, and it is the trusted base ([security.md](security.md)).
 
 <p align="center"><img width="640" src="../imgs/kernel-mode.svg" alt="One node with three workers, each running its own NoXerve and WebAssembly VM, above the operating system and the files they share: two in user mode, into which the host links only the user interfaces, and a trusted service in kernel mode, into which the host also links the kernel interfaces."/></p>
 
-Some mechanisms are **reserved for kernel mode** (planned), so that these services can do their job more efficiently. User-mode services never get them:
+Some mechanisms are **reserved for kernel mode** (planned), so that these services can do their job more efficiently. User-mode services never get them. None of them skips metering, carried credit or fair shares, and none gives priority over other accounts' calls ([users.md](users.md#fair-shares)):
 
 - **Direct access to NoXerve's internals.** They can read the membership view, the routing table and link statistics, and send frames on a link directly, instead of going through the general call path.
 - **Zero-copy local data.** They can hand a file or a frame to another service on the same node without copying it. How this fits the rule that components share nothing (S2) is open.
-- **Fewer checks per call.** Calls into them skip per-call metering, and they get higher limits and scheduling priority.
 - **Ahead-of-time code.** They can ship precompiled for known targets, so they start at once.
 
 Kernel mode is a set of granted interfaces, not a place. A kernel-mode service is still a package of ordinary workers, placed and replicated like any other, so it adds no center. Kernel-mode services can be upgraded, rolled back or replaced like any other package.
@@ -306,7 +305,7 @@ A WebAssembly component lists its imports in its binary, so the boundary is chec
 
 The protocol defines the interfaces, NoXerve and the host provide the mechanism, and the service manager decides which services get kernel mode.
 
-No kernel interface adds a center. `process`, `exec`, `shm` and `resources` act only on their own node. `dynamic` calls go straight to the workers of the service called, chosen by NoXerve. `manage` reaches the root cluster's service manager, which changes the deployment only through its own quorum-replicated state, and `privilege` will do the same, so no single worker holds that power alone.
+No kernel interface adds a center. `process`, `exec`, `shm` and `resources` act only on their own node. `dynamic` calls go straight to the workers of the service called, chosen by NoXerve. `manage` reaches the root cluster's service manager, which changes each deployment and the cluster record only through its own quorum-replicated state, and `privilege` will do the same, so no single worker holds that power alone.
 
 ### Starting services: the service manager's job
 

@@ -814,6 +814,8 @@ At the edge, `worker.client::<S>()` gives the same typed stubs. A client is not 
 - **`Cycle(path)`** is a call that would have waited for itself.
 - **`Fenced(epoch)`** is a write refused for an older epoch. It names the newest epoch.
 
+The refusals of budgets and fair shares (planned, [users.md](users.md#what-a-service-author-sees)) are definite failures, since the call never ran. `Denied` stays for authority, a call not allowed whatever happens. A write past a budget and a call that brings too little credit are limits, and arrive as `Refused`, which may succeed once the account frees credit or carries more. A worker whose queue or room for kept resources is full answers with one new case, `Busy`, never with `Unavailable`, whose outcome is unknown. Neither is recorded, and a call that got either may be sent again.
+
 `noxerve::Result<T>` is `Result<T, Error>`, and an exported function that returns it has the WIT result `result<T, error>`.
 
 ## Before and after, for every example

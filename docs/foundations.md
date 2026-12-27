@@ -65,7 +65,7 @@ A **process** is the unit of this model that implements the protocol: a worker o
 
 **Definition.** The **group** of a service s is a subobject G_s ↪ P, and the groups of two services are disjoint.
 
-**Unfolding.** G_s is the set of processes that run s's code and have admitted and joined each other. A **worker** is an element of a group: one process, one service, realized as one sandboxed running copy of the service's component. A **client** is a process in no group that calls workers. The restriction of a group to a scope, G ∩ B(p, r), is the pullback of G ↪ P ↩ B(p, r).
+**Unfolding.** G_s is the set of processes that run s's code and have admitted and joined each other. Where many accounts share a root cluster, s stands for one installation, a service run in one compartment, so two users' groups of one package are disjoint (section 18, planned). A **worker** is an element of a group: one process, one service, realized as one sandboxed running copy of the service's component. A **client** is a process in no group that calls workers. The restriction of a group to a scope, G ∩ B(p, r), is the pullback of G ↪ P ↩ B(p, r).
 
 A **peer** of a process is the process at the other end of one of its links. Every process has a **peer key**, an Ed25519 key pair, and is named by the **peer ID** derived from it; a worker's **worker id** is derived from its peer ID ([protocol.md, section 2](protocol.md#2-identities)).
 
@@ -389,6 +389,28 @@ A behaviour of the whole is a law about all the workers of a group or a chimera 
 
 **Laws.** Soundness: a correct process never signs a proof, so it is never removed. Order does not matter: removals commute and are idempotent, so every worker that holds the same proofs trusts the same keys. Tests: `two_certificates_for_one_epoch_prove_the_voters_in_both`, `an_equivocating_voter_is_convicted`, `an_equivocating_server_is_convicted`, `voters_that_sign_two_grants_of_one_epoch_are_evicted`. Today a proof removes a voter from the hold it lied about; removing the key from the trust set is planned.
 
+### 18. Accounts, compartments and credits
+
+Planned, in [users.md](users.md).
+
+**Definition.** The **accounts** form a finite set A = U ⊔ M, the coproduct of the users U and the machine accounts M, with a parent map par: M → U ⊔ {cluster}. The **compartments** are C = U ⊔ R, the users together with a finite set R of reserved compartments, `cluster` and `public`, and comp: A → C sends a user to itself and a machine account to its parent's compartment. Ownership is a function own: O → C from the objects to the compartments, and the **compartment** of c is its fibre own⁻¹(c).
+
+**Unfolding.** Every object belongs to exactly one compartment, because own is a function, and the compartments of two users are disjoint fibres. A machine account sits in its parent's compartment, so making more of them gives a user nothing outside it, and every account answers to a user or to the administrators.
+
+**Definition.** The **names** are the coproduct N = ∐_{c ∈ C} N_c of the names inside each compartment, so a name is a pair (c, n).
+
+**Unfolding.** The injections of a coproduct have disjoint images, so two compartments never share a name, whatever the text of n. Resolution from a caller in compartment c looks only in N_c and in the names the shared services publish, so a name of another compartment is never reached.
+
+**Definition.** The **compartment encoding** is an injective map enc: C → bytes with enc(U) ∩ enc(R) = ∅, and every hash that mixes a compartment hashes enc(c) under a key derived from a context of its own purpose.
+
+**Unfolding.** A user's code is the byte 0 and the user's id, a reserved compartment's the byte 1, its name's length and its name. No user, whatever they are called, hashes like a reserved compartment, and two purposes never give the same key.
+
+**Definition.** A **credit ledger** for a total T over a set of holders H is a family of rows, one per holder, where row i is an element of the product of chains ℕ × ℕ, what came to holder i, c(i), and what it reserved, r(i), written by compare-and-set and ordered pointwise. Holder i reserves only while r(i) ≤ c(i), and uses credit, u(i), only within what a quorum of its row shows reserved, so u(i) ≤ r(i). A credit is at each moment in one place, unreserved in a row, reserved and unused, used as a charge or as carried credit, in the mint register, in flight between two places, or lost.
+
+**Unfolding.** Each move takes credit from one place before it adds it to the next, so the credit in all places together is T less what was lost, and never more. Recording ahead makes every loss go the safe way, since a dead holder can have used only what its row shows reserved. Only holder i reserves from row i, and only while r(i) ≤ c(i), so no copy shows a holder holding less than nothing. The ledger has one row per holder, so its size grows with H and never with H². This is escrow, the runtime primitive [R15](#r15-credits-planned). A credit of a relayed stream is the case of two holders.
+
+**Laws.** own is a function; the injections of N are disjoint; enc is injective and keeps R apart from U; conservation, u ≤ r and r ≤ c on every row. Tests: planned, named in [users.md](users.md#laws-and-tests) and in R15.
+
 ## Laws and the freedoms they license
 
 - **Law.** An equation that an operation satisfies for all inputs, such as associativity or idempotence. A service declares the laws of its functions, combiners and state; a runtime primitive states its own.
@@ -536,6 +558,7 @@ Each runtime primitive is an object of the ontology, or built from them, with it
 | R12 | [Change group](#r12-change-group) | the free abelian group on rows; the edge from a lattice with rows | retractions as values; counts and sums kept from changes; changes derived from deltas delivered at least once | built (sans-IO) |
 | R13 | [Query](#r13-query) | morphisms of join-semilattices (monotone) and of abelian groups (linear), composed through the edge | results kept from changes; monotone results kept anywhere without coordination; results split into blocks and combined | built (sans-IO) |
 | R14 | [Reconciliation](#r14-reconciliation) | finite maps from a chain of names into a join-semilattice, restricted to ranges; a digest homomorphism | comparing large contents at the cost of what differs; taking a content in pieces, from many copies, in any order | built (sans-IO) |
+| R15 | [Credits](#r15-credits-planned) | a total split between holders, each with a row of what came in and what it reserved, recorded ahead of use | spending a bounded amount without asking; quotas with no shared counter | planned |
 
 Each runtime primitive gets one property test per law. The service primitives each is used by are in [primitives.md](primitives.md).
 
@@ -1025,6 +1048,24 @@ Every operator splits, under every split. The edge splits, because the blocks' r
 **In NoXerve.** [`reconcile`](../crates/noxerve-replication/src/reconcile.rs): `Content`, an ordered tree that keeps the sum of the digests below each node, so that the digest of any range, its cut into parts and a write each take O(log k) steps, and only the item written is hashed; `Ranges`; and `Reconciler`, the state machine of the exchange. NoXerve does not use it yet (planned for maps, the member list and joining). Today a map exchange compares [64 buckets](replication.md#map-coordination-free) and sends whole buckets, and gossip sends whole member lists, both growing with the group.
 
 **Law tests.** [`replication/tests/laws/reconcile.rs`](../crates/noxerve-replication/tests/laws/reconcile.rs): `digests_add_over_disjoint_ranges`, `equal_digests_mean_equal_items`, `pieces_join_in_any_order_and_number`, `a_covered_range_lacks_nothing` and `a_range_covered_without_a_doubt_lacks_nothing` (whose joining copies hold items from deltas before they cover anything), `a_doubt_ends_with_a_copy_that_lacks_nothing`, `a_doubt_ends_wherever_another_copy_is_sure`, `a_comparison_ends_with_the_join_in_both`, `between_chains_an_item_crosses_only_toward_a_copy_that_lacks_it` (with a planted bug that sends equal items, which it finds), `messages_and_questions_are_bounded`, `messages_with_long_names_are_bounded` and `a_reconciler_is_a_state_machine`. `a_covered_range_lacks_nothing` with copies that hold items from deltas is a guard, not a test of the fault of a question by name sent to another source: its sources hold the same, so it can't see that fault, which `a_range_covered_without_a_doubt_lacks_nothing` and the tests in `reconcile_ranks.rs` find. The member list's `ranks_order_entries_as_join_does` is a guard as well: it keeps ranks in the order of the join, and does not test what is sent when two of them tie. [`reconcile_ranks.rs`](../crates/noxerve-replication/tests/reconcile_ranks.rs) has the questions that follow an answer by rank, and the items of equal rank that differ on each path where ranks are compared, whether the copies are known to differ or not: `items_of_equal_rank_that_differ_are_sent`, `a_tie_beside_a_difference_in_an_answer_by_name`, `a_tie_beside_a_given_item` and `copies_with_tied_ranks_end_with_the_join`. [`reconcile_limits.rs`](../crates/noxerve-replication/tests/reconcile_limits.rs) has copies whose limits differ, which read each other, changed bytes, which reach each refusal, and a gift after an answer cut into 150 replies, which checks no more ranges than a copy reads; the decoder is fuzzed (`fuzz/fuzz_targets/reconcile.rs`), with copies whose limits differ as well. A model check explores every order of messages with closed links and crashes ([below](#how-the-laws-are-tested)), and [`reconcile_costs.rs`](../crates/noxerve-replication/tests/reconcile_costs.rs) counts frames and bytes at 3, 30, 300 and 3,000 members, and [`reconcile_bursts.rs`](../crates/noxerve-replication/tests/reconcile_bursts.rs) what it takes when up to 1,000 join at once.
+
+### R15. Credits (planned)
+
+**Object.** A credit ledger ([ontology, section 18](#18-accounts-compartments-and-credits)), a total T split between holders, each with a row of two counters, what came to it and what it reserved, written by compare-and-set.
+
+**Laws.**
+
+1. **Conservation.** The credit in all places together is T less what was lost, and never more.
+2. **Never below zero.** No copy shows a holder holding less than nothing, since only the holder reserves from its row, and only what the row shows unreserved.
+3. **Record ahead.** A holder uses only what a quorum of its row shows reserved, so a death loses credit and never makes any.
+4. **One mint or burn.** A change of T is applied once, by a compare-and-set on the one register that holds the total last applied ([R10](#r10-epoch-counter)).
+5. **One claim.** When membership declares a holder dead, one other holder closes its row by compare-and-set, takes what it shows unreserved, and takes the rest once, by a second compare-and-set, if the holder's finer counters survive.
+
+**Licenses.** Spending without asking, on the path a use already takes; quotas with no counter shared between workers and none kept per node. Only reservations, once per step, mints, burns and claims coordinate.
+
+**In NoXerve.** Planned, for the budgets of accounts ([users.md](users.md#quotas)). A call carries credit out of its calling account's ledger, which the serving worker holds with what it keeps for that caller, and every free goes back to the ledger and holder that paid, so what a service keeps for its callers is paid from their ledgers and never from its own. The credit of a relayed stream ([protocol.md, section 9.8](protocol.md#98-relayed-streams)) is the case of two holders, built today.
+
+**Tests planned.** `credits_are_conserved` (1), `a_worker_never_spends_credits_it_does_not_hold` (2), `a_death_only_loses_credit` (3), `a_change_of_allotment_is_minted_or_burned_once` (4), `a_dead_starts_credits_are_claimed_once` (5), over seeded runs with loss, duplication, reordering, crashes and wrong verdicts.
 
 ## Composition laws
 

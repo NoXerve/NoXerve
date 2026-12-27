@@ -97,7 +97,9 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **Service manager.** A service built on NoXerve, not part of it, that installs, places, starts, stops and updates other services on the nodes of a root cluster; NoxSystem is one, with the daemon `noxsysd` and the command `noxsys` ([architecture.md](architecture.md#starting-services-the-service-managers-job)).
 
-**Deployment.** The service manager's file that lists the services a root cluster runs (planned, [packages.md](packages.md#planned)).
+**Deployment** (planned). One user's record of the installations, grants, machine accounts and allotments it runs, signed by that user and moved forward by epochs of its own, which the service manager keeps and applies; no user's change waits for another's ([users.md](users.md#deployments-one-per-user)).
+
+**Cluster record** (planned). The administrators' record beside the users' deployments, one signed entry per account, per node and per shared service, and one for the roles, each with epochs of its own; it bounds what each user's deployment may run ([users.md](users.md#the-cluster-record)).
 
 **Shell.** A client for people, which calls any service by name and shows the results; NoxShell (`noxshell`) is one.
 
@@ -275,7 +277,7 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **Kernel mode.** A mode a host grants to the WebAssembly services it trusts, such as a service manager or a shell, by linking the kernel interfaces into their components; every other service runs in **user mode** ([definition](foundations.md#13-links-admission-and-permissions)).
 
-**User** (planned). A person, whose identity an identity service manages; users and machine accounts are the accounts that handles act for. Who may install packages, change a deployment and have kernel mode granted to services is designed with accounts, and no account is root.
+**User** (planned). A person, with an identity, who runs services in a deployment of their own and owns their data; users and machine accounts are the accounts that handles act for, no user is root, and installing, changing a deployment or granting kernel mode is each user's for their own installations, within what the administrators allow them ([users.md](users.md#who-acts)).
 
 **Caller credential.** A signed credential that says who a caller is, a user, a machine, an AI tool or a worker, and narrows what it may do; any bearer can narrow it and none can widen it. It proves the account a call acts for, and the callee's access list then issues the caller's interface handle ([definition](foundations.md#13-links-admission-and-permissions), [handles.md](handles.md#interface-handles-and-caller-credentials)).
 
@@ -313,13 +315,51 @@ What all the workers do together and none does alone. These four names describe 
 
 **Differentiation.** Workers that run the same code take different roles, each decided only by who the worker is and which workers it sees; the mechanism is placement ([definition](foundations.md#17-behaviours-of-the-whole)).
 
-**Homeostasis.** The system returns by itself to what was declared, and then changes nothing until something disturbs it; the mechanism is reconciliation of the deployment ([definition](foundations.md#17-behaviours-of-the-whole)).
+**Homeostasis.** The system returns by itself to what was declared, and then changes nothing until something disturbs it; the mechanism is reconciliation of each deployment ([definition](foundations.md#17-behaviours-of-the-whole)).
 
-**Reconciliation of the deployment** (planned). Each node compares the services that are declared with the workers that run, computes the same assignment as every other node, and starts or stops its own ([definition](foundations.md#17-behaviours-of-the-whole)).
+**Reconciliation of each deployment** (planned). The service manager's workers that hold a deployment, a user's or the cluster record's, compare its installations with the workers that run, compute where each runs, and the service manager's worker on each node chosen starts or stops its own; each record is reconciled on its own, and no node holds them all ([definition](foundations.md#17-behaviours-of-the-whole)).
 
 **Regeneration.** A replica that lost its state gets back every completed write from a quorum of the others before it answers again; the mechanism is recovery ([definition](foundations.md#17-behaviours-of-the-whole)).
 
 **Immune response.** A worker that signed two statements that contradict each other is removed on that proof, and a correct worker never is; the mechanism is eviction, which is planned beyond holds ([definition](foundations.md#17-behaviours-of-the-whole)).
+
+## Accounts and shares
+
+Planned, in [users.md](users.md).
+
+**Account.** A user or a machine account, the one term for whoever a credential or a handle acts for; in a caller credential it is the subject, and an account id is fixed by its first key ([definition](foundations.md#18-accounts-compartments-and-credits)).
+
+**Machine account.** A program, such as a build pipeline, that acts as a delegated sub-account of its parent user, or of the cluster, in its parent's compartment, with rights narrowed from its parent's and a weight inside its parent's; an installation's own work acts for its owning account, not for a machine account ([users.md](users.md#who-acts)).
+
+**Calling account and originating account.** The calling account is the account the handle a call presents acts for, which alone decides the call's authority, who pays and how what it keeps is keyed; the originating account is set, at each hop where the calling account changes, to the calling account checked on the call being served, and only splits the calling account's fair share ([users.md](users.md#who-a-call-acts-for-and-who-pays)).
+
+**Account key.** The key an account signs its decisions with, its deployment's epochs and its consents among them; only the current key adds the next one, or k of n owners in a recovery ([users.md](users.md#what-an-administrator-cannot-do)).
+
+**Owners.** The k of n holders of the root cluster's owner key, a threshold key in the trust set, who grant and revoke the administrator role, approve reads and erasures of a user's data and recover lost account keys, and act only together ([users.md](users.md#who-acts)).
+
+**Administrator.** A user that the owners granted the role, revocably, who manages accounts, budgets, nodes and shared services through the cluster record, signs each action with their own account key, and reads no user's data by holding the role ([users.md](users.md#who-acts)).
+
+**Installation.** One entry of a deployment that runs one service for its owning account; its workers form one group, keyed by the compartment, the installation's name and the package digest ([users.md](users.md#the-owning-account)).
+
+**Owning account.** The one account, or the cluster, that an object belongs to, pays for it and alone gives handles to it, recorded beside its owning service ([definition](foundations.md#18-accounts-compartments-and-credits)).
+
+**Shared service.** An installation owned by the cluster, which the administrators publish in the cluster record and every account may call; what it keeps for each caller is that caller's, paid by the caller's carried credit ([users.md](users.md#calls-between-accounts)).
+
+**Compartment.** Everything named under one user and their machine accounts, or under one of the reserved compartments `cluster` and `public`; every name is a pair of a compartment and a name inside it, so two compartments never share a name, and no cache or dedup of private data crosses one ([definition](foundations.md#18-accounts-compartments-and-credits)).
+
+**Budget and allotment.** The bytes an account may make the cluster keep at once, its stored data and what other workers keep for it as a caller, set in its account entry, and the part of it the account's deployment gives each installation; worker memory and workers are bounded by a computed rule, not by credits ([users.md](users.md#budgets-and-allotments)).
+
+**Credit.** A unit of a bounded total that its holder may spend without asking anyone, which moves between holders by events and whose total is conserved; an installation's allotment is held as credits of bytes by its workers, each reserved on a quorum ahead of use so a death only loses credit, a call carries credits to pay for what it makes another worker keep, and every free goes back to the ledger that paid; room in a worker's queue is granted, not paid for ([R15](foundations.md#r15-credits-planned)).
+
+**Kept resource.** Anything lasting that a call makes the serving worker keep for its caller, such as a session, a hold lent, a watch, a callable, a handle lent, or state kept for that caller; the caller pays for it, never the service ([users.md](users.md#the-caller-pays-for-what-it-makes-a-service-keep)).
+
+**Carried credit.** The credit a call brings in its envelope, from the calling account's ledger, which the serving worker spends on what it keeps for that caller and which goes back to whoever paid when that ends; it is counted in bytes, NoXerve attaches what the callee may keep and passes it along a chain by itself while the calling account stays the same, never more than it received, and takes it from the installation's own allotment where the calling account changes, and a call that brings too little is refused at once with `insufficient-credit` ([users.md](users.md#the-caller-pays-for-what-it-makes-a-service-keep)).
+
+**Fair share.** The part of a worker's service, and of its room for kept resources, that each party with work there gets, in proportion to its weight, nested by user, then account, then originating account, and counted in fuel by each worker on its own ([users.md](users.md#fair-shares)).
+
+**Approval and consent.** A signature of k of n owners, or of the user themselves, that names an account's objects, the operations and the receiver, and lets one read of that user's data happen once its record is stored; its id is marked used, or withdrawn, once and forever in the account's consent register ([users.md](users.md#reading-a-users-data)).
+
+**Audit log.** An account's append-only `log` of the administrators' changes, approvals, consents and accesses that concern it, which that account reads, chained by hash, never compacted, and declared `byzantine`; the cluster audit log holds the changes that concern no account ([users.md](users.md#audit)).
 
 ## Building blocks
 

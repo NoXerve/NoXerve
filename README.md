@@ -82,7 +82,8 @@ The rest follows from the protocol:
 - **NoxDataType** values carry callable handles (object capabilities) that stay valid across workers and nodes.
 - **Everything is a handle.** A worker uses a service, a state object, a hold or a package's contents only through a handle it holds, which names what it points to, its rights and the account it acts for. The SDK holds and passes handles, so a service's code never sees one. Holding one is the permission to use it, rights only narrow as handles are passed, and NoXerve checks and revokes each by epoch where its object lives, before the service's code runs (design principle 19, partly built, since callables, sessions and the access check on caller credentials work this way today; see [docs/handles.md](docs/handles.md)).
 - Things that cannot be distributed, such as a GPU, a disk or a device, are wrapped in per-node services that others call like any service.
-- A host can run trusted services in **kernel mode**: it links the kernel interfaces only into them, `dynamic` to describe and call any service by name and `manage` to manage the deployment through its service manager (more, such as starting processes, are planned). The package asks for it; the program that embeds the host grants it. They are still ordinary distributed packages.
+- **Many users** share one root cluster (planned). Every installation and piece of state belongs to one user's compartment, each user signs a deployment of their own, budgets of stored bytes are held as credits by each installation's own workers, a caller pays with credit its call carries for what it makes a service keep, and every worker serves the accounts that call it by fair shares. Service authors write none of it. There is no root account. Administrators manage the cluster, and reading a user's data needs the approval of k of n owners or the user's consent, recorded where the user sees it ([docs/users.md](docs/users.md)).
+- A host can run trusted services in **kernel mode**: it links the kernel interfaces only into them, `dynamic` to describe and call any service by name and `manage` to manage the calling account's deployment through its service manager (more, such as starting processes, are planned). The package asks for it; the program that embeds the host grants it. They are still ordinary distributed packages.
 
 Services reach NoXerve through the SDK: typed stubs generated from the [WIT](wit/noxerve.wit) interfaces, plus law types that the compiler checks. A service can be written in Rust, Go, Python, JavaScript, C#, C or anything else that compiles to a WASI component, and it behaves the same in each, because the logic lives once in NoXerve. The Rust SDK is the first.
 
@@ -169,6 +170,10 @@ Each of these is left out on purpose; [docs/decisions.md](docs/decisions.md#what
 - **No central handle service, no global registry of handles, no names used as permissions.** Every handle is checked where its object lives, inside NoXerve.
 - **No assumption that any service is installed,** not even a service manager.
 - **No way to name a node or a worker** in a service.
+- **No root account or superuser,** and no role that reads users' data or acts without an audit record.
+- **No shared queue of deployment epochs.** Each user's deployment moves on its own.
+- **No node-wide counter.** Budgets are held as credits by each account's own workers.
+- **No cache or dedup of private data across accounts.**
 
 ## Repository layout
 
@@ -310,6 +315,7 @@ Start with [docs/README.md](docs/README.md), and with [docs/model.md](docs/model
 - [Handles](docs/handles.md): everything a worker uses, it uses through handles it holds, checked and revoked by epoch where the object lives
 - [Availability and updates](docs/updates.md): no planned downtime and majority cutover (planned)
 - [Packages](docs/packages.md): the `.nox` format, the manifest, signatures and `cargo noxerve`
+- [Users](docs/users.md): many users on one root cluster, with budgets, fair shares, isolation, administrators, owners and audit
 - [Decisions](docs/decisions.md): the checklist every design decision answers, and what NoXerve does not build
 - [Runbook](docs/runbook.md): operating a group through joins, lost workers, partitions and amnesia
 

@@ -119,7 +119,7 @@ A service never names a path on the node. Its host mounts each declared space at
 
 These five are the only folders a service ever sees, and each exists only if its manifest declares it; the SDK reaches them through accessors generated from the manifest ([sdk.md](sdk.md#storage)). Today `/assets`, `/data` and `/cache` are built.
 
-On the node, the host keeps them under its own data directory (`<data-dir>/workers/<service-id>/<worker-id>/{data,cache}` with `worker_home` in today's Rust code), never where a service asks. Each directory is private to the host's account: mode `0700` on Unix, an access list for that account alone on Windows.
+On the node, the host keeps them under its own data directory (`<data-dir>/workers/<service-id>/<worker-id>/{data,cache}` with `worker_home` in today's Rust code), never where a service asks. Each directory is private to the host's operating-system account, with mode `0700` on Unix and an access list for that account alone on Windows.
 
 **The node's tree (planned).** A worker's fixed folders sit in the node's file tree, one tree per node in five classes, which [model.md](model.md#the-nodes-file-tree-design) lays out; a worker's replicated state is NoXerve's there and never visible to the service. Every name that becomes part of a path there, such as a service id, a worker id or a space's name, is one path segment of lowercase letters, digits, `.`, `-` and `_` that means one file on every system, and a space may not be named `data`. [`crates/noxerve-layout`](../crates/noxerve-layout/src/lib.rs) computes the tree's paths.
 
@@ -157,7 +157,7 @@ A WebAssembly component carries the WIT of everything it imports and exports. `c
 
 ### Kernel mode
 
-A service such as a shell, a gateway or an AI tool reaches across services: it lists the root cluster's services, reads what each exports, calls any of their functions by name, and manages the deployment through its service manager. Those are the kernel interfaces `dynamic` and `manage`, in the `noxerve:platform/kernel-worker` world. A service that imports them includes that world, and declares it:
+A service such as a shell, a gateway or an AI tool reaches across services: it lists the root cluster's services, reads what each exports, calls any of their functions by name, and manages its user's deployment through its service manager. Those are the kernel interfaces `dynamic` and `manage`, in the `noxerve:platform/kernel-worker` world. A service that imports them includes that world, and declares it:
 
 ```toml
 [service]
@@ -166,7 +166,7 @@ world = "example:console/console@0.1.0"   # includes noxerve:platform/kernel-wor
 mode = "kernel"
 ```
 
-The manifest only asks. The host program that runs the service grants kernel mode, or the service does not start; a service manager grants it to the services the deployment grants it to. See [architecture.md](architecture.md#kernel-mode-and-user-mode) and [security.md](security.md).
+The manifest only asks. The host program that runs the service grants kernel mode, or the service does not start; a service manager grants it to the installations whose user's deployment granted it, within what the cluster record allows that user ([users.md](users.md#how-it-bounds-the-users-records)). See [architecture.md](architecture.md#kernel-mode-and-user-mode) and [security.md](security.md).
 
 ### Host grants
 
@@ -328,7 +328,7 @@ A `.nox` file is an ordinary zstd-compressed tar, so `tar --zstd -xf hello-0.1.0
 
 ## Planned
 
-- **Declarative install**: `deployment.toml` lists the services to run; `deployment.lock` pins each package by its BLAKE3 hash. Every change makes a new **epoch** of the deployment, and rolling back applies an earlier epoch's content under a new epoch. Every node converges on the current epoch by itself; there is no control plane to apply it. Anyone can host packages: sources are plain URLs, folders or other nodes, and the digest and the signature make the source irrelevant to trust. NoXerve defines these files and any service manager applies them, so they work with whichever manager a deployment runs. The service manager itself is installed, upgraded and rolled back this way; only its daemon's first start at boot comes from the operating system.
+- **Declarative install**: `deployment.toml` lists the services to run; `deployment.lock` pins each package by its BLAKE3 hash. Each user has a deployment of their own, signed by that user, and every change makes a new **epoch** of that user's deployment alone, so no user's change waits for or rolls back another's; rolling back applies an earlier epoch's content under a new epoch. The administrators keep a cluster record beside them, for accounts, budgets, nodes and shared services ([users.md](users.md#deployments-one-per-user)). Every node converges on the current epoch by itself; there is no control plane to apply it. Anyone can host packages: sources are plain URLs, folders or other nodes, and the digest and the signature make the source irrelevant to trust. NoXerve defines these files and any service manager applies them, so they work with whichever manager a deployment runs. The service manager itself is installed, upgraded and rolled back this way; only its daemon's first start at boot comes from the operating system.
 - **Revocation lists between nodes**: hosts pass the newest revocation list they hold on to the hosts they share packages with.
 - **Dependencies**: `[interfaces].imports` doubles as the dependency list; the installer will fetch a service that exports each missing interface.
 - **Distribution between nodes**: a node installing a package fetches it from peers that already have it, located by placement on the package digest. Each node keeps a content-addressed package store.
