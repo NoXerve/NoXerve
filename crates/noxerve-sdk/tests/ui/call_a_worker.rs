@@ -1,9 +1,9 @@
 // Rule G1: no call names the worker that runs it. A service calls by key,
 // any worker by load, or every worker; NoXerve places each call.
-use noxerve::law::ReadOnly;
+use noxerve::law::Reads;
 use noxerve::{Function, Payload, Value};
 
-const GET: Function<ReadOnly> = noxerve::__private::function("notes.get");
+const GET: Function<Reads> = noxerve::__private::function("notes.get");
 
 fn main() {
     let worker = noxerve::peers()[0];

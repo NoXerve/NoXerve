@@ -100,10 +100,9 @@ pub(crate) fn own_interface(
             name: wit_name(&f.ident),
             asyncness: f.asyncness,
             law: match law {
-                Law::ReadOnly => "read-only".into(),
-                Law::Idempotent => "idempotent".into(),
-                Law::Once(None) => "once".into(),
-                Law::Once(Some(key)) => format!("once, with the effect key `{}`", wit_name(key)),
+                Law::Reads => "read-only".into(),
+                Law::Changes => "once".into(),
+                Law::Keyed(key) => format!("once, with the effect key `{key}`"),
             },
             docs: f.docs.clone(),
             params,

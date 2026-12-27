@@ -28,8 +28,8 @@
 use std::cell::{Cell, RefCell};
 
 use exports::example::hello::greet::{Guest, GuestSession, Tenure, WhoamiInfo};
-use noxerve::hold::{Holding, Token};
-use noxerve::{Callable, Error, Payload, State, Value, WorkerId, info, my_id};
+use noxerve::interim::hold::Token;
+use noxerve::{Callable, Error, Payload, Value, WorkerId, info, my_id};
 
 #[noxerve::service]
 struct Hello;
@@ -61,7 +61,7 @@ fn tenure(token: &Token) -> Tenure {
     }
 }
 
-impl noxerve::Holds for Hello {
+impl noxerve::interim::Holds for Hello {
     fn held(name: String, _key: Option<Vec<u8>>, token: Token) {
         info!("hello: holds {name} in epoch {}", token.stamp().epoch);
         LEADER.with(|l| *l.borrow_mut() = Some(tenure(&token)));
@@ -86,7 +86,7 @@ impl Guest for Hello {
     }
 
     fn take_turn() -> Result<Tenure, String> {
-        let turn = Holding::open("turn", None).map_err(|e| format!("{e:?}"))?;
+        let turn = Hello::holding("turn", None).map_err(|e| format!("{e:?}"))?;
         match turn.try_acquire() {
             Ok(token) => Ok(tenure(&token)),
             Err(refusal) => Err(format!("refused: {refusal:?}")),
@@ -94,7 +94,7 @@ impl Guest for Hello {
     }
 
     fn end_turn() -> Result<(), String> {
-        let turn = Holding::open("turn", None).map_err(|e| format!("{e:?}"))?;
+        let turn = Hello::holding("turn", None).map_err(|e| format!("{e:?}"))?;
         match turn.held() {
             Some(token) => turn.release(&token).map_err(|e| format!("{e:?}")),
             None => Ok(()),
@@ -119,7 +119,7 @@ impl Guest for Hello {
     }
 
     fn seen(name: String) -> Option<WorkerId> {
-        match State::open("visitors").and_then(|v| v.get(&name)) {
+        match Hello::state("visitors").and_then(|v| v.get(&name)) {
             Ok(Some(Value::Int(worker))) => Some(worker as WorkerId),
             _ => None,
         }
@@ -151,7 +151,7 @@ impl GuestSession for Session {
         if name.is_empty() {
             return Err("a session needs a name".into());
         }
-        State::open("visitors")?.put(&name, &Value::Int(my_id() as i64))?;
+        Hello::state("visitors")?.put(&name, &Value::Int(my_id() as i64))?;
         Ok(Session {
             name,
             count: Cell::new(0),

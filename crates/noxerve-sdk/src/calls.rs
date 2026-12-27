@@ -40,7 +40,7 @@ use crate::__private::platform::call::{self as host, Route};
 use crate::__private::platform::values::Value as WitValue;
 use crate::algebra::{Combine, CommutativeMonoid, Monoid};
 use crate::gather::{Ordered, Unordered};
-use crate::law::{CallableFrom, Law, RunsHere};
+use crate::law::{CallableFrom, Law, ToEveryWorker};
 use crate::payload::{from_wit, to_wit};
 use crate::value::FromValue;
 use crate::{Error, Value};
@@ -128,8 +128,7 @@ impl<'call, L: Law, R: 'call> Call<'call, L, R> {
 impl<'call, L: Law, R: 'call, B> Call<'call, L, R, B> {
     /// Runs the call on the worker responsible for `key`, unless that one
     /// is overloaded: the first worker placement ranks for it, then the
-    /// next in rank. It may be this worker: then the call runs in place,
-    /// and a keyed `once` function runs through its effect record.
+    /// next in rank. It may be this worker, and then the call runs in place.
     pub fn by_key(mut self, key: impl AsKey) -> Self {
         self.key = Some(key.key_bytes());
         self
@@ -151,13 +150,13 @@ impl<'call, L: Law, R: 'call, B> Call<'call, L, R, B> {
     }
 
     /// Runs the call on every worker of the group, this one included, each
-    /// once, all at once, and gathers the answers. A keyed `once`
-    /// function, which runs only through its effect record, has no
-    /// `on_all`. The answers have no order, so the gather has no
-    /// [`in_order`](Gather::in_order).
+    /// once, all at once, and gathers the answers. Only a function that
+    /// reads has it, since a worker keeps nothing of its own, and a change
+    /// made on every worker would take effect once per worker. The answers have no
+    /// order, so the gather has no [`in_order`](Gather::in_order).
     pub fn on_all(self) -> AllWorkers<'call, R>
     where
-        L: RunsHere,
+        L: ToEveryWorker,
         B: Bounded,
     {
         let args = self.args.map(|a| to_wit(&Value::List(a), Vec::new()));

@@ -31,7 +31,7 @@ use std::time::Duration;
 
 use crate::__private::platform::call::{self as host, Route};
 use crate::gather::{Gather, Unordered};
-use crate::law::Law;
+use crate::law::{Law, ToEveryWorker};
 use crate::payload::{payload_from_wit, payload_to_wit};
 use crate::{Error, Payload};
 
@@ -109,9 +109,13 @@ impl<L: Law> Function<L> {
     }
 
     /// A call of this function on every worker in the current view, this
-    /// one included, all at once. Each worker gets the call once, whatever
-    /// the law.
-    pub fn broadcast(&self, args: Payload) -> Broadcast {
+    /// one included, all at once. Each worker gets the call once, so only a
+    /// function that reads has it, since a change made on every worker
+    /// would take effect once per worker.
+    pub fn broadcast(&self, args: Payload) -> Broadcast
+    where
+        L: ToEveryWorker,
+    {
         Broadcast {
             function: self.name,
             args,
@@ -214,7 +218,7 @@ impl IntoFuture for Broadcast {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::law::{Once, ReadOnly};
+    use crate::law::{Changes, Reads};
     use crate::{Value, law::Idempotent};
 
     fn args() -> Payload {
@@ -223,7 +227,7 @@ mod tests {
 
     #[test]
     fn a_function_names_itself_and_its_law() {
-        const GET: Function<ReadOnly> = Function::new("notes.get");
+        const GET: Function<Reads> = Function::new("notes.get");
         assert_eq!(format!("{GET:?}"), "notes.get (read-only)");
         assert_eq!((GET.name(), GET.law()), ("notes.get", "read-only"));
     }
@@ -231,14 +235,15 @@ mod tests {
     #[test]
     fn within_only_states_a_bound() {
         const PUT: Function<Idempotent> = Function::new("notes.put");
-        const CHARGE: Function<Once> = Function::new("billing.charge");
+        const CHARGE: Function<Changes> = Function::new("billing.charge");
         assert_eq!(PUT.call_any(args()).shorten, None);
         let call = CHARGE
             .call_key("order-7", args())
             .within(Duration::from_millis(5));
         assert_eq!(call.shorten, Some(5_000_000));
         assert!(matches!(call.route, Route::Key(ref k) if k == b"order-7"));
-        let all = PUT.broadcast(args()).within(Duration::MAX);
+        const GET: Function<Reads> = Function::new("notes.get");
+        let all = GET.broadcast(args()).within(Duration::MAX);
         assert_eq!(all.shorten, Some(u64::MAX));
     }
 }

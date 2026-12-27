@@ -1,0 +1,11 @@
+error: `start` takes `&self`, since every worker runs a hook, and a change made there would take effect once per worker; make one-time setup a function that takes `&mut self`
+ --> tests/ui/hook_changes.rs:8:21
+  |
+8 |     async fn start(&mut self) -> noxerve::Result<()> {
+  |                     ^^^
+
+error: `stop` is a hook, and takes `&self`, since every worker runs it
+  --> tests/ui/hook_changes.rs:13:8
+   |
+13 |     fn stop() {}
+   |        ^^^^

@@ -1,0 +1,22 @@
+error[E0277]: only a function that reads may be called on every worker
+ --> tests/ui/broadcast_change.rs:8:20
+  |
+8 |     let _ = CHARGE.broadcast(args);
+  |                    ^^^^^^^^^ this function changes something
+  |
+  = help: the trait `ToEveryWorker` is not implemented for `Changes`
+  = note: workers keep nothing of their own, so a change made on every worker would take effect once per worker, as many times as placement gives workers; make the change once, with or without `.by_key(..)`
+help: the trait `ToEveryWorker` is implemented for `Reads`
+ --> src/law.rs
+  |
+  | impl ToEveryWorker for Reads {}
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `Function::<L>::broadcast`
+ --> src/call.rs
+  |
+  | impl<L: Law> Function<L> {
+...
+  |     pub fn broadcast(&self, args: Payload) -> Broadcast
+  |     where
+  |         L: ToEveryWorker,
+  |            ^^^^^^^^^^^^^ required by this bound in `Function::<L>::broadcast`

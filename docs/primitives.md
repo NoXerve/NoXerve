@@ -45,6 +45,8 @@ Every operation a service writes states the laws it obeys. Each law lets NoXerve
 
 A `once` function may name one of its parameters as its **effect key**. NoXerve on the callee's side then takes each key once ([R8](foundations.md#r8-effect-keys)), so callers may retry it: the first copy to claim the key runs the function, and every other copy, on any worker, answers with that run's outcome, while the key's record is kept (guarantee G12). Records are collected by counted calls, never by time: a record stays until every call tree that used it is 1,024 calls behind on the worker where it began.
 
+**In Rust, the receiver states the law.** A Rust author writes none of these. A function that takes `&self` is `read-only`, and one that takes `&mut self` is `once`. NoXerve is to give every `once` call an effect key derived from its place in its call tree, so that every call that changes something runs exactly once without a key the author names, and takes the key's record only when the call first does something a second run could not absorb ([sdk-next.md](sdk-next.md#exactly-once-in-noxerve)). `idempotent` and a named effect key stay in the manifest, for other languages and the manifest's `[laws]` table, and until then `#[once(key = <parameter>)]` on a function that takes `&mut self` names an effect key in Rust.
+
 - **No default.** `cargo noxerve pack` refuses an exported function without a law and a law for a function the WIT does not have; with `--previous`, it refuses a version whose laws are weaker than its predecessor's (`idempotent` to `once`) without a new major version, which rule S7 requires ([packages.md](packages.md#evolution)).
 - **The callee's law decides.** NoXerve repeats a call only if the law of the function being called allows it, whatever the caller asks; the `idempotent` flag of the call frame is only a hint ([protocol.md, section 9.3](protocol.md#93-calls-and-their-routing)).
 - A function's law is part of its **call hints** ([roadmap.md](roadmap.md)), next to `destructive`, which shells use to ask before a call. `destructive` is not a law: a delete is destructive and yet idempotent.
@@ -65,7 +67,7 @@ A `once` function may name one of its parameters as its **effect key**. NoXerve 
 8. a law declaration without `tested_by` samples for its tests;
 9. any way to name a node or a worker: the SDK has no call or handover to a named worker, and no placement query (G1).
 
-Cases 1, 2, 3, 5, 6, 8 and 9 do not compile today, each checked by a test; case 4 waits for streams, and case 7 for a token type per declared hold in the SDK. A function's law is declared in the manifest:
+Cases 1, 2, 3, 5, 6, 8 and 9 do not compile today, each checked by a test; case 4 waits for streams, and case 7 for a token type per declared hold in the SDK. A function's law is stated by its receiver in Rust, or declared in the manifest:
 
 ```toml
 [laws]
@@ -75,7 +77,7 @@ Cases 1, 2, 3, 5, 6, 8 and 9 do not compile today, each checked by a test; case 
 "example:pay/billing@1.0.0#refund" = "once"
 ```
 
-and the Rust SDK turns each law into the type of the function's handle:
+and, in the manifest form, the Rust SDK turns each law into the type of the function's handle:
 
 ```rust
 GET.call_key(&key, args).await?;             // read-only: NoXerve may send it again, or twice
@@ -95,8 +97,8 @@ See [sdk.md](sdk.md#declaring-laws) for the full API and the errors each refused
 ### Call
 
 - **Use it when:** one party asks a service for a result, or for an effect.
-- **Limits:** a call that fails by its deadline may or may not have taken effect; the reply is one value, none, or a [stream](#stream).
-- **Laws it asks of you:** the law of the function called: `read-only`, `idempotent` or `once`.
+- **Limits:** a call ends in one of three ways, with its answer, with a definite failure, or with an unknown outcome (`unavailable`, or cancelled by its deadline or its caller), which says it may have taken effect. Today a refusal before the run took no effect, but a function's own failure may follow changes it made, and a call to a `once` function without an effect key must not be sent again blindly. That a definite failure means nothing changed, and that every call that changes carries a derived effect key, so that the same call sent again is safe, are planned ([sdk-next.md](sdk-next.md#errors)); the reply is one value, none, or a [stream](#stream).
+- **Laws it asks of you:** the law of the function called, `read-only`, `idempotent` or `once`, which a Rust author states by the receiver.
 - **What NoXerve may do:** pick the worker that answers, by key and by load; retry a `read-only` or `idempotent` call on another worker, or send it a second copy when the first is slow; retry a `once` call that has an effect key. Balancing picks which worker runs a call, never how many.
 - **Rules it enforces:** S3, because the deadline is a required argument, and a callee inherits the smaller of its caller's remaining time and its own (not yet for a component's call, see Today); S2, because retries and second copies exist only where the law allows; S4 and G1, because no target names a worker, and NoXerve picks it, by key or by load.
 - **Built from:** [placement](foundations.md#r5-placement) for routing, [task groups](foundations.md#r7-task-groups-partly-planned) for deadlines, [effect keys](foundations.md#r8-effect-keys), [tag order](foundations.md#r3-tag-order) for the view epoch.
@@ -221,7 +223,7 @@ These are the third level of NoXerve's parallelism, inside a call. The first two
 
 ### Hold
 
-- **Use it when:** exactly one worker may act at a time: run a job that must run once, compact a log, talk to a device that allows one client, take exclusive access to a resource.
+- **Use it when:** exactly one worker may act at a time: run a job that must run once, compact a log, talk to a device that allows one client, take exclusive access to a resource. In the Rust SDK, holds are leaving the author's surface for keyed objects, one live copy per key, which NoXerve keeps under a hold of its own; until then the SDK offers them in `noxerve::interim` ([sdk-next.md](sdk-next.md#objects-one-live-copy-per-key)).
 - **Limits:** a round of the hold's epoch counter per change of holder; needs a majority of its replicas up. A hold scoped to a cluster is lost with that cluster. It orders its holders by epoch; it does not exclude them in real time: a holder that pauses may act once more after a newer holder began, so effects that must not overlap go through a [fenced sink](#fenced-effects). Who holds is learned by the other workers, not agreed: right after a grant, `holder()` and the watch's `Holder` events on another worker may still name the former holder, or none, until the new holder's announcement arrives. A reader relies on the fence, never on what it heard of the holder.
 - **Laws it asks of you:** none; every effect of the holder carries the hold's epoch and an effect id ([fenced effects](#fenced-effects)).
 - **What NoXerve may do:** hand the hold over on purpose with no gap between epochs; after a failure, grant a newer epoch once membership declares the holder dead or it starts again. Overlap in real time is stopped by the fence, not by the hold; the candidates ask in the order placement ranks them; for an assigned hold (`assign = "runtime"`), keep it on the first live candidate and tell the worker through its `holds` export.

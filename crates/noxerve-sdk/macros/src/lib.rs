@@ -47,7 +47,6 @@ mod wit;
 /// #[noxerve::service]
 /// impl Pi {
 ///     /// How many of a chunk's points fall inside the quarter circle.
-///     #[read_only]
 ///     pub fn hits(&self, chunk: u64) -> u64 { /* .. */ }
 /// }
 /// ```
@@ -67,26 +66,34 @@ mod wit;
 ///    SDK's callables registry;
 /// 3. if the world exports `noxerve:platform/holds`, for the holds the
 ///    runtime library assigns, implements it with the type's
-///    `noxerve::Holds` implementation;
+///    `noxerve::interim::Holds` implementation;
 /// 4. exports the type as the component's implementation.
 ///
 /// It reads `world` from the `[service]` table of the crate's
 /// `manifest.toml`, unless `#[noxerve::service(world = "..")]` names it. The
 /// struct has no fields: state, holds and imports are declared in the
-/// manifest.
+/// manifest. A struct whose manifest keeps a `[laws]` table also gets
+/// `state(name)` and `holding(name, key)`, which open declared state and
+/// holds with every operation, since its functions have no grade.
 ///
 /// **On the `impl`**, the attribute implements an exported interface with
-/// the `impl`'s `pub` functions, each of which states its law:
-/// `#[read_only]`, `#[idempotent]`, `#[once]` or `#[once(key =
-/// <parameter>)]`. A `pub` function without a law does not compile. The
-/// laws go into the component, in a custom section that `cargo noxerve
-/// pack` reads into the package's manifest; the manifest then has no
-/// `[laws]` table. A function may be `async`: it is then an `async func`
-/// of the interface, which may wait on the calls it makes, and one
-/// instance runs several of its calls at once. Functions marked `#[start]`
-/// and `#[stop]` are the `lifecycle` hooks: `start` may wait, and the calls
-/// it makes, which have no deadline to inherit, each give `.within(d)`;
-/// `stop` does not wait.
+/// the `impl`'s `pub` functions. Each states its law by its receiver. A
+/// function that takes `&self` reads, and one that takes `&mut self`
+/// changes something, and NoXerve runs each of its calls at most once
+/// today, with exactly once by default planned. Until then, a function
+/// that takes `&mut self` and is marked `#[once(key = <parameter>)]` runs
+/// once for each value of that parameter, its effect key, while the
+/// key's record is kept. The laws go into the component, in a custom
+/// section that `cargo noxerve pack` reads into the package's manifest, as
+/// `read-only`, `once`, or `once` with its `effect-key`; the manifest then
+/// has no `[laws]` table. Each function's `self` opens declared state with
+/// `self.state(name)`, which only a function that changes may write. A function may be `async`, and is
+/// then an `async func` of the interface, which may wait on the calls it
+/// makes, and one instance runs several of its calls at once. Functions
+/// marked `#[start]` and `#[stop]` are the `lifecycle` hooks, which take
+/// `&self`, since every worker runs them. `start` reads and may wait, and
+/// the calls it makes, which have no deadline to inherit, each give
+/// `.within(d)`, and `stop` does not wait.
 ///
 /// The interface is the service's own, written from the `impl`: its
 /// functions, parameters, results and doc comments, in the package of the
@@ -309,16 +316,16 @@ impl {one}::holds::Guest for {ty} {{
     fn held(
         name: ::std::string::String,
         key: ::core::option::Option<::std::vec::Vec<u8>>,
-        token: ::noxerve::hold::Token,
+        token: ::noxerve::interim::hold::Token,
     ) {{
-        <{ty} as ::noxerve::Holds>::held(name, key, token)
+        <{ty} as ::noxerve::interim::Holds>::held(name, key, token)
     }}
     fn lost(
         name: ::std::string::String,
         key: ::core::option::Option<::std::vec::Vec<u8>>,
-        token: ::noxerve::hold::Token,
+        token: ::noxerve::interim::hold::Token,
     ) {{
-        <{ty} as ::noxerve::Holds>::lost(name, key, token)
+        <{ty} as ::noxerve::interim::Holds>::lost(name, key, token)
     }}
 }}
 "#
@@ -554,10 +561,10 @@ fn functions_module(exported: &[Exported], laws: &BTreeMap<String, String>) -> S
             continue;
         }
         let law = match laws.get(&f.key()).map(String::as_str) {
-            Some("read-only") => "ReadOnly",
+            Some("read-only") => "Reads",
             Some("idempotent") => "Idempotent",
             Some(KEYED) => "Keyed",
-            _ => "Once",
+            _ => "Changes",
         };
         let call_name = format!("{short}.{}", f.name);
         by_interface.entry(short).or_default().push(format!(
@@ -936,12 +943,12 @@ world = "nope"
         assert!(module.contains("pub mod greet {"), "{module}");
         assert!(
             module.contains(
-                "pub const ECHO: ::noxerve::Function<::noxerve::law::ReadOnly> = \
+                "pub const ECHO: ::noxerve::Function<::noxerve::law::Reads> = \
                  ::noxerve::__private::function(\"greet.echo\");"
             ),
             "{module}"
         );
-        assert!(module.contains("pub const RELAY: ::noxerve::Function<::noxerve::law::Once>"));
+        assert!(module.contains("pub const RELAY: ::noxerve::Function<::noxerve::law::Changes>"));
         assert!(!module.contains("session"), "{module}");
         assert_eq!(module_name("type"), "r#type");
         assert_eq!(module_name("my-api"), "my_api");

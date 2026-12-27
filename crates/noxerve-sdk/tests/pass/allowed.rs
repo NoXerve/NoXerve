@@ -4,12 +4,12 @@
 use std::time::Duration;
 
 use noxerve::algebra::{Combine, Max, SetUnion, Sum};
-use noxerve::law::{Idempotent, Keyed, Once, ReadOnly};
+use noxerve::law::{Changes, Idempotent, Keyed, Reads};
 use noxerve::{Error, Function, Gather, Payload, Value};
 
-const GET: Function<ReadOnly> = noxerve::__private::function("notes.get");
+const GET: Function<Reads> = noxerve::__private::function("notes.get");
 const PUT: Function<Idempotent> = noxerve::__private::function("notes.put");
-const CHARGE: Function<Once> = noxerve::__private::function("billing.charge");
+const CHARGE: Function<Changes> = noxerve::__private::function("billing.charge");
 const PAY: Function<Keyed> = noxerve::__private::function("billing.pay");
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -39,7 +39,7 @@ async fn calls(args: fn() -> Payload) -> Result<(), Error> {
     PUT.call_key("ada", args()).await?;
     CHARGE.call_key("order-7", args()).await?;
     PAY.call_any(args()).within(Duration::from_secs(2)).await?;
-    let total: Sum<u64> = PUT
+    let total: Sum<u64> = GET
         .broadcast(args())
         .within(Duration::from_millis(300))
         .await

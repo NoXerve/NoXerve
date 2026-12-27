@@ -1,0 +1,18 @@
+error: `#[read_only]` is gone, since a function that reads takes `&self` and needs no attribute
+ --> tests/ui/removed_laws.rs:8:5
+  |
+8 |     #[read_only]
+  |     ^^^^^^^^^^^^
+
+error: `#[idempotent]` is gone, since a function that changes something takes `&mut self`; its calls run at most once, and lose the retries and hedges `idempotent` gave, until NoXerve derives an effect key for every change (step 6 of docs/sdk-next.md)
+  --> tests/ui/removed_laws.rs:13:5
+   |
+13 |     #[idempotent]
+   |     ^^^^^^^^^^^^^
+
+error: `#[once]` is gone, since a function that changes something takes `&mut self`; its calls run at most once today, and exactly once, under an effect key NoXerve derives, is planned; until then `#[once(key = <parameter>)]` names an effect key
+  --> tests/ui/removed_laws.rs:18:5
+   |
+18 |     #[once]
+   |     ^^^^^^^
+

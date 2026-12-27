@@ -167,8 +167,32 @@ fn on_struct(arguments: TokenStream, item: syn::ItemStruct) -> TokenStream {
     // The second form: laws in [laws], and a `Guest` written by hand for
     // the struct itself.
     if sw.manifest.contains_key("laws") {
+        // Its functions have no grade, since its laws are in [laws], so
+        // state and holds open with every operation.
+        let opens = quote! {
+            #[allow(dead_code)]
+            impl #ty {
+                /// Opens the state object declared as `[state.<name>]`.
+                /// Fails with `Error::NotFound` when the manifest does not
+                /// declare it.
+                pub fn state(
+                    name: &str,
+                ) -> ::core::result::Result<::noxerve::State, ::noxerve::Error> {
+                    ::noxerve::State::<::noxerve::law::Changes>::__open(name)
+                }
+
+                /// Opens the hold declared as `[holds.<name>]`, of the
+                /// instance `key` for a hold declared per key.
+                pub fn holding(
+                    name: &str,
+                    key: ::core::option::Option<&[u8]>,
+                ) -> ::core::result::Result<::noxerve::interim::hold::Holding, ::noxerve::Error> {
+                    ::noxerve::interim::hold::Holding::__open(name, key)
+                }
+            }
+        };
         return match parse(bindings(&ty.to_string(), &sw)) {
-            Ok(code) => quote!(#item #code),
+            Ok(code) => quote!(#item #opens #code),
             Err(e) => with_error(item.into_token_stream(), e),
         };
     }
@@ -176,7 +200,7 @@ fn on_struct(arguments: TokenStream, item: syn::ItemStruct) -> TokenStream {
     if sw.items.platform_exports.iter().any(|e| e == "holds") {
         let e = at_attribute(
             "a service whose laws are in its code has no `holds` export in this version of the \
-             SDK; implement `noxerve::Holds` with its laws in [laws] and its `Guest` by hand",
+             SDK; implement `noxerve::interim::Holds` with its laws in [laws] and its `Guest` by hand",
         );
         return with_error(item.into_token_stream(), e);
     }
@@ -193,7 +217,7 @@ fn on_struct(arguments: TokenStream, item: syn::ItemStruct) -> TokenStream {
     let start = quote!(::noxerve::law::Start);
     quote! {
         #(#attrs)*
-        #vis struct #ty<'call, G: #law = ::noxerve::law::ReadOnly> {
+        #vis struct #ty<'call, G: #law = ::noxerve::law::Reads> {
             __scope: &'call #scope,
             __law: ::core::marker::PhantomData<fn() -> G>,
         }
@@ -216,6 +240,18 @@ fn on_struct(arguments: TokenStream, item: syn::ItemStruct) -> TokenStream {
             #[doc(hidden)]
             pub fn __noxerve_view(scope: &'call #scope) -> Self {
                 Self { __scope: scope, __law: ::core::marker::PhantomData }
+            }
+
+            /// Opens the state object declared as `[state.<name>]` in the
+            /// manifest, with this function's grade. A function that takes
+            /// `&self` reads it, and one that takes `&mut self` also writes
+            /// it. Fails with `Error::NotFound` when the manifest does not
+            /// declare it.
+            pub fn state(
+                &self,
+                name: &str,
+            ) -> ::core::result::Result<::noxerve::State<G>, ::noxerve::Error> {
+                ::noxerve::State::<G>::__open(name)
             }
         }
 
@@ -264,24 +300,36 @@ fn exports_type(ty: &syn::Ident) -> syn::Ident {
     format_ident!("__{}Exports", ty)
 }
 
-/// A function's law, as its attribute states it.
+/// A function's law, as its receiver states it. `&self` reads, and
+/// `&mut self` changes something.
 #[derive(Clone)]
 pub(crate) enum Law {
-    ReadOnly,
-    Idempotent,
-    /// `once`, with the parameter that is its effect key, if any.
-    Once(Option<syn::Ident>),
+    /// `&self`, the manifest's `read-only`.
+    Reads,
+    /// `&mut self`, the manifest's `once`. NoXerve runs each call at most
+    /// once today; exactly once, under an effect key derived from the
+    /// call's place in its call tree, is planned.
+    Changes,
+    /// `&mut self` with `#[once(key = <parameter>)]`, the manifest's `once`
+    /// with that parameter, in WIT, as its effect key. Each value of the
+    /// key runs once while its record is kept. It stays until NoXerve
+    /// derives an effect key for every change.
+    Keyed(String),
 }
 
-/// What an attribute in the `impl` marks a function as.
+/// What an attribute in the `impl` marks a function as, one of the
+/// `lifecycle` hooks or a function with an effect key.
 enum Mark {
-    Law(Law),
     Start,
     Stop,
+    /// `#[once(key = <parameter>)]` on a function that takes `&mut self`.
+    Key(syn::Ident),
 }
 
-/// The marks the attribute reads, bare or under `noxerve::`.
-const MARKS: [&str; 5] = ["read_only", "idempotent", "once", "start", "stop"];
+/// The marks the attribute reads, bare or under `noxerve::`. They are the
+/// hooks, `#[once(key = ..)]`, and the law attributes of earlier versions of
+/// the SDK, which it refuses with what to write instead.
+const MARKS: [&str; 5] = ["start", "stop", "read_only", "idempotent", "once"];
 
 /// The mark `path` names, if it names one.
 fn mark_name(path: &syn::Path) -> Option<String> {
@@ -295,9 +343,18 @@ fn mark_name(path: &syn::Path) -> Option<String> {
 }
 
 fn parse_mark(name: &str, attr: &syn::Attribute) -> syn::Result<Mark> {
-    let bare = matches!(attr.meta, syn::Meta::Path(_));
     match name {
-        "once" if !bare => {
+        "read_only" => Err(syn::Error::new_spanned(
+            attr,
+            "`#[read_only]` is gone, since a function that reads takes `&self` and needs no attribute",
+        )),
+        "idempotent" => Err(syn::Error::new_spanned(
+            attr,
+            "`#[idempotent]` is gone, since a function that changes something takes `&mut self`; \
+             its calls run at most once, and lose the retries and hedges `idempotent` gave, until \
+             NoXerve derives an effect key for every change (step 6 of docs/sdk-next.md)",
+        )),
+        "once" if !matches!(attr.meta, syn::Meta::Path(_)) => {
             let mut key = None;
             attr.parse_nested_meta(|meta| {
                 if meta.path.is_ident("key") {
@@ -307,18 +364,64 @@ fn parse_mark(name: &str, attr: &syn::Attribute) -> syn::Result<Mark> {
                     Err(meta.error("expected `#[once(key = <parameter>)]`"))
                 }
             })?;
-            Ok(Mark::Law(Law::Once(key)))
+            key.map(Mark::Key).ok_or_else(|| {
+                syn::Error::new_spanned(attr, "expected `#[once(key = <parameter>)]`")
+            })
         }
-        _ if !bare => Err(syn::Error::new_spanned(
+        "once" => Err(syn::Error::new_spanned(
+            attr,
+            "`#[once]` is gone, since a function that changes something takes `&mut self`; its \
+             calls run at most once today, and exactly once, under an effect key NoXerve derives, \
+             is planned; until then `#[once(key = <parameter>)]` names an effect key",
+        )),
+        _ if !matches!(attr.meta, syn::Meta::Path(_)) => Err(syn::Error::new_spanned(
             attr,
             format!("`#[{name}]` takes no arguments"),
         )),
-        "read_only" => Ok(Mark::Law(Law::ReadOnly)),
-        "idempotent" => Ok(Mark::Law(Law::Idempotent)),
-        "once" => Ok(Mark::Law(Law::Once(None))),
         "start" => Ok(Mark::Start),
         _ => Ok(Mark::Stop),
     }
+}
+
+/// An error for a receiver that is not written `&self` or `&mut self`,
+/// such as `self: &mut Self` or `self` by value, since only those two forms
+/// state a law.
+fn receiver_form(f: &syn::ImplItemFn) -> Option<syn::Error> {
+    let syn::FnArg::Receiver(receiver) = f.sig.inputs.first()? else {
+        return None;
+    };
+    let ident = &f.sig.ident;
+    match receiver.kind {
+        syn::ReceiverKind::Reference(..) => None,
+        _ => Some(syn::Error::new_spanned(
+            receiver,
+            format!(
+                "`{ident}` takes `&self` if it reads, or `&mut self` if it changes something, \
+                 written so, since the receiver states the law"
+            ),
+        )),
+    }
+}
+
+/// The law `f`'s receiver states, and where it states it (the `mut` of
+/// `&mut self`); and `f` with
+/// its receiver made `&self`. The macro gives each call a view of its own,
+/// so no other call shares it, and the grade of that view, not the
+/// borrow, says what the function may do. A function that changes calls,
+/// spreads and joins with its view shared, as a function that reads does.
+/// `None` for a function without a `&self` or `&mut self` receiver.
+fn receiver_law(f: &mut syn::ImplItemFn) -> Option<(Law, Span)> {
+    let syn::FnArg::Receiver(receiver) = f.sig.inputs.first_mut()? else {
+        return None;
+    };
+    let span = receiver.span();
+    let syn::ReceiverKind::Reference(_, _, mutability) = &mut receiver.kind else {
+        return None;
+    };
+    Some(match mutability.take() {
+        Some(token) => (Law::Changes, token.span),
+        None => (Law::Reads, span),
+    })
 }
 
 /// Removes the marks from `attrs`, and returns them.
@@ -371,8 +474,9 @@ impl Function {
     }
 }
 
-/// Reads a function the attribute exports or runs: it takes `&self`, has
-/// no generic parameters, and is not `const` or `unsafe`.
+/// Reads a function the attribute exports or runs, after
+/// [`receiver_law`]: it takes `&self`, has no generic parameters, and is
+/// not `const` or `unsafe`.
 fn function(f: &syn::ImplItemFn) -> syn::Result<Function> {
     let sig = &f.sig;
     let by_ref = matches!(
@@ -382,7 +486,10 @@ fn function(f: &syn::ImplItemFn) -> syn::Result<Function> {
     if !by_ref {
         return Err(syn::Error::new_spanned(
             &sig.ident,
-            format!("`{}` takes `&self`, the service, first", sig.ident),
+            format!(
+                "`{}` takes `&self` first if it reads, or `&mut self` if it changes something",
+                sig.ident
+            ),
         ));
     }
     if !sig.generics.params.is_empty() || sig.constness.is_some() || sig.variadic.is_some() {
@@ -452,10 +559,8 @@ fn guest_path(full: &str) -> TokenStream {
 /// The law's type, which is the grade of the view a function runs with.
 fn law_type(law: &Law) -> TokenStream {
     match law {
-        Law::ReadOnly => quote!(::noxerve::law::ReadOnly),
-        Law::Idempotent => quote!(::noxerve::law::Idempotent),
-        Law::Once(None) => quote!(::noxerve::law::Once),
-        Law::Once(Some(_)) => quote!(::noxerve::law::Keyed),
+        Law::Reads => quote!(::noxerve::law::Reads),
+        Law::Changes | Law::Keyed(_) => quote!(::noxerve::law::Changes),
     }
 }
 
@@ -520,129 +625,186 @@ fn on_impl(arguments: TokenStream, item: syn::ItemImpl) -> TokenStream {
         };
         let is_pub = matches!(f.vis, syn::Visibility::Public(_));
         let ident = f.sig.ident.clone();
-        let mut marks = marks.into_iter();
-        let Some((mark, mark_span)) = marks.next() else {
-            if is_pub {
-                push(
-                    &mut errors,
-                    syn::Error::new_spanned(
-                        &ident,
-                        "every exported function needs a law: add `#[read_only]`, \
-                         `#[idempotent]` or `#[once]`",
-                    ),
-                );
-            }
-            on_every_view.push(f.into_token_stream());
+        if let Some(e) = receiver_form(&f) {
+            push(&mut errors, e);
             continue;
-        };
-        if let Some((_, span)) = marks.next() {
+        }
+        if ident == "state" {
             push(
                 &mut errors,
-                syn::Error::new(span, format!("`{ident}` has one law, or is one hook")),
+                syn::Error::new_spanned(
+                    &ident,
+                    "`self.state(name)` opens declared state, so a function of the service has \
+                     another name",
+                ),
             );
             continue;
         }
-        let hook = match &mark {
-            Mark::Start => "start",
-            Mark::Stop => "stop",
-            Mark::Law(_) => "",
-        };
-        match mark {
-            // A helper with a law: on the views that may do what it does.
-            Mark::Law(law) if !is_pub => {
-                let bound = match &law {
-                    Law::ReadOnly => None,
-                    // At the law, so that an error names it.
-                    Law::Idempotent => {
-                        Some(quote_spanned!(mark_span=> G: ::noxerve::law::MayMerge))
-                    }
-                    Law::Once(None) => Some(quote_spanned!(mark_span=> G: ::noxerve::law::MayAct)),
-                    Law::Once(Some(key)) => {
-                        push(
-                            &mut errors,
-                            syn::Error::new_spanned(
-                                key,
-                                "an effect key belongs to an exported function: a helper \
-                                 states `#[once]`",
-                            ),
-                        );
-                        continue;
-                    }
-                };
-                if let Some(bound) = bound {
+        let mut marks = marks.into_iter();
+        let mark = marks.next();
+        if let Some((_, span)) = marks.next() {
+            push(
+                &mut errors,
+                syn::Error::new(span, format!("`{ident}` is one hook")),
+            );
+            continue;
+        }
+        let Some((mark, _)) = mark else {
+            match (receiver_law(&mut f), is_pub) {
+                (None, true) => push(
+                    &mut errors,
+                    syn::Error::new_spanned(
+                        &ident,
+                        format!(
+                            "`{ident}` takes `&self` first if it reads, or `&mut self` if it \
+                             changes something"
+                        ),
+                    ),
+                ),
+                // A helper that reads, or one without a receiver, is on every
+                // view.
+                (None | Some((Law::Reads, _)), false) => on_every_view.push(f.into_token_stream()),
+                // A helper that changes is on the views that may change, so
+                // that a function that reads cannot call it. The bound is at
+                // the receiver, so that an error names it.
+                (Some((Law::Changes, span)), false) => {
+                    let bound = quote_spanned!(span=> G: ::noxerve::law::MayChange);
                     match syn::parse2::<syn::WherePredicate>(bound) {
                         Ok(p) => f.sig.generics.make_where_clause().predicates.push(p),
                         Err(e) => push(&mut errors, e),
                     }
+                    on_every_view.push(f.into_token_stream());
                 }
-                on_every_view.push(f.into_token_stream());
+                (Some((law, _)), true) => {
+                    let function = match function(&f) {
+                        Ok(function) => function,
+                        Err(e) => {
+                            push(&mut errors, e);
+                            continue;
+                        }
+                    };
+                    let law_ty = law_type(&law);
+                    stubs.push((f.clone(), law.clone()));
+                    on_own_view.push(body(f, &ty, &law_ty));
+                    exported.push((function, law));
+                }
             }
-            Mark::Law(law) => {
-                let function = match function(&f) {
-                    Ok(function) => function,
-                    Err(e) => {
-                        push(&mut errors, e);
-                        continue;
-                    }
-                };
-                if let Law::Once(Some(key)) = &law
-                    && !function.names.iter().flatten().any(|n| n == key)
-                {
+            continue;
+        };
+        // An effect key, on an exported function that changes something.
+        if let Mark::Key(key) = mark {
+            match (receiver_law(&mut f), is_pub) {
+                (Some((Law::Changes, _)), true) => {}
+                _ => {
                     push(
                         &mut errors,
                         syn::Error::new_spanned(
-                            key,
-                            format!("the effect key `{key}` is not a parameter of `{ident}`"),
+                            &key,
+                            format!(
+                                "`#[once(key = ..)]` names the effect key of an exported \
+                                 function that changes something, so `{ident}` would be `pub` \
+                                 and take `&mut self`"
+                            ),
                         ),
                     );
                     continue;
                 }
-                let law_ty = law_type(&law);
-                stubs.push((f.clone(), law.clone()));
-                on_own_view.push(body(f, &ty, &law_ty));
-                exported.push((function, law));
             }
-            Mark::Start | Mark::Stop => {
-                let function = match function(&f) {
-                    Ok(function) => function,
-                    Err(e) => {
-                        push(&mut errors, e);
-                        continue;
-                    }
-                };
-                if !function.params.is_empty() {
-                    push(
-                        &mut errors,
-                        syn::Error::new_spanned(&ident, format!("`{ident}` takes only `&self`")),
-                    );
+            let function = match function(&f) {
+                Ok(function) => function,
+                Err(e) => {
+                    push(&mut errors, e);
                     continue;
                 }
-                let mut f = f;
-                match hook {
-                    // `start` may wait on the calls it makes: it is async,
-                    // whether it is written so or not.
-                    "start" => f.sig.asyncness = Some(Default::default()),
-                    _ if function.asyncness => {
-                        push(
-                            &mut errors,
-                            syn::Error::new_spanned(
-                                &ident,
-                                format!("`{ident}` does not wait: `#[stop]` is a plain `fn`"),
-                            ),
-                        );
-                        continue;
-                    }
-                    _ => {}
-                }
-                f.sig.ident = format_ident!("__noxerve_{hook}");
-                f.vis = syn::Visibility::Inherited;
-                on_own_view.push(quote! {
-                    impl<'call> #ty<'call, ::noxerve::law::Start> {
-                        #f
-                    }
-                });
+            };
+            if !function.names.iter().flatten().any(|n| *n == key) {
+                push(
+                    &mut errors,
+                    syn::Error::new_spanned(
+                        &key,
+                        format!("the effect key `{key}` is not a parameter of `{ident}`"),
+                    ),
+                );
+                continue;
+            }
+            let law = Law::Keyed(wit_name(&key));
+            let law_ty = law_type(&law);
+            stubs.push((f.clone(), law.clone()));
+            on_own_view.push(body(f, &ty, &law_ty));
+            exported.push((function, law));
+            continue;
+        }
+        let hook = match mark {
+            Mark::Start => "start",
+            _ => "stop",
+        };
+        // A hook runs on every worker, on the view of `start`, which reads.
+        match receiver_law(&mut f) {
+            Some((Law::Reads, _)) => {}
+            Some((Law::Changes, span)) => {
+                push(
+                    &mut errors,
+                    syn::Error::new(
+                        span,
+                        format!(
+                            "`{ident}` takes `&self`, since every worker runs a hook, and a \
+                             change made there would take effect once per worker; make one-time \
+                             setup a function that takes `&mut self`"
+                        ),
+                    ),
+                );
+                continue;
+            }
+            None => {
+                push(
+                    &mut errors,
+                    syn::Error::new_spanned(
+                        &ident,
+                        format!(
+                            "`{ident}` is a hook, and takes `&self`, since every worker runs it"
+                        ),
+                    ),
+                );
+                continue;
             }
         }
+        let function = match function(&f) {
+            Ok(function) => function,
+            Err(e) => {
+                push(&mut errors, e);
+                continue;
+            }
+        };
+        if !function.params.is_empty() {
+            push(
+                &mut errors,
+                syn::Error::new_spanned(&ident, format!("`{ident}` takes only `&self`")),
+            );
+            continue;
+        }
+        match hook {
+            // `start` may wait on the calls it makes, so it is async,
+            // whether it is written so or not.
+            "start" => f.sig.asyncness = Some(Default::default()),
+            _ if function.asyncness => {
+                push(
+                    &mut errors,
+                    syn::Error::new_spanned(
+                        &ident,
+                        format!("`{ident}` does not wait: `#[stop]` is a plain `fn`"),
+                    ),
+                );
+                continue;
+            }
+            _ => {}
+        }
+        f.sig.ident = format_ident!("__noxerve_{hook}");
+        f.vis = syn::Visibility::Inherited;
+        on_own_view.push(quote! {
+            impl<'call> #ty<'call, ::noxerve::law::Start> {
+                #f
+            }
+        });
     }
     if named.contains_key("wit") && named.contains_key("interface") {
         push(
@@ -817,10 +979,9 @@ fn generate(
     for (f, law) in exported {
         let key = format!("{full}#{}", wit_name(&f.ident));
         let law = match law {
-            Law::ReadOnly => "\"read-only\"".to_string(),
-            Law::Idempotent => "\"idempotent\"".to_string(),
-            Law::Once(None) => "\"once\"".to_string(),
-            Law::Once(Some(p)) => format!("{{ law = \"once\", effect-key = \"{}\" }}", wit_name(p)),
+            Law::Reads => "\"read-only\"".to_string(),
+            Law::Changes => "\"once\"".to_string(),
+            Law::Keyed(key) => format!("{{ law = \"once\", effect-key = \"{key}\" }}"),
         };
         laws.push_str(&format!("{key:?} = {law}\n"));
     }

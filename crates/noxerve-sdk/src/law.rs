@@ -1,23 +1,36 @@
 //! Function laws as types.
 //!
-//! Every exported function declares one law in the `[laws]` table of
-//! `manifest.toml` (see docs/packages.md). [`#[noxerve::service]`](crate::service)
-//! reads it and gives each of the service's functions a
-//! [`Function`](crate::Function) handle typed by its law: [`ReadOnly`],
-//! [`Idempotent`], [`Once`], or [`Keyed`] for a `once` function that names
-//! an effect key. No call sets a retry: NoXerve repeats a call only as its
-//! callee's law allows.
+//! A function either reads or changes something, and its receiver says
+//! which. `&self` reads, and `&mut self` changes. The split cannot be
+//! avoided, because repeating a read is free and repeating a change is not.
 //!
-//! In a service written with `#[noxerve::service]` on its `impl`, a
-//! function's law is also the grade of its `self`: the view of the service
-//! that the function runs with. [`MayMerge`], [`MayAct`] and
-//! [`CallableFrom`] bound what each grade may do, so a `read-only` function
-//! that writes, or that calls a function that may write, does not compile.
-//! `start` runs with the grade [`Start`], which may do what a `once`
-//! function may, and whose calls have no deadline to inherit.
+//! * [`Reads`] is a function that takes `&self`. It changes nothing, so
+//!   NoXerve may run a call again, send a second copy to another worker,
+//!   or run copies at once. It may call only functions that read. In the
+//!   package's manifest its law is `read-only`.
+//! * [`Changes`] is a function that takes `&mut self`. Today NoXerve runs
+//!   each of its calls at most once, and never sends one again, so a call
+//!   whose outcome is unknown must not be sent again blindly. Exactly once
+//!   by default, under an effect key NoXerve derives from the call's place
+//!   in its call tree, is planned. It may call any function. In the
+//!   package's manifest its law is `once`.
+//!
+//! A function's law is also the grade of the `self` it runs with, the
+//! view of the service that the macro gives each call and that no other
+//! call shares. [`MayChange`] and [`CallableFrom`] bound what each grade
+//! may do, so a function that reads and calls a function that changes, or
+//! a helper that takes `&mut self`, does not compile. `start` runs with the
+//! grade [`Start`], which reads, as every worker runs it, and whose calls
+//! have no deadline to inherit.
+//!
+//! A service whose manifest keeps a `[laws]` table, and whose `Guest` is
+//! written by hand, gets [`Function`](crate::Function) handles typed by
+//! the manifest's laws, which also name `Idempotent` and `Keyed`, the
+//! grades the manifest and the protocol keep, which the attribute form
+//! never gives.
 
-/// A function law: [`ReadOnly`], [`Idempotent`], [`Once`] or [`Keyed`];
-/// or [`Start`], the grade of `start`.
+/// A function law, [`Reads`] or [`Changes`], or one of the grades only the
+/// manifest form uses; or [`Start`], the grade of `start`.
 pub trait Law: sealed::Sealed {
     /// The law's name in `[laws]`.
     const NAME: &'static str;
@@ -29,45 +42,53 @@ pub trait Law: sealed::Sealed {
     type Bound;
 }
 
-/// `read-only`: the function changes nothing, so a call may be retried,
-/// sent to a second worker (hedged) or run concurrently with others.
+/// A function that takes `&self`. It reads, and changes nothing. A call
+/// may be run again, sent to a second worker or run at once with others.
+/// The manifest's `read-only`.
 #[derive(Clone, Copy, Debug)]
-pub struct ReadOnly;
+pub struct Reads;
 
-/// `idempotent`: running the function twice has the effect of running it
-/// once, so a call may be retried and hedged.
+/// A function that takes `&mut self`. It changes something. Today NoXerve
+/// runs each call at most once; exactly once by default, with every other
+/// copy of the call answering with the first run's outcome, is planned.
+/// The manifest's `once`.
+#[derive(Clone, Copy, Debug)]
+pub struct Changes;
+
+/// `idempotent` in a manifest's `[laws]`, where running the function twice
+/// has the effect of running it once. Only a handle of a service that writes
+/// `[laws]` by hand has it.
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug)]
 pub struct Idempotent;
 
-/// `once`: a call runs at most once. It is never retried and never hedged.
-#[derive(Clone, Copy, Debug)]
-pub struct Once;
-
-/// `once` with an effect key: the function runs at most once for each value
-/// of its effect key, whichever worker of the callee's service a copy of a
-/// call reaches, and every other copy answers with that run's outcome. So a
-/// call may be retried and hedged.
+/// `once` with an effect key, in a manifest's `[laws]`. The function runs
+/// at most once for each value of the parameter the manifest names. Only a
+/// handle of a service that writes `[laws]` by hand has it.
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug)]
 pub struct Keyed;
 
-/// The grade of `start`: it may do what a `once` function may, and it
-/// runs for no call, so the calls it makes have no deadline to inherit,
-/// and each states one with `.within(d)`.
+/// The grade of `start`. Every worker runs `start`, so it reads, as a call
+/// to every worker does. One-time setup is a function that takes
+/// `&mut self`, or, once keyed objects exist (planned), an object keyed by
+/// `()`. It runs for no call, so the calls it makes have no deadline to
+/// inherit, and each states one with `.within(d)`.
 #[derive(Clone, Copy, Debug)]
 pub struct Start;
 
 use crate::calls::{Inherits, Unbounded};
 
-impl Law for ReadOnly {
+impl Law for Reads {
     const NAME: &'static str = "read-only";
+    type Bound = Inherits;
+}
+impl Law for Changes {
+    const NAME: &'static str = "once";
     type Bound = Inherits;
 }
 impl Law for Idempotent {
     const NAME: &'static str = "idempotent";
-    type Bound = Inherits;
-}
-impl Law for Once {
-    const NAME: &'static str = "once";
     type Bound = Inherits;
 }
 impl Law for Keyed {
@@ -79,72 +100,50 @@ impl Law for Start {
     type Bound = Unbounded;
 }
 
-/// The laws whose functions may write merge state and call functions that
-/// may write: [`Idempotent`], [`Keyed`] and [`Once`]. A function's law is
-/// the grade of its `self`, so a write or a call that needs this bound is
-/// refused in a `read-only` function at compile time.
+/// The grade that may change something, [`Changes`]. A helper that takes
+/// `&mut self` is only on its views, so a function that reads, and
+/// `start`, cannot call it.
 #[diagnostic::on_unimplemented(
-    message = "a `read-only` function changes nothing: this writes, or calls a function that may write, and needs an `idempotent` or `once` function",
-    label = "needs an `idempotent` or `once` function",
-    note = "a function's law is its grade: declare it `#[idempotent]` if a second copy of it changes nothing more than the first, or `#[once]`"
+    message = "a function that takes `&self` reads, and changes nothing, but this changes something",
+    label = "changes something",
+    note = "take `&mut self` in the function that makes this call; its calls then run at most once, and exactly once when NoXerve derives effect keys"
 )]
-pub trait MayMerge: Law {}
+pub trait MayChange: Law {}
 
-impl MayMerge for Idempotent {}
-impl MayMerge for Keyed {}
-impl MayMerge for Once {}
-impl MayMerge for Start {}
-
-/// The laws whose functions may act once: write linearizable state,
-/// compare-and-set, use a hold, and call unkeyed `once` functions:
-/// [`Keyed`] and [`Once`].
-#[diagnostic::on_unimplemented(
-    message = "this needs a `once` function, and this function's law is `{Self}`",
-    label = "needs a `once` function",
-    note = "a second copy of an `idempotent` or `read-only` call may run after other writes: a linearizable write, a compare-and-set, a hold or an unkeyed `once` call would act twice; declare the function `#[once]`, or `#[once(key = ..)]`"
-)]
-pub trait MayAct: MayMerge {}
-
-impl MayAct for Keyed {}
-impl MayAct for Once {}
-impl MayAct for Start {}
+impl MayChange for Changes {}
 
 /// `Self`, a callee's law, may be called from a function whose law is `G`:
-/// `read-only` from every function; `idempotent` and keyed `once` from
-/// `idempotent` and `once` ones; unkeyed `once` only from `once` ones.
+/// a function that reads from every function, and a function that changes
+/// only from functions that change.
 #[diagnostic::on_unimplemented(
-    message = "a `{G}` function cannot call a `{Self}` function",
-    label = "a `{Self}` function"
+    message = "a function that takes `&self` reads, and cannot call a function that takes `&mut self`",
+    label = "this function changes something",
+    note = "take `&mut self` in the caller too, since a call that reads may be run again or twice at once, and would change things again"
 )]
 pub trait CallableFrom<G: Law>: Law {}
 
-impl<G: Law> CallableFrom<G> for ReadOnly {}
-impl<G: MayMerge> CallableFrom<G> for Idempotent {}
-impl<G: MayMerge> CallableFrom<G> for Keyed {}
-impl<G: MayAct> CallableFrom<G> for Once {}
+impl<G: Law> CallableFrom<G> for Reads {}
+impl<G: MayChange> CallableFrom<G> for Changes {}
 
-/// The laws whose calls may go to every worker at once:
-/// [`ReadOnly`], [`Idempotent`] and unkeyed [`Once`]. A keyed `once`
-/// function runs only through its effect record, which takes each key
-/// once whichever worker a copy reaches, so
-/// [`Call::on_all`](crate::calls::Call::on_all), which sends the same
-/// key to every worker, does not compile for it.
+/// The laws whose calls may go to every worker at once, [`Reads`] only,
+/// through `on_all` or [`Function::broadcast`](crate::Function::broadcast).
+/// A worker keeps nothing of its own (rule S1), so the same change sent to
+/// every worker would take effect as many times as the group has workers,
+/// a number that placement decides.
 #[diagnostic::on_unimplemented(
-    message = "a `once` function with an effect key runs only through its effect record, never in place on the calling worker",
-    label = "a keyed `once` function",
-    note = "`on_all` runs this worker's own share in place, which would write no effect record and could run the function twice for one key; call it with `.by_key(..)`, or without a route, so that it runs through its record"
+    message = "only a function that reads may be called on every worker",
+    label = "this function changes something",
+    note = "workers keep nothing of their own, so a change made on every worker would take effect once per worker, as many times as placement gives workers; make the change once, with or without `.by_key(..)`"
 )]
-pub trait RunsHere: Law {}
+pub trait ToEveryWorker: Law {}
 
-impl RunsHere for ReadOnly {}
-impl RunsHere for Idempotent {}
-impl RunsHere for Once {}
+impl ToEveryWorker for Reads {}
 
 mod sealed {
     pub trait Sealed {}
-    impl Sealed for super::ReadOnly {}
+    impl Sealed for super::Reads {}
+    impl Sealed for super::Changes {}
     impl Sealed for super::Idempotent {}
-    impl Sealed for super::Once {}
     impl Sealed for super::Keyed {}
     impl Sealed for super::Start {}
 }

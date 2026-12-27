@@ -27,7 +27,7 @@ Above the six layers run services. NoXerve treats every service alike: one that 
 |---|---|---|
 | G1 | 6. Service interface | The WIT user world `service-worker`, none of whose functions takes or returns a worker or a node, but for a fixed list of read-only ones, such as this worker's id and its view (`the_user_world_names_no_worker`); the SDK, which has no call to a named worker and no placement query (compile-fail tests `call_a_worker` and `place_a_key`) |
 | G2 | 3. Placement | Not yet enforced: starting workers by placement is planned. The ranking of nodes it will use keeps only eligible ones (`place_on_respects_needs`) |
-| G3 | 5. Calls | `balancing_chooses_the_worker_never_the_number_of_runs`; the SDK's compile-fail tests `retry_once` and `hedge_once` |
+| G3 | 5. Calls | `balancing_chooses_the_worker_never_the_number_of_runs`; the SDK's compile-fail tests `retry_removed`, `hedge_removed`, `change_from_read` and `on_all_change` |
 | G4 | 5. Calls | The tests of the `calls` state machine `a_call_that_waits_ends_at_its_deadline` and `a_call_that_waits_for_news_that_never_comes_ends_at_its_deadline`; the SDK's compile-fail tests `call_without_deadline` and `broadcast_without_deadline`; for a component's calls, the host tests `a_component_call_ends_by_the_deadline_the_component_gives` and `a_long_deadline_is_not_cut_at_the_hosts_own`. Not yet for callable invocations and `dynamic` calls, which the host ends by its own deadline of 10 seconds ([sdk.md](sdk.md#planned)) |
 | G5 | 3. Placement | The law tests of placement, such as `place_is_a_pure_function_of_the_view`, and its test vectors; for the next worker when the first is overloaded, the `noxerve-sim` groups `routing` and `balance` |
 | G6 | 4. State | `random_runs_are_linearizable` (`register`), `the_hold_is_safe_and_live` (`hold`), `map_merge_is_the_least_upper_bound` (`map`), and the seeds of the simulation bus of `hold`, `register` and the epoch counter (`seeds_pass` in `crates/noxerve-check/tests/bus.rs`) |
@@ -95,13 +95,13 @@ The contract is a pair: assumptions and guarantees. The guarantees hold in every
 | | Rule |
 |---|---|
 | S1 | **No hidden state.** Durable data lives only in declared state. |
-| S2 | **Idempotent by default.** A call that is not idempotent is declared so. |
+| S2 | **Safe to repeat by default.** A function that changes something says so, as `once` or `idempotent` in the package's manifest, which the Rust SDK writes from a receiver of `&mut self`; every other function is `read-only`. |
 | S3 | **Deadlines on every call,** including calls the service makes. |
 | S4 | **No singletons.** The service never assumes it is the only worker; exclusivity uses declared holds and linearizable keyed state. |
 | S5 | **Start and stop fast,** within the limits the manifest declares. |
 | S6 | **Any worker may vanish.** The service is correct if any worker stops at any instant. |
 | S7 | **Compatible with the previous version.** Version N+1 accepts N's calls and reads N's state. |
-| S8 | **Declared laws hold.** A function declared `read-only` or `idempotent` is so; the effect key of a `once` function names its effect, so calls with the same key and arguments are one effect; a combiner declared associative, commutative or with an identity is so; a state type declared to merge has a merge that is associative, commutative and idempotent. |
+| S8 | **Declared laws hold.** A function declared `read-only`, by taking `&self` in Rust, or `idempotent` is so; in Rust a write to declared state, or a call of a function that changes, from a function that takes `&self` does not compile, and a file write, which types do not see, is checked by tests until the host's grade monitor refuses it (planned); the effect key of a `once` function names its effect, so calls with the same key and arguments are one effect; a combiner declared associative, commutative or with an identity is so; a state type declared to merge has a merge that is associative, commutative and idempotent. |
 | S9 | **One mechanism each.** The service keeps copies, agrees, detects failures and keeps a rhythm only through NoXerve: declared state, holds, events and deadlines. It runs no replication, consensus, failure detector or heartbeat of its own beside them (question 4 of the [decision checklist](decisions.md#the-decision-checklist)). |
 | S10 | **Granted interfaces only.** A service reaches NoXerve, the node, other services and the world outside only through the interfaces its host links, and the kernel interfaces only in kernel mode; the sandbox keeps it so ([security.md](security.md#inside-the-host)). |
 
@@ -138,7 +138,7 @@ The contract is a pair: assumptions and guarantees. The guarantees hold in every
 
 **Not guaranteed.**
 
-- Exactly-once execution ([L4](facts.md#beneath-the-stack-the-environment)): a call that failed by its deadline may or may not have taken effect. S2 makes retries safe, and an effect key makes the retries of a `once` call safe while its record is kept (G12).
+- Exactly-once execution ([L4](facts.md#beneath-the-stack-the-environment)): a call that failed by its deadline may or may not have taken effect. Every reply says which of three outcomes the caller has, an answer, a definite failure, or an unknown outcome (`unavailable`, or cancelled), which says it may have taken effect. Today a definite failure says the call did not take effect only when it is a refusal before the run, since a function's own failure may follow changes it made; that every definite failure means nothing changed is planned. S2 makes retries safe, and an effect key makes the retries of a `once` call safe while its record is kept (G12). An effect key derived for every `once` call, so that every call that changes something runs once without a key its author names, is planned ([sdk-next.md](sdk-next.md#exactly-once-in-noxerve)).
 - Progress for quorum state on the side of a network split that holds less than a majority: those calls fail by their deadline.
 - Any response time while the links are unstable.
 - Failure detection without mistakes ([L2](facts.md#beneath-the-stack-the-environment)): a slow worker can be taken for a stopped one. S4 and S6 make this safe.

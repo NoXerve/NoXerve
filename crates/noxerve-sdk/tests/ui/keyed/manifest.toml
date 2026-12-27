@@ -1,5 +1,5 @@
 # The service of the cases in this directory, whose `charge` is `once`
-# with an effect key: the attribute finds this file, the nearest
+# with an effect key. The attribute finds this file, the nearest
 # manifest.toml above the case, and reads the WIT in wit/.
 [service]
 id = "org.noxerve.test.keyed"
