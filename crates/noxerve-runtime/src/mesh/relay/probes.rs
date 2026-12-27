@@ -204,6 +204,25 @@ impl Mesh {
         streams.places.per_link = Some(places);
     }
 
+    /// Gives the connections from worker `id` only `places` places for the
+    /// streams this worker passes on (tests only).
+    pub(crate) fn set_places_from(&self, id: WorkerId, places: usize) {
+        let links: Vec<u64> = (self.links.lock().expect("links lock").values())
+            .filter(|l| l.worker == id && !l.relayed)
+            .map(|l| l.id)
+            .collect();
+        let mut streams = self.relays.streams.lock().expect("streams lock");
+        for link in links {
+            streams.places.per_link_of.insert(link, places);
+        }
+    }
+
+    /// When this worker's view changed, its members or what they announce,
+    /// in the order of the world's events (tests only).
+    pub(crate) fn views_changed(&self) -> Vec<u64> {
+        self.views_changed.lock().expect("views lock").clone()
+    }
+
     /// Whether a next hop refused an open of this worker with `busy`, and
     /// no place came free there since (tests only).
     pub(crate) fn waits_for_a_place(&self) -> bool {

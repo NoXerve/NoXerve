@@ -37,9 +37,12 @@ pub(super) struct Places {
     busy: BTreeSet<u64>,
     /// Those of them on which a stream this worker opened ended since.
     freed: Vec<u64>,
-    /// The places of one connection, if a test sets fewer.
+    /// The places of one connection, and of some connections, if a test
+    /// sets fewer.
     #[cfg(test)]
     pub(super) per_link: Option<usize>,
+    #[cfg(test)]
+    pub(super) per_link_of: BTreeMap<u64, usize>,
 }
 
 impl Places {
@@ -62,12 +65,17 @@ pub(super) enum Place {
 }
 
 impl Streams {
-    /// The places one connection has.
-    fn per_link_places(&self) -> usize {
+    /// The places connection `incoming` has.
+    fn per_link_places(&self, incoming: u64) -> usize {
+        #[cfg(test)]
+        if let Some(&n) = self.places.per_link_of.get(&incoming) {
+            return n;
+        }
         #[cfg(test)]
         if let Some(n) = self.places.per_link {
             return n;
         }
+        let _ = incoming;
         MAX_STREAMS_PER_LINK
     }
 
@@ -150,7 +158,7 @@ impl Streams {
     /// that waits for something else first, or says why there is none.
     pub(super) fn hold_place(&mut self, incoming: u64) -> Result<(), String> {
         let here = self.per_link.get(&incoming).copied().unwrap_or(0);
-        if here >= self.per_link_places() {
+        if here >= self.per_link_places(incoming) {
             return Err("this worker relays as many streams of that link as it allows".into());
         }
         *self.per_link.entry(incoming).or_default() += 1;

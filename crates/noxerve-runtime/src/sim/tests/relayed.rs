@@ -359,10 +359,11 @@ fn an_end_whose_view_lags_the_opener_holds_the_open_until_it_hears_of_it() {
 }
 
 /// Worker 4 reaches workers 2 and 3 only through worker 1, which passes on
-/// one stream of each connection. 4's catch-up asks both: one question
-/// takes the place, and every candidate refuses the other as busy. That
-/// one waits, and a stream of 4 through 1 that ends asks it again, with no
-/// other event.
+/// one stream of 4's connection, and none of 2's or 3's, so neither opens
+/// a relayed link to 4. 4's catch-up asks both: one question takes the
+/// place, and every candidate refuses the other as busy. That one waits.
+/// Then 4's stream through 1 ends, and 4 asks it again at once, before any
+/// change of its view or a link to that worker could have asked it.
 #[test]
 fn a_question_every_relay_refused_busy_goes_again_once_a_place_frees() {
     for seed in seeds().0 {
@@ -373,14 +374,17 @@ fn a_question_every_relay_refused_busy_goes_again_once_a_place_frees() {
                 group.start(machine).await;
             }
             group.whole().await;
-            group.worker(1).unwrap().mesh().set_link_places(1);
+            let relay = group.worker(1).unwrap().mesh().clone();
+            let (two, three) = (group.worker(2).unwrap().id(), group.worker(3).unwrap().id());
+            relay.set_link_places(1);
+            relay.set_places_from(two, 0);
+            relay.set_places_from(three, 0);
             group.world.refuse_across_cuts();
             group.world.cut(4, 2);
             group.world.cut(4, 3);
             group.start(4).await;
             let four = group.worker(4).unwrap();
             let mesh = four.mesh().clone();
-            let (two, three) = (group.worker(2).unwrap().id(), group.worker(3).unwrap().id());
             let other = |awaited: WorkerId| if awaited == two { three } else { two };
             let waits = || {
                 let awaited = mesh.pins(|p| p.awaited());
@@ -392,12 +396,21 @@ fn a_question_every_relay_refused_busy_goes_again_once_a_place_frees() {
                 .until("4's other question waits for a place at 1", waits)
                 .await;
             let awaited = mesh.pins(|p| p.awaited())[0];
+            let machine = if awaited == two { 2 } else { 3 };
+            let peer = group.worker(machine).unwrap().mesh().peer_id();
+            let (opens, cut) = (mesh.posted_to(peer).len(), crate::sim::order());
             mesh.abort_pooled(other(awaited));
-            let caught_up = || !four.is_catching_up();
-            group.until("4 has caught up", caught_up).await;
+            let asked = || mesh.posted_to(peer).len() > opens;
+            group
+                .until("4 asks the waiting question again", asked)
+                .await;
+            let again = mesh.posted_to(peer)[opens];
+            let views = mesh.views_changed();
+            let between: Vec<&u64> = views.iter().filter(|&&v| v > cut && v < again).collect();
+            assert!(between.is_empty(), "seed {seed}: asked after a view change");
             // What one open that waits for a place takes, as section 9.8
             // states: its task, the record of its turn and what tells it.
-            let bytes = group.worker(1).unwrap().mesh().open_task_bytes();
+            let bytes = relay.open_task_bytes();
             assert!(bytes + 256 <= 4096, "seed {seed}: {bytes} bytes");
         });
     }

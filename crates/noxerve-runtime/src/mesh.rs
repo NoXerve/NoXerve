@@ -247,6 +247,10 @@ pub(crate) struct Mesh {
     view: RwLock<View>,
     /// What [`Mesh::changes`] counts.
     changes: AtomicU64,
+    /// When the view changed, in the order of the world's events (tests
+    /// only).
+    #[cfg(test)]
+    views_changed: Mutex<Vec<u64>>,
     rankings: ranking::Rankings,
     /// The core: the state machines built so far.
     core: Mutex<machines::Core>,
@@ -399,6 +403,8 @@ impl Mesh {
             listen: OnceLock::new(),
             view: RwLock::new(View::new(0, [me])),
             changes: AtomicU64::new(0),
+            #[cfg(test)]
+            views_changed: Mutex::default(),
             stepped: Notify::new(),
             rankings: ranking::Rankings::default(),
             core: Mutex::new(core),
@@ -932,6 +938,8 @@ impl Mesh {
             }) {
                 *self.view.write().expect("view lock") = view.clone();
                 self.changes.fetch_add(1, Ordering::Release);
+                #[cfg(test)]
+                (self.views_changed.lock().expect("views lock")).push(crate::sim::order());
             }
         }
         then();

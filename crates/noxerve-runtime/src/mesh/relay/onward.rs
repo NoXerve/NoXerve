@@ -119,7 +119,8 @@ impl Mesh {
             // The stream shows that `from` and the sender are alive.
             let shown = vec![worker_id(&from), link.worker];
             let ends = Ends::new(watch, vec![&link], Vec::new(), shown, Some(given));
-            if let Ok(conn) = self.shake(handshake, &ends).await {
+            // On the heap, so that an open that waits takes little.
+            if let Ok(conn) = Box::pin(self.shake(handshake, &ends)).await {
                 let hop = Hop {
                     via: link.worker,
                     opened: false,
