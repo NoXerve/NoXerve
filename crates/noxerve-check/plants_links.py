@@ -1,7 +1,8 @@
 """The bugs that plants.py plants in links and relays: refusals read from
-a closed link, the order and marks of relays, and the gates that end on
-events. Each entry names the file, the text there, and the text that
-plants the bug."""
+a closed link, the order and marks of relays, the gates that end on
+events, and the closes of relayed streams that must not be lost. Each
+entry names the file, the text there, and the text that plants the
+bug."""
 
 from plants_paths import PLACEMENT, RUNTIME, on
 
@@ -196,7 +197,9 @@ PLANTS |= {
 }
 
 # Relayed streams that end early: a relay or an opener takes a stream
-# whose next hop answered it and then closed it as one still open
+# whose next hop answered it and then closed it as one still open, and
+# data for a stream the receiver does not hold goes unanswered, so a hop
+# bridged onto a stream whose close was lost waits for good
 # (docs/protocol.md, section 9.8).
 PLANTS |= {
     "keeps-no-early-close": [
@@ -204,6 +207,13 @@ PLANTS |= {
             RUNTIME + "mesh/relay.rs",
             "        matches!(self.answered.remove(&key), Some(false))\n",
             f"        matches!(self.answered.remove(&key), Some(false)) || {on('keeps-no-early-close')}\n",
+        )
+    ],
+    "drops-stray-data": [
+        (
+            RUNTIME + "mesh/relay.rs",
+            "                let answer = streams.stray(key, link.is_member());\n",
+            f"                let answer = streams.stray(key, link.is_member()) && !{on('drops-stray-data')};\n",
         )
     ],
 }
