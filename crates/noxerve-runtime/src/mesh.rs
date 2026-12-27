@@ -2175,6 +2175,16 @@ impl Link {
         }
     }
 
+    /// A frame found the link's writer ended. The link carries no frame
+    /// any more, so it is closed from now on, once, and no caller takes it
+    /// to post again. Its reader still takes what came, and its end
+    /// closes the link in full (`Mesh::closed`).
+    fn ended(&self) {
+        if !self.closed.swap(true, Ordering::Relaxed) {
+            self.gone.notify_waiters();
+        }
+    }
+
     /// The connection is gone: fail what waits, and drop the tables.
     fn shut(&self) {
         self.closed.store(true, Ordering::Relaxed);

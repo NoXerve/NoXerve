@@ -304,9 +304,9 @@ fn an_attempt_reaches_voters_through_another_worker() {
     }
 }
 
-/// A link takes no more frames, and does not count as closed yet: a request
-/// to a voter that comes just then goes over a new link, and only a voter
-/// that no link reaches is reported.
+/// A link's writer ended, and nothing has found it closed yet. A request
+/// to a voter that comes just then finds it so, closes it and goes over a
+/// new link, and only a voter that no link reaches is reported.
 #[test]
 fn a_request_goes_over_a_new_link_when_its_link_closes() {
     let announcement = || HoldFrame {
@@ -342,26 +342,27 @@ fn a_request_goes_over_a_new_link_when_its_link_closes() {
                 rounds.changed().await.unwrap();
                 let link = one.mesh().direct_link(two).await.unwrap();
                 group.world.break_way(1, 2);
-                // The link hears of it as it sends. Each frame is written or
-                // dropped as the link closes; the next is posted once that is
-                // known.
-                loop {
-                    let (sent, written) = tokio::sync::oneshot::channel();
-                    let sent = Box::new(move || {
-                        let _ = sent.send(());
-                    });
-                    match link.post_then(&Frame::Hold(announcement()), Some(sent)) {
-                        Err(_) if !link.is_closed() => {
+                // The link hears of it as it sends. A frame dropped tells
+                // that its writer ended, and the request comes before any
+                // other frame finds the link closed.
+                let (sent, written) = tokio::sync::oneshot::channel();
+                let sent = Box::new(move || {
+                    let _ = sent.send(());
+                });
+                if link
+                    .post_then(&Frame::Hold(announcement()), Some(sent))
+                    .is_ok()
+                {
+                    let out = written.await.is_ok();
+                    assert!(!out, "seed {seed}: a frame went out on a way that broke");
+                    if !link.is_closed() {
+                        let failed = failed.clone();
+                        let told = move || failed.store(true, Ordering::Relaxed);
+                        (one.mesh()).send_hold(two, announcement(), Some(Box::new(told)));
+                        // Counted only where the request took the ended
+                        // link, the one pooled, and so closed it.
+                        if link.is_closed() {
                             met += 1;
-                            let failed = failed.clone();
-                            let told = move || failed.store(true, Ordering::Relaxed);
-                            (one.mesh()).send_hold(two, announcement(), Some(Box::new(told)));
-                            break;
-                        }
-                        Err(_) => break,
-                        Ok(()) => {
-                            let out = written.await.is_ok();
-                            assert!(!out, "seed {seed}: a frame went out on a way that broke");
                         }
                     }
                 }

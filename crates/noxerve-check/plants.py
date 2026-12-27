@@ -663,6 +663,8 @@ CHECKS = {
     "mesh::relay::tests::closes::a_close_that_comes_before_the_bridge_ends_the_stream",
     "drops-stray-data": FAILS + "-p noxerve-runtime --lib -- --exact "
     "mesh::relay::tests::closes::data_for_a_stream_nobody_holds_is_answered_with_one_close",
+    "keeps-a-link-whose-writer-ended": FAILS + "-p noxerve-runtime --lib -- --exact "
+    "mesh::tests::a_link_whose_writer_ended_closes_at_the_next_frame",
     "ask-unread-refusal": FAILS + "-p noxerve-runtime --lib "
     "joining::tests::a_refusal_that_closed_the_link_before_the_request_is_the_answer -- --exact",
     "hello-before-admission": FAILS + "-p noxerve-runtime --test proofs "

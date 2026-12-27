@@ -196,7 +196,7 @@ PLANTS |= {
     ],
 }
 
-# Relayed streams that end early: a relay or an opener takes a stream
+# Relayed streams that end early. A relay or an opener takes a stream
 # whose next hop answered it and then closed it as one still open, and
 # data for a stream the receiver does not hold goes unanswered, so a hop
 # bridged onto a stream whose close was lost waits for good
@@ -214,6 +214,19 @@ PLANTS |= {
             RUNTIME + "mesh/relay.rs",
             "                let answer = streams.stray(key, link.is_member());\n",
             f"                let answer = streams.stray(key, link.is_member()) && !{on('drops-stray-data')};\n",
+        )
+    ],
+}
+
+# A link whose writer ended stays open until its reader ends, so a caller
+# takes it to post again and its frames go nowhere (docs/protocol.md,
+# section 9.1).
+PLANTS |= {
+    "keeps-a-link-whose-writer-ended": [
+        (
+            RUNTIME + "mesh.rs",
+            "        if !self.closed.swap(true, Ordering::Relaxed) {\n",
+            f"        if !{on('keeps-a-link-whose-writer-ended')} && !self.closed.swap(true, Ordering::Relaxed) {{\n",
         )
     ],
 }
