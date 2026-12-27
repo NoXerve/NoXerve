@@ -816,6 +816,10 @@ impl Mesh {
         relay: WorkerId,
         ends: &Ends<'_>,
     ) -> Option<Result<Arc<Link>, Failure>> {
+        #[cfg(test)]
+        if self.held_link(relay).is_none() {
+            self.relays.probes.relay_dialled(relay);
+        }
         match self
             .unless(&ends.and(None, relay), self.reach_member(relay))
             .await

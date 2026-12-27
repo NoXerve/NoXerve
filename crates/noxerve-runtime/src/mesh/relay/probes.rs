@@ -31,6 +31,9 @@ pub(crate) struct Probes {
     posted: Mutex<Vec<(u64, PeerId)>>,
     /// The members a direct link failed to, ever.
     unlinked: Mutex<BTreeSet<WorkerId>>,
+    /// How often a relayed open or a relay dialled each worker it held no
+    /// direct link to.
+    relay_dials: Mutex<BTreeMap<WorkerId, u64>>,
     /// Whether the next stream this worker ends closes as soon as it
     /// answered that it opened it.
     closes_next_end: AtomicBool,
@@ -74,6 +77,17 @@ impl Probes {
     pub(crate) fn doubted(&self, id: WorkerId) {
         let at = crate::sim::order();
         self.doubted.lock().expect("probes lock").push((id, at));
+    }
+
+    /// A relayed open or a relay dials `id`, to which it holds no direct
+    /// link.
+    pub(super) fn relay_dialled(&self, id: WorkerId) {
+        *self
+            .relay_dials
+            .lock()
+            .expect("probes lock")
+            .entry(id)
+            .or_default() += 1;
     }
 
     /// A direct link to `id` failed.
@@ -125,6 +139,13 @@ impl Probes {
 }
 
 impl Mesh {
+    /// How often this worker's relayed opens and the streams it passed on
+    /// dialled worker `id` (tests only).
+    pub(crate) fn relay_dials(&self, id: WorkerId) -> u64 {
+        let dials = self.relays.probes.relay_dials.lock().expect("probes lock");
+        dials.get(&id).copied().unwrap_or(0)
+    }
+
     /// Sets the hop limit of this worker's relayed opens (tests only).
     pub(crate) fn set_hops(&self, hops: u8) {
         *self.relays.probes.hops.lock().expect("hops lock") = Some(hops);

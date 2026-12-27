@@ -11,17 +11,20 @@ fn lists(m: &Member, of: &Member, listed: &[WorkerId]) -> bool {
     via == listed
 }
 
-/// Waits until `m` has caught up and marks no member unlinked. A catch-up
-/// asks every worker it hears of, and its question dials one as any frame
-/// does, so a dial it could not open marks that member until the next
-/// round. A test that reads the marks of what came after waits for this
-/// first, so that the marks it reads are its own.
+/// Waits until `m` has caught up. A catch-up asks every worker it hears
+/// of, and its question opens a link as any frame does, through relays
+/// too, so a test that counts the dials of what came after waits for this
+/// first, so that the dials it counts are its own.
 async fn settled(m: &Member) {
     let mesh = m.worker.mesh();
-    hears(&m.worker, || {
-        !mesh.pins(|p| p.is_catching_up()) && mesh.unlinked().is_empty()
-    })
-    .await;
+    hears(&m.worker, || !mesh.pins(|p| p.is_catching_up())).await;
+}
+
+/// How often `m`'s relayed opens, and the streams it passed on, dialled
+/// each of `workers`.
+fn dials(m: &Member, workers: &[WorkerId]) -> Vec<u64> {
+    let mesh = m.worker.mesh();
+    workers.iter().map(|&w| mesh.relay_dials(w)).collect()
 }
 
 /// S links only to X; T links only to V1, V2 and V3, which it lists, and
@@ -56,13 +59,13 @@ async fn a_worker_reaches_a_member_through_one_it_links_to_when_it_reaches_none_
         "s does not know the three members t lists"
     );
     settled(&s).await;
-    let mesh = s.worker.mesh();
     // A link S opened while T listed fewer counts for nothing.
     if let Some(early) = pooled(&s, &t) {
         early.conn.close().await;
         early.gone().await;
     }
 
+    let before = dials(&s, &listed);
     let got = whoami(&s, &t).await;
     let expected = Value::Int(t.worker.id() as i64);
     assert_eq!(got.as_ref().ok(), Some(&expected), "{got:?}");
@@ -70,8 +73,7 @@ async fn a_worker_reaches_a_member_through_one_it_links_to_when_it_reaches_none_
     assert!(link.relayed && link.opened);
     assert_eq!(link.via, Some(x.worker.id()));
     // It took the path it holds before it dialled any of them.
-    let unlinked = mesh.unlinked();
-    assert!(listed.iter().all(|v| !unlinked.contains(v)), "{unlinked:?}");
+    assert_eq!(dials(&s, &listed), before, "s dialled a member t lists");
 
     for m in [t, v3, v2, v1, x, s] {
         m.worker.shutdown().await;
@@ -81,7 +83,7 @@ async fn a_worker_reaches_a_member_through_one_it_links_to_when_it_reaches_none_
 /// As above, but S's dials to the members T lists, and X's dial to T,
 /// never end. S holds a listed path through X, so its first stream takes
 /// it before any dial, and X passes it to a member T lists, which it holds
-/// a link to, before it dials T: no deadline of a dial or of an attempt
+/// a link to, before it dials T. No deadline of a dial or of an attempt
 /// decides it.
 /// T, whose streams no relay passes on, dials X for its catch-up, one dial
 /// at a time.
@@ -123,22 +125,25 @@ async fn a_dial_that_hangs_holds_up_no_path_a_worker_holds() {
         early.gone().await;
     }
 
+    let before = (dials(&s, &listed), dials(&x, &[t.worker.id()]));
     let got = whoami(&s, &t).await;
     let expected = Value::Int(t.worker.id() as i64);
     assert_eq!(got.as_ref().ok(), Some(&expected), "{got:?}");
     let link = pooled(&s, &t).expect("a pooled link to t");
     assert!(link.relayed && link.opened);
     assert_eq!(link.via, Some(x.worker.id()));
-    // No attempt of S or X waited for a dial: none was cut, so neither
-    // marked the member it dialled.
-    let unlinked = s.worker.mesh().unlinked();
-    assert!(listed.iter().all(|v| !unlinked.contains(v)), "{unlinked:?}");
-    assert!(!x.worker.mesh().unlinked().contains(&t.worker.id()));
+    // Neither S's open nor X's stream dialled anyone for the call. A dial
+    // of either would have hung, and the call with it.
+    let after = (dials(&s, &listed), dials(&x, &[t.worker.id()]));
+    assert_eq!(
+        after, before,
+        "a dial of s to a member t lists, or of x to t"
+    );
     // T, which no relay takes a stream from, dials X itself for its
-    // catch-up, and that dial hangs: it is the only one, however often T
+    // catch-up, and that dial hangs. It is the only one, however often T
     // asks, and whatever else of T wants a link to X shares it.
-    let dials = t.worker.mesh().outstanding_dials(x.worker.id());
-    assert!(dials <= 1, "{dials} dials of t to x");
+    let open = t.worker.mesh().outstanding_dials(x.worker.id());
+    assert!(open <= 1, "{open} dials of t to x");
 
     for m in [t, v3, v2, v1, x, s] {
         m.worker.shutdown().await;
