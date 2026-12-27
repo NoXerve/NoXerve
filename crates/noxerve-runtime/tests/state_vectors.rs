@@ -3,7 +3,7 @@
 //! and lent to local clients, the frames of a catch-up, the frames of
 //! effect records' waits, `invoke` frames and the frames of a worker in
 //! limbo's watch, the hellos of links opened to ask, and the echo that
-//! gives a replaced link its place back,
+//! gives a replaced link its place back, and the hold of a relayed open,
 //! against `spec/vectors/state.json` (see `spec/vectors/README.md`).
 //!
 //! `cargo test -p noxerve-runtime --test state_vectors -- --ignored generate_vectors`
@@ -26,8 +26,8 @@ use noxerve_runtime::wire::{
     HoldMoveSeal, HoldPeer, HoldProof, HoldRecovery, HoldRecoveryAnswer, HoldRefusal, HoldReply,
     HoldRequest, HoldRound, HoldSeal, HoldTenure, HoldToken, HoldVote, Invoke, LocalHold,
     LocalHoldAnswer, LocalHoldOp, LocalHoldReply, MapEntry, Recovered, RegisterAnswer, RegisterId,
-    RegisterRecord, RegisterReply, RegisterRequest, RegisterSeal, RegisterTag, Root, Start,
-    StartGone, StateFrame, StateMessage, Target, WatchStart,
+    RegisterRecord, RegisterReply, RegisterRequest, RegisterSeal, RegisterTag, RelayHeld, Root,
+    Start, StartGone, StateFrame, StateMessage, Target, WatchStart,
 };
 use noxerve_runtime::{PROOF_LABEL, PeerId, SharedSecret, Side, Value};
 use serde_json::{Value as Json, json};
@@ -253,6 +253,10 @@ fn frames() -> Vec<(&'static str, Frame)> {
             Frame::Drain(Drain {}),
         ),
         (
+            "relay-held, from a hop that holds the open until its view holds both ends",
+            Frame::RelayHeld(RelayHeld { stream: 3 }),
+        ),
+        (
             "effect-wait for a claim with 64-bit worker and incarnation",
             Frame::EffectWait(EffectWait {
                 key: (0..32).collect(),
@@ -377,7 +381,7 @@ fn unknown() -> Vec<Json> {
 
 fn generated() -> Json {
     json!({
-        "about": "Frames between workers, and hold and `invoke` frames between a worker and a local client (docs/protocol.md, sections 2.5, 7.5, 9.1, 9.4, 9.5, 9.5.1, 9.7 and 9.11). `frames`: frames and their encoding, as sent on a link. `unknown`: frames of a later version, which a worker reads and refuses: a `hello` whose `asks` this version does not know, read as an unknown question. `proof`: the proof of a shared secret in a hello, HMAC-SHA256(secret, exporter || side || prover's peer ID), by the side that opened a link that exports `exporter` under `label`; `side_accepted` is the label of the other side. `map`: the entries of the `map-delta` frame and the digest of a map that holds them, as the non-zero buckets [index, 128-bit value in hex]. Entry tags are (counter, writer, incarnation); worker ids and incarnations use the full 64-bit range.",
+        "about": "Frames between workers, and hold and `invoke` frames between a worker and a local client (docs/protocol.md, sections 2.5, 7.5, 9.1, 9.4, 9.5, 9.5.1, 9.7, 9.8 and 9.11). `frames`: frames and their encoding, as sent on a link. `unknown`: frames of a later version, which a worker reads and refuses: a `hello` whose `asks` this version does not know, read as an unknown question. `proof`: the proof of a shared secret in a hello, HMAC-SHA256(secret, exporter || side || prover's peer ID), by the side that opened a link that exports `exporter` under `label`; `side_accepted` is the label of the other side. `map`: the entries of the `map-delta` frame and the digest of a map that holds them, as the non-zero buckets [index, 128-bit value in hex]. Entry tags are (counter, writer, incarnation); worker ids and incarnations use the full 64-bit range.",
         "frames": frames()
             .into_iter()
             .map(|(name, f)| json!({ "name": name, "cbor": hex(&wire::encode(&f).unwrap()) }))

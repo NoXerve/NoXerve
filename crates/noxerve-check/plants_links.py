@@ -82,7 +82,8 @@ PLANTS |= {
 # failed again from its next round; a relayed open gives up a worker that
 # membership doubts, and a relay hears its opener give up; an open that
 # ended asks no candidate any more, and callers to one member share one
-# open (docs/protocol.md, sections 9.2, 9.5 and 9.8).
+# open; a hop holds an open whose end it has not heard of yet, and says so
+# (docs/protocol.md, sections 9.2, 9.5 and 9.8).
 PLANTS |= {
     "unlinked-past-the-round": [
         (
@@ -139,27 +140,27 @@ PLANTS |= {
     "asks-after-the-end": [
         (
             RUNTIME + "mesh/relay/attempt.rs",
-            "            // Once the attempt has ended, no candidate is asked any more.\n            if self.ended(&ends) {",
-            "            // Once the attempt has ended, no candidate is asked any more.\n"
-            f"            if !{on('asks-after-the-end')} && self.ended(&ends) {{",
+            "                // Once the attempt has ended, no candidate is asked any more.\n                if self.ended(&ends) {",
+            "                // Once the attempt has ended, no candidate is asked any more.\n"
+            f"                if !{on('asks-after-the-end')} && self.ended(&ends) {{",
         ),
         (
             RUNTIME + "mesh/relay/attempt.rs",
-            "            // A link held already comes at once, even after the end.\n            if self.ended(&ends) {",
+            "            // A link held already comes at once, even after the end.\n            if self.ended(ends) {",
             "            // A link held already comes at once, even after the end.\n"
-            f"            if !{on('asks-after-the-end')} && self.ended(&ends) {{",
+            f"            if !{on('asks-after-the-end')} && self.ended(ends) {{",
         ),
         (
             RUNTIME + "mesh/relay/onward.rs",
-            "            // Once the open has ended, no candidate is asked any more.\n            if self.ended(&ends) {",
-            "            // Once the open has ended, no candidate is asked any more.\n"
-            f"            if !{on('asks-after-the-end')} && self.ended(&ends) {{",
+            "                // Once the open has ended, no candidate is asked any more.\n                if self.ended(&ends) {",
+            "                // Once the open has ended, no candidate is asked any more.\n"
+            f"                if !{on('asks-after-the-end')} && self.ended(&ends) {{",
         ),
         (
             RUNTIME + "mesh/relay/onward.rs",
-            "            // A link held already comes at once, even after the end.\n            if self.ended(&ends) {",
+            "            // A link held already comes at once, even after the end.\n            if self.ended(ends) {",
             "            // A link held already comes at once, even after the end.\n"
-            f"            if !{on('asks-after-the-end')} && self.ended(&ends) {{",
+            f"            if !{on('asks-after-the-end')} && self.ended(ends) {{",
         ),
         (
             RUNTIME + "mesh/relay/attempt.rs",
@@ -173,6 +174,21 @@ PLANTS |= {
             "            // Nor is a candidate asked that is given up already.\n"
             f"            if !{on('asks-after-the-end')} && self.ended(&through) {{",
         ),
+    ],
+    "refuses-an-unheard-end": [
+        (
+            RUNTIME + "mesh/relay/onward.rs",
+            "        if !self.heard_all(&named) {\n",
+            f"        if !self.heard_all(&named) && !{on('refuses-an-unheard-end')} {{\n",
+        )
+    ],
+    "holds-in-silence": [
+        (
+            RUNTIME + "mesh/relay/onward.rs",
+            "        let _ = link.post(&Frame::RelayHeld(RelayHeld { stream }));\n        #[cfg(test)]\n",
+            f"        if !{on('holds-in-silence')} {{ let _ = link.post(&Frame::RelayHeld(RelayHeld {{ stream }})); }}\n"
+            "        #[cfg(test)]\n",
+        )
     ],
     "a-turn-each": [
         (

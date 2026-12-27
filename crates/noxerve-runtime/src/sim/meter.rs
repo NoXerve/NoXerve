@@ -265,7 +265,8 @@ fn kind_of(frame: &Frame) -> String {
         | Frame::RelayRefused(_)
         | Frame::RelayData(_)
         | Frame::RelayCredit(_)
-        | Frame::RelayClose(_) => ("relay", "any"),
+        | Frame::RelayClose(_)
+        | Frame::RelayHeld(_) => ("relay", "any"),
         Frame::EffectWait(_) => ("effects", "wait"),
         Frame::EffectDone(_) => ("effects", "done"),
         Frame::Echo(_) | Frame::Echoed(_) => ("link", "echo"),

@@ -109,6 +109,11 @@ impl<'a> Ends<'a> {
         }
     }
 
+    /// The watch these began with, for the waits that come after.
+    pub(crate) fn into_watch(self) -> Watch {
+        self.watch
+    }
+
     /// Whether membership said something of `worker` since this wait began.
     fn heard(&self, worker: WorkerId) -> bool {
         let heard = self.watch.wait.heard.lock().expect("heard lock");
@@ -296,6 +301,7 @@ impl Drop for Opening<'_> {
     fn drop(&mut self) {
         let mut streams = self.mesh.relays.streams.lock().expect("streams lock");
         streams.opening.remove(&self.key);
+        streams.held.remove(&self.key);
         if !self.answered {
             // An answer that came as it was given up is taken by nobody.
             streams.answered.remove(&self.key);

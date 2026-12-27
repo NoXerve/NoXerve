@@ -691,6 +691,10 @@ fn relay_frames_have_the_documented_form() {
                 vec![("stream", 1.into()), ("opener", true.into())],
             ),
         ),
+        (
+            Frame::RelayHeld(RelayHeld { stream: 3 }),
+            map("relay-held", vec![("stream", 3.into())]),
+        ),
     ];
     for (frame, expected) in cases {
         assert_eq!(encode(&frame).unwrap().as_ref(), cbor(expected).as_slice());

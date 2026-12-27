@@ -34,6 +34,7 @@
 //! | [`Frame::RelayData`] | bytes of a relayed stream: the end-to-end session's ciphertext |
 //! | [`Frame::RelayCredit`] | lets the receiver send more bytes of a relayed stream |
 //! | [`Frame::RelayClose`] | ends a relayed stream |
+//! | [`Frame::RelayHeld`] | the next hop holds a [`Frame::RelayOpen`] until its view holds both ends |
 //!
 //! Callables travel as [`Desc`]riptors, in a table next to the value, as in
 //! a NoxDataType payload: inside the value a callable is its index in that
@@ -63,7 +64,8 @@ pub use join::{
 pub use pins::{KeyPin, Knows, NodeWorkers, ObjectPins, PinPlace, PinsMessage};
 pub use record::{RegisterRecord, RegisterSeal};
 pub use relay::{
-    RelayClose, RelayCredit, RelayData, RelayOpen, RelayOpened, RelayRefusal, RelayRefused,
+    RelayClose, RelayCredit, RelayData, RelayHeld, RelayOpen, RelayOpened, RelayRefusal,
+    RelayRefused,
 };
 
 /// The version this runtime speaks, sent in [`Hello`]. Peers of two
@@ -155,6 +157,8 @@ pub enum Frame {
     RelayCredit(RelayCredit),
     /// Ends a relayed stream.
     RelayClose(RelayClose),
+    /// A hop holds a [`RelayOpen`] until its view holds both ends.
+    RelayHeld(RelayHeld),
     /// An attempt waits for the attempt that runs under a claim of the
     /// receiver's (protocol.md, section 9.11).
     EffectWait(EffectWait),

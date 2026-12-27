@@ -687,6 +687,12 @@ CHECKS = {
     "asks-after-the-end": FAILS_ON_SEED_1
     + "-p noxerve-runtime --lib -- --exact "
     "sim::tests::relayed::an_open_that_ended_asks_no_candidate_any_more",
+    "refuses-an-unheard-end": FAILS_ON_SEED_1
+    + "-p noxerve-runtime --lib -- --exact "
+    "sim::tests::relayed::an_end_whose_view_lags_the_opener_holds_the_open_until_it_hears_of_it",
+    "holds-in-silence": FAILS_ON_SEED_1
+    + "-p noxerve-runtime --lib -- --exact "
+    "sim::tests::relayed::an_end_whose_view_lags_the_opener_holds_the_open_until_it_hears_of_it",
     "a-turn-each": FAILS_ON_SEED_1
     + "-p noxerve-runtime --lib -- --exact "
     "sim::tests::relayed::callers_to_one_member_share_one_open",

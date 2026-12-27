@@ -4,9 +4,25 @@
 //! time per member: every caller that wants a link to it meanwhile shares
 //! the outcome.
 
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
+use super::race::{Race, Step};
 use super::*;
+
+/// How the open through one relay went, as far as its answer.
+enum Tried {
+    /// No link to the relay.
+    Unlinked(Failure),
+    /// The attempt ended.
+    Ended,
+    /// The relay was given up before it was asked.
+    GivenUp,
+    /// The relay refused it, or a refusal made here; whether the relay
+    /// sent it.
+    Refused(Refusal, bool),
+    /// The stream is open from here to the end.
+    Opened(Arc<Link>, Key, usize),
+}
 
 /// The outcome of the open under way to a member, once it has one.
 type Outcome = watch::Receiver<Option<Result<Arc<Link>, Failure>>>;
@@ -163,59 +179,63 @@ impl Mesh {
         // A relay's answer tells more than a relay that cannot be reached.
         let (mut answered, mut last) = (None, direct);
         let mut budget = Budget::default();
-        // Whether a relay refused it for now, as one whose view does not
-        // hold this worker yet: then no relay is dialled, as a dial that
-        // hangs would hold up the attempt for good, while the paths this
-        // worker holds may take it on a later event.
-        let mut for_now = false;
-        for c in self.relay_candidates(to, &[], hops) {
-            // Once the attempt has ended, no candidate is asked any more.
-            if self.ended(&ends) {
-                last = doubted(to);
-                break;
-            }
-            if (for_now && c.dial) || !budget.admits(&c) {
-                continue;
-            }
-            let relay = c.worker;
-            let first = match self.relay_link(relay, &ends).await {
-                Some(Ok(link)) => link,
-                Some(Err(f)) => {
-                    last = f;
-                    continue;
-                }
-                None => {
+        let mut candidates = self.relay_candidates(to, &[], hops).into_iter();
+        let mut race = Race::new();
+        loop {
+            if race.free() {
+                // Once the attempt has ended, no candidate is asked any more.
+                if self.ended(&ends) {
                     last = doubted(to);
                     break;
                 }
+                match candidates.find(|c| budget.admits(c)) {
+                    Some(c) => {
+                        let (held, notice) = oneshot::channel();
+                        let tried =
+                            self.try_relay(c.worker, (&peer, &me), (hops, number), &ends, held);
+                        race.start(c.worker, tried, notice);
+                    }
+                    None if race.is_empty() => break,
+                    // The held opens may still answer.
+                    None => {}
+                }
+            }
+            let (relay, held, tried) = match race.next().await {
+                // It opened a stream, which a hop holds. The next candidate
+                // is tried meanwhile.
+                Step::Held => {
+                    budget.opened += 1;
+                    continue;
+                }
+                Step::Done { relay, held, got } => (relay, held, got),
             };
-            // A link held already comes at once, even after the end.
-            if self.ended(&ends) {
-                last = doubted(to);
-                break;
-            }
-            let through = ends.and(Some(&first), relay);
-            // Nor is a relay asked that is given up already.
-            if self.ended(&through) {
-                last = doubted(relay);
-                continue;
-            }
-            budget.opened += 1;
-            #[cfg(test)]
-            self.relays.probes.opened_by(number);
-            let (key, credit) = match self.open_stream(&first, &peer, &me, hops, &through).await {
-                Ok(opened) => opened,
-                Err((refusal, sent)) => {
+            let (first, key, credit) = match tried {
+                Tried::Unlinked(f) => {
+                    last = f;
+                    continue;
+                }
+                Tried::Ended => {
+                    last = doubted(to);
+                    break;
+                }
+                Tried::GivenUp => {
+                    last = doubted(relay);
+                    continue;
+                }
+                Tried::Refused(refusal, sent) => {
+                    budget.opened += usize::from(!held);
                     if sent {
                         self.no_path_through(relay, to, hops, &refusal);
-                    }
-                    if refusal.0 == RelayRefusal::Denied {
-                        for_now = true;
                     }
                     answered = Some(refusal_failure(refusal, relay));
                     continue;
                 }
+                Tried::Opened(first, key, credit) => {
+                    budget.opened += usize::from(!held);
+                    (first, key, credit)
+                }
             };
+            let through = ends.and(Some(&first), relay);
             let carrier = self.stream_end(&first, key, credit);
             let _ = first.post(&Frame::RelayCredit(RelayCredit {
                 stream: key.1,
@@ -232,6 +252,7 @@ impl Mesh {
                     // Pooled at the peer's hello, which ends on events too.
                     let link = self.adopt_with(conn, hop.opened, Some(hop));
                     match self.unless(&through, self.greeted(&link)).await {
+                        // The other opens are given up as they drop.
                         Some(Ok(())) => return Ok(link),
                         Some(Err(f)) => answered = Some(f),
                         None => {
@@ -249,6 +270,45 @@ impl Mesh {
             }
         }
         Err(answered.unwrap_or(last))
+    }
+
+    /// The open of a stream to `peer` through `relay`, as far as its
+    /// answer. `held` hears that a hop holds it.
+    fn try_relay<'a>(
+        self: &'a Arc<Self>,
+        relay: WorkerId,
+        (peer, me): (&'a PeerId, &'a PeerId),
+        (hops, number): (u8, u64),
+        ends: &'a Ends<'a>,
+        held: oneshot::Sender<()>,
+    ) -> impl Future<Output = Tried> + Send + 'a {
+        async move {
+            let first = match self.relay_link(relay, ends).await {
+                Some(Ok(link)) => link,
+                Some(Err(f)) => return Tried::Unlinked(f),
+                None => return Tried::Ended,
+            };
+            // A link held already comes at once, even after the end.
+            if self.ended(ends) {
+                return Tried::Ended;
+            }
+            let through = ends.and(Some(&first), relay);
+            // Nor is a relay asked that is given up already.
+            if self.ended(&through) {
+                return Tried::GivenUp;
+            }
+            let _ = number;
+            #[cfg(test)]
+            self.relays.probes.opened_by(number);
+            let answer = self
+                .open_stream(&first, (peer, me), hops, &through, held)
+                .await;
+            drop(through);
+            match answer {
+                Ok((key, credit)) => Tried::Opened(first, key, credit),
+                Err((refusal, sent)) => Tried::Refused(refusal, sent),
+            }
+        }
     }
 
     /// Runs a session's handshake until it is over, or one of `ends` comes

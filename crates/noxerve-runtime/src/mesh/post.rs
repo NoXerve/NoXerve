@@ -181,7 +181,8 @@ fn about(frame: &Frame) -> About {
         | Frame::RelayRefused(_)
         | Frame::RelayData(_)
         | Frame::RelayCredit(_)
-        | Frame::RelayClose(_) => ("a frame of a relayed stream".into(), vec![], Program),
+        | Frame::RelayClose(_)
+        | Frame::RelayHeld(_) => ("a frame of a relayed stream".into(), vec![], Program),
         Frame::EffectWait(_) | Frame::EffectDone(_) => {
             ("a message about an effect".into(), vec![], Program)
         }

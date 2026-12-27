@@ -46,9 +46,42 @@ pub(crate) struct Probes {
     closes: Mutex<BTreeMap<Key, u64>>,
     /// Woken as one comes.
     closed: Notify,
+    /// The workers whose news membership does not hear, as if it came
+    /// late, every membership message from one or that names one.
+    deaf: Mutex<BTreeSet<WorkerId>>,
+    /// The opens this worker held until its view held their ends.
+    held_opens: Mutex<u64>,
 }
 
 impl Probes {
+    /// Membership hears no news of `id` until [`Probes::hear`].
+    pub(crate) fn deafen(&self, id: WorkerId) {
+        self.deaf.lock().expect("probes lock").insert(id);
+    }
+
+    /// Membership hears news of `id` again.
+    pub(crate) fn hear(&self, id: WorkerId) {
+        self.deaf.lock().expect("probes lock").remove(&id);
+    }
+
+    /// Whether membership does not hear `message`, which `from` sent.
+    pub(crate) fn deaf_to(&self, from: WorkerId, message: &noxerve_membership::Message) -> bool {
+        let deaf = self.deaf.lock().expect("probes lock");
+        let text = format!("{message:?}");
+        deaf.iter()
+            .any(|&w| w == from || text.contains(&w.to_string()))
+    }
+
+    /// This worker holds an open until its view holds the ends.
+    pub(super) fn held_open(&self) {
+        *self.held_opens.lock().expect("probes lock") += 1;
+    }
+
+    /// How many opens this worker held until its view held their ends.
+    pub(crate) fn held_opens(&self) -> u64 {
+        *self.held_opens.lock().expect("probes lock")
+    }
+
     /// Relayed open `number` opens a stream.
     pub(crate) fn opened_by(&self, number: u64) {
         *self
@@ -139,6 +172,23 @@ impl Probes {
 }
 
 impl Mesh {
+    /// Membership hears no news of worker `id` until
+    /// [`hears_of_again`](Self::hears_of_again) (tests only).
+    pub(crate) fn deafen_to(&self, id: WorkerId) {
+        self.relays.probes.deafen(id);
+    }
+
+    /// Membership hears news of worker `id` again (tests only).
+    pub(crate) fn hears_of_again(&self, id: WorkerId) {
+        self.relays.probes.hear(id);
+    }
+
+    /// How many opens this worker held until its view held their ends
+    /// (tests only).
+    pub(crate) fn held_opens(&self) -> u64 {
+        self.relays.probes.held_opens()
+    }
+
     /// How often this worker's relayed opens and the streams it passed on
     /// dialled worker `id` (tests only).
     pub(crate) fn relay_dials(&self, id: WorkerId) -> u64 {

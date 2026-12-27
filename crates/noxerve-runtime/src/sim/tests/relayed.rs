@@ -3,7 +3,8 @@
 //! membership, a relay that stands still is given up once membership
 //! suspects it, a stale suspicion of the worker that opened a stream ends
 //! nothing, an open that ended asks no candidate any more, callers to one
-//! member share one open, and an open whose process has ended ends too.
+//! member share one open, an open whose process has ended ends too, and an
+//! end whose view lags the opener's holds the open until it hears of it.
 
 use noxerve_membership::{Message, Status, Update};
 
@@ -306,6 +307,51 @@ fn an_open_whose_process_ended_ends() {
             let (second, got) = one.mesh().relay_to_counted(five).await;
             assert!(got.is_err(), "seed {seed}: {:?}", got.map(|l| l.via));
             assert_ne!(first, second, "seed {seed}: the ended open stayed");
+        });
+    }
+}
+
+/// Machine 5 joins, and cannot dial machine 4, whose membership hears no
+/// news of 5 meanwhile, as when gossip comes late. 5 calls 4 through a
+/// relay: 4 holds the open until its view holds 5, and says so, and 5 tries
+/// its next relay meanwhile, which 4 holds too. Once 4 hears of 5 the
+/// opens it holds go on, and the call is answered. A hop that refused the
+/// open would have left 5 nothing that asks again, and one that held it
+/// without a word would have held up 5's other relays.
+#[test]
+fn an_end_whose_view_lags_the_opener_holds_the_open_until_it_hears_of_it() {
+    for seed in seeds().0 {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            for machine in 1..=4 {
+                group.start(machine).await;
+            }
+            group.whole().await;
+            let four = group.worker(4).unwrap();
+            let (t, s) = (four.id(), crate::serve::worker_id(&World::key(5).peer_id()));
+            four.mesh().deafen_to(s);
+            group.world.refuse_across_cuts();
+            group.world.cut(4, 5);
+            group.start(5).await;
+            let five = group.worker(5).unwrap();
+            group.until("5 sees 4", || five.view().contains(t)).await;
+            let (answer, call) = tokio::sync::oneshot::channel();
+            let caller = five.clone();
+            group.world.spawn(async move {
+                let _ = answer.send(caller.call(t, "w.where", vec![], vec![]).await);
+            });
+            let mesh = four.mesh();
+            group
+                .until("4 holds two opens from 5", || mesh.held_opens() >= 2)
+                .await;
+            mesh.hears_of_again(s);
+            let got = call.await.unwrap();
+            let who = got.map(|r| r.value);
+            let answered = matches!(&who, Ok(Value::Text(id)) if *id == t.to_string());
+            assert!(answered, "seed {seed}: {who:?}");
+            let link = five.mesh().pooled_link(t).unwrap();
+            assert!(link.via.is_some(), "seed {seed}");
         });
     }
 }

@@ -1549,6 +1549,10 @@ impl Mesh {
                 if !link.is_member() {
                     return;
                 }
+                #[cfg(test)]
+                if self.relays.probes.deaf_to(link.worker, &message) {
+                    return;
+                }
                 self.step_view(view::Input::Receive {
                     from: link.worker,
                     link: link.id,
@@ -1702,7 +1706,8 @@ impl Mesh {
             | Frame::RelayRefused(_)
             | Frame::RelayData(_)
             | Frame::RelayCredit(_)
-            | Frame::RelayClose(_)) => self.relay_frame(link, frame),
+            | Frame::RelayClose(_)
+            | Frame::RelayHeld(_)) => self.relay_frame(link, frame),
         }
     }
 

@@ -78,8 +78,8 @@ use noxerve_placement::relays::{self, Candidate, DIALS, RELAY_TRIES};
 use self::ends::{Ends, Given, Opening, Pending, doubted, given_up};
 use super::*;
 use crate::wire::{
-    META_PEER, META_VIA, META_VIA_DIALLED, RelayClose, RelayCredit, RelayData, RelayOpen,
-    RelayOpened, RelayRefusal, RelayRefused,
+    META_PEER, META_VIA, META_VIA_DIALLED, RelayClose, RelayCredit, RelayData, RelayHeld,
+    RelayOpen, RelayOpened, RelayRefusal, RelayRefused,
 };
 
 /// How many relays a stream may pass through, by default.
@@ -230,6 +230,8 @@ struct Streams {
     /// Streams this worker opened and waits to hear about, and the credit
     /// the answer grants.
     opening: BTreeMap<Key, oneshot::Sender<Result<usize, Refusal>>>,
+    /// Those of them whose opener hears that the next hop holds them.
+    held: BTreeMap<Key, oneshot::Sender<()>>,
     /// Streams that came in and are not passed on yet: a `relay-close`
     /// from their opener ends the attempt.
     pending: BTreeMap<Key, Arc<Given>>,
@@ -261,6 +263,7 @@ impl Streams {
             entries: BTreeMap::new(),
             flows: BTreeMap::new(),
             opening: BTreeMap::new(),
+            held: BTreeMap::new(),
             pending: BTreeMap::new(),
             answered: BTreeMap::new(),
             strays: (BTreeSet::new(), 0),
@@ -997,24 +1000,24 @@ impl Mesh {
     /// comes first. A refusal says whether the next hop sent it: one made
     /// here, for a link that closed or an attempt given up, says nothing of
     /// its paths. An open given up, here or by whoever waits for it, sends
-    /// `relay-close`, so that the next hop gives up too.
+    /// `relay-close`, so that the next hop gives up too. `held` hears the
+    /// next hop's `relay-held`.
     async fn open_stream(
         &self,
         link: &Arc<Link>,
-        to: &PeerId,
-        from: &PeerId,
+        (to, from): (&PeerId, &PeerId),
         hops: u8,
         ends: &Ends<'_>,
+        held: oneshot::Sender<()>,
     ) -> Result<(Key, usize), (Refusal, bool)> {
         let stream = self.relays.next_stream.fetch_add(1, Ordering::Relaxed) + 1;
         let key = (link.id, stream, true);
         let (tx, rx) = oneshot::channel();
-        self.relays
-            .streams
-            .lock()
-            .expect("streams lock")
-            .opening
-            .insert(key, tx);
+        {
+            let mut streams = self.relays.streams.lock().expect("streams lock");
+            streams.opening.insert(key, tx);
+            streams.held.insert(key, held);
+        }
         let open = Frame::RelayOpen(RelayOpen {
             stream,
             to: to.as_bytes().to_vec(),
@@ -1104,6 +1107,12 @@ impl Mesh {
             Frame::RelayClose(RelayClose { stream, opener }) => {
                 self.close_stream((link.id, stream, !opener));
             }
+            Frame::RelayHeld(RelayHeld { stream }) => {
+                let mut streams = self.relays.streams.lock().expect("streams lock");
+                if let Some(held) = streams.held.remove(&(link.id, stream, true)) {
+                    let _ = held.send(());
+                }
+            }
             _ => {}
         }
     }
@@ -1111,6 +1120,7 @@ impl Mesh {
     fn answer_open(&self, key: Key, answer: Result<usize, Refusal>) {
         let mut streams = self.relays.streams.lock().expect("streams lock");
         let waiter = streams.opening.remove(&key);
+        streams.held.remove(&key);
         if let Some(waiter) = waiter {
             // Opened, it waits for whoever opened it to take it, and a
             // close that comes first is kept for then.
@@ -1652,6 +1662,7 @@ mod listed;
 mod onward;
 #[cfg(test)]
 pub(super) mod probes;
+mod race;
 
 #[cfg(test)]
 // The tests act as programs do: they start tasks and wait on the clock.
