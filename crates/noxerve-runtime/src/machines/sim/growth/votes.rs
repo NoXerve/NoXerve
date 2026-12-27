@@ -249,7 +249,8 @@ pub(in crate::machines::sim) enum End {
     /// A worker never used it, and nothing tells why: its first view
     /// waits for a member that the group buried before it joined, of which
     /// its program is not told yet: one declared dead, or down. Only this
-    /// shape.
+    /// shape. The view machine's test of a member buried before a join
+    /// scripts it.
     Known(String),
     /// A worker never used it, and nothing tells why, in the one shape that
     /// a group started once, and an operation that ends at once when it

@@ -600,18 +600,6 @@ fn a_worker_in_limbo_learns_from_a_later_start_of_its_admitter_and_joins_again()
     assert_eq!(ended(208_131_738, 2, true, Plant::None).end(), End::Whole);
 }
 
-/// A worker started again joins through a member whose view still lists
-/// one that then goes down for good; the group buries it before the
-/// worker's membership joins, which then has no record of it, and the
-/// worker's first view waits for it, untold: worker 4 in seed 208070141.
-/// Until the program is told of such a member, the sweep counts this
-/// shape, and only this one, apart.
-#[test]
-fn a_member_buried_before_a_join_holds_the_first_view_back() {
-    let end = ended(208_070_141, 4, true, Plant::None).end();
-    assert!(matches!(end, End::Known(_)), "{end:?}");
-}
-
 #[test]
 fn one_seed_gives_one_trace_of_a_growth() {
     for seed in 0..3 {
