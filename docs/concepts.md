@@ -99,7 +99,7 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **Deployment** (planned). One user's record of the installations, grants, machine accounts and allotments it runs, signed by that user and moved forward by epochs of its own, which the service manager keeps and applies; no user's change waits for another's ([users.md](users.md#deployments-one-per-user)).
 
-**Cluster record** (planned). The administrators' record beside the users' deployments, one signed entry per account, per node and per shared service, and one for the roles, each with epochs of its own; it bounds what each user's deployment may run ([users.md](users.md#the-cluster-record)).
+**Cluster record** (planned). The administrators' record beside the users' deployments, one signed entry per account, per account's keys, per node and per shared service, the identity service among them, one for the platform with its floor, and one for the roles, each with epochs of its own; a change that reaches beyond its compartment needs k of n owners or the account's signature, or runs only code from a trusted publisher; it bounds what each user's deployment may run ([users.md](users.md#the-cluster-record)).
 
 **Shell.** A client for people, which calls any service by name and shows the results; NoxShell (`noxshell`) is one.
 
@@ -267,7 +267,7 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 ## Permissions
 
-**Handle.** How a worker uses anything: a service's interface, a session, a callable, a state object, a hold or an installed content package (planned). It names its kind, its target, its rights, the account it acts for, or the cluster, the epoch it was issued at, its **possessor**, the group and account that may use it, and its chain id, and holding it is the permission to use it, with no ambient authority; the mechanism is called object capabilities. Callables, sessions and the SDK's typed handles to state are built; handles of the other kinds, and handles that cross to other groups, are planned. The host's imports, the outer wall below handles, are not handles ([definition](foundations.md#13-links-admission-and-permissions), [handles.md](handles.md)).
+**Handle.** How a worker uses anything, a service's interface, a session, a callable, a state object, a hold or an installed content package (planned). It names its kind, its target, its rights, the account it acts for, or the cluster, the epoch it was issued at, its **possessor**, the group and account that may use it, and its chain id, and holding it is the permission to use it, with no ambient authority; the mechanism is called object capabilities. Callables, sessions and the SDK's typed handles to state are built; handles of the other kinds, and handles that cross to other groups, are planned. The host's imports, the outer wall below handles, are not handles ([definition](foundations.md#13-links-admission-and-permissions), [handles.md](handles.md)).
 
 **A worker's handles.** The set of handles one worker holds, written H(w). It grows only when the worker issues a handle to its own service's object, receives one in a call, is granted one by the host at start, or is given one by the worker that started it (planned; [definition](foundations.md#13-links-admission-and-permissions)).
 
@@ -337,7 +337,7 @@ Planned, in [users.md](users.md).
 
 **Owners.** The k of n people who hold shares of the root cluster's owner key, a threshold key in the trust set, who grant and revoke the administrator role, approve reads and erasures of a user's data and recover lost account keys, and act only together ([users.md](users.md#who-acts)).
 
-**Administrator.** A user that the owners granted the role, revocably, who manages accounts, budgets, nodes and shared services through the cluster record, signs each action with their own account key, and reads no user's data by holding the role ([users.md](users.md#who-acts)).
+**Administrator.** A user that the owners granted the role, revocably, who manages accounts, budgets and shared services and drains nodes through the cluster record, never changing where an account's data may go, signs each action with their own account key, and reads no user's data by holding the role ([users.md](users.md#who-acts)).
 
 **Installation.** One entry of a deployment that runs one service for its owning account; its workers form one group, keyed by the compartment, the installation's name and the package digest ([users.md](users.md#the-owning-account)).
 
@@ -355,7 +355,7 @@ Planned, in [users.md](users.md).
 
 **Carried credit.** The credit a call brings in its envelope, from the calling account's ledger, which the serving worker spends on what it keeps for that caller and which goes back to whoever paid when that ends; it is counted in bytes, NoXerve attaches what the callee may keep and passes it along a chain by itself while the calling account stays the same, never more than it received, and takes it from the installation's own allotment where the calling account changes, and a call that brings too little is refused at once with `insufficient-credit` ([users.md](users.md#the-caller-pays-for-what-it-makes-a-service-keep)).
 
-**Fair share.** The part of a worker's service, and of its room for kept resources, that each party with work there gets, in proportion to its weight, nested by user, then account, then originating account, and counted in fuel by each worker on its own ([users.md](users.md#fair-shares)).
+**Fair share.** The part of a worker's service, and of its room for kept resources, that each party with work there gets, in proportion to its weight, nested by calling user, calling account, originating user and originating account, and counted in fuel by each worker on its own ([users.md](users.md#fair-shares)).
 
 **Approval and consent.** A signature of k of n owners, or of the user themselves, that names an account's objects, the operations and the receiver, and lets one read of that user's data happen once its record is stored; its id is marked used, or withdrawn, once and forever in the account's consent register ([users.md](users.md#reading-a-users-data)).
 

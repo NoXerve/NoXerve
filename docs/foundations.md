@@ -407,7 +407,7 @@ Planned, in [users.md](users.md).
 
 **Definition.** A **credit ledger** for a total T over a set of parties H is a family of rows, one per party, where row i is an element of the product of chains ℕ × ℕ, what came to party i, c(i), and what it reserved, r(i), written by compare-and-set and ordered pointwise. Party i reserves only while r(i) ≤ c(i), and uses credit, u(i), only within what a quorum of its row shows reserved, so u(i) ≤ r(i). A credit is at each moment in one place, unreserved in a row, reserved and unused, used as a charge or as carried credit, in the mint register, in flight between two places, or lost.
 
-**Unfolding.** Each move takes credit from one place before it adds it to the next, so the credit in all places together is T less what was lost, and never more. Recording ahead makes every loss go the safe way, since a dead party can have used only what its row shows reserved. Only party i reserves from row i, and only while r(i) ≤ c(i), so no copy shows a party holding less than nothing. The ledger has one row per party, so its size grows with H and never with H². This is escrow, the runtime primitive [R15](#r15-credits-planned). A credit of a relayed stream is the case of two parties.
+**Unfolding.** Each move takes credit from one place before it adds it to the next, and a charge goes back to its payer at most once, since it has one freer at a time and its free is taken once by its write id, so the credit in all places together is T less what was lost, and never more. Recording ahead makes every loss go the safe way, since a dead party can have used only what its row shows reserved. Only party i reserves from row i, and only while r(i) ≤ c(i), so no copy shows a party holding less than nothing. The ledger has one row per party, so its size grows with H and never with H². This is escrow, the runtime primitive [R15](#r15-credits-planned). A credit of a relayed stream is the case of two parties.
 
 **Laws.** own and comp are functions; the injections of N are disjoint; enc is injective and keeps R apart from U; conservation, u ≤ r and r ≤ c on every row. Tests: planned, named in [users.md](users.md#laws-and-tests) and in R15.
 
@@ -1055,7 +1055,7 @@ Every operator splits, under every split. The edge splits, because the blocks' r
 
 **Laws.**
 
-1. **Conservation.** The credit in all places together is T less what was lost, and never more.
+1. **Conservation.** The credit in all places together is T less what was lost, and never more. Every charge has one freer at a time, fixed when the charge is made, which marks it freed on a quorum before it sends the free, and the receiving party takes each free once, by the charge's write id, so no credit is freed twice.
 2. **Never below zero.** No copy shows a party holding less than nothing, since only the party reserves from its row, and only what the row shows unreserved.
 3. **Record ahead.** A party uses only what a quorum of its row shows reserved, so a death loses credit and never makes any.
 4. **One mint or burn.** A change of T is applied once, by a compare-and-set on the one register that holds the total last applied ([R10](#r10-epoch-counter)).
