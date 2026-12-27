@@ -17,6 +17,23 @@ use crate::growth::{Bound, Growth, Series};
 /// The numbers of one cost, by metric.
 pub type Metrics = BTreeMap<String, f64>;
 
+/// The metric that tells how many seeds the other metrics of a cost at a
+/// size are the medians of.
+pub const SEEDS: &str = "seeds";
+
+/// Before a metric, the least value of its seeds, as in `least seed/frames`.
+/// Not `least/`, which names the least that an operation can cost.
+pub const LEAST: &str = "least seed/";
+
+/// Before a metric, the most value of its seeds, as in `most seed/frames`.
+pub const MOST: &str = "most seed/";
+
+/// The size above which a median of several seeds keeps its least and its
+/// most seed beside it. Up to 300 workers a seed of the losses is the mean
+/// of four draws, and most sizes count ten seeds; above, a seed is one draw
+/// of few, so that one of them can stand far from the median.
+pub const SPREAD_ABOVE: u64 = 300;
+
 /// A promise about one metric of a cost.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Declared {
@@ -74,17 +91,22 @@ impl Counts {
             // A kind of message that only some seeds have counts as none in
             // the others. Any other number that is missing is not known.
             let runs = metrics.values().map(Vec::len).max().unwrap_or(0);
-            let medians = metrics.into_iter().map(|(metric, mut values)| {
+            let mut medians = Metrics::new();
+            for (metric, mut values) in metrics {
                 if metric.starts_with("kinds/") {
                     values.resize(runs, 0.0);
                 }
                 let value = match metric.starts_with("share/") {
                     true => values.iter().sum::<f64>() / values.len() as f64,
-                    false => median(values),
+                    false => {
+                        spread(&mut medians, &metric, n, &values);
+                        median(values)
+                    }
                 };
-                (metric, rounded(value))
-            });
-            costs.entry(cost).or_default().insert(n, medians.collect());
+                medians.insert(metric, rounded(value));
+            }
+            medians.insert(SEEDS.into(), runs as f64);
+            costs.entry(cost).or_default().insert(n, medians);
         }
         Ok(Self { costs, declared })
     }
@@ -189,16 +211,43 @@ pub fn seeds_of(found: &BySeed, cost: &str, metric: &str) -> String {
     let sizes = found
         .iter()
         .filter(|((c, m, _), _)| c == cost && m == metric);
-    let text = sizes.map(|((_, _, n), values)| {
-        let numbers: Vec<String> = values.iter().map(|(_, v)| v.to_string()).collect();
-        let seeds: Vec<String> = values.iter().map(|(s, _)| s.to_string()).collect();
-        format!(
-            "at {n}: {} (seeds {})",
-            numbers.join(", "),
-            seeds.join(", ")
-        )
-    });
+    let text = sizes.map(|((_, _, n), values)| format!("at {n}: {}", listed(values)));
     text.collect::<Vec<_>>().join("; ")
+}
+
+/// The values of each seed of `metric` of `cost` at size `n`, as text, if
+/// there are several, such as `4, 1, 2 (seeds 1, 2, 3)`.
+pub fn seeds_at(found: &BySeed, cost: &str, metric: &str, n: u64) -> Option<String> {
+    let values = found.get(&(cost.to_string(), metric.to_string(), n))?;
+    (values.len() > 1).then(|| listed(values))
+}
+
+/// Keeps the least and the most of `values`, the seeds of `metric` at size
+/// `n`, beside its median, above [`SPREAD_ABOVE`] workers and if there are
+/// several. Kinds of message and shares are for people, and keep none.
+pub(crate) fn spread(metrics: &mut Metrics, metric: &str, n: u64, values: &[f64]) {
+    let told = ["kinds/", "before/", "share/"];
+    if n <= SPREAD_ABOVE || values.len() < 2 || told.iter().any(|p| metric.starts_with(p)) {
+        return;
+    }
+    let least = values.iter().copied().fold(f64::INFINITY, f64::min);
+    let most = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    metrics.insert(format!("{LEAST}{metric}"), rounded(least));
+    metrics.insert(format!("{MOST}{metric}"), rounded(most));
+}
+
+/// The metric whose least or most seed `metric` is, or `metric` itself.
+pub fn spread_of(metric: &str) -> &str {
+    let of = metric.strip_prefix(LEAST);
+    of.or_else(|| metric.strip_prefix(MOST)).unwrap_or(metric)
+}
+
+/// Values by seed, without separators of thousands, so that the commas
+/// part only the seeds, as in `1873, 2288 (seeds 1, 2)`.
+fn listed(values: &[(u64, f64)]) -> String {
+    let numbers: Vec<String> = values.iter().map(|(_, v)| v.to_string()).collect();
+    let seeds: Vec<String> = values.iter().map(|(s, _)| s.to_string()).collect();
+    format!("{} (seeds {})", numbers.join(", "), seeds.join(", "))
 }
 
 fn declarations(list: &Value) -> Result<Vec<Declared>, String> {
@@ -255,7 +304,7 @@ pub(crate) fn median(mut values: Vec<f64>) -> f64 {
 }
 
 /// Five digits that count, so that the file stays small.
-fn rounded(value: f64) -> f64 {
+pub(crate) fn rounded(value: f64) -> f64 {
     format!("{value:.4e}").parse().expect("a number")
 }
 
@@ -299,6 +348,39 @@ mod tests {
         assert_eq!(counts.declared[0].bound, Bound::Grows(Growth::Log));
         assert_eq!(counts.declared[1].known.as_deref(), Some("t"));
         assert_eq!(counts.declared[2].bound, Bound::AtMostFrom(0.0, 30));
+        // How many seeds each size's medians are of.
+        assert_eq!(counts.series("a call", SEEDS), [(3, 3.0), (30, 1.0)].into());
+    }
+
+    #[test]
+    fn keeps_the_least_and_the_most_seed_above_300_workers() {
+        let run = |members: u64, seed: u64, frames: f64| {
+            json!({"members": members, "seed": seed, "costs": {"a call": {
+                "frames": frames, "kinds": {"x": {"frames": frames}}, "share": {"wrong": 0.0},
+            }}})
+        };
+        let runs = [
+            run(300, 1, 4.0),
+            run(300, 2, 9.0),
+            run(1000, 1, 4.0),
+            run(1000, 2, 1.0),
+            run(1000, 3, 9.0),
+            run(3000, 1, 5.0),
+        ];
+        let file = json!({"runs": runs, "declared": []}).to_string();
+        let counts = Counts::of_runs(&[file]).unwrap();
+        let at = |n: u64| &counts.costs["a call"][&n];
+        assert_eq!(at(1000)["frames"], 4.0);
+        assert_eq!(at(1000)["least seed/frames"], 1.0);
+        assert_eq!(at(1000)["most seed/frames"], 9.0);
+        // Not up to 300 workers, nor of one seed, kinds or shares.
+        assert!(!at(300).contains_key("least seed/frames"));
+        assert!(!at(3000).contains_key("least seed/frames"));
+        assert!(!at(1000).contains_key("least seed/kinds/x/frames"));
+        assert!(!at(1000).contains_key("least seed/share/wrong"));
+        assert_eq!(spread_of("least seed/frames"), "frames");
+        assert_eq!(spread_of("most seed/rounds/known"), "rounds/known");
+        assert_eq!(spread_of("frames"), "frames");
     }
 
     #[test]
@@ -306,6 +388,10 @@ mod tests {
         let found = by_seed(&[file()]).unwrap();
         let text = seeds_of(&found, "a call", "frames");
         assert_eq!(text, "at 3: 4, 1, 2 (seeds 1, 2, 3); at 30: 7 (seeds 1)");
+        let at = seeds_at(&found, "a call", "frames", 3);
+        assert_eq!(at.as_deref(), Some("4, 1, 2 (seeds 1, 2, 3)"));
+        // One seed is no spread.
+        assert_eq!(seeds_at(&found, "a call", "frames", 30), None);
     }
 
     #[test]

@@ -12,7 +12,7 @@ use crate::compare::Counts as Instructions;
 use crate::counts::{Counts, Declared};
 use crate::graph::{Graph, short};
 use crate::growth::{Bound, Excess, Series, Tolerance, excesses, exponent};
-use crate::replaced::{REPLACED, replaced};
+use crate::replaced::{REPLACED, replaced, replaced_at_most};
 
 /// The sizes of the tables.
 const SIZES: [u64; 3] = [3, 30, 300];
@@ -106,6 +106,7 @@ pub fn tables(
         ("operation-kinds", operation_kinds(counts)),
         ("stayed", stayed(counts)),
         ("replaced", replaced(counts)),
+        ("replaced-1000", replaced_at_most(counts)),
         ("instructions", workloads(instructions)),
         ("graphs", gallery(judged)),
     ])
