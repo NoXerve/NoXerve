@@ -142,7 +142,8 @@ A component may use only the WebAssembly features on the host's list. The list i
 | Threads, shared memory and shared-everything threads | no | Inside WebAssembly everything takes its order from its inputs (D1), and a counter in shared memory would make a fine clock ([speculative execution](#speculative-execution)) |
 | Relaxed SIMD | no | Its results differ by chip, so two nodes could compute different results (D1) |
 | 64-bit memories | no | The platform assumes no 64-bit pointers ([platform.md](platform.md#assumptions-the-design-avoids)), and the guard regions that stand in for bounds checks cover 32-bit memories only |
-| Garbage collection, exceptions and typed function references | no | Garbage collection and exceptions need wasmtime's collector, which the host does not build. Typed function references serve mostly the languages that compile to garbage collection |
+| Exceptions | no | wasmtime supports them only with its garbage collector built in, which would put a collector in every node's trusted engine. Errors go through return values instead, and C++ services build with `-fno-exceptions` |
+| Garbage collection and typed function references | no | Garbage collection needs wasmtime's collector, which the host does not build. Typed function references serve mostly the languages that compile to garbage collection |
 | Wide arithmetic, custom page sizes, stack switching and every other proposal not yet in the standard | no | wasmtime enables wide arithmetic by default, but a proposal can still change, and what a level allows is kept for good |
 
 ## Programs outside the sandbox

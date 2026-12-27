@@ -47,8 +47,10 @@ pub const CLOCK_STEP: Duration = Duration::from_millis(1);
 ///
 /// Everything else is refused: threads and shared memory, relaxed SIMD
 /// (its results differ by chip), 64-bit memories, garbage collection,
-/// exceptions, typed function references, and every proposal not yet in
-/// the standard, such as wide arithmetic, which wasmtime enables.
+/// exceptions (wasmtime has them only with its collector, so errors go
+/// through return values), typed function references, and every proposal
+/// not yet in the standard, such as wide arithmetic, which wasmtime
+/// enables.
 const CORE_FEATURES: WasmFeatures = WasmFeatures::MUTABLE_GLOBAL
     .union(WasmFeatures::SATURATING_FLOAT_TO_INT)
     .union(WasmFeatures::SIGN_EXTENSION)
