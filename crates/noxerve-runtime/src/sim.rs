@@ -49,6 +49,7 @@ use crate::storage::{Lock, Storage};
 use crate::wire;
 
 mod meter;
+mod trace;
 
 /// How long a cut link lasts before it breaks.
 const BREAK: Duration = Duration::from_secs(3);
@@ -163,7 +164,8 @@ struct State {
     noise: Vec<String>,
     /// The calls and invocations sent without their request, root or mark.
     rootless: Vec<String>,
-    steps: Vec<Step>,
+    /// What happened, up to the bound of a run ([`trace::Trace`]).
+    steps: trace::Trace,
     /// The frames sent, and their bytes, by the machines at their ends.
     traffic: BTreeMap<(u64, u64), (u64, u64)>,
     /// Counts what the links carry and the storage writes.
@@ -251,7 +253,7 @@ impl World {
                 silent: BTreeSet::new(),
                 noise: Vec::new(),
                 rootless: Vec::new(),
-                steps: Vec::new(),
+                steps: trace::Trace::default(),
                 traffic: BTreeMap::new(),
                 meter: meter::Meter::default(),
             }),
@@ -282,7 +284,7 @@ impl World {
 
     /// Everything that happened.
     pub(crate) fn steps(&self) -> Vec<Step> {
-        self.lock().steps.clone()
+        self.lock().steps.steps()
     }
 
     /// The worker of `home` was shut down, while its process goes on: from
@@ -363,7 +365,9 @@ impl World {
         drop(ended);
     }
 
-    /// Runs `test` until it ends, with everything it starts.
+    /// Runs `test` until it ends, with everything it starts. It fails if
+    /// the test has not ended when the trace reaches its bound
+    /// ([`trace::BOUND`]), and shows the last steps.
     pub(crate) fn run<T: Send + 'static>(
         &self,
         test: impl Future<Output = T> + Send + 'static,
@@ -375,6 +379,13 @@ impl World {
         loop {
             if let Ok(result) = result.try_recv() {
                 return result;
+            }
+            let full = {
+                let s = self.lock();
+                s.steps.full(s.now)
+            };
+            if let Some(told) = full {
+                panic!("{told}");
             }
             assert!(self.step(), "nothing is left to do, and the test waits");
         }
