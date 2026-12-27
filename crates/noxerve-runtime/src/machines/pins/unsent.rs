@@ -7,7 +7,8 @@
 //! relay passed it on, [`Input::Unsent`]), or whose worker's last link
 //! closed ([`Input::Gone`]), stays asked and unanswered: the worker is
 //! asked again once a link to it opens ([`Input::Linked`]) or the view
-//! changes, as either may give a way to it. So is a question for lists of
+//! changes, as either may give a way to it, or once a relay that had no
+//! place for it has one ([`Input::Freed`]). So is a question for lists of
 //! workers ([`Output::AskWorkers`]). One whose link closed while
 //! another is open is asked again over that one ([`Input::Closed`]), also
 //! if it waits for a push: the kept question was the one that went over
@@ -44,7 +45,8 @@ impl Pins {
         }
     }
 
-    /// The view changed: each worker whose question was not sent is asked
+    /// The view changed, or a relay that had no place for a stream of this
+    /// worker has one: each worker whose question was not sent is asked
     /// again.
     pub(super) fn ask_unsent(&mut self, out: &mut Vec<Output>) {
         let unsent = std::mem::take(&mut self.unsent);

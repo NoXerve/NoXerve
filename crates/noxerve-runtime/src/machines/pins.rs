@@ -171,6 +171,10 @@ pub(crate) enum Input {
     Took(WorkerId),
     /// The question to `worker` was not sent: no link took it.
     Unsent(WorkerId),
+    /// A relay that had no place for a stream of this worker has one now,
+    /// as a stream of this worker through it ended. Every question that no
+    /// link took may go that way, so each is asked again.
+    Freed,
     /// A link to `worker` opened.
     Linked(WorkerId),
     /// A link to `worker` closed, and another is open still.
@@ -823,6 +827,7 @@ impl Machine for Pins {
                 self.push(out);
             }
             Input::Unsent(worker) => self.unsent(worker),
+            Input::Freed => self.ask_unsent(out),
             Input::Linked(worker) => self.linked(worker, out),
             Input::Closed(worker) => self.closed(worker, out),
             Input::Incomplete { asker, start, lost } => {

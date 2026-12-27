@@ -53,7 +53,7 @@ mod watch;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -185,6 +185,8 @@ pub(crate) struct MeshConfig {
 
 /// One worker's networking state. See the module documentation.
 pub(crate) struct Mesh {
+    /// This mesh, for what has only a reference and must step the core.
+    this: Weak<Mesh>,
     me: WorkerId,
     pub(crate) incarnation: Incarnation,
     /// The newest start known of every other worker.
@@ -354,7 +356,8 @@ impl Mesh {
         let calls = calls::Calls::new(draw_key.clone(), config.loads);
         let pins = machines::pins::Pins::new(me, config.incarnation);
         let core = machines::Core::new(calls, blob_machines, Some(pins));
-        let mesh = Arc::new(Mesh {
+        let mesh = Arc::new_cyclic(|this| Mesh {
+            this: this.clone(),
             me,
             incarnation: config.incarnation,
             starts: config.starts,

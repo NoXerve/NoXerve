@@ -251,6 +251,9 @@ struct Streams {
     /// The bytes reserved for the windows of those streams.
     reserved: usize,
     limits: RelayLimits,
+    /// The opens that wait for a place, and the connections whose next hop
+    /// had none for this worker.
+    places: places::Places,
     /// The most bytes one direction of one stream held at once, and the
     /// most this worker reserved (tests only).
     #[cfg(test)]
@@ -271,6 +274,7 @@ impl Streams {
             per_link: BTreeMap::new(),
             reserved: 0,
             limits,
+            places: places::Places::default(),
             #[cfg(test)]
             high: (0, 0),
         }
@@ -281,35 +285,13 @@ impl Streams {
         2 * self.limits.window
     }
 
-    /// Reserves room for a stream that came in on link `incoming`, or
-    /// says why there is none.
-    fn reserve(&mut self, incoming: u64) -> Result<(), String> {
-        let here = self.per_link.get(&incoming).copied().unwrap_or(0);
-        if self.bridges >= MAX_STREAMS || here >= MAX_STREAMS_PER_LINK {
-            return Err("this worker relays as many streams as it allows".into());
-        }
-        if self.reserved + self.reservation() > self.limits.total {
-            return Err("this worker holds as many bytes for relayed streams as it allows".into());
-        }
-        self.bridges += 1;
-        *self.per_link.entry(incoming).or_default() += 1;
-        self.reserved += self.reservation();
-        #[cfg(test)]
-        {
-            self.high.1 = self.high.1.max(self.reserved);
-        }
-        Ok(())
-    }
-
+    /// Gives back the place and the windows of a stream that came in on
+    /// link `incoming`, to the opens that wait for them.
     fn release(&mut self, incoming: u64) {
         self.bridges = self.bridges.saturating_sub(1);
         self.reserved = self.reserved.saturating_sub(self.reservation());
-        if let Some(n) = self.per_link.get_mut(&incoming) {
-            *n -= 1;
-            if *n == 0 {
-                self.per_link.remove(&incoming);
-            }
-        }
+        self.unhold_place(incoming);
+        self.serve();
     }
 
     /// Takes stream `key`, whose next hop answered its open, and tells
@@ -337,10 +319,16 @@ impl Streams {
     /// Removes the stream `key`, and its other half if this worker passes
     /// it on.
     fn remove(&mut self, key: Key) -> Removed {
+        if key.2 && self.entries.contains_key(&key) {
+            self.ended_on(key.0);
+        }
         match self.entries.remove(&key) {
             None => Removed::Nothing,
             Some(Entry::End { end, .. }) => Removed::End(end),
             Some(Entry::Bridge { link, key: other }) => {
+                if other.2 {
+                    self.ended_on(other.0);
+                }
                 self.entries.remove(&other);
                 self.flows.remove(&key);
                 self.flows.remove(&other);
@@ -387,6 +375,9 @@ pub(crate) struct Relays {
     listing: Mutex<Listing>,
     /// The opens that wait for membership's doubt of a worker.
     pub(crate) doubts: ends::Doubts,
+    /// Woken as a place comes free at a next hop that had none for this
+    /// worker.
+    freed: Notify,
     /// The members to which a link for a frame to every worker is being
     /// opened, one at a time each.
     dialling: Mutex<BTreeSet<WorkerId>>,
@@ -414,6 +405,7 @@ impl Relays {
             via: Mutex::new((String::new(), false, None)),
             listing: Mutex::new(Listing::default()),
             doubts: ends::Doubts::default(),
+            freed: Notify::new(),
             dialling: Mutex::new(BTreeSet::new()),
             session: OnceLock::new(),
             #[cfg(test)]
@@ -1072,13 +1064,17 @@ impl Mesh {
                 let watch = self.relays.doubts.watch(&watched);
                 let mesh = self.clone();
                 let link = link.clone();
-                self.driver.spawn(async move {
+                let task = async move {
                     let _pending = Pending { mesh: &mesh, key };
                     if link.is_closed() {
                         given.up();
                     }
                     mesh.relay_open(link, open, &given, watch).await;
-                });
+                };
+                #[cfg(test)]
+                (self.relays.probes.task_bytes)
+                    .fetch_max(std::mem::size_of_val(&task), Ordering::Relaxed);
+                self.driver.spawn(task);
             }
             Frame::RelayOpened(RelayOpened { stream, credit }) => {
                 let credit = usize::try_from(credit).unwrap_or(usize::MAX);
@@ -1121,14 +1117,39 @@ impl Mesh {
         let mut streams = self.relays.streams.lock().expect("streams lock");
         let waiter = streams.opening.remove(&key);
         streams.held.remove(&key);
-        if let Some(waiter) = waiter {
+        match &answer {
+            Err((RelayRefusal::Busy, _)) => streams.refused_busy(key.0),
+            Err(_) => streams.ended_on(key.0),
+            Ok(_) => {}
+        }
+        if waiter.is_some() && answer.is_ok() {
             // Opened, it waits for whoever opened it to take it, and a
             // close that comes first is kept for then.
-            if answer.is_ok() {
-                streams.answered.insert(key, false);
-            }
-            drop(streams);
+            streams.answered.insert(key, false);
+        }
+        drop(streams);
+        if let Some(waiter) = waiter {
             let _ = waiter.send(answer);
+        }
+        self.feed_freed();
+    }
+
+    /// Tells the catch-up, and the relays that wait for one, that a place
+    /// came free at a next hop that had none for this worker: a stream or
+    /// an open of this worker on that connection ended.
+    fn feed_freed(&self) {
+        let freed = self
+            .relays
+            .streams
+            .lock()
+            .expect("streams lock")
+            .take_freed();
+        if freed.is_empty() {
+            return;
+        }
+        self.relays.freed.notify_waiters();
+        if let Some(mesh) = self.this.upgrade() {
+            mesh.step_pins(crate::machines::pins::Input::Freed);
         }
     }
 
@@ -1308,6 +1329,7 @@ impl Mesh {
             streams.remove(key)
         };
         finish_removed(removed);
+        self.feed_freed();
         #[cfg(test)]
         self.relays.probes.close_came(key);
     }
@@ -1333,13 +1355,16 @@ impl Mesh {
                 .filter(|key| key.0 == id)
                 .copied()
                 .collect();
-            keys.into_iter()
+            let removed = (keys.into_iter())
                 .map(|key| streams.remove(key))
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            streams.forget_busy(id);
+            removed
         };
         for removed in removed {
             finish_removed(removed);
         }
+        self.feed_freed();
     }
 
     /// Recomputes the `via` list, and announces it when it changed: up to
@@ -1598,12 +1623,12 @@ impl StreamEnd {
         }
         self.end.drained.notify_waiters();
         if let Some(mesh) = self.mesh.upgrade() {
-            mesh.relays
-                .streams
-                .lock()
-                .expect("streams lock")
-                .entries
-                .remove(&self.end.key);
+            let mut streams = mesh.relays.streams.lock().expect("streams lock");
+            if streams.entries.remove(&self.end.key).is_some() && self.end.key.2 {
+                streams.ended_on(self.end.key.0);
+            }
+            drop(streams);
+            mesh.feed_freed();
         }
         let _ = self.end.link.post(&Frame::RelayClose(RelayClose {
             stream: self.end.key.1,
@@ -1660,6 +1685,7 @@ mod ends;
 #[cfg(test)]
 mod listed;
 mod onward;
+mod places;
 #[cfg(test)]
 pub(super) mod probes;
 mod race;
@@ -2260,27 +2286,64 @@ mod tests {
 
     #[test]
     fn a_relay_reserves_two_windows_per_stream_within_its_total() {
+        use super::places::Place;
+        let taken = |p: Place| matches!(p, Place::Taken);
         let limits = RelayLimits::new().window(4 << 10).total(20 << 10);
         let mut streams = Streams::new(limits);
-        // 20 KiB holds two streams of two 4 KiB windows, not three.
-        assert!(streams.reserve(1).is_ok());
-        assert!(streams.reserve(2).is_ok());
-        let busy = streams.reserve(3).unwrap_err();
-        assert!(busy.contains("bytes"), "{busy}");
+        // 20 KiB holds two streams of two 4 KiB windows, not three. The
+        // third waits, holding no windows, and takes the first that frees.
+        assert!(taken(streams.place(1)));
+        assert!(taken(streams.place(2)));
+        let Place::Waits(number, mut told) = streams.place(3) else {
+            panic!("the third stream does not wait");
+        };
+        assert_eq!(streams.reserved, 16 << 10);
+        assert!(told.try_recv().is_err());
         streams.release(1);
-        assert!(streams.reserve(3).is_ok());
+        assert!(told.try_recv().is_ok());
+        assert!(streams.settle(3, number));
         assert_eq!(streams.reserved, 16 << 10);
 
-        // The stream count caps as well, per link and in all.
+        // The stream count caps as well, per link for good and in all with
+        // a wait.
         let mut streams = Streams::new(RelayLimits::new().window(1 << 10).total(1 << 30));
         for _ in 0..MAX_STREAMS_PER_LINK {
-            streams.reserve(7).unwrap();
+            assert!(taken(streams.place(7)));
         }
-        assert!(streams.reserve(7).is_err());
+        assert!(matches!(streams.place(7), Place::Busy(_)));
         for link in 0..(MAX_STREAMS - MAX_STREAMS_PER_LINK) as u64 {
-            streams.reserve(100 + link).unwrap();
+            assert!(taken(streams.place(100 + link)));
         }
-        assert!(streams.reserve(8).is_err());
+        let Place::Waits(given_up, _) = streams.place(8) else {
+            panic!("a stream past the total does not wait");
+        };
+        assert!(!streams.settle(8, given_up));
+        assert!(!streams.per_link.contains_key(&8));
+    }
+
+    /// Past its total, a relay serves the opens that wait one connection
+    /// at a time, in turn, and not in the order they came: a connection
+    /// with many waiting does not keep another's waiting.
+    #[test]
+    fn a_relay_serves_the_opens_that_wait_in_turn_across_its_connections() {
+        use super::places::Place;
+        let limits = RelayLimits::new().window(1 << 10).total(4 << 10);
+        let mut streams = Streams::new(limits);
+        assert!(matches!(streams.place(1), Place::Taken));
+        assert!(matches!(streams.place(1), Place::Taken));
+        let mut waits = Vec::new();
+        for link in [5, 5, 5, 6] {
+            let Place::Waits(number, told) = streams.place(link) else {
+                panic!("no wait");
+            };
+            waits.push((link, number, told));
+        }
+        streams.release(1);
+        streams.release(1);
+        let served: Vec<u64> = (waits.iter_mut())
+            .filter_map(|(link, _, told)| told.try_recv().is_ok().then_some(*link))
+            .collect();
+        assert_eq!(served, [5, 6]);
     }
 
     #[tokio::test]

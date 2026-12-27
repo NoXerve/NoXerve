@@ -3,8 +3,10 @@
 //! membership, a relay that stands still is given up once membership
 //! suspects it, a stale suspicion of the worker that opened a stream ends
 //! nothing, an open that ended asks no candidate any more, callers to one
-//! member share one open, an open whose process has ended ends too, and an
-//! end whose view lags the opener's holds the open until it hears of it.
+//! member share one open, an open whose process has ended ends too, an
+//! end whose view lags the opener's holds the open until it hears of it,
+//! and a question that every relay refused as busy goes again once a
+//! stream through one of them ends.
 
 use noxerve_membership::{Message, Status, Update};
 
@@ -352,6 +354,51 @@ fn an_end_whose_view_lags_the_opener_holds_the_open_until_it_hears_of_it() {
             assert!(answered, "seed {seed}: {who:?}");
             let link = five.mesh().pooled_link(t).unwrap();
             assert!(link.via.is_some(), "seed {seed}");
+        });
+    }
+}
+
+/// Worker 4 reaches workers 2 and 3 only through worker 1, which passes on
+/// one stream of each connection. 4's catch-up asks both: one question
+/// takes the place, and every candidate refuses the other as busy. That
+/// one waits, and a stream of 4 through 1 that ends asks it again, with no
+/// other event.
+#[test]
+fn a_question_every_relay_refused_busy_goes_again_once_a_place_frees() {
+    for seed in seeds().0 {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            for machine in 1..=3 {
+                group.start(machine).await;
+            }
+            group.whole().await;
+            group.worker(1).unwrap().mesh().set_link_places(1);
+            group.world.refuse_across_cuts();
+            group.world.cut(4, 2);
+            group.world.cut(4, 3);
+            group.start(4).await;
+            let four = group.worker(4).unwrap();
+            let mesh = four.mesh().clone();
+            let (two, three) = (group.worker(2).unwrap().id(), group.worker(3).unwrap().id());
+            let other = |awaited: WorkerId| if awaited == two { three } else { two };
+            let waits = || {
+                let awaited = mesh.pins(|p| p.awaited());
+                awaited.len() == 1
+                    && mesh.waits_for_a_place()
+                    && mesh.pooled_link(other(awaited[0])).is_some()
+            };
+            group
+                .until("4's other question waits for a place at 1", waits)
+                .await;
+            let awaited = mesh.pins(|p| p.awaited())[0];
+            mesh.abort_pooled(other(awaited));
+            let caught_up = || !four.is_catching_up();
+            group.until("4 has caught up", caught_up).await;
+            // What one open that waits for a place takes, as section 9.8
+            // states: its task, the record of its turn and what tells it.
+            let bytes = group.worker(1).unwrap().mesh().open_task_bytes();
+            assert!(bytes + 256 <= 4096, "seed {seed}: {bytes} bytes");
         });
     }
 }

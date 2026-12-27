@@ -5,6 +5,7 @@
 
 use tokio::sync::oneshot;
 
+use super::places::Place;
 use super::race::{Race, Step};
 use super::*;
 
@@ -143,14 +144,22 @@ impl Mesh {
                 format!("no worker {to_worker} in the view"),
             );
         }
-        let reserved = self
-            .relays
-            .streams
-            .lock()
-            .expect("streams lock")
-            .reserve(link.id);
-        if let Err(why) = reserved {
-            return refuse(RelayRefusal::Busy, why);
+        // A place of the sender's connection, and two windows. Past this
+        // worker's total the open waits for a stream to end here, and the
+        // sender hears so.
+        let place = (self.relays.streams.lock().expect("streams lock")).place(link.id);
+        match place {
+            Place::Taken => {}
+            Place::Busy(why) => return refuse(RelayRefusal::Busy, why),
+            Place::Waits(number, served) => {
+                if !std::mem::replace(&mut told, true) {
+                    let _ = link.post(&Frame::RelayHeld(RelayHeld { stream }));
+                }
+                match self.wait_place(&link, given, watch, (number, served)).await {
+                    Ok(placed) => watch = placed,
+                    Err((reason, message)) => return refuse(reason, message),
+                }
+            }
         }
         // Each candidate in turn, until its link or stream closes, or
         // membership doubts it or the end, or the opener since the stream
@@ -175,82 +184,104 @@ impl Mesh {
         // which may accept no links, and a dial to it would then hang. A
         // next hop that holds the open is told back once, and the next
         // candidate is tried meanwhile.
-        let held = self.held_link(to_worker).filter(|next| next.peer == to);
-        let mut candidates = match hops {
-            0 => Vec::new(),
-            _ => self.relay_candidates(to_worker, &[link.worker, from_worker], hops),
-        }
-        .into_iter()
-        .peekable();
-        let mut end = Some(held);
-        let mut budget = Budget::default();
-        let mut race = Race::new();
-        let mut current = to_worker;
+        // A next hop with no place for one more stream of this worker frees
+        // one as a stream of this worker through it ends. Then the
+        // candidates are asked again, each round within the limits above.
         loop {
-            if race.free() {
-                // Once the open has ended, no candidate is asked any more.
-                if self.ended(&ends) {
-                    break;
-                }
-                let next = match end.take_if(|held| held.is_some() || candidates.peek().is_none()) {
-                    Some(Some(next)) => Some(Next::Held(next)),
-                    Some(None) if self.unlinked().contains(&to_worker) => None,
-                    Some(None) => Some(Next::Dial(to_worker)),
-                    None => match candidates.next() {
-                        Some(c) if budget.admits(&c) => Some(Next::Dial(c.worker)),
-                        Some(_) => continue,
-                        None => None,
-                    },
-                };
-                match next {
-                    Some(next) => {
-                        current = match &next {
-                            Next::Held(link) => link.worker,
-                            Next::Dial(worker) => *worker,
-                        };
-                        let (held, notice) = oneshot::channel();
-                        let tried = self.try_onward(next, (&to, &from), hops, &ends, held);
-                        race.start(current, tried, notice);
+            let freed = self.relays.freed.notified();
+            tokio::pin!(freed);
+            freed.as_mut().enable();
+            let mut busy = false;
+            let held = self.held_link(to_worker).filter(|next| next.peer == to);
+            let mut candidates = match hops {
+                0 => Vec::new(),
+                _ => self.relay_candidates(to_worker, &[link.worker, from_worker], hops),
+            }
+            .into_iter()
+            .peekable();
+            let mut end = Some(held);
+            let mut budget = Budget::default();
+            let mut race = Race::new();
+            let mut current = to_worker;
+            loop {
+                if race.free() {
+                    // Once the open has ended, no candidate is asked any more.
+                    if self.ended(&ends) {
+                        break;
                     }
-                    None if race.is_empty() => match end.is_none() && candidates.peek().is_none() {
-                        true => break,
-                        false => continue,
-                    },
-                    // The held opens may still answer.
-                    None => {}
+                    let next =
+                        match end.take_if(|held| held.is_some() || candidates.peek().is_none()) {
+                            Some(Some(next)) => Some(Next::Held(next)),
+                            Some(None) if self.unlinked().contains(&to_worker) => None,
+                            Some(None) => Some(Next::Dial(to_worker)),
+                            None => match candidates.next() {
+                                Some(c) if budget.admits(&c) => Some(Next::Dial(c.worker)),
+                                Some(_) => continue,
+                                None => None,
+                            },
+                        };
+                    match next {
+                        Some(next) => {
+                            current = match &next {
+                                Next::Held(link) => link.worker,
+                                Next::Dial(worker) => *worker,
+                            };
+                            let (held, notice) = oneshot::channel();
+                            let tried = self.try_onward(next, (&to, &from), hops, &ends, held);
+                            race.start(current, tried, notice);
+                        }
+                        None if race.is_empty() => {
+                            match end.is_none() && candidates.peek().is_none() {
+                                true => break,
+                                false => continue,
+                            }
+                        }
+                        // The held opens may still answer.
+                        None => {}
+                    }
+                }
+                let (relay, was_held, got) = match race.next().await {
+                    Step::Held => {
+                        budget.opened += usize::from(current != to_worker);
+                        if !told {
+                            told = true;
+                            let _ = link.post(&Frame::RelayHeld(RelayHeld { stream }));
+                        }
+                        continue;
+                    }
+                    Step::Done { relay, held, got } => (relay, held, got),
+                };
+                let counts = usize::from(relay != to_worker && !was_held);
+                match got {
+                    Onward::Opened(next, next_key, credit) => {
+                        opened = Some((next, next_key, credit));
+                        break;
+                    }
+                    Onward::Refused(next, refusal, sent) => {
+                        budget.opened += counts;
+                        busy |= sent && refusal.0 == RelayRefusal::Busy;
+                        if sent && next.worker != to_worker {
+                            self.no_path_through(next.worker, to_worker, hops, &refusal);
+                        }
+                        last = refusal;
+                    }
+                    Onward::Unlinked(Some(message)) => last = (RelayRefusal::Unreachable, message),
+                    Onward::Unlinked(None) | Onward::GivenUp => {}
+                    Onward::Ended => break,
                 }
             }
-            let (relay, was_held, got) = match race.next().await {
-                Step::Held => {
-                    budget.opened += usize::from(current != to_worker);
-                    if !told {
-                        told = true;
-                        let _ = link.post(&Frame::RelayHeld(RelayHeld { stream }));
-                    }
-                    continue;
-                }
-                Step::Done { relay, held, got } => (relay, held, got),
-            };
-            let counts = usize::from(relay != to_worker && !was_held);
-            match got {
-                Onward::Opened(next, next_key, credit) => {
-                    opened = Some((next, next_key, credit));
-                    break;
-                }
-                Onward::Refused(next, refusal, sent) => {
-                    budget.opened += counts;
-                    if sent && next.worker != to_worker {
-                        self.no_path_through(next.worker, to_worker, hops, &refusal);
-                    }
-                    last = refusal;
-                }
-                Onward::Unlinked(Some(message)) => last = (RelayRefusal::Unreachable, message),
-                Onward::Unlinked(None) | Onward::GivenUp => {}
-                Onward::Ended => break,
+            // The opens still under way are given up, each with `relay-close`.
+            drop(race);
+            if opened.is_some() || !busy || self.ended(&ends) {
+                break;
+            }
+            if !std::mem::replace(&mut told, true) {
+                let _ = link.post(&Frame::RelayHeld(RelayHeld { stream }));
+            }
+            if self.unless(&ends, freed).await.is_none() {
+                break;
             }
         }
-        // The opens still under way are given up, each with `relay-close`.
-        drop(race);
         // A test may hold the stream here until its next hop closed it.
         #[cfg(test)]
         let held = match &opened {
@@ -328,7 +359,8 @@ impl Mesh {
     }
 }
 
-/// The room a held open takes, until it goes on or ends.
+/// The place a held open takes, of its connection's, until it goes on or
+/// ends.
 struct Reserved<'a> {
     mesh: &'a Mesh,
     link: u64,
@@ -337,7 +369,7 @@ struct Reserved<'a> {
 impl Drop for Reserved<'_> {
     fn drop(&mut self) {
         let mut streams = self.mesh.relays.streams.lock().expect("streams lock");
-        streams.release(self.link);
+        streams.unhold_place(self.link);
     }
 }
 
@@ -398,10 +430,46 @@ impl Mesh {
         })
     }
 
+    /// Holds an open that came in on `link`, past this worker's total,
+    /// until a stream that this worker passes on ends and its turn comes.
+    /// It holds a place of its connection meanwhile, and no windows. It
+    /// ends too when the sender gives up, or membership doubts it. Then
+    /// the place and windows it was given go back.
+    async fn wait_place(
+        &self,
+        link: &Arc<Link>,
+        given: &Given,
+        watch: ends::Watch,
+        (number, served): (u64, oneshot::Receiver<()>),
+    ) -> Result<ends::Watch, Refusal> {
+        #[cfg(test)]
+        self.relays.probes.held_open();
+        let ends = Ends::new(
+            watch,
+            vec![link],
+            Vec::new(),
+            vec![link.worker],
+            Some(given),
+        );
+        let got = self.unless(&ends, served).await;
+        let watch = ends.into_watch();
+        let mut streams = self.relays.streams.lock().expect("streams lock");
+        let placed = streams.settle(link.id, number);
+        match got {
+            Some(Ok(())) if placed => Ok(watch),
+            _ => {
+                if placed {
+                    streams.release(link.id);
+                }
+                Err((RelayRefusal::Unreachable, given_up(Some(given))))
+            }
+        }
+    }
+
     /// Holds the open of `stream`, which came in on `link`, until
     /// membership brought every one of `named` here, as it holds the view
-    /// of the worker that sent it. It takes one of the places of streams
-    /// passed on, of its link and of this worker, while it waits. It ends
+    /// of the worker that sent it. It takes one of the places of its
+    /// connection while it waits, and no windows. It ends
     /// too when the sender gives up, with `relay-close` or as its link
     /// closes, or when membership doubts the sender since the stream came.
     /// A `from` that is never admitted holds the place only as long as
@@ -414,8 +482,8 @@ impl Mesh {
         watch: ends::Watch,
         named: &[WorkerId],
     ) -> Result<ends::Watch, Refusal> {
-        let reserved = (self.relays.streams.lock().expect("streams lock")).reserve(link.id);
-        if let Err(why) = reserved {
+        let place = (self.relays.streams.lock().expect("streams lock")).hold_place(link.id);
+        if let Err(why) = place {
             return Err((RelayRefusal::Busy, why));
         }
         let _reserved = Reserved {

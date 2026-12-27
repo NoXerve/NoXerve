@@ -51,6 +51,8 @@ pub(crate) struct Probes {
     deaf: Mutex<BTreeSet<WorkerId>>,
     /// The opens this worker held until its view held their ends.
     held_opens: Mutex<u64>,
+    /// The most bytes the task of one open that came took.
+    pub(super) task_bytes: std::sync::atomic::AtomicUsize,
 }
 
 impl Probes {
@@ -183,10 +185,30 @@ impl Mesh {
         self.relays.probes.hear(id);
     }
 
-    /// How many opens this worker held until its view held their ends
-    /// (tests only).
+    /// How many opens this worker held until its view held their ends,
+    /// or until a place came free (tests only).
     pub(crate) fn held_opens(&self) -> u64 {
         self.relays.probes.held_opens()
+    }
+
+    /// The most bytes the task of one open that came to this worker took,
+    /// held or passed on (tests only).
+    pub(crate) fn open_task_bytes(&self) -> usize {
+        self.relays.probes.task_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Gives each connection of this worker only `places` places for the
+    /// streams it passes on (tests only).
+    pub(crate) fn set_link_places(&self, places: usize) {
+        let mut streams = self.relays.streams.lock().expect("streams lock");
+        streams.places.per_link = Some(places);
+    }
+
+    /// Whether a next hop refused an open of this worker with `busy`, and
+    /// no place came free there since (tests only).
+    pub(crate) fn waits_for_a_place(&self) -> bool {
+        let streams = self.relays.streams.lock().expect("streams lock");
+        streams.places.waits()
     }
 
     /// How often this worker's relayed opens and the streams it passed on

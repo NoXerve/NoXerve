@@ -146,33 +146,33 @@ PLANTS |= {
         ),
         (
             RUNTIME + "mesh/relay/attempt.rs",
-            "            // A link held already comes at once, even after the end.\n            if self.ended(ends) {",
-            "            // A link held already comes at once, even after the end.\n"
-            f"            if !{on('asks-after-the-end')} && self.ended(ends) {{",
+            "        // A link held already comes at once, even after the end.\n        if self.ended(ends) {",
+            "        // A link held already comes at once, even after the end.\n"
+            f"        if !{on('asks-after-the-end')} && self.ended(ends) {{",
         ),
         (
             RUNTIME + "mesh/relay/onward.rs",
-            "                // Once the open has ended, no candidate is asked any more.\n                if self.ended(&ends) {",
-            "                // Once the open has ended, no candidate is asked any more.\n"
-            f"                if !{on('asks-after-the-end')} && self.ended(&ends) {{",
+            "                    // Once the open has ended, no candidate is asked any more.\n                    if self.ended(&ends) {",
+            "                    // Once the open has ended, no candidate is asked any more.\n"
+            f"                    if !{on('asks-after-the-end')} && self.ended(&ends) {{",
         ),
         (
             RUNTIME + "mesh/relay/onward.rs",
-            "            // A link held already comes at once, even after the end.\n            if self.ended(ends) {",
-            "            // A link held already comes at once, even after the end.\n"
-            f"            if !{on('asks-after-the-end')} && self.ended(ends) {{",
+            "        // A link held already comes at once, even after the end.\n        if self.ended(ends) {",
+            "        // A link held already comes at once, even after the end.\n"
+            f"        if !{on('asks-after-the-end')} && self.ended(ends) {{",
         ),
         (
             RUNTIME + "mesh/relay/attempt.rs",
-            "            // Nor is a relay asked that is given up already.\n            if self.ended(&through) {",
-            "            // Nor is a relay asked that is given up already.\n"
-            f"            if !{on('asks-after-the-end')} && self.ended(&through) {{",
+            "        // Nor is a relay asked that is given up already.\n        if self.ended(&through) {",
+            "        // Nor is a relay asked that is given up already.\n"
+            f"        if !{on('asks-after-the-end')} && self.ended(&through) {{",
         ),
         (
             RUNTIME + "mesh/relay/onward.rs",
-            "            // Nor is a candidate asked that is given up already.\n            if self.ended(&through) {",
-            "            // Nor is a candidate asked that is given up already.\n"
-            f"            if !{on('asks-after-the-end')} && self.ended(&through) {{",
+            "        // Nor is a candidate asked that is given up already.\n        if self.ended(&through) {",
+            "        // Nor is a candidate asked that is given up already.\n"
+            f"        if !{on('asks-after-the-end')} && self.ended(&through) {{",
         ),
     ],
     "refuses-an-unheard-end": [
@@ -188,6 +188,13 @@ PLANTS |= {
             "        let _ = link.post(&Frame::RelayHeld(RelayHeld { stream }));\n        #[cfg(test)]\n",
             f"        if !{on('holds-in-silence')} {{ let _ = link.post(&Frame::RelayHeld(RelayHeld {{ stream }})); }}\n"
             "        #[cfg(test)]\n",
+        )
+    ],
+    "busy-without-event": [
+        (
+            RUNTIME + "mesh/relay.rs",
+            "            mesh.step_pins(crate::machines::pins::Input::Freed);\n",
+            f"            if !{on('busy-without-event')} {{ mesh.step_pins(crate::machines::pins::Input::Freed); }}\n",
         )
     ],
     "a-turn-each": [

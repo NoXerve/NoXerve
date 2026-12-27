@@ -303,6 +303,7 @@ impl Drop for Opening<'_> {
         streams.opening.remove(&self.key);
         streams.held.remove(&self.key);
         if !self.answered {
+            streams.ended_on(self.key.0);
             // An answer that came as it was given up is taken by nobody.
             streams.answered.remove(&self.key);
         }
@@ -313,6 +314,7 @@ impl Drop for Opening<'_> {
                 opener: true,
             }));
         }
+        self.mesh.feed_freed();
     }
 }
 
