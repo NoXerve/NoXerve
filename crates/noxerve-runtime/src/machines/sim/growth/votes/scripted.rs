@@ -224,3 +224,61 @@ fn a_late_answer_for_another_set_names_no_pin_of_the_set_asked_now() {
         );
     }
 }
+
+/// Worker 1 asks [3], a first set that voter 3 alone pins, and voter 3
+/// refuses its epoch as stale. A voter refuses an epoch of a first set
+/// only once it is pinned to it, so the refusal names [3] in use, as an
+/// answer with the set does (rule 3): worker 1 asks it again at a later
+/// epoch, and places no set anew as its universe grows. Planted, it takes
+/// the refusal as no sign of a pin and knows no set in use, as seed
+/// 208127638 of three showed before, where 1 placed [1, 2, 3] beside [3].
+#[test]
+fn a_set_refused_for_its_epoch_is_asked_again_and_not_placed_anew() {
+    for plant in [Plant::None, Plant::IgnorePromised] {
+        let all = [1, 2, 3, 4, 5];
+        let mut bus = set_up(plant, &all, &all, None);
+        bus.workers.get_mut(&3).unwrap().chosen = Some(vec![3]);
+        let w = bus.workers.get_mut(&1).unwrap();
+        w.asking.0 = vec![3];
+        let epoch = w.vote.epoch;
+        bus.proposed(3, 1, vec![3], epoch, VoterAnswer::Stale(epoch + 1));
+        let named = bus.workers[&1].named == Some(vec![3]);
+        let in_use = bus.in_use(1).contains(&vec![3]);
+        let base = plant == Plant::None;
+        assert_eq!((named, in_use), (base, base), "{plant:?}");
+    }
+}
+
+/// Worker 3's voter is pinned to [1, 2, 3], and it asks that set. Voter 1
+/// refuses its epoch as stale, and voter 2 answers that it is pinned to
+/// [2], a set of one placed while 1 and 3 were away (item 26, case 1).
+/// Counting voter 1's refusal, worker 3 knows both sets in use and holds
+/// neither (rule 3). Planted, it counts [1, 2, 3] as its own voter's pin
+/// alone, takes [2] as the one set in use, and would hold on it beside
+/// voter 1, extending one side of the split, as seed 208120963 of three
+/// showed before.
+#[test]
+fn a_worker_that_counts_refusals_as_pins_extends_no_side_of_a_split() {
+    for plant in [Plant::None, Plant::IgnorePromised] {
+        let own = vec![1, 2, 3];
+        let mut bus = set_up(plant, &own, &own, None);
+        bus.workers.get_mut(&2).unwrap().chosen = Some(vec![2]);
+        let w = bus.workers.get_mut(&3).unwrap();
+        w.asking.0 = own.clone();
+        let epoch = w.vote.epoch;
+        bus.proposed(1, 3, own.clone(), epoch, VoterAnswer::Stale(epoch + 1));
+        let pinned = VoterAnswer::Voters {
+            set: vec![2],
+            pinned: true,
+            placed: Vec::new(),
+        };
+        bus.proposed(2, 3, own.clone(), epoch, pinned);
+        let in_use = bus.in_use(3);
+        let base = plant == Plant::None;
+        assert_eq!(in_use.contains(&own), base, "{plant:?}: {in_use:?}");
+        assert!(in_use.contains(&vec![2]), "{plant:?}: {in_use:?}");
+        if base {
+            assert!(bus.two_in_use(3), "{in_use:?}");
+        }
+    }
+}

@@ -11,8 +11,6 @@ use super::{Bus, Event, Input, Rng, Worker, blobs};
 
 mod drops;
 mod join;
-#[cfg(test)]
-mod promised;
 mod votes;
 
 pub(super) use join::Joining;
@@ -637,17 +635,18 @@ fn a_joiner_that_comes_back_while_the_only_holder_is_down_waits_for_it() {
     assert_eq!(run_one(166, 5, true, Plant::None), None);
 }
 
-/// Seed 208080101 of four: worker 4 holds [4] alone while 1 is down, and
-/// goes down; 1 and 3 hold [1, 3, 4] while it is down (item 26, case 1).
-/// Worker 2 joins through 4 once it is back, takes [4] from its answer as
-/// it catches up, and learns [1, 3, 4] from 1 and 3: knowing two first
-/// sets in use, it holds neither, and its program is told (rule 3).
-/// Holding [4] all the same, it would extend one side of the split.
+/// Seed 114324 of four: workers 1 and 3 pin [1, 2, 3] while 2 is down,
+/// and then 2, 3 and 1 crash in turn. Worker 1 comes back and holds on
+/// [1, 2, 3]; worker 2 comes back much later, places [2] and holds on it
+/// (item 26, case 1). Worker 3 comes back through 2, and worker 4 joins
+/// through 3 and learns both sets: knowing two first sets in use, it holds
+/// neither, and its program is told (rule 3). Holding [2] all the same, it
+/// would extend one side of the split.
 #[test]
 fn a_worker_that_knows_two_first_sets_in_use_holds_neither() {
-    let end = ended(208_080_101, 4, true, Plant::None).end();
+    let end = ended(114_324, 4, true, Plant::None).end();
     assert!(matches!(end, End::Item26(_)), "{end:?}");
-    let end = ended(208_080_101, 4, true, Plant::HoldsKnowingTwoSets).end();
+    let end = ended(114_324, 4, true, Plant::HoldsKnowingTwoSets).end();
     assert!(matches!(end, End::Split(_)), "{end:?}");
 }
 
@@ -886,7 +885,7 @@ fn plants_are_found_as_the_nightly_sweep_counts() {
     let cases = [
         (Plant::SkipCatchUp, 3, 16..17, true),
         (Plant::ForgetAsker, 3, 339..340, true),
-        (Plant::NameNobody, 3, 208_071_081..208_071_082, true),
+        (Plant::NameNobody, 3, 104_017..104_018, true),
         (Plant::StaleAttempt, 3, 13..14, true),
     ];
     for (plant, n, seeds, crashes) in cases {
@@ -916,16 +915,16 @@ fn plants_are_found_as_the_nightly_sweep_counts() {
 /// without the bug it uses the one set, and only worker 2, gone for good,
 /// does not.
 /// A start that has not caught up and asks only whom its own admission
-/// lists, not whom its earlier start asked, splits seed 208072460 of four;
-/// and joins while a worker is down end seed 208070180 of four as item 26.
+/// lists, not whom its earlier start asked, splits seed 152686 of four;
+/// and joins while a worker is down end seed 305851 of four as item 26.
 /// Each of the others ends whole without the bug.
 #[test]
 fn plants_only_counted_are_found() {
-    assert_eq!(ended(208_072_460, 4, true, Plant::None).end(), End::Whole);
-    let end = ended(208_072_460, 4, true, Plant::ForgetAsking).end();
+    assert_eq!(ended(152_686, 4, true, Plant::None).end(), End::Whole);
+    let end = ended(152_686, 4, true, Plant::ForgetAsking).end();
     assert!(matches!(end, End::Split(_)), "{end:?}");
-    assert_eq!(ended(208_070_180, 4, true, Plant::None).end(), End::Whole);
-    let end = ended(208_070_180, 4, true, Plant::BreakRule).end();
+    assert_eq!(ended(305_851, 4, true, Plant::None).end(), End::Whole);
+    let end = ended(305_851, 4, true, Plant::BreakRule).end();
     assert!(matches!(end, End::Item26(_)), "{end:?}");
     let end = ended(6_363, 5, true, Plant::None).end();
     assert!(matches!(end, End::Told(_)), "{end:?}");
