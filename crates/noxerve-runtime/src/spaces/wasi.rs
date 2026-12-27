@@ -74,6 +74,9 @@ pub(crate) struct SpacesView<'a> {
     pub ctx: &'a SpacesCtx,
     /// The store's resources.
     pub table: &'a mut ResourceTable,
+    /// Whether the call the component runs now is `read-only`, so that
+    /// every change to a space is refused with `read-only`.
+    pub frozen: bool,
 }
 
 struct HasSpaces;
@@ -290,6 +293,15 @@ fn follows(flags: PathFlags) -> bool {
 }
 
 impl SpacesView<'_> {
+    /// Refuses a change in a call whose law is `read-only`, which changes
+    /// nothing, whatever space it names.
+    fn changes(&self) -> FsResult<()> {
+        if self.frozen {
+            return Err(ErrorCode::ReadOnly.into());
+        }
+        Ok(())
+    }
+
     fn get(&self, fd: &Resource<Descriptor>) -> FsResult<&Descriptor> {
         Ok(self.table.get(fd)?)
     }
@@ -359,6 +371,7 @@ impl types::HostDescriptor for SpacesView<'_> {
         fd: Resource<Descriptor>,
         offset: Filesize,
     ) -> FsResult<Resource<DynOutputStream>> {
+        self.changes()?;
         let d = self.get(&fd)?;
         writable_file(d)?;
         let writer: DynOutputStream = Box::new(Writer {
@@ -372,6 +385,7 @@ impl types::HostDescriptor for SpacesView<'_> {
         &mut self,
         fd: Resource<Descriptor>,
     ) -> FsResult<Resource<DynOutputStream>> {
+        self.changes()?;
         let d = self.get(&fd)?;
         writable_file(d)?;
         let writer: DynOutputStream = Box::new(Writer {
@@ -423,6 +437,7 @@ impl types::HostDescriptor for SpacesView<'_> {
     }
 
     fn set_size(&mut self, fd: Resource<Descriptor>, size: Filesize) -> FsResult<()> {
+        self.changes()?;
         let d = self.get(&fd)?;
         Ok(d.spaces().set_size(d.handle(), size)?)
     }
@@ -433,6 +448,7 @@ impl types::HostDescriptor for SpacesView<'_> {
         accessed: NewTimestamp,
         modified: NewTimestamp,
     ) -> FsResult<()> {
+        self.changes()?;
         let d = self.get(&fd)?;
         let (a, m) = (set_time(accessed)?, set_time(modified)?);
         Ok(d.spaces().set_times(d.handle(), a, m)?)
@@ -456,6 +472,7 @@ impl types::HostDescriptor for SpacesView<'_> {
         buffer: Vec<u8>,
         offset: Filesize,
     ) -> FsResult<Filesize> {
+        self.changes()?;
         let d = self.get(&fd)?;
         let written = d.spaces().write(d.handle(), offset, &buffer)?;
         Ok(written as Filesize)
@@ -473,6 +490,7 @@ impl types::HostDescriptor for SpacesView<'_> {
     }
 
     fn create_directory_at(&mut self, fd: Resource<Descriptor>, path: String) -> FsResult<()> {
+        self.changes()?;
         let d = self.get(&fd)?;
         Ok(d.spaces().create_dir_at(d.handle(), &path)?)
     }
@@ -501,6 +519,7 @@ impl types::HostDescriptor for SpacesView<'_> {
         accessed: NewTimestamp,
         modified: NewTimestamp,
     ) -> FsResult<()> {
+        self.changes()?;
         let d = self.get(&fd)?;
         let (a, m) = (set_time(accessed)?, set_time(modified)?);
         Ok(d.spaces()
@@ -515,6 +534,7 @@ impl types::HostDescriptor for SpacesView<'_> {
         new_fd: Resource<Descriptor>,
         _new_path: String,
     ) -> FsResult<()> {
+        self.changes()?;
         let (spaces, old, new) = self.pair(&fd, &new_fd)?;
         Ok(spaces.link_at(old, new)?)
     }
@@ -536,6 +556,11 @@ impl types::HostDescriptor for SpacesView<'_> {
         ) {
             return Err(ErrorCode::Unsupported.into());
         }
+        if flags.contains(DescriptorFlags::WRITE)
+            || open_flags.intersects(OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::EXCLUSIVE)
+        {
+            self.changes()?;
+        }
         let d = self.get(&fd)?;
         let spaces = d.0.spaces.clone();
         let open = Open {
@@ -556,6 +581,7 @@ impl types::HostDescriptor for SpacesView<'_> {
     }
 
     fn remove_directory_at(&mut self, fd: Resource<Descriptor>, path: String) -> FsResult<()> {
+        self.changes()?;
         let d = self.get(&fd)?;
         Ok(d.spaces().remove_dir_at(d.handle(), &path)?)
     }
@@ -567,6 +593,7 @@ impl types::HostDescriptor for SpacesView<'_> {
         new_fd: Resource<Descriptor>,
         new_path: String,
     ) -> FsResult<()> {
+        self.changes()?;
         let (spaces, old, new) = self.pair(&fd, &new_fd)?;
         Ok(spaces.rename_at(old, &old_path, new, &new_path)?)
     }
@@ -577,11 +604,13 @@ impl types::HostDescriptor for SpacesView<'_> {
         old_path: String,
         new_path: String,
     ) -> FsResult<()> {
+        self.changes()?;
         let d = self.get(&fd)?;
         Ok(d.spaces().symlink_at(d.handle(), &old_path, &new_path)?)
     }
 
     fn unlink_file_at(&mut self, fd: Resource<Descriptor>, path: String) -> FsResult<()> {
+        self.changes()?;
         let d = self.get(&fd)?;
         Ok(d.spaces().unlink_at(d.handle(), &path)?)
     }

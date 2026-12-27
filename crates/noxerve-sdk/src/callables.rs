@@ -7,10 +7,14 @@
 //! closure registered under that id. When no handle to an id remains
 //! anywhere, the host calls `callables.drop` and the closure is freed.
 //!
-//! Call a handle with [`call`]. A handle may name one of this worker's own
-//! callables, for instance one read back from declared state. The host
-//! cannot run such a call, because a component cannot be entered again
-//! while it is running; [`call`] runs the closure here instead.
+//! A function that changes something calls a handle with
+//! `self.invoke(&callable, args)`, or `Service::invoke` in a service whose
+//! laws are in its manifest. A callable's law is not known, so a function
+//! that reads calls none, and the host refuses it whatever the form. A
+//! handle may name one of this worker's own callables, for instance one
+//! read back from declared state. The host cannot run such a call, because
+//! a component cannot be entered again while it is running, so the SDK
+//! runs the closure here instead.
 //!
 //! ```ignore
 //! fn greeter() -> noxerve::Callable {
@@ -76,9 +80,12 @@ pub fn invoke(local_id: u64, args: Payload) -> Result<Payload, Error> {
 const OWN_CALLABLE: &str = "own-callable:";
 
 /// Calls `callable` with `args`, wherever it lives, and returns its result.
+/// Used by `self.invoke` and `Service::invoke`, which the service macro
+/// generates; code that calls it by hand bypasses a function's grade.
 ///
 /// If the callable belongs to this worker, its closure runs here, directly.
 /// Such a call cannot pass callables in `args`: the host refuses it.
+#[doc(hidden)]
 pub fn call(callable: &Callable, args: Payload) -> Result<Payload, Error> {
     call_through(args, |args| callable.call(args).map_err(Error::from))
 }

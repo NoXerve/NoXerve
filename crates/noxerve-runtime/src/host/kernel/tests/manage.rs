@@ -89,6 +89,7 @@ async fn manage_calls_the_service_manager() {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let m = manager(deployment(&hello), calls.clone()).await;
     let mut console = console(&dir.path().join("console"), Kernel::managed_by(m.addrs())).await;
+    console.know_laws();
     let s = console.store.data_mut();
 
     let status = manage::Host::status(s).await.unwrap().unwrap();
@@ -165,6 +166,34 @@ async fn manage_calls_the_service_manager() {
     // The services and their workers come from the manager too.
     let services = dynamic::Host::services(s).await.unwrap().unwrap();
     assert_eq!(services[0].id, HELLO);
+    let args = payload(s, vec![text("hi")]);
+    let mut r = dynamic::Host::call(s, HELLO.into(), "greet.echo".into(), args)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(unpack(s, &mut r).0, text("hi"));
+
+    // In a call whose law is `read-only`, the host refuses every change
+    // before it is sent, a write by `manage` and a call by `dynamic` of a
+    // function that is not read-only. Reads still go through.
+    s.set_outside(crate::host::tasks::Context {
+        path: vec!["greet.echo".into()],
+        ..Default::default()
+    });
+    let refused =
+        |e: &WitError| matches!(e, WitError::Unavailable(m) if m.contains("is read-only"));
+    let sent = calls.lock().unwrap().len();
+    let r = manage::Host::stop(s, HELLO.into()).await.unwrap();
+    assert!(r.as_ref().is_err_and(refused), "{r:?}");
+    let r = manage::Host::rollback(s).await.unwrap();
+    assert!(r.as_ref().is_err_and(refused), "{r:?}");
+    assert_eq!(calls.lock().unwrap().len(), sent, "nothing was sent");
+    assert!(manage::Host::status(s).await.unwrap().is_ok());
+    let args = payload(s, vec![]);
+    let r = dynamic::Host::call(s, HELLO.into(), "greet.greeter".into(), args)
+        .await
+        .unwrap();
+    assert!(r.as_ref().is_err_and(refused), "{r:?}");
     let args = payload(s, vec![text("hi")]);
     let mut r = dynamic::Host::call(s, HELLO.into(), "greet.echo".into(), args)
         .await

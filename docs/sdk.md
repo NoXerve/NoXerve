@@ -392,7 +392,7 @@ A callable is a closure of this worker that anyone can hold, pass on, store in r
 | `callables::new(f) -> Callable` | registers `f` and returns a handle to it |
 | `callables::register(f) -> u64` | registers `f` and returns its local id; ids start at 1 and are never reused |
 | `callables::handle(id) -> Callable` | a new handle to an id registered earlier |
-| `callables::call(&callable, args)` | calls a handle, wherever its callable lives; one of this worker's own runs here, directly |
+| `self.invoke(&callable, args)` | calls a handle, wherever its callable lives, from a function that takes `&mut self`; one of this worker's own runs here, directly. A service whose laws are in its manifest uses `Service::invoke` |
 | `callables::invoke(id, args)` | runs the closure; `#[noxerve::service]` connects it to the platform export |
 | `callables::drop(id)` | frees the closure; called when no handle to it remains anywhere |
 
@@ -408,7 +408,7 @@ fn greeter() -> noxerve::Callable {
 
 A closure may register more callables. A callable lives only as long as the worker that created it.
 
-Call a handle with `callables::call` rather than `callable.call`. A worker may hold a handle to one of its own callables, for instance one read back from state. NoXerve cannot run that call, because a component cannot be entered again while it is running. It answers that the callable is the worker's own, and `callables::call` runs the closure in place. Such a call cannot pass callables in its arguments.
+Call a handle with `self.invoke` rather than `callable.call`. A callable's law is not known, so only a function that changes something calls one. `self.invoke` in a function that takes `&self` does not compile, and in a call whose law is `read-only` the host refuses every callable, whatever the form or the language. A worker may hold a handle to one of its own callables, for instance one read back from state. NoXerve cannot run that call, because a component cannot be entered again while it is running. It answers that the callable is the worker's own, and `self.invoke` runs the closure in place. Such a call cannot pass callables in its arguments.
 
 ### Values and payloads
 
@@ -450,7 +450,7 @@ let ui = noxerve::storage::assets()?;  // /assets, read-only
 
 Each function returns the fixed path of a space (see [packages.md](packages.md#storage-fixed-places-not-arbitrary-paths)). If the manifest does not declare the space, or the package has no `assets/` directory, it returns `Error::Denied` with the line to add. A missing declaration then shows up at the first use, not as a file error later. Use `std::fs` for the files themselves.
 
-A file write is a change, so it belongs in a function that takes `&mut self`, but types do not see `std::fs`, and a write there in a function that takes `&self` compiles. Rule S8 covers it, and tests check it. The accessors below are to give the folders with the function's grade, writable only from a function that changes, though a write by a literal path will still pass them.
+A file write is a change, so it belongs in a function that takes `&mut self`, but types do not see `std::fs`, and a write there in a function that takes `&self` compiles. The host refuses it when it runs, with `read-only`, as it refuses every change from a call whose law is `read-only`. The accessors below are to give the folders with the function's grade, writable only from a function that changes, though a write by a literal path will still pass them.
 
 A service sees five fixed folders, `/data`, `/cache`, `/tmp`, `/assets` and `/spaces/<name>`, and nothing else of the node. Accessors generated from the manifest are to replace these functions (planned), so that a folder the manifest does not declare has no accessor and its use does not compile. Today `/data`, `/cache` and `/assets` exist.
 
@@ -484,10 +484,10 @@ No call or hold takes a worker id, so a service may not route by these. A call r
 
 ### Kernel mode
 
-`noxerve::kernel` holds the bindings of the kernel interfaces, for a service in kernel mode only (see [packages.md](packages.md#kernel-mode)). Its world includes `noxerve:platform/kernel-worker@0.1.0`, and its manifest says `mode = "kernel"`. `#[noxerve::service]` maps the platform interfaces that the world imports, so the same macro builds both kinds of service.
+`noxerve::kernel` holds the kernel interfaces, for a service in kernel mode only (see [packages.md](packages.md#kernel-mode)). Its world includes `noxerve:platform/kernel-worker@0.1.0`, and its manifest says `mode = "kernel"`. `#[noxerve::service]` maps the platform interfaces that the world imports, so the same macro builds both kinds of service.
 
 ```rust
-use noxerve::kernel::{dynamic, manage};
+use noxerve::kernel::dynamic;
 
 // Every service of the root cluster, and what one of them exports.
 for s in dynamic::services()? {
@@ -502,8 +502,10 @@ let returned = dynamic::call("org.noxerve.example.hello", "greet.echo", args)?;
 let echoed = returned.value.decode()?;
 
 // The deployment, through its service manager.
-let deployment = manage::status()?;
+let deployment = self.manage().status()?;
 ```
+
+`self.manage()` opens the service management contract with the function's grade. `status` and `logs` read, and `start`, `stop`, `apply` and `rollback` change the deployment, so they compile only in a function that takes `&mut self`. A service whose laws are in its manifest uses `Service::manage()`. In a call whose law is `read-only`, the host refuses each change, and a `dynamic::call` of a function that is not read-only, before it is sent, whatever the form or the language.
 
 These calls are not typed by the callee's laws in the SDK, unlike [function handles](#calls). NoXerve reads the callee's law from its description and sends a call again only when the law allows it, and it ends every call by its own deadline. A session the callee returns comes back as a `dynamic::Session`; dropping it closes the session.
 

@@ -32,9 +32,11 @@ impl WasiView for WorkerState {
 impl WorkerState {
     /// The worker's `wasi:filesystem`.
     pub(super) fn spaces(&mut self) -> SpacesView<'_> {
+        let frozen = self.reads().is_some();
         SpacesView {
             ctx: &self.spaces,
             table: &mut self.table,
+            frozen,
         }
     }
 
@@ -130,6 +132,11 @@ impl types::HostCallable for WorkerState {
             Ok(taken) => taken,
             Err(e) => return Ok(Err(e)),
         };
+        // A callable's law is not known here, so a read-only call invokes
+        // none, its own included.
+        if let Err(f) = self.may_change("invoking a callable") {
+            return Ok(Err(f.into()));
+        }
         if own {
             // A callable of an instance that ended is gone.
             let Some(local_id) = super::renew::local_of(self.generation, name.local_id) else {
@@ -264,6 +271,9 @@ impl WorkerState {
             Ok(taken) => taken,
             Err(e) => return Ok(Err(e)),
         };
+        if let Err(f) = self.may_call(&function, Some(self.mesh.law(&function))) {
+            return Ok(Err(f.into()));
+        }
         let (args, deadline) = match arguments(value).and_then(|a| Ok((a, self.wait(within)?))) {
             Ok(both) => both,
             Err(e) => return Ok(Err(e)),
@@ -317,6 +327,10 @@ impl WorkerState {
             Ok(taken) => taken,
             Err(e) => return Ok(others.into_iter().map(|w| (w, Err(e.clone()))).collect()),
         };
+        if let Err(f) = self.may_call(&function, Some(self.mesh.law(&function))) {
+            let e = WitError::from(f);
+            return Ok(others.into_iter().map(|w| (w, Err(e.clone()))).collect());
+        }
         let (args, deadline) = match arguments(value).and_then(|a| Ok((a, self.wait(within)?))) {
             Ok(both) => both,
             Err(e) => return Ok(others.into_iter().map(|w| (w, Err(e.clone()))).collect()),
@@ -457,6 +471,9 @@ impl state::HostStore for WorkerState {
     ) -> wasmtime::Result<Result<(), WitError>> {
         let name = self.table.get(&store)?.name.clone();
         let handles = self.take_callables(value.callables)?;
+        if let Err(f) = self.may_change("a write to declared state") {
+            return Ok(Err(f.into()));
+        }
         // State keeps callables by name, and keeps this worker's own alive.
         let callables = handles
             .into_iter()
@@ -482,6 +499,9 @@ impl state::HostStore for WorkerState {
         store: Resource<StoreRef>,
         key: Vec<u8>,
     ) -> wasmtime::Result<Result<(), WitError>> {
+        if let Err(f) = self.may_change("a removal from declared state") {
+            return Ok(Err(f.into()));
+        }
         let name = self.table.get(&store)?.name.clone();
         let mesh = self.mesh.clone();
         Ok(mesh

@@ -183,6 +183,42 @@ impl WorkerState {
         groups.running().context.clone()
     }
 
+    /// The function the component runs now, if its law is `read-only`.
+    /// Such a call changes nothing, so the host refuses every import that
+    /// would change something, whatever language or form the component
+    /// was written in.
+    pub(in crate::host) fn reads(&self) -> Option<String> {
+        let function = {
+            let mut groups = self.groups.lock().expect("groups lock");
+            groups.running().context.path.last().cloned()
+        }?;
+        (self.mesh.law(&function) == noxerve_pkg::Law::ReadOnly).then_some(function)
+    }
+
+    /// Refuses `what`, an import that changes something, with `refused`
+    /// in a call whose law is `read-only`.
+    pub(in crate::host) fn may_change(&self, what: &str) -> Result<(), crate::wire::Failure> {
+        match self.reads() {
+            Some(function) => Err(crate::wire::Failure::refused(format!(
+                "`{function}` is read-only, and {what} changes something"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// Refuses a call of `function` in a call whose law is `read-only`,
+    /// unless `function` is `read-only` too, as `law` says.
+    pub(in crate::host) fn may_call(
+        &self,
+        function: &str,
+        law: Option<noxerve_pkg::Law>,
+    ) -> Result<(), crate::wire::Failure> {
+        if law == Some(noxerve_pkg::Law::ReadOnly) {
+            return Ok(());
+        }
+        self.may_change(&format!("a call of `{function}`, which is not read-only,"))
+    }
+
     /// The attempt that sending `request` now is, counting the times the
     /// component sent it while running this call. A call without a
     /// pedigree sends each call under a new root, which no later send

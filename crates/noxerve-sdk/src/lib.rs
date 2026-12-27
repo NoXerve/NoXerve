@@ -362,11 +362,91 @@ pub mod interim {
 ///   descriptions, and calls to any of their functions by name. The
 ///   callee's law for the function decides whether the runtime library
 ///   sends a call again; the call ends by the runtime library's deadline.
-/// * [`manage`](kernel::manage): the service management contract, which
-///   the root cluster's service manager implements: `status`, `start`,
-///   `stop`, `apply`, `rollback` and `logs`.
+/// * [`Manage`](kernel::Manage): the service management contract, which
+///   the root cluster's service manager implements. `status` and `logs`
+///   read, and `start`, `stop`, `apply` and `rollback` change the
+///   deployment. A function opens it with `self.manage()`, with its own
+///   grade, so a change in a function that takes `&self` does not
+///   compile. A service whose laws are in its manifest opens it with
+///   `Service::manage()`.
+///
+/// Whatever the form or the language, the host refuses a change, and a
+/// call by `dynamic` of a function that is not read-only, in a call whose
+/// law is read-only.
 pub mod kernel {
-    pub use crate::bindings::noxerve::platform0_1_0::{dynamic, manage};
+    use core::marker::PhantomData;
+
+    use crate::Error;
+    use crate::bindings::noxerve::platform0_1_0::manage as raw;
+    use crate::law::{Changes, Law, MayChange};
+
+    pub use crate::bindings::noxerve::platform0_1_0::dynamic;
+    pub use raw::{
+        Bounds, Deployment, LogPart, Output, ServiceStatus, Wanted, WorkerState, WorkerStatus,
+    };
+
+    /// The service management contract, with the grade `G` of the
+    /// function that opened it.
+    #[derive(Debug, Clone, Copy)]
+    pub struct Manage<G: Law = Changes> {
+        grade: PhantomData<fn() -> G>,
+    }
+
+    impl<G: Law> Manage<G> {
+        /// Opens the contract with the grade `G`. Used by the code
+        /// `#[noxerve::service]` generates, which gives each function its
+        /// own grade.
+        #[doc(hidden)]
+        pub fn __open() -> Self {
+            Manage { grade: PhantomData }
+        }
+
+        /// The deployment, with its services, their workers, and the nodes that
+        /// did not answer.
+        pub fn status(&self) -> Result<Deployment, Error> {
+            Ok(raw::status()?)
+        }
+
+        /// The logs of `service`, from `cursor` on, and the cursor to ask
+        /// from next time.
+        pub fn logs(&self, service: &str, cursor: &str) -> Result<Output, Error> {
+            Ok(raw::logs(service, cursor)?)
+        }
+
+        /// Starts `service` within `bounds`, and gives the new generation.
+        pub fn start(&self, service: &str, bounds: Bounds) -> Result<u64, Error>
+        where
+            G: MayChange,
+        {
+            Ok(raw::start(service, bounds)?)
+        }
+
+        /// Stops `service`, and gives the new generation.
+        pub fn stop(&self, service: &str) -> Result<u64, Error>
+        where
+            G: MayChange,
+        {
+            Ok(raw::stop(service)?)
+        }
+
+        /// Makes the deployment the services `wanted`, and gives the new
+        /// generation.
+        pub fn apply(&self, wanted: &[Wanted]) -> Result<u64, Error>
+        where
+            G: MayChange,
+        {
+            Ok(raw::apply(wanted)?)
+        }
+
+        /// Goes back to the generation before the last change, and gives
+        /// the new generation.
+        pub fn rollback(&self) -> Result<u64, Error>
+        where
+            G: MayChange,
+        {
+            Ok(raw::rollback()?)
+        }
+    }
 }
 
 /// The hooks a service may give its platform `lifecycle` export. Both have

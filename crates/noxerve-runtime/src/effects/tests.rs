@@ -336,7 +336,8 @@ async fn a_run_cut_short_by_a_restart_never_runs_again() {
     .await;
     ledger.release();
     let copy = within(waiting).await.unwrap().unwrap_err();
-    assert_eq!(copy.kind, FailureKind::Failed, "{copy}");
+    // Unknown, so `unavailable`, never the function's own failure.
+    assert_eq!(copy.kind, FailureKind::Unavailable, "{copy}");
     let later = workers[0]
         .call_any("pay.charge", args("o-9", 5), vec![])
         .await

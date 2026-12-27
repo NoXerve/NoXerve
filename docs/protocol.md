@@ -2184,12 +2184,12 @@ Floors only rise, so a root closed once stays closed. A record outlives its root
 **An attempt.** A worker runs an attempt of a call of such a function, whose root is `r`, under a claim `c` of its own, by reading the slot, collecting it, and taking the first step that applies:
 
 1. The record of `key` is running under `c`: **run** the function (an earlier compare-and-set of the attempt took effect after all, perhaps after `r` closed).
-2. `r` is closed, by a floor of the collected slot, by a mark the worker knows, or because its start is over: refuse with `failed`.
+2. `r` is closed, by a floor of the collected slot, by a mark the worker knows, or because its start is over: refuse with `unavailable`, since the key's first run may have taken effect and the copy's outcome is unknown.
 3. No record of `key`: **claim**. Write the collected slot with a record of `key`, `args`, the root `r` and the state running under `c`, by compare-and-set from the value read; if it took effect, run the function, and otherwise read again.
 4. The record's `args` differ: refuse with `invalid`.
 5. `r` is not among the record's roots: **adopt**. Write the collected slot with `r` added, by compare-and-set, and read again.
 6. The record is done: answer with its outcome.
-7. The record runs under a claim that has stopped: write the record done, with the outcome `{"failure": {"kind": "failed", ...}}` saying that its effect may or may not have taken place, by compare-and-set, and read again.
+7. The record runs under a claim that has stopped: write the record done, with the outcome `{"failure": {"kind": "unavailable", ...}}` saying that its effect may or may not have taken place, by compare-and-set, and read again. A caller reads `unavailable` as an unknown outcome, never as the function's own failure. A record written by an earlier release keeps `failed` there, and answers so.
 8. Otherwise another attempt runs, under claim `c'`: wait for it to end (below), then read again, until the call's deadline.
 
 **Waiting for another attempt.** An attempt that waits for an attempt of its own worker reads again when that attempt ends. One that waits for an attempt of another worker sends that worker, `c'`'s worker, an `effect-wait` frame, and reads again when an `effect-done` for `c'` arrives, when the view changes or a member's status does (`c'`'s start may be over), or when its link to that worker closes (the frames on it may be lost; reading again sends a new `effect-wait`). A waiting attempt reads nothing on a timer. A worker that receives an `effect-wait` for a claim of its own start whose run still runs keeps the sender, and sends it an `effect-done` for the claim once the run ends, whether it wrote the outcome or the record no longer runs under the claim; for any other claim it answers with an `effect-done` at once. Both frames are accepted only between workers of the same group:

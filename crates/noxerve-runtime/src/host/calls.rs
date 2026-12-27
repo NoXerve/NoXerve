@@ -244,6 +244,39 @@ impl Hosted {
             .await?
     }
 
+    /// Calls an exported function by name, as [`call_value`](Self::call_value)
+    /// does, as a call of its own whose function the host knows, as a
+    /// call from the mesh is, so that the host applies the function's law to
+    /// what it imports. The worker's mesh must know the laws
+    /// ([`Hosted::know_laws`]).
+    #[cfg(test)]
+    pub async fn call_as(&mut self, function: &str, args: &[Value]) -> Result<Reply, HostError> {
+        let exports = Exports {
+            instance: self.instance,
+            manifest: &self.manifest,
+        };
+        let args = args.to_vec();
+        let context = Context {
+            path: vec![function.to_string()],
+            ..Context::default()
+        };
+        self.store
+            .run_concurrent(async move |acc| {
+                exports
+                    .call(acc, function, args, Vec::new(), None, context)
+                    .await
+            })
+            .await?
+    }
+
+    /// Gives the worker's mesh the laws of its functions, as a worker
+    /// does when it starts serving.
+    #[cfg(test)]
+    pub fn know_laws(&mut self) {
+        let pinned = self.pinned();
+        (self.mesh).set_functions(self.functions(), self.keyed_laws(), pinned);
+    }
+
     /// Reads a callable handle that a call returned. The runtime library holds it
     /// from now on; dropping it gives it back (see [`Hosted::release`]).
     #[cfg(test)]

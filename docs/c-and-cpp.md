@@ -91,11 +91,11 @@ The WIT stays the definition of the interface, and any language binds it to call
 
 **3. The packer, by running the component.** The law checks at pack time run every `read-only` and `idempotent` function twice, and again after other writes, in a scratch host ([sdk-next.md](sdk-next.md#law-checks-at-pack-time)). They read only the compiled component, so they hold for C exactly as for Rust.
 
-**4. The host, at the call.** C code can declare a raw import itself and call it past the views. The host's grade monitor knows the law of each running call and refuses an import that the law does not allow, with `refused` naming the function's law and the import ([sdk-next.md](sdk-next.md#the-wit-and-the-host)). This is the floor for C, under the views.
+**4. The host, at the call.** C code can declare a raw import itself and call it past the views. The host knows the law of each running call. In a call whose law is `read-only` it refuses every import that changes something with `refused`, naming the function and what it tried, and a write to a storage space through `wasi:filesystem` with `read-only` (built). That is the same rule as for Rust, in either form ([sdk-next.md](sdk-next.md#the-host-rule-a-call-that-reads-changes-nothing)). The rest of the grade monitor, such as an `idempotent` call that calls a `once` function, is planned ([sdk-next.md](sdk-next.md#the-wit-and-the-host)). This is the floor for C, under the views.
 
 C has no borrow checker, so a view kept past its call is not refused by the compiler. The layer clears the view when the call returns, and a use after that traps in the layer's check. A memory error in C code breaks only the component's own sandbox (S2). The call fails, the host ends that worker's WebAssembly VM instance, and the worker makes a new one.
 
-**Enforced by** (planned): compile-fail cases run with wasi-sdk's clang, `c_write_in_read_only`, `c_once_from_idempotent` and `c_string_for_key`, and the same in C++; the pack refusals `pack_refuses_a_component_without_bindings`, for a C component and for a Rust one, `pack_refuses_bindings_generated_for_other_laws` and `pack_refuses_a_component_that_uses_exceptions`; the language-independent pack-time law checks; and the host tests `a_read_only_call_cannot_write` and `an_idempotent_call_cannot_call_once`, with a C component that calls the raw imports.
+**Enforced by** (planned): compile-fail cases run with wasi-sdk's clang, `c_write_in_read_only`, `c_once_from_idempotent` and `c_string_for_key`, and the same in C++; the pack refusals `pack_refuses_a_component_without_bindings`, for a C component and for a Rust one, `pack_refuses_bindings_generated_for_other_laws` and `pack_refuses_a_component_that_uses_exceptions`; the language-independent pack-time law checks; and the host test `an_idempotent_call_cannot_call_once`, with a C component that calls the raw imports. The host's refusal of a change in a call that reads is built, and `a_read_only_call_cannot_write` checks it with a Rust component in the manifest form, whose code reaches the imports past any grade, as C code would; a C component is to run the same test.
 
 ### Building
 
@@ -325,7 +325,7 @@ Each limit is stated as of wasmtime 51 (20 November 2026) and its [proposal matr
 | Views, typed stubs, state handles and the `noxerve:bindings` section, in C and in C++ templates over it | `cargo noxerve bindings` |
 | The section that records a component's laws, one for each SDK | that language's NoXerve SDK |
 | Checking a component against its bindings, its manifest, its laws and its level | `cargo noxerve pack`, the same for every language |
-| Refusing an import a call's law does not allow | the host's grade monitor |
+| Refusing an import a call's law does not allow | the host, by one rule for every language (built for calls that read; the rest of the grade monitor planned) |
 | POSIX calls that WASI lacks | the port layer, `libnx-port`, inside the component |
 | The port, the clock and the frame loop of a real-time program | a program at the edge |
 | Which node and port the edge program uses | its deployment |

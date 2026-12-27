@@ -12,6 +12,14 @@ use crate::marks::{Mark, receiver_form, receiver_law, take_marks};
 use crate::wit;
 use crate::{bindings, service_world};
 
+/// The view's own methods, which no function of a service may shadow, and
+/// what each does.
+const RESERVED: [(&str, &str); 3] = [
+    ("state", "opens declared state"),
+    ("invoke", "calls a callable"),
+    ("manage", "opens the service management contract"),
+];
+
 /// The attribute's expansion, on a struct or an `impl`.
 pub(crate) fn expand(args: TokenStream, item: TokenStream) -> TokenStream {
     match syn::parse2::<syn::Item>(item.clone()) {
@@ -191,6 +199,22 @@ fn on_struct(arguments: TokenStream, item: syn::ItemStruct) -> TokenStream {
                 ) -> ::core::result::Result<::noxerve::interim::hold::Holding, ::noxerve::Error> {
                     ::noxerve::interim::hold::Holding::__open(name, key)
                 }
+
+                /// Calls `callable` with `args`, wherever it lives. The host
+                /// refuses it in a function whose law is `read-only`.
+                pub fn invoke(
+                    callable: &::noxerve::Callable,
+                    args: ::noxerve::Payload,
+                ) -> ::core::result::Result<::noxerve::Payload, ::noxerve::Error> {
+                    ::noxerve::callables::call(callable, args)
+                }
+
+                /// The service management contract, for a service in kernel
+                /// mode. The host refuses a change in a function whose law
+                /// is `read-only`.
+                pub fn manage() -> ::noxerve::kernel::Manage {
+                    ::noxerve::kernel::Manage::<::noxerve::law::Changes>::__open()
+                }
             }
         };
         return match parse(bindings(&ty.to_string(), &sw)) {
@@ -254,6 +278,28 @@ fn on_struct(arguments: TokenStream, item: syn::ItemStruct) -> TokenStream {
                 name: &str,
             ) -> ::core::result::Result<::noxerve::State<G>, ::noxerve::Error> {
                 ::noxerve::State::<G>::__open(name)
+            }
+
+            /// Calls `callable` with `args`, wherever it lives. A callable's
+            /// law is not known, so only a function that takes `&mut self`
+            /// calls one.
+            pub fn invoke(
+                &self,
+                callable: &::noxerve::Callable,
+                args: ::noxerve::Payload,
+            ) -> ::core::result::Result<::noxerve::Payload, ::noxerve::Error>
+            where
+                G: ::noxerve::law::MayChange,
+            {
+                ::noxerve::callables::call(callable, args)
+            }
+
+            /// The service management contract, for a service in kernel
+            /// mode, with this function's grade. A function that takes
+            /// `&self` reads the deployment, and one that takes `&mut self`
+            /// also changes it.
+            pub fn manage(&self) -> ::noxerve::kernel::Manage<G> {
+                ::noxerve::kernel::Manage::<G>::__open()
             }
         }
 
@@ -487,13 +533,15 @@ fn on_impl(arguments: TokenStream, item: syn::ItemImpl) -> TokenStream {
             push(&mut errors, e);
             continue;
         }
-        if ident == "state" {
+        if let Some(what) = RESERVED.iter().find(|(name, _)| ident == name) {
             push(
                 &mut errors,
                 syn::Error::new_spanned(
                     &ident,
-                    "`self.state(name)` opens declared state, so a function of the service has \
-                     another name",
+                    format!(
+                        "`self.{}` {}, so a function of the service has another name",
+                        what.0, what.1
+                    ),
                 ),
             );
             continue;

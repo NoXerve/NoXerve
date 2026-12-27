@@ -105,9 +105,11 @@ enum Outcome {
 }
 
 /// The failure a call of a key whose claim stopped mid-run answers with.
+/// Its outcome is unknown, so it is `unavailable`, which a caller reads as
+/// unknown, never as the function's own failure.
 fn uncertain() -> Failure {
     Failure::new(
-        FailureKind::Failed,
+        FailureKind::Unavailable,
         "an attempt took this effect key and stopped before it finished: its effect may or may not have taken place",
     )
 }

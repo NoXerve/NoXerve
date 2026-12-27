@@ -200,7 +200,11 @@ impl WorkerState {
     }
 
     /// A value for the guest.
-    fn give_value(&mut self, value: &Value, handles: Vec<Handle>) -> wasmtime::Result<WitValue> {
+    pub(in crate::host) fn give_value(
+        &mut self,
+        value: &Value,
+        handles: Vec<Handle>,
+    ) -> wasmtime::Result<WitValue> {
         Ok(WitValue {
             elements: elements::flatten(value),
             callables: self.give_callables(handles)?,
@@ -227,6 +231,9 @@ impl WorkerState {
             Ok(taken) => taken,
             Err(e) => return Ok(Err(e)),
         };
+        if let Err(f) = self.may_call(&function, Some(self.mesh.law(&function))) {
+            return Ok(Err(f.into()));
+        }
         let Value::List(args) = value else {
             return Ok(Err(CallFailure::Invalid(
                 "the arguments of a call are a list, one value per parameter".into(),
