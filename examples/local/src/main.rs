@@ -186,7 +186,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             .map(|k| public_key(k))
             .collect::<Result<Vec<_>, _>>()?;
         let trust = TrustSet::new(issuers).at_epoch(args.trust_epoch);
-        Some(Credentials::new(trust, Policy::default()))
+        Some(Credentials::new(trust, Policy::default())?)
     };
     let mut builder = Worker::builder(SERVICE)
         .key_file(args.data.join("worker.key"))

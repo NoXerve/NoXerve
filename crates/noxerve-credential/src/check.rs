@@ -1,7 +1,8 @@
 //! Checking a credential, offline, against a trust set and a policy.
 //!
 //! Nothing here reads a clock. A credential belongs to a revocation epoch,
-//! and stays valid until the trust set's epoch passes it.
+//! and stays valid until the trust set's epoch passes it, and to a subject
+//! epoch, and stays valid while that is at least its subject's floor.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
@@ -11,7 +12,7 @@ use biscuit_auth::builder::Term;
 use biscuit_auth::error::{Format, Logic, Token};
 use biscuit_auth::{AuthorizerBuilder, AuthorizerLimits, Biscuit, PublicKey};
 
-use crate::credential::Code;
+use crate::credential::{Code, FLOOR_CHECK};
 use crate::{Credential, CredentialId, Policy, Request, Threshold, TrustRoot, key_id};
 
 /// The largest credential a checker reads, in bytes.
@@ -24,7 +25,9 @@ pub const MAX_BLOCKS: usize = 16;
 /// revoked.
 ///
 /// The identity service keeps it in replicated state that only a quorum may
-/// change; every runtime holds a copy.
+/// change; every runtime holds a copy. Its size grows with the issuer keys,
+/// the revoked ids and the subjects that have a floor, never with the
+/// credentials issued.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TrustSet {
     /// The revocation epoch: a counter that only grows. Every credential
@@ -43,6 +46,15 @@ pub struct TrustSet {
     /// entry is a single key. The check of a credential is the same either
     /// way; the entry states the fault bound of that trust root.
     pub thresholds: BTreeMap<[u8; 32], Threshold>,
+    /// The floor of each subject that has one, a counter that only grows.
+    /// A credential whose subject epoch is below its subject's floor is
+    /// revoked, and a credential without a subject epoch counts as issued
+    /// at 0. Raising a subject's floor revokes, at once, every credential
+    /// of that subject issued below it, and no other subject's. A subject
+    /// without an entry has the floor 0, so an entry of 0 may be dropped.
+    /// One floor serves the subject under every issuer key of the set, and
+    /// stays when the keys change.
+    pub floors: BTreeMap<String, u64>,
 }
 
 impl TrustSet {
@@ -81,6 +93,17 @@ impl TrustSet {
         self.epoch = epoch;
         self
     }
+
+    /// The floor of `subject`, 0 for a subject without an entry.
+    pub fn floor(&self, subject: &str) -> u64 {
+        self.floors.get(subject).copied().unwrap_or(0)
+    }
+
+    /// The same trust set with the floor of `subject` at `floor`.
+    pub fn with_floor(mut self, subject: &str, floor: u64) -> Self {
+        self.floors.insert(subject.to_owned(), floor);
+        self
+    }
 }
 
 /// A credential whose signatures verified against an issuer key of the
@@ -92,6 +115,8 @@ pub struct Verified {
     token: Biscuit,
     issuer: [u8; 32],
     chain: Vec<CredentialId>,
+    subject: String,
+    subject_epoch: i64,
 }
 
 impl Verified {
@@ -109,6 +134,16 @@ impl Verified {
     /// The credential's id.
     pub fn id(&self) -> &CredentialId {
         self.chain.last().expect("a credential has a block")
+    }
+
+    /// The subject its issuer named.
+    pub fn subject(&self) -> &str {
+        &self.subject
+    }
+
+    /// The subject epoch it was issued at, 0 for a credential without one.
+    pub fn subject_epoch(&self) -> u64 {
+        self.subject_epoch.unsigned_abs()
     }
 }
 
@@ -153,7 +188,9 @@ pub enum Refusal {
     /// Signed by a revoked issuer key.
     #[error("issuer key revoked")]
     IssuerRevoked,
-    /// The credential, or one it was derived from, is revoked.
+    /// The credential, or one it was derived from, is revoked, by its id
+    /// or by its subject's floor. A floor names the issued credential, the
+    /// first id of the chain.
     #[error("credential {0} revoked")]
     Revoked(CredentialId),
     /// The trust set's revocation epoch has passed the credential's epoch.
@@ -227,8 +264,8 @@ impl Checker {
     }
 
     /// Checks `credential` for `request`: its signatures against the trust
-    /// set, the revocations and the revocation epoch, its restrictions, and
-    /// the policy.
+    /// set, the revocations, its subject's floor and the revocation epoch,
+    /// its restrictions, and the policy.
     pub fn check(&self, credential: &[u8], request: &Request) -> Result<Allowed, Refusal> {
         let verified = self.verify(credential)?;
         let allowed = self.authorize(&verified, request)?;
@@ -248,7 +285,8 @@ impl Checker {
 
     /// The first steps of the check, which depend on the credential alone:
     /// its size and form, the issuer key that signed it, its signatures,
-    /// and the revocations. [`Checker::authorize`] finishes it.
+    /// who its subject is, and the revocations, its subject's floor among
+    /// them. [`Checker::authorize`] finishes it.
     pub fn verify(&self, credential: &[u8]) -> Result<Verified, Refusal> {
         if credential.len() > MAX_CREDENTIAL_SIZE {
             return Err(Refusal::TooLarge);
@@ -285,18 +323,30 @@ impl Checker {
             }
         }
         let (issuer, token) = verified.ok_or(Refusal::BadSignature)?;
-        let verified = Verified {
+        let mut verified = Verified {
             token,
             issuer,
             chain: parsed.chain(),
+            subject: String::new(),
+            subject_epoch: 0,
         };
-        self.revocations(&verified)?;
+        self.keys_and_ids(&verified)?;
+        (verified.subject, verified.subject_epoch) = holder(&verified.token)?;
+        self.floor(&verified)?;
         Ok(verified)
+    }
+
+    /// Whether the trust set still trusts the issuer of `verified`, revokes
+    /// none of its ids, and holds its subject's floor at or below its
+    /// subject epoch.
+    fn revocations(&self, verified: &Verified) -> Result<(), Refusal> {
+        self.keys_and_ids(verified)?;
+        self.floor(verified)
     }
 
     /// Whether the trust set still trusts the issuer of `verified`, and
     /// revokes none of its ids.
-    fn revocations(&self, verified: &Verified) -> Result<(), Refusal> {
+    fn keys_and_ids(&self, verified: &Verified) -> Result<(), Refusal> {
         if self.trust.revoked_issuers.contains(&verified.issuer) {
             return Err(Refusal::IssuerRevoked);
         }
@@ -313,15 +363,30 @@ impl Checker {
         Ok(())
     }
 
+    /// Whether the floor of the subject of `verified` is at most its
+    /// subject epoch. A floor above it revokes the issued credential, and
+    /// so every credential derived from it.
+    fn floor(&self, verified: &Verified) -> Result<(), Refusal> {
+        if self.trust.floor(&verified.subject) > verified.subject_epoch() {
+            return Err(Refusal::Revoked(verified.chain[0].clone()));
+        }
+        Ok(())
+    }
+
+    /// The floor of the subject of `verified`, as a Datalog integer.
+    fn floor_of(&self, verified: &Verified) -> i64 {
+        crate::credential::epoch_term(self.trust.floor(&verified.subject))
+    }
+
     /// Finishes the check of a credential that [`Checker::verify`]
     /// verified, for `request`, without the policy: the revocations again,
     /// since the trust set may have changed since, then the checks of every
-    /// block against the request and the trust set's epoch, and who the
-    /// holder is.
+    /// block against the request, the trust set's epoch and the subject's
+    /// floor, and who the holder is.
     pub fn authorize(&self, verified: &Verified, request: &Request) -> Result<Allowed, Refusal> {
         self.revocations(verified)?;
         // The checks of every block, against the request's facts.
-        let facts = request_facts(request, self.trust.epoch);
+        let facts = request_facts(request, self.trust.epoch, self.floor_of(verified));
         let mut authorizer = AuthorizerBuilder::new()
             .code_with_params(&facts.source, facts.params, HashMap::new())
             .and_then(|b| b.policy("allow if true"))
@@ -343,18 +408,15 @@ impl Checker {
             Err(_) => return Err(Refusal::Malformed),
         }
 
-        // Who the issuer says the holder is.
-        let subjects: Vec<(String,)> = authorizer
-            .query("s($s) <- subject($s)")
-            .map_err(query_refusal)?;
-        let [(subject,)] = <[(String,); 1]>::try_from(subjects).map_err(|_| Refusal::Malformed)?;
+        // Who the issuer says the holder is, by the subject read when the
+        // credential was verified, and the groups.
         let groups: Vec<(String,)> = authorizer
             .query("g($g) <- group($g)")
             .map_err(query_refusal)?;
         let mut groups: Vec<String> = groups.into_iter().map(|(g,)| g).collect();
         groups.sort();
         Ok(Allowed {
-            subject,
+            subject: verified.subject.clone(),
             groups,
             id: verified.id().clone(),
             issuer: verified.issuer,
@@ -389,9 +451,46 @@ fn query_refusal(e: Token) -> Refusal {
     }
 }
 
+/// Who the issuer of `token` says the holder is, by its subject, exactly
+/// one string, and its subject epoch, at most one integer that is not
+/// negative, 0 if none. Only the issued block and its rules count, since
+/// facts that a holder writes in a later block are not trusted. An issued
+/// block that states a subject epoch holds the check that compares it with
+/// the floor exactly once, so that checkers that predate floors refuse it,
+/// and one that states none holds no such check. Any other issued block is
+/// malformed.
+fn holder(token: &Biscuit) -> Result<(String, i64), Refusal> {
+    let mut authorizer = AuthorizerBuilder::new()
+        .set_limits(limits())
+        .build(token)
+        .map_err(|_| Refusal::Malformed)?;
+    let subjects: Vec<(String,)> = authorizer
+        .query("s($s) <- subject($s)")
+        .map_err(query_refusal)?;
+    let [(subject,)] = <[(String,); 1]>::try_from(subjects).map_err(|_| Refusal::Malformed)?;
+    let epochs: Vec<(i64,)> = authorizer
+        .query("e($e) <- subject_epoch($e)")
+        .map_err(query_refusal)?;
+    let (epoch, checks) = match epochs[..] {
+        [] => (0, 0),
+        [(e,)] if e >= 0 => (e, 1),
+        _ => return Err(Refusal::Malformed),
+    };
+    // The issued block's checks, as the token library writes them, one to
+    // a line after its facts and rules.
+    let issued = token
+        .print_block_source(0)
+        .map_err(|_| Refusal::Malformed)?;
+    let check = format!("{FLOOR_CHECK};");
+    if issued.lines().filter(|line| line.trim() == check).count() != checks {
+        return Err(Refusal::Malformed);
+    }
+    Ok((subject, epoch))
+}
+
 /// The facts that describe a request, under the trust set's revocation
-/// epoch.
-fn request_facts(request: &Request, epoch: u64) -> Code {
+/// epoch and the floor of the credential's subject.
+fn request_facts(request: &Request, epoch: u64, floor: i64) -> Code {
     let mut code = Code::default();
     let fact = |code: &mut Code, predicate: &str, term: Term| {
         let p = code.param(term);
@@ -402,6 +501,7 @@ fn request_facts(request: &Request, epoch: u64) -> Code {
         "epoch",
         Term::Integer(crate::credential::epoch_term(epoch)),
     );
+    fact(&mut code, "floor", Term::Integer(floor));
     for action in request.actions() {
         fact(&mut code, "action", Term::Str(action.as_str().into()));
     }
@@ -430,7 +530,7 @@ pub(crate) fn classify(rule: &str) -> Refusal {
         .filter(|p| {
             matches!(
                 *p,
-                "epoch" | "peer" | "action" | "service" | "name" | "hint"
+                "epoch" | "floor" | "peer" | "action" | "service" | "name" | "hint"
             )
         })
         .collect();

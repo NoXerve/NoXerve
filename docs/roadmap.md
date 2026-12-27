@@ -123,7 +123,9 @@ The mechanisms of one worker and its calls, built in NoXerve's Rust code today; 
 - [x] Caller credential format and offline check (`noxerve-credential`): issue, attenuate, and check signature, revocation by id, issuer and epoch (no clocks), restrictions and policy against a trust set; admission credentials in the same format; test vectors
 - [x] Caller credentials on every call: the call frame carries the caller's credential once per connection, NoXerve checks it locally against the root cluster's trust set, then the function's `[access]` list or the policy, before the function runs, and passes it on with forwarded calls; `Request::caller` and `peer.caller` say who called; the Rust and Python clients present one
 - [x] Admission credentials on links: checked against the trust set for the peer ID the link proved, given to the program's decision, and `admit_credentials` to admit by them alone
+- [x] Floors per subject: a credential names the subject epoch it was issued at, the trust set holds a floor per subject that only grows, and every check refuses a credential below its subject's floor as `revoked`, so a change of an account signs out all of its credentials at once, and closes the links its admission credentials admitted; checkers that predate floors refuse such credentials
 - [ ] Trust sets and policies that a host hands NoXerve, such as those an identity service publishes, specified so that every worker of a group holds the same epoch (item 22)
+- [ ] A sequence number of trust sets, so that a stale trust set given again is refused also where the epoch and the revocations cannot tell it, such as an issuer key removed without being revoked and added back (item 22)
 
 ## M2: many nodes
 

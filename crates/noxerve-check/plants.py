@@ -66,6 +66,7 @@ from plants_paths import (
     TOOL,
     FAILS,
     FAILS_ON_SEED_1,
+    CREDENTIAL,
     on,
     on_runtime,
 )
@@ -536,6 +537,44 @@ PLANTS |= {
     ],
 }
 
+# A credential whose subject epoch is below its subject's floor is
+# revoked, also one without a subject epoch, whose issued block
+# holds no check that a floor fails (docs/protocol.md, section 14.7).
+PLANTS |= {
+    "floor-ignored": [
+        (
+            CREDENTIAL + "check.rs",
+            "if self.trust.floor(&verified.subject) > verified.subject_epoch() {",
+            f"if self.trust.floor(&verified.subject) > verified.subject_epoch() && !{on('floor-ignored')} {{",
+        )
+    ],
+}
+
+# A worker checks again, at its next use, a credential it checked before
+# once a raised floor or a revoked id touches it (docs/protocol.md, section
+# 14.10).
+PLANTS |= {
+    "stale-results": [
+        (
+            RUNTIME + "credentials/change.rs",
+            "        after(self.floors.get(verified.subject()))\n            || verified",
+            f"        !{on('stale-results')} && after(self.floors.get(verified.subject()))\n            || !{on('stale-results')} && verified",
+        )
+    ],
+}
+
+# Within an epoch, revocations only grow, so a trust set that lifts one
+# at the epoch held is refused (docs/protocol.md, section 14.5).
+PLANTS |= {
+    "unrevoke-allowed": [
+        (
+            RUNTIME + "credentials/change.rs",
+            "if *epoch == held.epoch && lifts {",
+            f"if *epoch == held.epoch && lifts && !{on('unrevoke-allowed')} {{",
+        )
+    ],
+}
+
 # The build of the sim before its run, so that a check whose planted build
 # does not compile ends with 3, as fails.sh does, and not as blind.
 BUILDS_SIM = "cargo build --release --locked -p noxerve-sim || exit 3; "
@@ -696,6 +735,12 @@ CHECKS = {
     "host::isolation::tests::a_guest_reads_time_in_steps -- --exact",
     "nonce-reuse": FAILS + "-p cargo-noxerve --test nonces "
     "nonces_that_come_back_are_refused_after_a_restart -- --exact",
+    "floor-ignored": FAILS + "-p noxerve-credential --test floors "
+    "a_credential_below_its_subjects_floor_is_revoked -- --exact",
+    "stale-results": FAILS + "-p noxerve-runtime --lib "
+    "credentials::tests::a_raised_floor_revokes_its_subject_at_the_next_use -- --exact",
+    "unrevoke-allowed": FAILS + "-p noxerve-runtime --lib "
+    "credentials::tests::revocations_are_lifted_only_with_a_higher_epoch -- --exact",
 }
 
 # By name: the test that finds the bug, a library test of
@@ -907,7 +952,7 @@ def main():
             if text.count(old) != 1:
                 sys.exit(f"{name}: {file} has its place {text.count(old)} times: {old!r}")
             texts[file] = text.replace(old, new)
-    roots = (REPLICATION, MEMBERSHIP, RUNTIME, PLACEMENT)
+    roots = (REPLICATION, MEMBERSHIP, RUNTIME, PLACEMENT, CREDENTIAL)
     for root in tuple(crate + "lib.rs" for crate in roots) + (TOOL + "main.rs",):
         texts[root] = (texts.get(root) or (ROOT / root).read_text()) + SWITCH
     for file, text in texts.items():

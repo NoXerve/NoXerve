@@ -384,7 +384,8 @@ async fn a_kernel_call_acts_as_its_caller_with_a_narrowed_credential() {
     let credentials = Credentials::new(
         TrustSet::new([issuer.public_key()]).at_epoch(2),
         Default::default(),
-    );
+    )
+    .unwrap();
     // The callee: who called, and the credential it was shown.
     let shown: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
     let functions = {

@@ -204,7 +204,7 @@ pub(super) fn alone_on(
     state: BTreeMap<String, noxerve_pkg::StateKind>,
     driver: Arc<Driver>,
 ) -> (Arc<Mesh>, mpsc::UnboundedReceiver<Job>) {
-    alone_full(key, state, Arc::default(), (driver, allow()))
+    alone_full(key, state, Arc::default(), (driver, allow(), None))
 }
 
 /// The same, with these starts of other workers.
@@ -214,7 +214,7 @@ pub(super) fn alone_storing(
     starts: Arc<KnownStarts>,
 ) -> (Arc<Mesh>, mpsc::UnboundedReceiver<Job>) {
     let driver = crate::driver::Driver::os(key.clone());
-    alone_full(key, state, starts, (driver, allow()))
+    alone_full(key, state, starts, (driver, allow(), None))
 }
 
 fn allow() -> Admit {
@@ -227,14 +227,26 @@ pub(super) fn alone_admitting(
     admit: Admit,
 ) -> (Arc<Mesh>, mpsc::UnboundedReceiver<Job>) {
     let driver = crate::driver::Driver::os(key.clone());
-    alone_full(key, BTreeMap::new(), Arc::default(), (driver, admit))
+    alone_full(key, BTreeMap::new(), Arc::default(), (driver, admit, None))
+}
+
+/// The same, admitting by admission credential checked against
+/// `credentials`.
+pub(super) fn alone_checking(
+    key: Arc<PeerKey>,
+    credentials: Credentials,
+) -> (Arc<Mesh>, mpsc::UnboundedReceiver<Job>) {
+    let driver = crate::driver::Driver::os(key.clone());
+    let admit: Admit = Arc::new(crate::admit_by_credential);
+    let checking = (driver, admit, Some(credentials));
+    alone_full(key, BTreeMap::new(), Arc::default(), checking)
 }
 
 fn alone_full(
     key: Arc<PeerKey>,
     state: BTreeMap<String, noxerve_pkg::StateKind>,
     starts: Arc<KnownStarts>,
-    (driver, admit): (Arc<Driver>, Admit),
+    (driver, admit, credentials): (Arc<Driver>, Admit, Option<Credentials>),
 ) -> (Arc<Mesh>, mpsc::UnboundedReceiver<Job>) {
     Mesh::new(MeshConfig {
         key: key.clone(),
@@ -252,7 +264,7 @@ fn alone_full(
         detail: Default::default(),
         announced: Default::default(),
         admit,
-        credentials: None,
+        credentials,
         relay_limits: Default::default(),
         events: Events {
             channel: tokio::sync::broadcast::channel(16).0,

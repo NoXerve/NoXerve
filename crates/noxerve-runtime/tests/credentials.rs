@@ -40,20 +40,22 @@ fn credentials() -> Credentials {
             Rule::group("users", Action::Admit, Target::any()),
         ]),
     )
+    .unwrap()
 }
 
 fn issue(claims: &Claims) -> Credential {
     Credential::issue(&issuer(), claims).unwrap()
 }
 
-/// An admission credential for the worker with `key`.
+/// An admission credential for the worker with `key`, valid one epoch past
+/// the trust set's, so that the group stays when the epoch is raised once.
 fn admission(key: &PeerKey) -> Vec<u8> {
     let restrictions = Restrictions::none()
         .actions([Action::Admit])
         .targets([Target::parse(SERVICE).unwrap()])
         .peers([key.peer_id().0]);
     issue(
-        &Claims::new("worker", EPOCH)
+        &Claims::new("worker", EPOCH + 1)
             .groups(["workers"])
             .restrictions(restrictions),
     )
@@ -190,7 +192,11 @@ async fn workers_admit_by_credential_and_check_every_call() {
         "{:?}",
         refused.err()
     );
-    let mut c = client(&at, bob.to_bytes()).await.unwrap();
+    // Admitted by a credential of its own, which no revocation below
+    // touches, since a revoked admission credential would close the
+    // connection.
+    let carrier = issue(&Claims::new("carrier", EPOCH + 1).groups(["users"]));
+    let mut c = client(&at, carrier.to_bytes()).await.unwrap();
     let here = Options::default();
 
     // Without a caller credential: only what is open to anyone.
@@ -264,6 +270,72 @@ async fn workers_admit_by_credential_and_check_every_call() {
 
     c.close().await;
     b.shutdown().await;
+    a.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn admission_is_refused_once_the_subjects_floor_passes_its_credential() {
+    let creds = credentials();
+    let a = worker(&creds, None, None).await.unwrap();
+    let at = a.addrs()[0].clone();
+    let user = |subject: &str| {
+        let claims = Claims::new(subject, EPOCH)
+            .groups(["users"])
+            .subject_epoch(1);
+        issue(&claims).to_bytes()
+    };
+    let (carol, dave) = (user("carol"), user("dave"));
+    let mut c = client(&at, carol.clone()).await.unwrap();
+    c.present(Some(carol.clone()));
+    let here = Options::default();
+    assert_eq!(who(&mut c, "ledger.read", &here).await.unwrap().0, "carol");
+    let mut d = client(&at, dave.clone()).await.unwrap();
+    d.present(Some(dave));
+    assert_eq!(who(&mut d, "ledger.read", &here).await.unwrap().0, "dave");
+
+    // Carol's account changes, and her floor passes her credential's
+    // subject epoch. The connection her credential admitted is refused as
+    // a hello is, and closes. Until the refusal comes, her calls on it are
+    // denied as revoked.
+    creds
+        .set_trust(creds.trust().with_floor("carol", 2))
+        .unwrap();
+    // A call answered before the refusal comes is denied as revoked, and
+    // the refusal comes after it, with nothing asked.
+    let refusal = match who(&mut c, "ledger.read", &here).await {
+        Err(ClientError::Failed(f)) => {
+            denied(Err(ClientError::Failed(f)), "revoked");
+            c.hold_event().await.err()
+        }
+        other => other.err(),
+    };
+    match refusal {
+        Some(ClientError::Refused {
+            reason: RefusedReason::Denied,
+            message,
+        }) => assert!(message.contains("revoked"), "{message}"),
+        // A call sent after the link closed may find it closed first.
+        Some(ClientError::Closed | ClientError::Link(_)) => {}
+        other => panic!("expected the refusal of the link, got {other:?}"),
+    }
+    // A new connection with it is refused.
+    let refused = client(&at, carol.clone()).await;
+    assert!(
+        matches!(
+            &refused,
+            Err(ClientError::Refused {
+                reason: RefusedReason::Denied,
+                message,
+                ..
+            }) if message.contains("revoked")
+        ),
+        "{:?}",
+        refused.err()
+    );
+    // Dave's connection and credential are his own.
+    assert_eq!(who(&mut d, "ledger.read", &here).await.unwrap().0, "dave");
+
+    d.close().await;
     a.shutdown().await;
 }
 

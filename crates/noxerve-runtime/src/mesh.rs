@@ -34,6 +34,7 @@
 //! other members: see [`relay`].
 
 mod admission;
+mod admitted;
 mod direct;
 mod gossip;
 mod greet;
@@ -212,6 +213,15 @@ pub(crate) struct Mesh {
     addrs: Mutex<Vec<String>>,
     admit: Admit,
     credentials: Option<Credentials>,
+    /// The links admitted with an admission credential, by what a change
+    /// of the trust set touches it by.
+    admissions: Mutex<admitted::Admissions>,
+    /// Taken by the task that decides again about them.
+    trust_changes: Mutex<Option<admitted::TrustChanges>>,
+    /// The version of the trust set and policy that task has decided
+    /// every link by, for tests to wait on.
+    #[cfg(test)]
+    decided: tokio::sync::watch::Sender<u64>,
     /// Who may call each function.
     access: OnceLock<Access>,
     events: Events,
@@ -349,6 +359,10 @@ impl Mesh {
             in_flight: Default::default(),
             addrs: Mutex::new(Vec::new()),
             admit: config.admit,
+            admissions: Mutex::default(),
+            trust_changes: Mutex::new(config.credentials.as_ref().map(Credentials::changes)),
+            #[cfg(test)]
+            decided: tokio::sync::watch::Sender::new(0),
             credentials: config.credentials,
             access: OnceLock::new(),
             oversized: post::Oversized::new(config.events.clone()),
@@ -694,6 +708,7 @@ impl Mesh {
                 .spawn(lending.clone().drive(Arc::downgrade(self)));
             self.tasks.lock().expect("tasks lock").push(task);
         }
+        self.watch_trust();
     }
 
     /// Hands the pacer's ticks to the core and to the parts of the worker
@@ -1047,6 +1062,8 @@ impl Mesh {
     fn closed(self: &Arc<Self>, link: &Arc<Link>) {
         self.links.lock().expect("links lock").remove(&link.id);
         link.shut();
+        // After it is shut, so that a hello admitted meanwhile is not kept.
+        (self.admissions.lock().expect("admissions lock")).remove(link.id);
         self.unpool(link);
         if link.is_member() && !link.relayed {
             let out = self.step_links(links::Input::DirectClosed(link.worker));
@@ -1277,6 +1294,20 @@ impl Mesh {
 
     // ----- frames ----------------------------------------------------------
 
+    /// What this worker checks the hello on `link` by.
+    fn gate(&self, link: &Link) -> joining::Gate<'_> {
+        joining::Gate {
+            me: self.me,
+            service: &self.service,
+            digest: &self.digest,
+            admit: &self.admit,
+            credentials: self.credentials.as_ref(),
+            secret: self.secret.as_ref(),
+            peer_side: crate::secret::Side::of(link.opened).other(),
+            named: link.named,
+        }
+    }
+
     fn dispatch(self: &Arc<Self>, link: &Arc<Link>, frame: Frame) {
         match frame {
             Frame::Hello(hello) => {
@@ -1287,17 +1318,7 @@ impl Mesh {
                     self.refuse(link, 0, RefusedReason::Denied, message);
                     return;
                 }
-                let gate = joining::Gate {
-                    me: self.me,
-                    service: &self.service,
-                    digest: &self.digest,
-                    admit: &self.admit,
-                    credentials: self.credentials.as_ref(),
-                    secret: self.secret.as_ref(),
-                    peer_side: crate::secret::Side::of(link.opened).other(),
-                    named: link.named,
-                };
-                let (member, decision) = gate.decide(&*link.conn, &hello);
+                let (member, decision, keyed) = self.gate(link).decide_keyed(&*link.conn, &hello);
                 let incarnation = hello.incarnation.filter(|_| member);
                 let _ = link.hello.set(hello);
                 if let Decision::Deny(why) = decision {
@@ -1328,11 +1349,23 @@ impl Mesh {
                 if member {
                     self.pool_greeted(link);
                 }
-                link.greeted.send_replace(Some(true));
+                // Unless the link was refused or closed meanwhile; it is
+                // decided about again on changes only after this.
+                link.greeted.send_if_modified(|g| {
+                    let refused = *g == Some(false);
+                    if !refused {
+                        *g = Some(true);
+                    }
+                    !refused
+                });
                 if member {
                     for hold in self.holds.values() {
                         hold.back(self, link.worker);
                     }
+                }
+                // Decided about again when the trust set changes.
+                if let Some((keys, version)) = keyed {
+                    self.admitted_by(link, keys, version);
                 }
             }
             Frame::Refused(refused) => {
@@ -1540,10 +1573,13 @@ impl Mesh {
             incarnation: None,
         };
         self.refuse_with(link, refused);
-        // The link holds nothing else here: it goes to a peer outside the
-        // group, or to a member that opened it to ask what is refused. It
-        // closes once the refusal is written, or is cut after a round that
-        // takes no frame.
+        // A link refused at its hello holds nothing else, since it goes to
+        // a peer outside the group, or to a member that opened it to ask
+        // what is refused. One refused again after a change of the trust
+        // set or the policy may carry calls, and those the worker runs for
+        // it go on to their end, but their answers are lost once it has
+        // closed. It closes once the refusal is written, or is cut after a
+        // round that takes no frame.
         let (link, rounds) = (link.clone(), self.leaving.rounds.subscribe());
         self.driver
             .spawn(async move { link.close_or_cut(rounds).await });

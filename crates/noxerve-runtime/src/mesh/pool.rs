@@ -360,4 +360,4 @@ impl Mesh {
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::mesh) mod tests;
