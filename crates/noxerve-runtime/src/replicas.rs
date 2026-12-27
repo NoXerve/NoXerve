@@ -2076,6 +2076,9 @@ impl Replicas {
             }
         };
         send(out);
+        // The replicas that answered, for what the program is told if too
+        // few do.
+        let mut answered = BTreeSet::new();
         let result = loop {
             if let Some(EpochOutcome::Incremented(e)) = op.outcome() {
                 break Ok(e);
@@ -2083,7 +2086,10 @@ impl Replicas {
             tokio::select! {
                 biased;
                 reply = replies.recv() => match reply {
-                    Some((from, reply)) => send(op.handle(from, reply)),
+                    Some((from, reply)) => {
+                        answered.insert(from);
+                        send(op.handle(from, reply))
+                    }
                     None => break Err(Failure::new(FailureKind::Unavailable, "stopped")),
                 },
                 on = mesh.ticks(RESEND_TICKS) => if on {
@@ -2095,7 +2101,7 @@ impl Replicas {
                     match deadline {
                         Some(deadline) => {
                             mesh.driver.until(deadline).await;
-                            self.no_majority(mesh, name)
+                            self.no_majority(mesh, name, config.replicas(), &answered)
                         }
                         None => self.out_of_reach(mesh, name, config.replicas()).await,
                     }

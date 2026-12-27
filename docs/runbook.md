@@ -80,7 +80,7 @@ flowchart TD
 | The program sees | Meaning |
 |---|---|
 | `Left { how: Gone::Failed }`, then `ViewChanged` | A worker was declared dead |
-| a `register` operation fails with `timeout`: "no majority of the replicas of `[state.<name>]` answered" | The key's set has lost its majority, or this worker cannot reach it |
+| a `register` operation fails with `timeout`: "1 of the 2 replicas of `[state.<name>]` answered, and 2 make a majority of its set [...]" | The key's set has lost its majority, or this worker cannot reach it. The message names the set the key is pinned to and how many of it answered |
 | `acquire()` of a hold does not return | No majority of the pinned voters answers, or the holder has not released and has not been declared dead |
 | `held()` returns `None` | This worker learned of a newer epoch: another worker has the hold |
 

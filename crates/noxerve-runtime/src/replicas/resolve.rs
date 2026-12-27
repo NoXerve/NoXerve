@@ -348,12 +348,24 @@ impl Replicas {
     }
 
     /// What a program is told of an operation that too few replicas
-    /// answered by its deadline. A worker that has not caught up waits for
-    /// workers it asked, any of which may be the only one that knows the set
-    /// of a key: the key is unavailable until they answer, or until a person
-    /// replaces those gone for good, and the program is told so.
-    pub(super) fn no_majority(&self, mesh: &Mesh, name: &str) -> Failure {
-        let so = format!("no majority of the replicas of [state.{name}] answered");
+    /// answered by its deadline, with the key's set and how many of it
+    /// answered. A worker that has not caught up waits for workers it asked,
+    /// any of which may be the only one that knows the set of a key: the key
+    /// is unavailable until they answer, or until a person replaces those
+    /// gone for good, and the program is told so.
+    pub(super) fn no_majority(
+        &self,
+        mesh: &Mesh,
+        name: &str,
+        set: &[WorkerId],
+        answered: &BTreeSet<WorkerId>,
+    ) -> Failure {
+        let of_set = set.iter().filter(|w| answered.contains(w)).count();
+        let so = format!(
+            "{of_set} of the {} replicas of [state.{name}] answered, and {} make a majority of its set {set:?}",
+            set.len(),
+            set.len() / 2 + 1,
+        );
         match self.awaits_catch_up(mesh) {
             Some(why) => Failure::new(FailureKind::Unavailable, format!("{so}: {why}")),
             None => Failure::new(FailureKind::Timeout, so),
