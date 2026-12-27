@@ -157,8 +157,15 @@ jobs:
           status=0
           target/release/bench-costs "${runs[@]}" --markdown costs.md || status=$?
           cat costs.md >> "$GITHUB_STEP_SUMMARY"
-          # What to commit if the change is intended.
+          # What to commit if the change is intended, printed as a patch
+          # with each line after a bar, so that blank and trailing spaces
+          # survive the log: apply what follows the bars with `git apply`.
           target/release/bench-costs "${runs[@]}" --write || true
+          git add -A -- crates/noxerve-bench/counts.json docs/benchmarks.md imgs/growth
+          echo "::group::What --write changed, as a patch"
+          git diff --cached --stat
+          git diff --cached --full-index | sed 's/^/|/'
+          echo "::endgroup::"
           exit "$status"
       # Reported without a limit: a count of real processes, by thread.
       - name: Wake-ups of an idle worker

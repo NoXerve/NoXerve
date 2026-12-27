@@ -668,7 +668,8 @@ fn caller(subject: &str) -> Arc<crate::credentials::Caller> {
     let credentials = crate::Credentials::new(
         noxerve_credential::TrustSet::new([issuer.public_key()]),
         Default::default(),
-    );
+    )
+    .unwrap();
     let claims = noxerve_credential::Claims::new(subject, 0);
     let bytes = noxerve_credential::Credential::issue(&issuer, &claims)
         .unwrap()

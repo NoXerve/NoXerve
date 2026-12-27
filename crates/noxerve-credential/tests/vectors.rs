@@ -13,6 +13,9 @@ use biscuit_auth::{Biscuit, BlockBuilder, PrivateKey, UnverifiedBiscuit};
 use noxerve_credential::*;
 use serde_json::{Value as Json, json};
 
+#[path = "vectors/floors.rs"]
+mod floors;
+
 /// The trust set's revocation epoch in most checks.
 const EPOCH: u64 = 7;
 /// The date of issue some credentials state, for people:
@@ -120,6 +123,7 @@ fn make_all() -> Vec<Made> {
                 "subject": claims.subject,
                 "groups": claims.groups,
                 "epoch": claims.epoch,
+                "subject_epoch": claims.subject_epoch,
                 "issued": claims.issued,
                 "restrictions": restrictions_json(&claims.restrictions),
                 "next_key": hex(&next_key(next)),
@@ -161,6 +165,13 @@ fn make_all() -> Vec<Made> {
             ),
         3,
     );
+    issue(
+        &mut out,
+        "carol",
+        "issuer-a",
+        Claims::new("carol", EPOCH).groups(["ops"]).subject_epoch(3),
+        12,
+    );
 
     let attenuate = |out: &mut Vec<Made>, name, parent: &str, r: Restrictions, next: u8| {
         let c = find(out, parent)
@@ -197,6 +208,13 @@ fn make_all() -> Vec<Made> {
         Restrictions::none().targets([]),
         6,
     );
+    attenuate(
+        &mut out,
+        "carol-read",
+        "carol",
+        Restrictions::none().read_only(),
+        13,
+    );
 
     // Made with the token library directly, as a holder or an attacker could.
     let alice = UnverifiedBiscuit::from(find(&out, "alice").to_bytes()).unwrap();
@@ -221,6 +239,21 @@ fn make_all() -> Vec<Made> {
             .to_vec()
             .unwrap(),
     );
+    let carol = UnverifiedBiscuit::from(find(&out, "carol").to_bytes()).unwrap();
+    let block = BlockBuilder::new()
+        .code(r#"subject_epoch(99); floor(0);"#)
+        .unwrap();
+    crafted(
+        &mut out,
+        "carol-forged-floor",
+        "carol, with an attenuation block that states subject_epoch(99) and floor(0)",
+        carol
+            .append_with_key(&next(14), block)
+            .unwrap()
+            .to_vec()
+            .unwrap(),
+    );
+    out.extend(floors::crafted(&next));
     let block = BlockBuilder::new().code(r#"check if right("x");"#).unwrap();
     crafted(
         &mut out,
@@ -369,6 +402,12 @@ fn trust_from(j: &Json) -> TrustSet {
             .iter()
             .map(|h| CredentialId(unhex(h.as_str().unwrap())))
             .collect(),
+        floors: j["floors"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(subject, floor)| (subject.clone(), floor.as_u64().unwrap()))
+            .collect(),
         ..TrustSet::default()
     }
 }
@@ -378,6 +417,7 @@ fn outcome(result: &Result<Allowed, Refusal>) -> Json {
         Ok(a) => {
             json!({ "result": "allow", "subject": a.subject, "groups": a.groups, "id": hex(&a.id.0) })
         }
+        Err(Refusal::Revoked(id)) => json!({ "result": "revoked", "id": hex(&id.0) }),
         Err(r) => json!({ "result": r.name() }),
     }
 }
@@ -827,6 +867,7 @@ fn generate_vectors() {
                     "issuers": issuers.iter().map(|i| pk(i)).collect::<Vec<_>>(),
                     "revoked_issuers": revoked_issuers.iter().map(|i| pk(i)).collect::<Vec<_>>(),
                     "revoked": revoked.iter().map(|c| id(c)).collect::<Vec<_>>(),
+                    "floors": {},
                 },
                 "policy": policy_json(&policy),
                 "request": request_json(&request),
@@ -835,11 +876,12 @@ fn generate_vectors() {
             case
         })
         .collect();
+    checks.extend(floors::checks(&policy, &file_credentials));
     let mut too_large = json!({
         "name": "too large",
         "credential": null,
         "zeros": MAX_CREDENTIAL_SIZE + 1,
-        "trust": { "epoch": EPOCH, "issuers": [pk("issuer-a")], "revoked_issuers": [], "revoked": [] },
+        "trust": { "epoch": EPOCH, "issuers": [pk("issuer-a")], "revoked_issuers": [], "revoked": [], "floors": {} },
         "policy": policy_json(&policy),
         "request": request_json(&put),
     });
@@ -877,7 +919,7 @@ fn generate_vectors() {
         .collect();
 
     let file = json!({
-        "about": "Caller credentials (docs/protocol.md, section 14). Issuer secrets are RFC 8032 test keys. Each credential is made by `issue` or `attenuate` with the given next key (an Ed25519 secret), or crafted with the token library; `bytes` is the Biscuit token, `chain` the revocation ids of its blocks (the last is the credential's id), `blocks` each block's Datalog as the reference library prints it. No check reads a clock: `issued` is a date for people (seconds since the Unix epoch), and a credential is valid while the trust set's `epoch` is at most its own. Each check gives a trust set (its revocation epoch, public keys and credential ids), a policy, a request, and the expected result: `allow` with the subject, groups and credential id, or the refusal's name. A check without `credential` presents `zeros` zero bytes.",
+        "about": "Caller credentials (docs/protocol.md, section 14). Issuer secrets are RFC 8032 test keys. Each credential is made by `issue` or `attenuate` with the given next key (an Ed25519 secret), or crafted with the token library; `bytes` is the Biscuit token, `chain` the revocation ids of its blocks (the last is the credential's id), `blocks` each block's Datalog as the reference library prints it. No check reads a clock: `issued` is a date for people (seconds since the Unix epoch), and a credential is valid while the trust set's `epoch` is at most its own, and while its `subject_epoch` (0 without one) is at least its subject's floor. Each check gives a trust set (its revocation epoch, public keys, credential ids and the floor of each subject that has one), a policy, a request, and the expected result: `allow` with the subject, groups and credential id, or the refusal's name, with the id it names for `revoked`. A check without `credential` presents `zeros` zero bytes.",
         "issuers": issuers,
         "credentials": credentials,
         "checks": checks,

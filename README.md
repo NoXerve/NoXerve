@@ -8,7 +8,7 @@ Write a service once, in any language. Ship it as one self-contained package. It
 
 <p align="center"><i>A self-organizing chimera of services: the workers of many services live side by side on the same nodes, specialize by where they are, and signal each other directly, with none of them in charge.</i></p>
 
-<p align="center"><b>Fully distributed</b> · <b>Zero center</b> · <b>Zero time</b> · <b>No planned downtime</b></p>
+<p align="center"><b>Fully distributed</b> · <b>Zero center</b> · <b>Logical time</b> · <b>No planned downtime</b></p>
 
 <p align="center">
   <a href="https://github.com/NoXerve/NoXerve/actions/workflows/ci.yml?query=branch%3Amaster"><img src="https://github.com/NoXerve/NoXerve/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI"/></a>
@@ -21,7 +21,7 @@ Write a service once, in any language. Ship it as one self-contained package. It
 
 ---
 
-> **Status: in progress.** The protocol (version 0, draft) works and is tested on Linux, macOS and Windows. NoXerve's logic is built and tested, but still as a Rust library that each worker process carries; moving it into the WebAssembly library that every worker links is in progress, and zero time and no planned downtime are not finished. What is built and what is next is in [docs/roadmap.md](docs/roadmap.md).
+> **Status: in progress.** The protocol (version 0, draft) works and is tested on Linux, macOS and Windows. NoXerve's logic is built and tested, but still as a Rust library that each worker process carries; moving it into the WebAssembly library that every worker links is in progress, and logical time and no planned downtime are not finished. What is built and what is next is in [docs/roadmap.md](docs/roadmap.md).
 
 ## Declarative services, with placement transparency
 
@@ -162,7 +162,7 @@ Each of these is left out on purpose; [docs/decisions.md](docs/decisions.md#what
 
 - **No daemon, no command, no process of its own.** Every program belongs to a service built on NoXerve.
 - **No central coordinator.** No scheduler, registry, broker, master or designated entry point, and no leader that correctness needs.
-- **No rule decided by time.** No timeout, grace period, expiry date or authority bounded by a clock decides correctness; counters do. The waits not yet moved to counters are in the [hardening list](docs/security.md#zero-time).
+- **No rule decided by time.** No timeout, grace period, expiry date or authority bounded by a clock decides correctness; counters do. The waits not yet moved to counters are in the [hardening list](docs/security.md#logical-time).
 - **No state machine or simulation framework.** NoXerve's state machines implement its own `Machine` trait, whose laws are tested, and one seed replays a run.
 - **No files service.** Replicated files are a service primitive built from `log` and `blob` (planned).
 - **No assumption that any service is installed,** not even a service manager.

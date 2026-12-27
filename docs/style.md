@@ -13,7 +13,7 @@ The parts below come in this order. A section with nothing to say yet is left ou
    - the logo's sources are SVG: `imgs/NoXerve.svg` (mark and name), `imgs/NoXerve-icon.svg` (mark) and `imgs/NoXerve-wordmark.svg` (name). The name is Montserrat Bold thickened by 2.3 units at 512, drawn as outlines. The PNG is the SVG rendered at 2048 px: browsers draw an SVG at screen size with few edge samples, a large PNG scales down smoothly;
    - no `<h1>`: GitHub already shows the repository's name above the README, and a heading makes the logo look smaller than in the other repositories;
    - the tagline in bold, starting with the repository's name (`NoxSystem: the service manager of NoXerve.`), then one plain sentence;
-   - in NoXerve itself only, the platform's property line (**Fully distributed** · **Zero center** · **Zero time** · **No planned downtime**); services inherit these properties and do not repeat them;
+   - in NoXerve itself only, the platform's property line (**Fully distributed** · **Zero center** · **Logical time** · **No planned downtime**); services inherit these properties and do not repeat them;
    - the badges, on one line of their own (see [Badges](#badges));
 2. `---`
 3. **Status**, as a quote: `> **Status: <planned | in progress | usable | stable>.** <one or two sentences>`, linking the roadmap.
@@ -61,7 +61,7 @@ The badges are one centred paragraph, `<p align="center">`, after the tagline (a
 - Say runtime primitive or service primitive; never a bare primitive. Runtime primitives are in [foundations.md](foundations.md), service primitives and patterns in [primitives.md](primitives.md).
 - **Every principle names its enforcer**: the test, lint, type, check or protocol rule that keeps it true, in a sentence that starts with **Enforced by:** right after the principle. A principle, or a part of one, that nothing keeps true yet says **Not yet enforced**, and is listed in the [hardening list](security.md#hardening-list) with the task that closes it. A law names its test, and a guarantee the mechanism and the check behind it.
 - **Say what is not built.** What NoXerve deliberately does not do is stated, with the reason and what keeps it out, in [decisions.md](decisions.md#what-noxerve-does-not-build), in final-design wording: what NoXerve does instead, never how the choice was reached. A document whose subject invites one of those mechanisms links there.
-- **Decisions answer the checklist** in [decisions.md](decisions.md#the-decision-checklist): which tier, which rung of the ladder, zero time, one owner per mechanism, laws and tests, declare what, never who or where, and depth and span.
+- **Decisions answer the checklist** in [decisions.md](decisions.md#the-decision-checklist): which tier, which rung of the ladder, logical time, one owner per mechanism, laws and tests, declare what, never who or where, and depth and span.
 - Public docs state the final design only: what NoXerve is and why it works, never how it was reached (no history, earlier versions, prior-art surveys or sources of inspiration). Published papers may be cited as references. That material lives in the organization's private project.
 - Relative links only between documents of the same repository; absolute GitHub links across repositories.
 

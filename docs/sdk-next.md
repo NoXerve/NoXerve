@@ -9,7 +9,7 @@ A NoXerve program should read like the problem it solves, with nothing about the
 **The rules:**
 
 1. **A service never chooses a worker.** No call, hold or query takes or returns a worker to act on. Placement belongs to NoXerve ([design principle 1](README.md#design-principles), guarantee G1).
-2. **No durations and no clocks in service code.** A wait ends on an event: a reply, a cancel, a membership verdict or a closed link. Deadlines exist. They are set at the edge by the program that makes the outermost call, and the host carries them into everything a component does. Every call ends by its parent's remaining deadline, or by one the caller states, never later. Nothing decides correctness by time ([zero time](decisions.md#what-noxerve-does-not-build)).
+2. **No durations and no clocks in service code.** A wait ends on an event: a reply, a cancel, a membership verdict or a closed link. Deadlines exist. They are set at the edge by the program that makes the outermost call, and the host carries them into everything a component does. Every call ends by its parent's remaining deadline, or by one the caller states, never later. Nothing decides correctness by time ([logical time](decisions.md#what-noxerve-does-not-build)).
 3. **NoXerve chooses repetition.** The callee's declared law decides how often a call is retried and whether a second copy goes out. The caller has no setting for either ([design principle 2](README.md#design-principles), guarantees G3 and G11).
 4. **Wrong code fails before it runs.** The Rust compiler refuses what it can. `cargo noxerve pack` refuses what it cannot, on the compiled component, for every language. The host refuses the rest at the call, with an error that names the rule.
 5. **Situation first.** The author starts from what the service must do and picks the service primitive for that situation. Scope is a value and never a place.
@@ -1214,7 +1214,7 @@ The platform package becomes `noxerve:platform@0.2.0`. A host links 0.1 and 0.2 
 | `wasi:random/insecure` is linked to draws by pedigree, and `wasi:clocks` is not linked for 0.2 components. | copies of a call draw alike; no clocks in service code | new; uses the seeded draws of the deterministic core |
 | `compare-and-set`, fenced writes and typed values in `state.table` | linearizable and fenced state for components | compare-and-set exists for workers in Rust code; fenced writes to keyed state are new in NoXerve |
 | Calls through imports in user mode, with the link-time check of laws | `#[import]` fields | planned in NoXerve (calls to other services) |
-| Retries and second copies follow the callee's law and counted overtakes, never a caller's count or a time. | rule 3 | retries by law exist; second copies by counted overtakes come with zero time for calls |
+| Retries and second copies follow the callee's law and counted overtakes, never a caller's count or a time. | rule 3 | retries by law exist; second copies by counted overtakes come with logical time for calls |
 
 ### Many calls at once in one worker
 
@@ -1274,7 +1274,7 @@ Every choice above, against the [design principles](README.md#design-principles)
 | Choice | Serves | Enforced by |
 |---|---|---|
 | No target, hold operation or query names a worker, and `peers()` leaves | 1 (placement transparency), 11 (zero center) | compile-fail `call_a_worker`, `place_a_key`, `peers_removed`; WIT test `the_user_world_names_no_worker` |
-| No duration in services and no clock import | 7 (event-based), [zero time](decisions.md#what-noxerve-does-not-build) | compile-fail `no_duration`; WIT test `the_user_world_takes_no_duration`; pack refusal `clock_import` |
+| No duration in services and no clock import | 7 (event-based), [logical time](decisions.md#what-noxerve-does-not-build) | compile-fail `no_duration`; WIT test `the_user_world_takes_no_duration`; pack refusal `clock_import` |
 | Deadlines set at the edge and carried by the host, shortened and never extended | 1 (failure stays visible), G4 | compile-fail `start_call_without_within`, and `client_without_deadline` (planned, with the client-call change); host tests `a_call_ends_by_the_deadline_of_the_call_it_runs_for`, `shortening_ends_a_call_sooner_and_never_extends_it`, `a_nested_call_has_the_deadline_of_its_call_or_a_sooner_one`, `a_level_one_call_from_level_two_ends_by_the_deadline_of_its_call` and `a_call_outside_any_call_without_a_bound_is_refused` |
 | Repetition chosen by NoXerve from the callee's law | 2 (freedom and restraint), G3, G11 | compile-fail `retry_removed`, `hedge_removed`; `the_callee_law_decides_retries` |
 | Laws as attributes, grades as types | 2 (code that relies on a law it was not given does not compile), checklist question 4 (one declaration per name) | compile-fail `missing_law`, `write_in_read_only`, `once_from_idempotent`, `linearizable_from_idempotent`, `view_escapes`; pack refusal `declared_twice`; host tests of the grade monitor |

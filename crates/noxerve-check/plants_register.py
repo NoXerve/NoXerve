@@ -5,6 +5,8 @@ start, a round that ends without a notice, a notice taken from anywhere, and
 a wait that bids past a newer round.
 """
 
+from plants_paths import FAILS
+
 REPLICATION = "crates/noxerve-replication/src/"
 REGISTER = REPLICATION + "register.rs"
 
@@ -66,6 +68,6 @@ TESTS = {
 }
 
 CHECKS = {
-    "takes-any-notice": "! cargo test --release --locked -p noxerve-replication --test register_vectors "
+    "takes-any-notice": FAILS + "-p noxerve-replication --test register_vectors "
     "replicas_answer_as_the_vectors_say -- --exact",
 }

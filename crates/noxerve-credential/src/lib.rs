@@ -15,6 +15,20 @@
 //! its id or its issuer key is revoked. A date in a credential is for
 //! people; no check reads it.
 //!
+//! # Floors
+//!
+//! A credential may also carry a **subject epoch**, the value of its
+//! subject's counter when it was issued, which its issuer raises on every
+//! change of the subject's account. The trust set holds a **floor** per
+//! subject, and a credential whose subject epoch is below its subject's
+//! floor is refused as `revoked`. Raising one floor revokes every
+//! credential of that subject at once, and no other subject's. A
+//! credential without a subject epoch counts as issued at 0. The issued
+//! block of a credential that carries one holds a check that only a
+//! checker that knows floors satisfies, so a checker that predates them
+//! refuses it instead of accepting it below a floor. An issued block that
+//! states a subject epoch without that check is malformed.
+//!
 //! # Choice of format
 //!
 //! The format must be checked offline with public keys only, let any holder
@@ -61,6 +75,19 @@
 //! assert_eq!(checker.check(&script.to_bytes(), &get)?.subject, "alice");
 //! assert_eq!(checker.check(&script.to_bytes(), &put), Err(Refusal::Action));
 //!
+//! // Carol's credential was issued at her account's subject epoch 3. When
+//! // her account changes, raising her floor past 3 revokes it, and every
+//! // copy of it, at once, and nobody else's.
+//! let carol = Claims::new("carol", 7).groups(["ops"]).subject_epoch(3);
+//! let carol = Credential::issue(&issuer, &carol)?;
+//! assert!(checker.check(&carol.to_bytes(), &get).is_ok());
+//! checker.trust = checker.trust.clone().with_floor("carol", 4);
+//! assert_eq!(
+//!     checker.check(&carol.to_bytes(), &get),
+//!     Err(Refusal::Revoked(carol.id()))
+//! );
+//! assert!(checker.check(&script.to_bytes(), &get).is_ok());
+//!
 //! // Raising the epoch revokes every credential of epoch 7 at once.
 //! checker.trust.epoch = 8;
 //! assert_eq!(checker.check(&alice.to_bytes(), &put), Err(Refusal::Epoch));
@@ -78,7 +105,8 @@ pub mod threshold;
 
 pub use check::{Allowed, Checker, MAX_BLOCKS, MAX_CREDENTIAL_SIZE, Refusal, TrustSet, Verified};
 pub use credential::{
-    Claims, Credential, CredentialId, IssuerKey, Restrictions, SigningKey, key_id, verify_signature,
+    Claims, Credential, CredentialId, IssuerKey, MAX_SUBJECT_EPOCH, Restrictions, SigningKey,
+    key_id, verify_signature,
 };
 pub use issuance::{UNSIGNED_MAGIC, UnsignedCredential};
 pub use policy::{Action, CallHint, Policy, Principal, Request, Rule};
@@ -97,6 +125,9 @@ pub enum Error {
     /// call hint.
     #[error("invalid name {0:?}")]
     InvalidName(String),
+    /// A subject epoch above [`MAX_SUBJECT_EPOCH`].
+    #[error("subject epoch {0} is above the largest a credential states")]
+    SubjectEpoch(u64),
     /// The token library refused the bytes or the block.
     #[error("credential format: {0}")]
     Format(String),

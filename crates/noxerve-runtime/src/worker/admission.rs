@@ -36,7 +36,10 @@ pub struct Presented<'a> {
     /// `admit`, the service the peer runs (for a client, this worker's
     /// service) and the peer ID the link proved (docs/protocol.md, section
     /// 14.8). `None` when the worker has no credentials, or the peer
-    /// presented none.
+    /// presented none. When a change of the trust set touches the
+    /// credential, or the policy changes, the worker checks it again and
+    /// asks for the decision again, and refuses the link if the answer is
+    /// now no (section 14.10).
     pub admission: Option<&'a Result<Allowed, Refusal>>,
     /// Whether the peer proved, on this link, that it holds the worker's
     /// shared secret ([`WorkerBuilder::admit_shared_secret`](crate::WorkerBuilder::admit_shared_secret)).

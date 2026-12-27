@@ -243,7 +243,7 @@ These are the third level of NoXerve's parallelism, inside a call. The first two
 
 ### Fenced effects
 
-- **Use it when:** a holder's effects leave the group: a write to a database, a message to a device, a charge to a card. Under zero time, the fence is what keeps a former holder from acting: the hold orders holders, the sink refuses the older one.
+- **Use it when:** a holder's effects leave the group: a write to a database, a message to a device, a charge to a card. No clock ends a former holder's authority, so the fence is what keeps it from acting: the hold orders holders, the sink refuses the older one.
 - **Limits:** the receiver keeps every effect id it has taken, so its memory grows with every effect it takes (bounded memory is planned). A fence takes each id once, for good: it keeps no outcome, and a newer epoch does not let an id be taken again. Effects whose newest version must win, or whose outcome a new holder needs, go to a ledger the sink keeps itself, per id with its epoch and outcome ([protocol.md, section 7.5](protocol.md#75-holds-version-0-provisional)).
 - **Laws it asks of you:** every effect carries an id derived from the request it answers.
 - **What NoXerve may do:** let a new holder redo what the old one left unanswered: the fence refuses what was taken as a duplicate, which the new holder takes as done, so nothing happens twice.

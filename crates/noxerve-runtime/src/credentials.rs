@@ -24,10 +24,18 @@
 //!   [`admit_credentials`](crate::WorkerBuilder::admit_credentials) admits
 //!   exactly the peers whose credential passed.
 //!
-//! What a worker checked it keeps, per connection and credential, until
-//! the trust set or the policy changes. Nothing here reads a clock: a
-//! credential is valid until the trust set's revocation epoch passes its
-//! own, or its id or issuer key is revoked.
+//! What a worker checked it keeps, per connection and credential, until a
+//! change of the trust set touches the credential. Raising a subject's
+//! floor touches that subject's credentials, revoking an id the
+//! credentials derived from it, and any other change of the trust set every
+//! credential. A worker also decides again about every link whose hello's
+//! admission credential a change of the trust set touches, or about every
+//! link that presented one when the policy changes, and closes those it
+//! would now refuse, as it closes a refused hello's.
+//!
+//! Nothing here reads a clock. A credential is valid until the trust set's
+//! revocation epoch passes its own, its subject's floor passes its subject
+//! epoch, or its id or issuer key is revoked.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock};
@@ -36,8 +44,14 @@ use noxerve_credential::{Allowed, CallHint, Checker, CredentialId, Policy, Refus
 use noxerve_credential::{TrustSet, Verified};
 use noxerve_net::PeerId;
 use noxerve_pkg::{Law, Who};
+use tokio::sync::watch;
 
 use crate::wire::{Failure, FailureKind};
+
+mod change;
+pub(crate) use change::Key;
+pub use change::RefusedTrust;
+use change::{Change, Stamps, may_raise};
 
 /// The most credentials one side numbers on a connection. A sender that
 /// presents more reuses its numbers, the oldest first.
@@ -53,13 +67,60 @@ const MAX_RESULTS: usize = 256;
 #[derive(Clone)]
 pub struct Credentials {
     inner: Arc<RwLock<State>>,
+    /// Held by every change from start to end, so that changes come one at
+    /// a time and none waits for the lock while another reads the trust
+    /// set. Checks share the lock with that reading, so they are never held
+    /// up behind a waiting change.
+    writer: Arc<Mutex<()>>,
 }
 
 struct State {
     checker: Checker,
-    /// Raised on every change, so that what was checked before is checked
-    /// again.
-    generation: u64,
+    /// Raised on every change.
+    version: u64,
+    /// The version of the last change of the trust set that may touch any
+    /// credential, so that every credential checked before is checked
+    /// again, such as other issuer keys, a raised epoch, or a revoked id
+    /// dropped.
+    every: u64,
+    /// The version of the last change of the policy.
+    policy: u64,
+    /// When each raised floor and revoked id changed.
+    stamps: Stamps,
+    /// Tells the workers that decide about links the version of each
+    /// change.
+    changes: watch::Sender<u64>,
+}
+
+impl State {
+    /// Counts a change, and returns its version.
+    fn next(&mut self) -> u64 {
+        self.version += 1;
+        self.version
+    }
+
+    /// Tells the workers of the change at version `now`.
+    fn tell(&self, now: u64) {
+        self.changes.send_replace(now);
+    }
+}
+
+/// What the changes after a version touch.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Touched {
+    /// Any credential.
+    Every,
+    /// The credentials with these keys.
+    Keys(Vec<Key>),
+}
+
+/// An admission credential, checked, with the result, what a later change
+/// would touch it by, and the version it was checked at.
+#[derive(Debug)]
+pub(crate) struct Admission {
+    pub result: Result<Allowed, Refusal>,
+    pub keys: Vec<Key>,
+    pub version: u64,
 }
 
 impl std::fmt::Debug for Credentials {
@@ -68,31 +129,31 @@ impl std::fmt::Debug for Credentials {
         f.debug_struct("Credentials")
             .field("epoch", &state.checker.trust.epoch)
             .field("issuers", &state.checker.trust.issuers.len())
+            .field("floors", &state.checker.trust.floors.len())
             .field("rules", &state.checker.policy.rules.len())
             .finish_non_exhaustive()
     }
 }
 
-/// A trust set older than the one a worker holds: its revocation epoch is
-/// lower.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("the trust set's epoch {offered} is below the epoch {held} already held")]
-pub struct OlderTrust {
-    /// The epoch held.
-    pub held: u64,
-    /// The epoch offered.
-    pub offered: u64,
-}
-
 impl Credentials {
-    /// Checks by `trust` and the deployment's `policy`.
-    pub fn new(trust: TrustSet, policy: Policy) -> Self {
-        Credentials {
+    /// Checks by `trust` and the deployment's `policy`. A trust set with a
+    /// floor above [`MAX_SUBJECT_EPOCH`](noxerve_credential::MAX_SUBJECT_EPOCH)
+    /// is refused, as [`set_trust`](Self::set_trust) refuses it.
+    pub fn new(trust: TrustSet, policy: Policy) -> Result<Self, RefusedTrust> {
+        for (subject, floor) in &trust.floors {
+            may_raise(subject, 0, *floor)?;
+        }
+        Ok(Credentials {
             inner: Arc::new(RwLock::new(State {
                 checker: Checker::new(trust, policy),
-                generation: 0,
+                version: 0,
+                every: 0,
+                policy: 0,
+                stamps: Stamps::default(),
+                changes: watch::Sender::new(0),
             })),
-        }
+            writer: Arc::default(),
+        })
     }
 
     /// The trust set.
@@ -105,28 +166,144 @@ impl Credentials {
         self.read().checker.policy.clone()
     }
 
-    /// Replaces the trust set. The revocation epoch only grows, so a trust
-    /// set with a lower epoch than the one held is refused, and nothing
-    /// changes.
-    pub fn set_trust(&self, trust: TrustSet) -> Result<(), OlderTrust> {
-        let mut state = self.inner.write().expect("credentials lock");
-        let held = state.checker.trust.epoch;
-        if trust.epoch < held {
-            return Err(OlderTrust {
-                held,
-                offered: trust.epoch,
-            });
-        }
-        state.checker.trust = trust;
-        state.generation += 1;
+    /// Replaces the trust set. The revocation epoch and every subject's
+    /// floor only grow, and within an epoch so do the revoked ids and
+    /// issuer keys. So a trust set with a lower epoch than the one held, a
+    /// lower floor for a subject, none for a subject whose floor is above
+    /// 0, or the same epoch without a revocation held, is refused, and
+    /// nothing changes. So is a floor above
+    /// [`MAX_SUBJECT_EPOCH`](noxerve_credential::MAX_SUBJECT_EPOCH).
+    ///
+    /// The credentials checked before that the change touches are checked
+    /// again by the new one, at their next use, and the links whose
+    /// admission credential it touches are decided about again at once. A
+    /// raised floor touches its subject's credentials only, a revoked id
+    /// the credentials derived from it, and any other change every
+    /// credential.
+    ///
+    /// A whole trust set says nothing of what changed, so this compares it
+    /// with the one held, reading each floor and each revoked id of both
+    /// once. Checks go on meanwhile, and other changes wait. To raise one
+    /// floor or revoke one id, [`raise_floor`](Self::raise_floor) and
+    /// [`revoke`](Self::revoke) cost in proportion to the change instead.
+    pub fn set_trust(&self, trust: TrustSet) -> Result<(), RefusedTrust> {
+        let _one_at_a_time = self.writer.lock().expect("credentials writer lock");
+        let change = Change::between(&self.read().checker.trust, &trust)?;
+        let held = {
+            let mut state = self.write();
+            let now = state.next();
+            if change.every {
+                state.every = now;
+            }
+            for key in &change.forgotten {
+                state.stamps.forget(key);
+            }
+            for key in change.touched {
+                state.stamps.stamp(key, now);
+            }
+            let held = std::mem::replace(&mut state.checker.trust, trust);
+            state.tell(now);
+            held
+        };
+        // Freed once checks may go on.
+        drop(held);
         Ok(())
     }
 
-    /// Replaces the deployment's policy.
+    /// Raises the floor of `subject` to `floor`, which revokes every
+    /// credential of that subject below it, as a trust set that differs
+    /// from the one held by that floor only would. A lower floor, or one
+    /// above [`MAX_SUBJECT_EPOCH`](noxerve_credential::MAX_SUBJECT_EPOCH),
+    /// is refused, and the floor held changes nothing.
+    pub fn raise_floor(&self, subject: &str, floor: u64) -> Result<(), RefusedTrust> {
+        let _one_at_a_time = self.writer.lock().expect("credentials writer lock");
+        let mut state = self.write();
+        let held = state.checker.trust.floor(subject);
+        may_raise(subject, held, floor)?;
+        if floor == held {
+            return Ok(());
+        }
+        state.checker.trust.floors.insert(subject.to_owned(), floor);
+        let now = state.next();
+        state.stamps.stamp(Key::Subject(subject.into()), now);
+        state.tell(now);
+        Ok(())
+    }
+
+    /// Revokes the credential `id`, and every credential derived from it,
+    /// as a trust set that differs from the one held by that id only would.
+    pub fn revoke(&self, id: CredentialId) {
+        let _one_at_a_time = self.writer.lock().expect("credentials writer lock");
+        let mut state = self.write();
+        if !state.checker.trust.revoked.insert(id.clone()) {
+            return;
+        }
+        let now = state.next();
+        state.stamps.stamp(Key::Id(id), now);
+        state.tell(now);
+    }
+
+    /// Replaces the deployment's policy. The links that presented an
+    /// admission credential are decided about again at once.
     pub fn set_policy(&self, policy: Policy) {
-        let mut state = self.inner.write().expect("credentials lock");
-        state.checker.policy = policy;
-        state.generation += 1;
+        let _one_at_a_time = self.writer.lock().expect("credentials writer lock");
+        let held = {
+            let mut state = self.write();
+            let held = std::mem::replace(&mut state.checker.policy, policy);
+            let now = state.next();
+            state.policy = now;
+            state.tell(now);
+            held
+        };
+        drop(held);
+    }
+
+    /// Checks `credential` as an admission credential for `request`, with
+    /// the policy, and says what a later change would touch it by.
+    pub(crate) fn admission(&self, credential: &[u8], request: &Request) -> Admission {
+        let state = self.read();
+        let checker = &state.checker;
+        let (result, keys) = match checker.verify(credential) {
+            Ok(verified) => {
+                let result = checker.authorize(&verified, request).and_then(|allowed| {
+                    if checker.permits(&allowed, request) {
+                        Ok(allowed)
+                    } else {
+                        Err(Refusal::NotPermitted)
+                    }
+                });
+                (result, Key::of(&verified))
+            }
+            Err(refusal) => (Err(refusal), Vec::new()),
+        };
+        Admission {
+            result,
+            keys,
+            version: state.version,
+        }
+    }
+
+    /// The version of the latest change, and a receiver that wakes on each
+    /// later one.
+    pub(crate) fn changes(&self) -> (u64, watch::Receiver<u64>) {
+        let state = self.read();
+        (state.version, state.changes.subscribe())
+    }
+
+    /// The version of the latest change.
+    pub(crate) fn version(&self) -> u64 {
+        self.read().version
+    }
+
+    /// What the changes after version `since` touch, and the version of
+    /// the latest one, read in proportion to those changes. A change of
+    /// the policy counts as touching every admission credential.
+    pub(crate) fn touched_since(&self, since: u64) -> (Touched, u64) {
+        let state = self.read();
+        if state.every > since || state.policy > since {
+            return (Touched::Every, state.version);
+        }
+        (Touched::Keys(state.stamps.since(since)), state.version)
     }
 
     /// Checks `credential` for `request`, with the policy.
@@ -136,6 +313,10 @@ impl Credentials {
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, State> {
         self.inner.read().expect("credentials lock")
+    }
+
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, State> {
+        self.inner.write().expect("credentials lock")
     }
 
     /// Whether the deployment's policy allows `request` by `caller`.
@@ -268,7 +449,8 @@ pub(crate) struct Held {
 
 #[derive(Default)]
 struct Checked {
-    generation: u64,
+    /// The version of the trust set the results hold for.
+    version: u64,
     verified: Option<Result<Arc<Verified>, Refusal>>,
     /// By full name and peer.
     results: BTreeMap<RequestKey, Result<Allowed, Refusal>>,
@@ -286,18 +468,28 @@ impl Held {
     }
 
     /// Checks the credential for `request`, without the policy; the
-    /// signature once, each request once, until `credentials` change.
+    /// signature once, each request once, until a change of the trust set
+    /// touches the credential.
     fn check(&self, credentials: &Credentials, request: &Request) -> Result<Allowed, Refusal> {
         let state = credentials.read();
         let mut checked = self.checked.lock().expect("checked lock");
-        if checked.generation != state.generation {
-            checked.generation = state.generation;
-            checked.results.clear();
-            // A signature that verified stays verified; the revocations are
-            // read again for each request. A refusal may not hold any more.
-            if matches!(checked.verified, Some(Err(_))) {
-                checked.verified = None;
+        if checked.version != state.version {
+            if checked.version < state.every {
+                checked.results.clear();
+                // A signature that verified stays verified, and the
+                // revocations are read again for each request. A refusal
+                // may not hold any more.
+                if matches!(checked.verified, Some(Err(_))) {
+                    checked.verified = None;
+                }
+            } else if let Some(Ok(verified)) = &checked.verified
+                && state.stamps.touches(verified, checked.version)
+            {
+                // A raised floor or a revoked id only refuses more, so
+                // what was refused stays refused.
+                checked.results.clear();
             }
+            checked.version = state.version;
         }
         let key = (request.full_name(), request.peer().copied());
         if let Some(result) = checked.results.get(&key) {
@@ -514,217 +706,4 @@ pub(crate) fn checked(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use noxerve_credential::{Action, Claims, Credential, IssuerKey, Restrictions, Rule, Target};
-
-    fn issuer() -> IssuerKey {
-        IssuerKey::from_seed(&[3; 32])
-    }
-
-    fn credentials() -> Credentials {
-        Credentials::new(
-            TrustSet::new([issuer().public_key()]).at_epoch(4),
-            Policy::new(vec![Rule::group(
-                "ops",
-                Action::Call,
-                Target::parse("org.x.kv.store.*").unwrap(),
-            )]),
-        )
-    }
-
-    fn issue(subject: &str, groups: &[&str]) -> Vec<u8> {
-        Credential::issue(&issuer(), &Claims::new(subject, 4).groups(groups))
-            .unwrap()
-            .to_bytes()
-    }
-
-    fn ask<'a>(function: &'a str, held: Option<Arc<Held>>, from_group: bool) -> Asked<'a> {
-        Asked {
-            service: "org.x.kv",
-            function,
-            law: Law::ReadOnly,
-            held,
-            peer: PeerId([9; 32]),
-            from_group,
-        }
-    }
-
-    fn access() -> Access {
-        Access::new(
-            [
-                ("store.get".into(), "store.get".into(), vec![Who::Anyone]),
-                (
-                    "example:kv/store@1.0.0.get".into(),
-                    "store.get".into(),
-                    vec![Who::Anyone],
-                ),
-                (
-                    "store.who".into(),
-                    "store.who".into(),
-                    vec![Who::Authenticated],
-                ),
-                (
-                    "store.admin".into(),
-                    "store.admin".into(),
-                    vec![Who::Subject("root".into())],
-                ),
-            ],
-            vec![],
-        )
-    }
-
-    #[test]
-    fn calls_are_admitted_by_access_or_policy() {
-        let creds = credentials();
-        let access = access();
-        let held = |bytes: Vec<u8>| Some(Arc::new(Held::new(bytes)));
-        // Open to anyone, with or without a credential.
-        assert_eq!(
-            admit_call(Some(&creds), &access, ask("store.get", None, false)).unwrap(),
-            None
-        );
-        let alice = issue("alice", &["ops"]);
-        let caller = admit_call(
-            Some(&creds),
-            &access,
-            ask("example:kv/store@1.0.0.get", held(alice.clone()), false),
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(caller.subject, "alice");
-        assert!(caller.in_group("ops"));
-        assert_eq!(caller.credential(), &alice[..]);
-        assert_eq!(caller.peer, Some(PeerId([9; 32])));
-        // A credential is needed.
-        let denied = admit_call(Some(&creds), &access, ask("store.who", None, false));
-        assert_eq!(denied.unwrap_err().kind, FailureKind::Denied);
-        let bob = issue("bob", &[]);
-        assert!(
-            admit_call(
-                Some(&creds),
-                &access,
-                ask("store.who", held(bob.clone()), false)
-            )
-            .is_ok()
-        );
-        // Only root, or the deployment's policy.
-        assert!(
-            admit_call(
-                Some(&creds),
-                &access,
-                ask("store.admin", held(bob.clone()), false)
-            )
-            .is_err()
-        );
-        assert!(
-            admit_call(
-                Some(&creds),
-                &access,
-                ask("store.admin", held(alice.clone()), false)
-            )
-            .is_ok()
-        );
-        // Not listed: the default, empty here, so the policy only.
-        assert!(
-            admit_call(
-                Some(&creds),
-                &access,
-                ask("store.put", held(alice.clone()), false)
-            )
-            .is_ok()
-        );
-        assert!(
-            admit_call(
-                Some(&creds),
-                &access,
-                ask("store.put", held(bob.clone()), false)
-            )
-            .is_err()
-        );
-        // A worker of the group checked who may call; the credential still
-        // has to be valid.
-        assert!(admit_call(Some(&creds), &access, ask("store.put", held(bob), true)).is_ok());
-        let revoked = Credentials::new(
-            TrustSet::new([issuer().public_key()]).at_epoch(5),
-            Policy::default(),
-        );
-        let refused = admit_call(
-            Some(&revoked),
-            &access,
-            ask("store.get", held(alice.clone()), true),
-        );
-        assert!(refused.unwrap_err().message.contains("epoch"));
-        // Without credentials, a credential counts for nothing.
-        assert_eq!(
-            admit_call(None, &access, ask("store.get", held(alice.clone()), false)).unwrap(),
-            None
-        );
-        assert!(admit_call(None, &access, ask("store.who", held(alice), false)).is_err());
-    }
-
-    #[test]
-    fn a_credential_is_checked_once_until_the_trust_set_changes() {
-        let creds = credentials();
-        let access = access();
-        let alice = Credential::issue(&issuer(), &Claims::new("alice", 4).groups(["ops"])).unwrap();
-        let read = alice.attenuate(&Restrictions::none().read_only()).unwrap();
-        let held = Arc::new(Held::new(read.to_bytes()));
-        for _ in 0..3 {
-            let asked = ask("store.get", Some(held.clone()), false);
-            assert!(admit_call(Some(&creds), &access, asked).is_ok());
-        }
-        assert_eq!(held.checked.lock().unwrap().results.len(), 1);
-        // Attenuated to reads only: a `once` function is refused.
-        let mut put = ask("store.put", Some(held.clone()), false);
-        put.law = Law::Once;
-        assert!(admit_call(Some(&creds), &access, put).is_err());
-        // Revoking the parent revokes the copy, at once.
-        let mut trust = creds.trust();
-        trust.revoked.insert(alice.id());
-        creds.set_trust(trust).unwrap();
-        let again = admit_call(Some(&creds), &access, ask("store.get", Some(held), false));
-        assert!(again.unwrap_err().message.contains("revoked"));
-        // The epoch only grows.
-        assert_eq!(
-            creds.set_trust(TrustSet::new([issuer().public_key()])),
-            Err(OlderTrust {
-                held: 4,
-                offered: 0
-            })
-        );
-    }
-
-    #[test]
-    fn numbers_are_reused_oldest_first() {
-        let mut sent = Sent::default();
-        let creds: Vec<Arc<[u8]>> = (0..=MAX_PRESENTED as u8)
-            .map(|i| Arc::from(vec![i; 4]))
-            .collect();
-        for (i, c) in creds.iter().take(MAX_PRESENTED as usize).enumerate() {
-            assert_eq!(sent.assign(c), (i as u64 + 1, true));
-        }
-        assert_eq!(sent.assign(&creds[3]), (4, false));
-        assert_eq!(sent.assign(&creds[MAX_PRESENTED as usize]), (1, true));
-        assert_eq!(sent.assign(&creds[0]), (2, true));
-        sent.forget(2);
-        assert_eq!(sent.assign(&creds[5]), (6, false));
-
-        let mut presented = Presented::default();
-        assert!(presented.resolve(None, None).unwrap().is_none());
-        assert!(presented.resolve(None, Some(1)).is_err());
-        assert!(presented.resolve(Some(vec![1]), Some(0)).is_err());
-        assert!(
-            presented
-                .resolve(Some(vec![1]), Some(MAX_PRESENTED + 1))
-                .is_err()
-        );
-        let first = presented.resolve(Some(vec![1]), Some(1)).unwrap().unwrap();
-        let again = presented.resolve(None, Some(1)).unwrap().unwrap();
-        assert!(Arc::ptr_eq(&first, &again));
-        let same = presented.resolve(Some(vec![1]), Some(1)).unwrap().unwrap();
-        assert!(Arc::ptr_eq(&first, &same));
-        let replaced = presented.resolve(Some(vec![2]), Some(1)).unwrap().unwrap();
-        assert_eq!(&*replaced.bytes, &[2]);
-    }
-}
+mod tests;

@@ -16,6 +16,15 @@ pub fn key_id(public_key: &[u8; 32]) -> u32 {
     u32::from_be_bytes([public_key[0], public_key[1], public_key[2], public_key[3]])
 }
 
+/// The check that an issued block holds with its subject epoch. It passes
+/// only where the checker states the subject's floor, which checkers that
+/// predate floors do not.
+pub(crate) const FLOOR_CHECK: &str = "check if floor($f), subject_epoch($e), $f <= $e";
+
+/// The largest subject epoch a credential states, the largest Datalog
+/// integer. A trust set's floors stay within it too.
+pub const MAX_SUBJECT_EPOCH: u64 = i64::MAX as u64;
+
 /// A revocation epoch as a Datalog integer, which is signed 64-bit: epochs
 /// beyond its range count as its largest value.
 pub(crate) fn epoch_term(epoch: u64) -> i64 {
@@ -252,6 +261,16 @@ pub struct Claims {
     /// the trust set's epoch passes this one. An issuer gives the trust
     /// set's current epoch, so that the next raise revokes it.
     pub epoch: u64,
+    /// The subject epoch, the value of the subject's counter that the
+    /// credential was issued at. It is valid while it is at least the
+    /// subject's floor in the trust set, so that raising the floor revokes
+    /// every credential of the subject issued below it, and no other
+    /// subject's. An issuer raises the counter on every change of the
+    /// subject's account, one counter for the subject under every issuer
+    /// key. At most [`MAX_SUBJECT_EPOCH`]. Without one, the credential
+    /// counts as issued at 0, and checkers that predate floors still accept
+    /// it.
+    pub subject_epoch: Option<u64>,
     /// When it was issued, in seconds since the Unix epoch, for people
     /// only: no check reads it.
     pub issued: Option<u64>,
@@ -267,9 +286,19 @@ impl Claims {
             subject: subject.to_owned(),
             groups: BTreeSet::new(),
             epoch,
+            subject_epoch: None,
             issued: None,
             restrictions: Restrictions::none(),
         }
+    }
+
+    /// The same claims issued at the subject epoch `epoch`. The credential
+    /// states it as `subject_epoch(epoch)`, and is valid while it is at
+    /// least the subject's floor. Checkers that predate floors refuse it,
+    /// and an epoch above [`MAX_SUBJECT_EPOCH`] is refused at issue.
+    pub fn subject_epoch(mut self, epoch: u64) -> Self {
+        self.subject_epoch = Some(epoch);
+        self
     }
 
     /// The same claims with the date of issue, for people: the credential
@@ -325,6 +354,15 @@ impl Code {
     fn epoch(&mut self, epoch: u64) {
         let p = self.param(Term::Integer(epoch_term(epoch)));
         self.line(format!("check if epoch($e), $e <= {p}"));
+    }
+
+    /// The subject epoch, and the check that compares it with the floor
+    /// the checker states. A checker that predates floors states none, so
+    /// the check fails there and the credential is refused.
+    fn subject_epoch(&mut self, epoch: u64) {
+        let p = self.param(Term::Integer(epoch_term(epoch)));
+        self.line(format!("subject_epoch({p})"));
+        self.line(FLOOR_CHECK.into());
     }
 
     fn restrictions(&mut self, r: &Restrictions) {
@@ -426,6 +464,9 @@ impl Credential {
         if claims.subject.is_empty() || claims.groups.iter().any(String::is_empty) {
             return Err(Error::InvalidName(String::new()));
         }
+        if let Some(epoch) = claims.subject_epoch.filter(|e| *e > MAX_SUBJECT_EPOCH) {
+            return Err(Error::SubjectEpoch(epoch));
+        }
         let mut code = Code::default();
         let s = code.param(Term::Str(claims.subject.clone()));
         code.line(format!("subject({s})"));
@@ -438,6 +479,9 @@ impl Credential {
             code.line(format!("issued({t})"));
         }
         code.epoch(claims.epoch);
+        if let Some(epoch) = claims.subject_epoch {
+            code.subject_epoch(epoch);
+        }
         code.restrictions(&claims.restrictions);
         let token = Biscuit::builder()
             .merge(code.block()?)

@@ -1,9 +1,11 @@
 """The bugs that plants.py plants in what a worker drops as it stops, each
 with the check that must find it. They are a lending's release or give-up
 whose task is dropped before it ends, and the functions of a worker's
-callables dropped under their own lock. Each check builds first, so that a
-plant that does not build fails as itself and not as found.
+callables dropped under their own lock. Each check runs through fails.sh,
+so that a plant that does not build fails as itself and not as found.
 """
+
+from plants_paths import FAILS
 
 RUNTIME = "crates/noxerve-runtime/src/"
 
@@ -54,14 +56,14 @@ PLANTS = {
 TESTS = {}
 
 CHECKS = {
-    "native-dropped-under-lock": "cargo test --release --locked -p noxerve-runtime --lib --no-run "
-    "&& ! cargo test --release --locked -p noxerve-runtime --lib "
+    "native-dropped-under-lock": FAILS
+    + "-p noxerve-runtime --lib "
     "worker::stop::tests::a_shutdown_drops_the_functions_of_its_callables_with_their_lock_released "
     "-- --exact",
-    "give-up-ends-when-run": "cargo test --release --locked -p noxerve-runtime --lib --no-run "
-    "&& ! cargo test --release --locked -p noxerve-runtime --lib "
+    "give-up-ends-when-run": FAILS
+    + "-p noxerve-runtime --lib "
     "lend::tests::a_give_up_whose_task_is_dropped_still_gives_the_next_client_its_turn -- --exact",
-    "release-ends-when-run": "cargo test --release --locked -p noxerve-runtime --lib --no-run "
-    "&& ! cargo test --release --locked -p noxerve-runtime --lib "
+    "release-ends-when-run": FAILS
+    + "-p noxerve-runtime --lib "
     "lend::tests::a_release_whose_task_is_dropped_still_gives_the_next_client_its_turn -- --exact",
 }
