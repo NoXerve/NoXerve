@@ -982,6 +982,7 @@
         "kinds/hold.withdraw/frames": 1.0,
         "rounds/held": 0.02,
         "rounds/known": 17.01,
+        "seeds": 5.0,
         "share/out of order": 0.0,
         "syncs": 6.0,
         "syncs at one worker": 2.0
@@ -1199,6 +1200,7 @@
         "kinds/hold.withdraw/frames": 1.0,
         "rounds/held": 0.02,
         "rounds/known": 15.88,
+        "seeds": 5.0,
         "share/out of order": 0.0,
         "syncs": 6.0,
         "syncs at one worker": 2.0
@@ -1315,6 +1317,7 @@
         "kinds/hold.withdraw/bytes": 414.0,
         "kinds/hold.withdraw/frames": 6.0,
         "rounds/held": 0.02,
+        "seeds": 5.0,
         "share/out of order": 0.0,
         "syncs": 10.0,
         "syncs at one worker": 2.0

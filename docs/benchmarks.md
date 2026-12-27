@@ -336,6 +336,21 @@ What opens a link or keeps the group together is not in these numbers but in the
 
 <!-- end -->
 
+At 1,000 workers each seed is one draw, so the table above stops at 300 workers and the median of seeds 1 to 5 stands here with the least and the most of them. A cut-off holder is not counted at 1,000 workers.
+
+| At 1,000 workers: median (least to most) | after a crash | after a power loss | by plan |
+|---|---|---|---|
+| rounds until it is known to be lost | 17.01 (14.95 to 26.52) | 15.88 (15.37 to 17.16) | – |
+| rounds from then until the next one holds | 0.02 (0.01 to 0.03) | 0.02 (0.01 to 0.02) | 0.02 (0.02 to 0.03) |
+| frames of the hold until it is known | 5 (2 to 14) | 7 (3 to 8) | – |
+| frames of the hold after that | 4 (3 to 8) | 3 (2 to 7) | 42 (40 to 71) |
+| frames of the hold in all | 10 (9 to 17) | 10 on every seed | the same |
+| bytes of the hold until it is known | 982 (472 to 2,884) | 1,428 (640 to 1,694) | – |
+| bytes of the hold after that | 891 (834 to 1,637) | 613 (347 to 1,401) | 9,111 (8,973 to 14,829) |
+| syncs of all workers | 6 on every seed | 6 on every seed | 10 on every seed |
+
+Three seeds stand far from the others. Seed 4 asks 17 frames after a crash, 14 of them before the loss is known, against a median of 10. Seed 3 knows a crash after 26.52 rounds, against a median of 17.01. Seed 2 asks 71 frames in the planned handover, against a median of 42. The costs check prints the value of each seed at 1,000 workers in its log.
+
 How many frames the hold costs once the loss is known depends on the draws of the seed, after a crash and after a power loss alike: in some runs the hold passes through several holders before it settles, while the waiting workers ask the voters again and again. After a power loss, each run asks:
 
 | Frames of the hold after the loss is known, after a power loss | single runs | median | mean |
