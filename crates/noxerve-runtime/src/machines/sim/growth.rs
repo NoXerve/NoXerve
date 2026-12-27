@@ -49,7 +49,7 @@ pub(super) enum Plant {
     /// open case itself, two first sets while a set's only holder is down
     /// (docs/protocol.md, section 13, item 26, case 1), so the sweep counts
     /// it as item 26, not as a split: no shape tells it from a run without
-    /// the bug, and seed 1657 ends the same way without it. Only the bound
+    /// the bug, which may end the same way. Only the bound
     /// of item 26 over the sweep, and the tests that pin its seeds, see it.
     BreakRule,
     /// Joiners do not catch up.
@@ -522,18 +522,20 @@ fn a_group_that_grows_through_crashes_pins_one_set() {
 }
 
 /// Without that rule, a worker joins while the only worker pinned to a set
-/// is down, and places a second set. Seed 1657, the one run here that
-/// splits, splits the same way without the bug: item 26, case 1.
+/// is down, and places a second set: in seed 19386 of three, [2] beside
+/// [1, 2, 3], in the shape of item 26, case 1. Without the bug the run
+/// ends right.
 #[test]
 fn a_group_that_breaks_the_rule_for_crashes_pins_two_sets() {
-    assert!(!grown(1_600..1_700, 3, true, Plant::BreakRule).is_empty());
+    assert!(!grown(19_386..19_387, 3, true, Plant::BreakRule).is_empty());
+    assert_eq!(run_one(19_386, 3, true, Plant::None), None);
 }
 
 /// Joiners that settle without catching up place sets of their own: in
-/// seed 208080034 of three, [1] and [1, 2, 3].
+/// seed 16 of three, [1] and [3].
 #[test]
 fn joiners_that_skip_the_catch_up_place_sets_of_their_own() {
-    assert!(!grown(208_080_034..208_080_035, 3, true, Plant::SkipCatchUp).is_empty());
+    assert!(!grown(16..17, 3, true, Plant::SkipCatchUp).is_empty());
 }
 
 /// A worker that answers without adding the asker to its universe later
@@ -541,7 +543,7 @@ fn joiners_that_skip_the_catch_up_place_sets_of_their_own() {
 /// enters its view. It does once a worker crashes while others catch up.
 #[test]
 fn a_worker_that_forgets_its_asker_pins_a_second_set() {
-    assert!(!grown(0..60, 3, true, Plant::ForgetAsker).is_empty());
+    assert!(!grown(339..340, 3, true, Plant::ForgetAsker).is_empty());
 }
 
 /// A worker whose answer was not complete and that never sends the
@@ -549,39 +551,38 @@ fn a_worker_that_forgets_its_asker_pins_a_second_set() {
 /// again, as no event says the answer is lost.
 #[test]
 fn an_answer_not_complete_is_completed_by_a_push() {
-    assert!(!grown(0..40, 3, false, Plant::DropPush).is_empty());
+    assert!(!grown(62..63, 3, false, Plant::DropPush).is_empty());
 }
 
 /// Two workers that join at once and do not hear of each other pin two
 /// sets, once one crashes while the other catches up.
 #[test]
 fn joiners_that_do_not_hear_of_each_other_pin_two_sets() {
-    let seeds = 208_071_081..208_071_082;
-    assert!(!grown(seeds, 3, true, Plant::NameNobody).is_empty());
+    assert!(!grown(64..65, 3, true, Plant::NameNobody).is_empty());
 }
 
-/// Two workers join at once, and the one that admitted them goes down
-/// before it gave the second the first one's address. The first settles
-/// on a universe without the second and uses a set of one, [2], then goes
-/// down for good. The second had not caught up when it crashed, comes back
-/// knowing nothing of 2, and uses [1, 2, 3] with 1: protocol item 26,
-/// case 1, which the agreed stem set closes. The sweeps count this shape,
-/// and the set of one alone (below), apart.
+/// Seed 28864 of three: workers 2 and 3 join, and 2 catches up and goes
+/// down before any set is pinned. Workers 1 and 3 pin [1, 2, 3] while it
+/// is down, and go down. Worker 2 comes back, joins through 1, which goes
+/// down again, and uses a set of one, [2], knowing nothing of
+/// [1, 2, 3]: protocol item 26, case 1, which the agreed stem set closes.
+/// The sweeps count this shape, and the set of one alone (below), apart.
 #[test]
 fn a_joiner_that_comes_back_knowing_nothing_of_a_set_of_one_pins_a_second() {
-    let end = ended(208_071_005, 3, true, Plant::None).end();
+    let end = ended(28_864, 3, true, Plant::None).end();
     assert!(matches!(end, End::Item26(_)), "{end:?}");
 }
 
-/// Case 1 with a set of one alone: in seed 208081015 of three workers, 2
-/// and 3 join at once, and 3 goes down before it caught up. Workers 1 and
-/// 2 pin [1, 2, 3] and hold on it while 3 is down, then go down for good.
-/// Worker 3 comes back knowing nothing of their pin, and uses [3]. It
-/// counts apart, as item 26; had the member of the set of one been there
-/// as the other set was pinned, the split would count as one.
+/// Case 1 with a set of one alone: in seed 43264 of three workers, 2 and
+/// 3 join at once, and 3 goes down as soon as it caught up, before any
+/// set is pinned. Workers 1 and 2 pin [1, 2, 3] and hold on it while 3 is
+/// down, then go down. Worker 3 comes back knowing nothing of their pin,
+/// and uses [3]. It counts apart, as item 26; had the member of the set
+/// of one been there as the other set was pinned, the split would count
+/// as one.
 #[test]
 fn a_set_of_one_beside_a_set_pinned_while_its_member_was_away_is_case_1() {
-    let mut bus = ended(208_081_015, 3, true, Plant::None);
+    let mut bus = ended(43_264, 3, true, Plant::None);
     let end = bus.end();
     assert!(matches!(end, End::Item26(_)), "{end:?}");
     bus.place_at_pins(3);
@@ -790,14 +791,14 @@ fn growth_counts() {
 
 /// A voter not pinned, whose placement does not give the set asked, never
 /// pins it, and its answer counts as a refusal of the candidate's first
-/// pin. Counting no such voter, a candidate in seed 208130164 of five
-/// waits for ever on a set its voters will not pin, and its program is not
+/// pin. Counting no such voter, the candidates in seed 657 of five wait
+/// for ever on a set their voters will not pin, and their programs are not
 /// told; without the bug the run ends right.
 #[test]
 fn a_first_set_every_voter_refused_for_good_is_told() {
-    let end = ended(208_130_164, 5, true, Plant::None).end();
+    let end = ended(657, 5, true, Plant::None).end();
     assert!(matches!(end, End::Whole | End::Told(_)), "{end:?}");
-    let end = ended(208_130_164, 5, true, Plant::IgnoreUnplaced).end();
+    let end = ended(657, 5, true, Plant::IgnoreUnplaced).end();
     assert!(matches!(end, End::Untold(_)), "{end:?}");
 }
 
@@ -835,27 +836,27 @@ fn a_start_takes_its_stored_pins_before_it_is_admitted() {
 
 /// A candidate whose voter is not pinned asks a set that a voter named,
 /// and that its voters now refuse for good: it places again, and is told
-/// once that gives the dead set too. In seed 208071911 every worker's
-/// program is told so; asking the named set for ever, workers 1 and 4
+/// once that gives the dead set too. In seed 9962 of four every worker's
+/// program is told so; asking the named set for ever, workers 3 and 4
 /// never are.
 #[test]
 fn a_candidate_places_again_once_a_set_named_to_it_is_dead() {
-    let end = ended(208_071_911, 4, true, Plant::None).end();
+    let end = ended(9_962, 4, true, Plant::None).end();
     assert!(matches!(end, End::Told(_)), "{end:?}");
-    let end = ended(208_071_911, 4, true, Plant::KeepDeadNamed).end();
+    let end = ended(9_962, 4, true, Plant::KeepDeadNamed).end();
     assert!(matches!(end, End::Untold(_)), "{end:?}");
 }
 
-/// In seed 208080017 of four, most voters of worker 3's first set
-/// [1, 2, 3] refuse it for good while worker 3's own voter is still pinned
-/// to it, and its program hears nothing then: the voter drops the set on
-/// the same answers, and all use one set. Told at once, as the runtime
-/// once did, it would hear that it cannot use the object until a person
-/// forces it, while the drop heals it.
+/// In seed 45 of four, most voters of worker 3's first set [1, 3, 4]
+/// refuse it for good while worker 3's own voter is still pinned to it,
+/// and its program hears nothing then: the voter drops the set on the
+/// same answers, and all use one set. Told at once, as the runtime once
+/// did, it would hear that it cannot use the object until a person forces
+/// it, while the drop heals it.
 #[test]
 fn a_program_is_not_told_while_its_voter_still_holds_the_set() {
-    assert_eq!(run_one(208_080_017, 4, true, Plant::None), None);
-    let end = ended(208_080_017, 4, true, Plant::TellWhilePinned).end();
+    assert_eq!(run_one(45, 4, true, Plant::None), None);
+    let end = ended(45, 4, true, Plant::TellWhilePinned).end();
     assert!(matches!(end, End::Mistold(_)), "{end:?}");
 }
 
@@ -863,13 +864,12 @@ fn a_program_is_not_told_while_its_voter_still_holds_the_set() {
 /// runtime's `refresh` replaces the attempt, and the new one asks the
 /// voters of the set used now. An attempt that went on asking the voters
 /// it began with, under the new set's name, counts a majority of them as
-/// one of the new set: in seed 208080207 of three, worker 2 holds [2],
-/// with voter 3 of the set its attempt began with counted for it, beside
-/// [1, 2, 3].
+/// one of the new set: in seed 13 of three, two workers hold [1, 2, 3]
+/// at one epoch.
 #[test]
 fn an_attempt_asks_the_voters_of_the_set_its_worker_uses_now() {
-    assert_eq!(ended(208_080_207, 3, true, Plant::None).end(), End::Whole);
-    let end = ended(208_080_207, 3, true, Plant::StaleAttempt).end();
+    assert_eq!(ended(13, 3, true, Plant::None).end(), End::Whole);
+    let end = ended(13, 3, true, Plant::StaleAttempt).end();
     assert!(matches!(end, End::Split(_)), "{end:?}");
 }
 
@@ -880,15 +880,14 @@ fn an_attempt_asks_the_voters_of_the_set_its_worker_uses_now() {
 /// asker was found only so, as a set of one its member placed without the
 /// workers that had asked it, until the shape asked that the member placed
 /// it over every worker it knew of. Breaking the rule for crashes is not
-/// here: seed 1657, the one its test finds, ends as item 26 without the
-/// bug too.
+/// here: its test finds it only as item 26, in seed 19386.
 #[test]
 fn plants_are_found_as_the_nightly_sweep_counts() {
     let cases = [
-        (Plant::SkipCatchUp, 3, 208_080_034..208_080_035, true),
-        (Plant::ForgetAsker, 3, 50..60, true),
+        (Plant::SkipCatchUp, 3, 16..17, true),
+        (Plant::ForgetAsker, 3, 339..340, true),
         (Plant::NameNobody, 3, 208_071_081..208_071_082, true),
-        (Plant::StaleAttempt, 3, 208_080_207..208_080_208, true),
+        (Plant::StaleAttempt, 3, 13..14, true),
     ];
     for (plant, n, seeds, crashes) in cases {
         let mut item_26 = Vec::new();
@@ -908,13 +907,14 @@ fn plants_are_found_as_the_nightly_sweep_counts() {
 
 /// Plants that only `growth_counts` ran, which asserts nothing: a worker
 /// that advertises its voter's pin before a majority granted it leaves a
-/// worker of seed 208073818 of five asking that set untold, where without
-/// the bug it is told (one seed in 10,000 since a refusal for an epoch
+/// worker of seed 6363 of five asking that set untold, where without the
+/// bug it is told (one seed in 10,000 since a refusal for an epoch
 /// names the set; the scripted tests of `votes` show it directly, and a
 /// move into the set of another lineage, which the sweep no longer
 /// reaches). A voter that keeps a first pin a majority of its
-/// set refused leaves seed 208080156's workers 1 and 2 of four waiting
-/// untold, where without the bug they are told of a worker gone for good.
+/// set refused leaves seed 836's worker 1 of four waiting untold, where
+/// without the bug it uses the one set, and only worker 2, gone for good,
+/// does not.
 /// A start that has not caught up and asks only whom its own admission
 /// lists, not whom its earlier start asked, splits seed 208072460 of four;
 /// and joins while a worker is down end seed 208070180 of four as item 26.
@@ -927,12 +927,12 @@ fn plants_only_counted_are_found() {
     assert_eq!(ended(208_070_180, 4, true, Plant::None).end(), End::Whole);
     let end = ended(208_070_180, 4, true, Plant::BreakRule).end();
     assert!(matches!(end, End::Item26(_)), "{end:?}");
-    let end = ended(208_073_818, 5, true, Plant::None).end();
+    let end = ended(6_363, 5, true, Plant::None).end();
     assert!(matches!(end, End::Told(_)), "{end:?}");
-    let end = ended(208_073_818, 5, true, Plant::AdvertiseUncertified).end();
+    let end = ended(6_363, 5, true, Plant::AdvertiseUncertified).end();
     assert!(matches!(end, End::Untold(_)), "{end:?}");
-    let end = ended(208_080_156, 4, true, Plant::None).end();
+    let end = ended(836, 4, true, Plant::None).end();
     assert!(matches!(end, End::Told(_)), "{end:?}");
-    let end = ended(208_080_156, 4, true, Plant::KeepDeadPin).end();
+    let end = ended(836, 4, true, Plant::KeepDeadPin).end();
     assert!(matches!(end, End::Untold(_)), "{end:?}");
 }
