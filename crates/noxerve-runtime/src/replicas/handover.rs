@@ -114,7 +114,13 @@ impl Replicas {
             let Ok(config) = Self::config_of(name, &set) else {
                 return false;
             };
-            let Ok(epoch) = self.fence(mesh, name, key, &config, None).await else {
+            // The increment of the key's counter, if one is needed, ends
+            // the same way.
+            let epoch = tokio::select! {
+                epoch = self.fence(mesh, name, key, &config, None) => epoch.ok(),
+                _ = self.out_of_reach_by(mesh, name, &set, false, true) => None,
+            };
+            let Some(epoch) = epoch else {
                 return false;
             };
             let ranking = self.ranking(mesh, name, key, &set);

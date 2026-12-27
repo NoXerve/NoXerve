@@ -483,9 +483,9 @@ fn an_attempt_reaches_voters_through_another_worker() {
     }
 }
 
-/// A link takes no more frames, and does not count as closed yet: a request
-/// to a voter that comes just then goes over a new link, and only a voter
-/// that no link reaches is reported.
+/// A link takes no more frames: the frame that finds its writer ended
+/// closes it for good, and a request to a voter that comes just then goes
+/// over a new link. Only a voter that no link reaches is reported.
 #[test]
 fn a_request_goes_over_a_new_link_when_its_link_closes() {
     let announcement = || HoldFrame {
@@ -531,14 +531,14 @@ fn a_request_goes_over_a_new_link_when_its_link_closes() {
                         let _ = sent.send(());
                     });
                     match link.post_then(&Frame::Hold(announcement()), Some(sent)) {
-                        Err(_) if !link.is_closed() => {
+                        Err(_) => {
+                            assert!(link.is_closed(), "seed {seed}: a link that took no frame");
                             met += 1;
                             let failed = failed.clone();
                             let told = move || failed.store(true, Ordering::Relaxed);
                             (one.mesh()).send_hold(two, announcement(), Some(Box::new(told)));
                             break;
                         }
-                        Err(_) => break,
                         Ok(()) => {
                             let out = written.await.is_ok();
                             assert!(!out, "seed {seed}: a frame went out on a way that broke");
