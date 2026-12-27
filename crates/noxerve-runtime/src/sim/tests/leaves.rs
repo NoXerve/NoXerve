@@ -93,3 +93,177 @@ impl Group {
         }
     }
 }
+
+/// Register keys that a worker wrote by compare-and-set, and that another
+/// worker read, are read by every worker that stays, as soon as it hears
+/// that the writer left and again once the leave is over, and once another
+/// worker has joined, since at least two of each key's three replicas
+/// stay. In groups of three and of four workers.
+#[test]
+fn a_register_that_a_worker_that_left_wrote_is_read_by_those_that_stay() {
+    let (seeds, _) = seeds();
+    for seed in seeds {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(group.clone().reads_after_a_leave(3 + seed % 2, false));
+    }
+}
+
+/// The same, with keys that the writer first read as soon as it joined,
+/// while the group held only the first worker and itself. Once the others
+/// have joined, each key still has three replicas to keep, and two of them
+/// stay when the writer leaves.
+#[test]
+fn a_register_first_used_by_two_workers_is_read_once_one_of_them_left() {
+    let (seeds, _) = seeds();
+    for seed in seeds {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(group.clone().reads_after_a_leave(3 + seed % 2, true));
+    }
+}
+
+impl Group {
+    /// Workers 1 to `n` start; if `early`, worker 2 first reads the keys
+    /// once it sees worker 1, before the others start. Worker 2 writes the
+    /// keys by compare-and-set and worker 1 reads them. Worker 2 leaves;
+    /// each worker that stays reads them as soon as it hears it, and again
+    /// once the leave is over. A worker joins, and once each has heard
+    /// that, each reads them again.
+    async fn reads_after_a_leave(self, n: u64, early: bool) {
+        let keys: Vec<String> = (0..8).map(|i| format!("key {i}")).collect();
+        let first = if early { 2 } else { n };
+        for machine in 1..=first {
+            self.start(machine).await;
+        }
+        if early {
+            self.see_each_other(&[1, 2]).await;
+            let marks = self.worker(2).expect("worker 2").register("marks").unwrap();
+            for key in &keys {
+                let found = marks.get(key.as_bytes()).await;
+                assert!(matches!(found, Ok(None)), "seed {}: {found:?}", self.seed);
+            }
+            self.befell("worker 2 read every key, with worker 1 alone besides");
+            for machine in 3..=n {
+                self.start(machine).await;
+            }
+        }
+        let all: Vec<u64> = (1..=n).collect();
+        self.see_each_other(&all).await;
+        let writer = self.worker(2).expect("worker 2");
+        let marks = writer.register("marks").unwrap();
+        for key in &keys {
+            let value = Value::Text(key.clone());
+            let swap = marks.compare_and_set(key.as_bytes(), None, Some(&value), vec![]);
+            let swap = swap.await;
+            assert!(
+                matches!(swap, Ok(Swap::Done)),
+                "seed {}: {swap:?}",
+                self.seed
+            );
+        }
+        self.befell("worker 2 wrote every key");
+        let failed = self.read_on(&[1], &keys, "before the leave").await;
+        assert!(failed.is_empty(), "seed {}: {failed:#?}", self.seed);
+
+        let stay: Vec<u64> = (1..=n).filter(|&m| m != 2).collect();
+        let gone = writer.id();
+        let (told, mut on_leave) = tokio::sync::mpsc::unbounded_channel();
+        for &m in &stay {
+            let worker = self.worker(m).expect("a worker");
+            let (mut events, keys, told) = (worker.events(), keys.clone(), told.clone());
+            self.world.spawn(async move {
+                wait_for(&mut events, || !worker.peers().contains(&gone)).await;
+                let _ = told.send(reads(m, &worker, &keys).await);
+            });
+        }
+        drop(told);
+        self.stop(2).await;
+        let mut failed = Vec::new();
+        while let Some(reads) = on_leave.recv().await {
+            failed.extend(reads.into_iter().map(|f| format!("on the leave: {f}")));
+        }
+        failed.extend(self.read_on(&stay, &keys, "after the leave").await);
+
+        let joiner = n + 1;
+        let mut heard: Vec<_> = stay
+            .iter()
+            .map(|&m| self.worker(m).expect("a worker").events())
+            .collect();
+        self.start(joiner).await;
+        let joined = self.worker(joiner).expect("the joiner").id();
+        for (events, &m) in heard.iter_mut().zip(&stay) {
+            let worker = self.worker(m).expect("a worker");
+            wait_for(events, || worker.peers().contains(&joined)).await;
+        }
+        let mut now: Vec<u64> = stay.clone();
+        now.push(joiner);
+        self.see_each_other(&now).await;
+        failed.extend(self.read_on(&now, &keys, "after the join").await);
+        assert!(
+            failed.is_empty(),
+            "seed {}, {:?}: reads failed: {failed:#?}",
+            self.seed,
+            self.world.now()
+        );
+    }
+
+    /// Waits, by their events, until each worker of `machines` sees all of
+    /// them.
+    async fn see_each_other(&self, machines: &[u64]) {
+        let workers: Vec<Worker> = machines
+            .iter()
+            .map(|&m| self.worker(m).expect("a worker"))
+            .collect();
+        let ids: Vec<WorkerId> = workers.iter().map(Worker::id).collect();
+        for worker in &workers {
+            let mut events = worker.events();
+            wait_for(&mut events, || {
+                ids.iter().all(|id| worker.peers().contains(id))
+            })
+            .await;
+        }
+    }
+
+    /// Each worker of `machines` reads every key of `keys`, and finds what
+    /// worker 2 wrote there. Gives the reads that failed, `when` first.
+    async fn read_on(&self, machines: &[u64], keys: &[String], when: &str) -> Vec<String> {
+        self.befell(&format!("machines {machines:?} read, {when}"));
+        let mut failed = Vec::new();
+        for &m in machines {
+            let worker = self.worker(m).expect("a worker");
+            let reads = reads(m, &worker, keys).await;
+            failed.extend(reads.into_iter().map(|f| format!("{when}: {f}")));
+        }
+        failed
+    }
+}
+
+/// `worker`, of machine `m`, reads every key of `keys`, and finds the key
+/// written there as text. Gives the reads that failed.
+async fn reads(m: u64, worker: &Worker, keys: &[String]) -> Vec<String> {
+    let marks = worker.register("marks").unwrap();
+    let mut failed = Vec::new();
+    for key in keys {
+        match marks.get(key.as_bytes()).await {
+            Ok(found) => assert_eq!(found.map(|r| r.value), Some(Value::Text(key.clone()))),
+            Err(f) => failed.push(format!("machine {m} ({}), {key}: {f:?}", worker.id())),
+        }
+    }
+    failed
+}
+
+/// Waits on `events` until `ready` holds. It is checked first, and again
+/// after each event, so a change that came before the wait is not missed.
+async fn wait_for(
+    events: &mut tokio::sync::broadcast::Receiver<crate::Event>,
+    ready: impl Fn() -> bool,
+) {
+    use tokio::sync::broadcast::error::RecvError;
+    while !ready() {
+        match events.recv().await {
+            Ok(_) | Err(RecvError::Lagged(_)) => {}
+            Err(RecvError::Closed) => panic!("the worker stopped while the test waited"),
+        }
+    }
+}
