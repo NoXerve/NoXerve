@@ -367,6 +367,49 @@ pub(super) fn frames() -> Vec<(&'static str, Frame)> {
             ),
         ),
         (
+            "register-requests of a worker that leaves: queries of two keys",
+            state(
+                "counter",
+                StateMessage::RegisterRequests(
+                    [b"j", b"k"]
+                        .map(|key| RegisterBatched {
+                            key: key.to_vec(),
+                            set: vec![10, 20, 30],
+                            request: RegisterRequest::Query { id: ID, epoch: 4 },
+                        })
+                        .to_vec(),
+                ),
+            ),
+        ),
+        (
+            "register-replies to a worker that leaves: fenced for one key, recovering for the other",
+            state(
+                "counter",
+                StateMessage::RegisterReplies(vec![
+                    RegisterAnswered {
+                        key: b"j".to_vec(),
+                        reply: RegisterReply {
+                            id: ID,
+                            incarnation: 2,
+                            recovered: Vec::new(),
+                            from: Vec::new(),
+                            answer: RegisterAnswer::Fenced { epoch: 5 },
+                        },
+                    },
+                    RegisterAnswered {
+                        key: b"k".to_vec(),
+                        reply: RegisterReply {
+                            id: ID,
+                            incarnation: 3,
+                            recovered: Vec::new(),
+                            from: Vec::new(),
+                            answer: RegisterAnswer::Recovering {},
+                        },
+                    },
+                ]),
+            ),
+        ),
+        (
             "epoch-request store under a compare-and-set's ballot",
             state(
                 "counter",

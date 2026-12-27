@@ -25,9 +25,10 @@ use noxerve_runtime::wire::{
     HoldHolder, HoldKey, HoldMessage, HoldMoveCertificate, HoldMoveReply, HoldMoveRequest,
     HoldMoveSeal, HoldPeer, HoldProof, HoldRecovery, HoldRecoveryAnswer, HoldRefusal, HoldReply,
     HoldRequest, HoldRound, HoldSeal, HoldTenure, HoldToken, HoldVote, Invoke, LocalHold,
-    LocalHoldAnswer, LocalHoldOp, LocalHoldReply, MapEntry, Recovered, RegisterAnswer, RegisterId,
-    RegisterRecord, RegisterReply, RegisterRequest, RegisterSeal, RegisterTag, RelayHeld, Root,
-    Start, StartGone, StateFrame, StateMessage, Target, WatchStart,
+    LocalHoldAnswer, LocalHoldOp, LocalHoldReply, MapEntry, Recovered, RegisterAnswer,
+    RegisterAnswered, RegisterBatched, RegisterId, RegisterRecord, RegisterReply, RegisterRequest,
+    RegisterSeal, RegisterTag, RelayHeld, Root, Start, StartGone, StateFrame, StateMessage, Target,
+    WatchStart,
 };
 use noxerve_runtime::{PROOF_LABEL, PeerId, SharedSecret, Side, Value};
 use serde_json::{Value as Json, json};

@@ -466,13 +466,35 @@ impl Replicas {
     /// them come back. Gives what the program is told, which names those
     /// out of the view.
     pub(super) async fn out_of_reach(&self, mesh: &Mesh, name: &str, set: &[WorkerId]) -> Failure {
+        self.out_of_reach_of(mesh, name, set, false).await
+    }
+
+    /// As [`out_of_reach`](Self::out_of_reach), with this worker counted
+    /// out of `set` if it `leaves`.
+    pub(super) async fn out_of_reach_of(
+        &self,
+        mesh: &Mesh,
+        name: &str,
+        set: &[WorkerId],
+        leaves: bool,
+    ) -> Failure {
         let down = self
             .when_viewed(mesh, |members| {
                 let out = |w: &WorkerId| *w != self.me && !members.contains(w);
                 let down: Vec<WorkerId> = set.iter().copied().filter(out).collect();
-                (set.len() - down.len() <= set.len() / 2).then_some(down)
+                let me = usize::from(leaves && set.contains(&self.me));
+                (set.len() - down.len() - me <= set.len() / 2).then_some(down)
             })
             .await;
+        if leaves {
+            return Failure::new(
+                FailureKind::Unavailable,
+                format!(
+                    "this worker leaves, and the set {set:?} of [state.{name}] has no majority \
+                     without it: workers {down:?} are out of its view"
+                ),
+            );
+        }
         Failure::new(
             FailureKind::Unavailable,
             format!(

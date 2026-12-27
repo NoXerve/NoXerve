@@ -123,6 +123,28 @@ fn a_register_first_used_by_two_workers_is_read_once_one_of_them_left() {
     }
 }
 
+/// A worker that leaves while a register key's set has no majority without
+/// it, and no other worker is there to grow the set to, leaves
+/// incomplete, and its program is told: two workers, whose key is on both,
+/// and one leaves.
+#[test]
+fn a_worker_whose_register_has_no_majority_without_it_leaves_incomplete() {
+    let world = World::new(0);
+    let group = Group::new(0, &world);
+    world.run(async move {
+        for machine in 1..=2 {
+            group.start(machine).await;
+        }
+        group.see_each_other(&[1, 2]).await;
+        let marks = group.worker(2).unwrap().register("marks").unwrap();
+        let value = Value::Text("a mark".into());
+        let swap = marks.compare_and_set(b"key", None, Some(&value), vec![]);
+        let swap = swap.await;
+        assert!(matches!(swap, Ok(Swap::Done)), "{swap:?}");
+        assert_eq!(group.stop(2).await, Some(Handover::Incomplete));
+    });
+}
+
 /// A worker that still owes a catch-up its complete answer when it leaves
 /// says no goodbye. Its handover is incomplete, and the others hear that
 /// it failed, as of a worker that is down, so the catch-up that waits for

@@ -21,17 +21,21 @@ use crate::wire::{MapEntry, StateFrame, StateMessage};
 /// them over. An entry larger than that has a frame of its own.
 const PIECE: usize = 256 * 1024;
 
-/// What became of what only a worker that left held, the `map` entries
-/// and the complete answers it owed to workers that catch up.
+/// What became of what only a worker that left held: the `map` entries,
+/// its register replicas, and the complete answers it owed to workers
+/// that catch up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Handover {
     /// A worker that stays holds everything this worker held, or this
-    /// worker held nothing, and it owed no catch-up an answer.
+    /// worker held nothing; each register key whose set holds this worker
+    /// has a majority of its set without it that holds its value; and it
+    /// owed no catch-up an answer.
     Complete,
     /// No worker that stays was found to hold everything this worker held
     /// (it was alone, the others left too, or none could be reached), or a
-    /// catch-up still waited for its complete answer, and it left with no
-    /// goodbye. What only this worker held is gone.
+    /// register key's set has no majority without it, or a catch-up still
+    /// waited for its complete answer, and it left with no goodbye. What
+    /// only this worker held is gone, and such a key stays unavailable.
     Incomplete,
 }
 
@@ -123,12 +127,33 @@ impl Mesh {
         for hold in self.holds.values() {
             hold.hand_off(self).await;
         }
-        let mut handover = hand_over(self).await;
+        // From here on the worker takes no writes; its maps and its
+        // register keys are handed over side by side.
+        self.leaving.begin();
+        // A start that a later one passed hands nothing over: its worker
+        // stays.
+        let registers = async {
+            match self.is_passed() {
+                true => BTreeMap::new(),
+                false => self.state.hand_over_registers(self).await,
+            }
+        };
+        let (mut handover, missed) = tokio::join!(hand_over(self), registers);
         if handover == Handover::Incomplete {
             self.fault(
                 "the worker leaves, and no worker that stays is known to hold the entries of its maps"
                     .into(),
             );
+        }
+        if !missed.is_empty() {
+            handover = Handover::Incomplete;
+            let counts: Vec<String> = (missed.iter())
+                .map(|(name, count)| format!("{count} of register [state.{name}]"))
+                .collect();
+            self.fault(format!(
+                "the worker leaves, and these keys have no majority of their set without it: {}",
+                counts.join(", ")
+            ));
         }
         // A catch-up that waits for this worker lets it go on its goodbye,
         // so the goodbye says that it answered every catch-up question it

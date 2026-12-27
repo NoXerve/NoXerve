@@ -696,6 +696,9 @@ CHECKS = {
     "busy-without-event": FAILS_ON_SEED_1
     + "-p noxerve-runtime --lib -- --exact "
     "sim::tests::relayed::a_question_every_relay_refused_busy_goes_again_once_a_place_frees",
+    "leave-without-register-handover": FAILS
+    + "-p noxerve-runtime --lib -- --exact "
+    "sim::tests::leaves::a_worker_whose_register_has_no_majority_without_it_leaves_incomplete",
     "a-turn-each": FAILS_ON_SEED_1
     + "-p noxerve-runtime --lib -- --exact "
     "sim::tests::relayed::callers_to_one_member_share_one_open",

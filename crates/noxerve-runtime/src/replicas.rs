@@ -65,6 +65,7 @@ mod convert;
 #[cfg(test)]
 mod fence_tests;
 mod growth;
+mod handover;
 mod listing;
 mod nearby;
 pub(crate) mod resolve;
@@ -254,6 +255,8 @@ pub(crate) struct Replicas {
     /// The growths this worker runs, one at a time for a key, and how far
     /// each is.
     growths: Mutex<BTreeMap<RegisterKey, growth::Growing>>,
+    /// The register requests a worker that leaves has queued, by peer.
+    batches: handover::Batches,
     /// Told each time the view changes, to the waits that end on it.
     pub(crate) viewed: tokio::sync::Notify,
     /// The growths this worker runs now, and the most it ran at a time.
@@ -408,6 +411,7 @@ impl Replicas {
             restoring: Mutex::new(BTreeSet::new()),
             confirming: Mutex::new(BTreeMap::new()),
             growths: Mutex::new(BTreeMap::new()),
+            batches: handover::Batches::default(),
             viewed: tokio::sync::Notify::new(),
             #[cfg(test)]
             growing: Default::default(),
@@ -1480,7 +1484,10 @@ impl Replicas {
                 (op.insert(started), out)
             };
             running.set_ranking(self.ranking(mesh, name, key, &set));
-            match self.drive(mesh, name, key, running, out, deadline).await? {
+            match self
+                .drive(mesh, name, key, running, out, Some(deadline))
+                .await?
+            {
                 outcome @ (Outcome::Pinned { .. } | Outcome::Moving { .. }) => {
                     if let Outcome::Moving { to } = &outcome {
                         moving = Some(to.clone());
@@ -1532,14 +1539,29 @@ impl Replicas {
         key: &[u8],
         set: &[WorkerId],
     ) -> Option<Vec<WorkerId>> {
+        self.growth_of(mesh, name, key, set, false)
+    }
+
+    /// As [`growth`](Self::growth), with this worker counted out of `set`
+    /// if `leaves`: the growth of a worker that leaves restores the count
+    /// without it.
+    fn growth_of(
+        &self,
+        mesh: &Mesh,
+        name: &str,
+        key: &[u8],
+        set: &[WorkerId],
+        leaves: bool,
+    ) -> Option<Vec<WorkerId>> {
         let outside = mesh.pins(|p| p.outside(set));
-        let k = mesh.declared_replicas().min(set.len() + outside.len());
-        if set.len() >= k {
+        let live = set.len() - usize::from(leaves && set.contains(&self.me));
+        let k = mesh.declared_replicas().min(live + outside.len());
+        if live >= k {
             return None;
         }
         let domain = format!("{}/state/{name}", mesh.service());
         let mut to = set.to_vec();
-        to.extend(mesh.place_among(outside, domain.as_bytes(), key, k - set.len()));
+        to.extend(mesh.place_among(outside, domain.as_bytes(), key, k - live));
         to.sort_unstable();
         Some(to)
     }
@@ -1572,7 +1594,10 @@ impl Replicas {
     }
 
     /// Drives `op`, which sent `out`, on its set until it ends, and
-    /// raises the largest epoch known for the key to the operation's.
+    /// raises the largest epoch known for the key to the operation's. With
+    /// no `deadline`, it is the handover of a worker that leaves: it asks
+    /// every replica but this worker's own, and fails once the view shows
+    /// that the others cannot form a majority of the set.
     async fn drive(
         &self,
         mesh: &Arc<Mesh>,
@@ -1580,7 +1605,7 @@ impl Replicas {
         key: &[u8],
         op: &mut Operation<Vec<u8>>,
         out: Outgoing<Vec<u8>>,
-        deadline: Deadline,
+        deadline: Option<Deadline>,
     ) -> Result<Outcome<Vec<u8>>, Failure> {
         let op_no = op.id().op;
         let (tx, mut replies) = mpsc::unbounded_channel();
@@ -1589,7 +1614,11 @@ impl Replicas {
             .expect("operations lock")
             .insert(op_no, tx.clone());
         let k = (name.to_string(), key.to_vec());
-        let send = |set: &[WorkerId], out: Outgoing<Vec<u8>>| {
+        let leaves = deadline.is_none();
+        let send = |set: &[WorkerId], mut out: Outgoing<Vec<u8>>| {
+            if leaves {
+                out.retain(|(to, _)| *to != self.me);
+            }
             self.send_requests(mesh, &k, set, out, &tx);
         };
         send(op.config().replicas(), out);
@@ -1597,6 +1626,19 @@ impl Replicas {
             if let Some(outcome) = op.outcome() {
                 break Ok(outcome.clone());
             }
+            let set = op.config().replicas().to_vec();
+            let reach = async {
+                match deadline {
+                    Some(deadline) => mesh.driver.until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let without_me = async {
+                match deadline {
+                    Some(_) => std::future::pending().await,
+                    None => self.out_of_reach_of(mesh, name, &set, true).await,
+                }
+            };
             tokio::select! {
                 biased;
                 reply = replies.recv() => match reply {
@@ -1614,9 +1656,10 @@ impl Replicas {
                 } else {
                     break Err(Failure::new(FailureKind::Unavailable, "stopped"));
                 },
-                () = mesh.driver.until(deadline) => {
+                () = reach => {
                     break Err(self.unanswered(mesh, name, op));
                 }
+                failure = without_me => break Err(failure),
             }
         };
         {
@@ -1652,6 +1695,9 @@ impl Replicas {
                         let _ = replies.send((this.me, reply));
                     }
                 });
+            } else if mesh.leaving.begun() {
+                // A worker that leaves hands its keys over in batches.
+                self.batch(mesh, to, k, set, request_to_wire(request));
             } else {
                 mesh.send_state(
                     to,
@@ -2277,32 +2323,43 @@ impl Replicas {
             StateMessage::EpochReply { reply, .. } => {
                 self.route_epoch_reply(link.worker, epoch_reply_from_wire(reply));
             }
-            StateMessage::RegisterReply { reply, .. } => {
-                if let wire::RegisterAnswer::Record { record, .. } = &reply.answer
-                    && !record.is_well_formed()
-                {
-                    return;
-                }
-                let reply = reply_from_wire(reply);
-                let named = match &reply.answer {
-                    Answer::Pinned { set }
-                    | Answer::Moving { to: set }
-                    | Answer::Sealed { to: set, .. } => set.as_slice(),
-                    _ => &[],
-                };
-                if !ascending(named) || !ascending(&reply.from) {
-                    return;
-                }
-                let id = reply.id;
-                // A reply to an earlier start of this worker answers
-                // nothing that runs now.
-                if id.incarnation != self.incarnation {
-                    return;
-                }
-                if let Some(tx) = self.operations.lock().expect("operations lock").get(&id.op) {
-                    let _ = tx.send((link.worker, reply));
+            StateMessage::RegisterRequests(batch) => {
+                self.answer_batch(mesh, link, name, batch);
+            }
+            StateMessage::RegisterReplies(replies) => {
+                for answered in replies {
+                    self.take_reply(link, answered.reply);
                 }
             }
+            StateMessage::RegisterReply { reply, .. } => self.take_reply(link, reply),
+        }
+    }
+
+    /// Hands a replica's reply to the operation that it answers.
+    fn take_reply(&self, link: &Link, reply: wire::RegisterReply) {
+        if let wire::RegisterAnswer::Record { record, .. } = &reply.answer
+            && !record.is_well_formed()
+        {
+            return;
+        }
+        let reply = reply_from_wire(reply);
+        let named = match &reply.answer {
+            Answer::Pinned { set }
+            | Answer::Moving { to: set }
+            | Answer::Sealed { to: set, .. } => set.as_slice(),
+            _ => &[],
+        };
+        if !ascending(named) || !ascending(&reply.from) {
+            return;
+        }
+        let id = reply.id;
+        // A reply to an earlier start of this worker answers nothing that
+        // runs now.
+        if id.incarnation != self.incarnation {
+            return;
+        }
+        if let Some(tx) = self.operations.lock().expect("operations lock").get(&id.op) {
+            let _ = tx.send((link.worker, reply));
         }
     }
 

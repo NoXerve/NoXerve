@@ -197,6 +197,14 @@ PLANTS |= {
             f"            if !{on('busy-without-event')} {{ mesh.step_pins(crate::machines::pins::Input::Freed); }}\n",
         )
     ],
+    "leave-without-register-handover": [
+        (
+            RUNTIME + "mesh/leave.rs",
+            "                false => self.state.hand_over_registers(self).await,\n",
+            f"                false if {on('leave-without-register-handover')} => BTreeMap::new(),\n"
+            "                false => self.state.hand_over_registers(self).await,\n",
+        )
+    ],
     "a-turn-each": [
         (
             RUNTIME + "mesh/relay/attempt.rs",

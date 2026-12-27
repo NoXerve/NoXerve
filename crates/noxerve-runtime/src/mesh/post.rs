@@ -131,6 +131,11 @@ fn about(frame: &Frame) -> About {
                     id.to_be_bytes().to_vec(),
                     Program,
                 ),
+                StateMessage::RegisterRequests(_) | StateMessage::RegisterReplies(_) => (
+                    format!("a batch of messages about keys of [state.{name}]"),
+                    vec![],
+                    Program,
+                ),
                 StateMessage::MapDigest(_)
                 | StateMessage::MapHandOver { .. }
                 | StateMessage::MapHeld { .. }

@@ -298,6 +298,8 @@ fn state(message: &StateMessage) -> (&'static str, &'static str) {
         | StateMessage::WatchClose { .. } => ("map", "watch"),
         StateMessage::RegisterRequest { .. } => ("register", "request"),
         StateMessage::RegisterReply { .. } => ("register", "reply"),
+        StateMessage::RegisterRequests(_) => ("register", "requests"),
+        StateMessage::RegisterReplies(_) => ("register", "replies"),
         StateMessage::EpochRequest { .. } => ("register", "epoch request"),
         StateMessage::EpochReply { .. } => ("register", "epoch reply"),
     }

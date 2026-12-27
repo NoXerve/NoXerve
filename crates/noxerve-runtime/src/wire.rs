@@ -524,6 +524,14 @@ pub enum StateMessage {
         /// The reply.
         reply: RegisterReply,
     },
+    /// `register`: requests of a worker that leaves, for many keys at once,
+    /// each as a [`StateMessage::RegisterRequest`] carries it. Answered
+    /// with [`StateMessage::RegisterReplies`].
+    RegisterRequests(Vec<RegisterBatched>),
+    /// `register`: the replies to the requests of one
+    /// [`StateMessage::RegisterRequests`] that the replicas answered, in
+    /// one or more frames.
+    RegisterReplies(Vec<RegisterAnswered>),
     /// The epoch counter of a register key: a request to a replica.
     EpochRequest {
         /// The register's key.
@@ -540,6 +548,31 @@ pub enum StateMessage {
         /// The reply.
         reply: EpochReply,
     },
+}
+
+/// One request of a [`StateMessage::RegisterRequests`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct RegisterBatched {
+    /// The register's key.
+    #[serde(with = "plain_bytes")]
+    pub key: Vec<u8>,
+    /// The key's replica set as the sender knows it, sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub set: Vec<WorkerId>,
+    /// The request.
+    pub request: RegisterRequest,
+}
+
+/// One reply of a [`StateMessage::RegisterReplies`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct RegisterAnswered {
+    /// The register's key.
+    #[serde(with = "plain_bytes")]
+    pub key: Vec<u8>,
+    /// The reply.
+    pub reply: RegisterReply,
 }
 
 /// An epoch: its number, the worker that made it and that worker's
