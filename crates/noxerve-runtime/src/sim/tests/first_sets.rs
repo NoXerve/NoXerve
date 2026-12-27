@@ -4,6 +4,7 @@
 //! quorum holds the value.
 
 use super::*;
+use crate::Health;
 
 /// The replicas of a key, if the group has as many workers.
 const REPLICAS: usize = 5;
@@ -82,7 +83,10 @@ impl Group {
     }
 
     /// Worker 2 cannot store that it has seen worker 3, as the key is first
-    /// used on the three of them.
+    /// used on the three of them. It says it is degraded while the store
+    /// fails. Once its disk works again, it stores it on its next round of
+    /// membership, answers the catch-up of 3 that it held back, and says it
+    /// serves again.
     async fn a_full_disk(self) {
         let world = &self.world;
         let pinned = |m| {
@@ -104,8 +108,15 @@ impl Group {
         let marks = |m| self.worker(m).unwrap().register("marks").unwrap();
         let _ = marks(2).put(b"k", &Value::Int(1), vec![]).await;
         assert_eq!(pinned(2), 0, "seed {}: it would forget worker 3", self.seed);
+        let health = || self.worker(2).unwrap().health();
+        self.until("worker 2 says it is degraded", || {
+            health() == Health::Degraded
+        })
+        .await;
         world.fail_writes(|_, _| false);
         self.know_the_pins(&[1, 2, 3]).await;
+        self.until("worker 2 serves again", || health() == Health::Serving)
+            .await;
         marks(2).put(b"k", &Value::Int(2), vec![]).await.unwrap();
         assert_eq!(pinned(2), 3, "seed {}", self.seed);
     }

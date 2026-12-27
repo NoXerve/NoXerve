@@ -7,10 +7,10 @@
 //! worker storage of its own; the driver's platform says which one a worker
 //! has ([`crate::driver::Platform::storage`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Result, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 mod lock;
 
@@ -174,6 +174,82 @@ impl StoragePath {
     /// [`Storage::close`], for the whole storage the path is in.
     pub(crate) fn close(&self) {
         self.storage.close();
+    }
+}
+
+/// The durable stores of one worker that failed, each until it is stored
+/// again. A store that fails is named here with how to try it again, and
+/// what waits for it is held back with it. The worker tries each again on
+/// each membership round, the one rhythm it keeps, and a store that comes
+/// back, by that try or any other, lets go of what it held back. While one
+/// fails, the worker says it is degraded.
+pub(crate) struct Failing<C> {
+    stores: Mutex<BTreeMap<&'static str, Failed<C>>>,
+}
+
+/// What is held back until a store comes back.
+pub(crate) type HeldBack = Box<dyn FnOnce() + Send>;
+
+/// One store that failed.
+struct Failed<C> {
+    /// Tries it again.
+    again: fn(&C),
+    held: Vec<HeldBack>,
+}
+
+impl<C> Default for Failing<C> {
+    fn default() -> Self {
+        Self {
+            stores: Mutex::new(BTreeMap::new()),
+        }
+    }
+}
+
+impl<C> Failing<C> {
+    /// The store `name` failed, and `again` tries it again.
+    pub(crate) fn failed(&self, name: &'static str, again: fn(&C)) {
+        let mut stores = self.stores.lock().expect("failing lock");
+        stores.entry(name).or_insert_with(|| Failed {
+            again,
+            held: Vec::new(),
+        });
+    }
+
+    /// The store `name` holds `then` back until it comes back. If it does
+    /// not fail, `then` is given back, to go at once.
+    pub(crate) fn hold_back(&self, name: &'static str, then: HeldBack) -> Option<HeldBack> {
+        let mut stores = self.stores.lock().expect("failing lock");
+        match stores.get_mut(name) {
+            Some(failed) => {
+                failed.held.push(then);
+                None
+            }
+            None => Some(then),
+        }
+    }
+
+    /// The store `name` succeeded: what it held back goes now.
+    pub(crate) fn stored(&self, name: &str) {
+        let failed = self.stores.lock().expect("failing lock").remove(name);
+        for then in failed.into_iter().flat_map(|f| f.held) {
+            then();
+        }
+    }
+
+    /// Tries every store that failed again.
+    pub(crate) fn retry(&self, on: &C) {
+        let agains: Vec<fn(&C)> = {
+            let stores = self.stores.lock().expect("failing lock");
+            stores.values().map(|f| f.again).collect()
+        };
+        for again in agains {
+            again(on);
+        }
+    }
+
+    /// Whether a store fails.
+    pub(crate) fn any(&self) -> bool {
+        !self.stores.lock().expect("failing lock").is_empty()
     }
 }
 

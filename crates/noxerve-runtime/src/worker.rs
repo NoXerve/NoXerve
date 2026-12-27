@@ -1717,9 +1717,10 @@ impl Worker {
 
     /// Announces how this worker is doing; the group sees it in
     /// [`PeerInfo::health`], and keyed work prefers healthier workers.
+    /// While one of the worker's durable stores fails, the group sees it
+    /// degraded at least.
     pub fn set_health(&self, health: Health) {
-        self.mesh()
-            .announce(crate::wire::META_HEALTH, health.meta());
+        self.mesh().set_health(health);
     }
 
     /// The `k` workers placement ranks first for `key`, as every member

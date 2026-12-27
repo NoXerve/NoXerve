@@ -274,6 +274,15 @@ PLANTS |= {
             f"                let answer = streams.stray(key) && !{on_runtime('drops-stray-data')};\n",
         )
     ],
+    # A durable store that failed is not tried again on the rounds of
+    # membership, and what it held back waits for good.
+    "forgets-a-failed-store": [
+        (
+            RUNTIME + "storage.rs",
+            "        for again in agains {\n",
+            f"        for again in agains.into_iter().filter(|_| !{on_runtime('forgets-a-failed-store')}) {{\n",
+        )
+    ],
     "no-successor-answer": [
         (
             RUNTIME + "joining/watch.rs",
@@ -629,6 +638,8 @@ CHECKS = {
     "mesh::relay::tests::closes::a_close_that_comes_before_the_bridge_ends_the_stream",
     "drops-stray-data": "! cargo test --release --locked -p noxerve-runtime --lib -- --exact "
     "mesh::relay::tests::closes::data_for_a_stream_nobody_holds_is_answered_with_one_close",
+    "forgets-a-failed-store": "! cargo test --release --locked -p noxerve-runtime --lib -- --exact "
+    "sim::tests::first_sets::a_worker_that_cannot_store_whom_it_knows_accepts_no_first_set",
     "tells-behind-past-an-open-tenure": "! cargo test --release --locked "
     "-p noxerve-replication --lib -- --exact "
     "hold::tests::waits::a_waiter_that_an_open_tenure_blocks_hears_no_behind && "

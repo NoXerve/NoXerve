@@ -458,8 +458,23 @@ impl Replicas {
                 worker: link.worker,
                 incarnation,
             });
-            if !this.record_losses(&mesh, of.as_slice()).await || !this.keeps_lists(&mesh) {
+            if !this.record_losses(&mesh, of.as_slice()).await {
                 return Self::cannot_answer(&mesh, &link, &question);
+            }
+            if !this.keeps_lists(&mesh) {
+                // Answered again once the workers known are stored.
+                Self::cannot_answer(&mesh, &link, &question);
+                this.kept.keep(link.worker, &link, question);
+                let (weak, asker) = (Arc::downgrade(&mesh), link.worker);
+                let push = Box::new(move || {
+                    if let Some(mesh) = weak.upgrade() {
+                        Self::push(&mesh, asker);
+                    }
+                });
+                if let Some(push) = mesh.stores.hold_back(super::KNOWN, push) {
+                    push();
+                }
+                return;
             }
             // A worker that lost its state may have held pins it cannot
             // list. One that joined without state held none.
@@ -521,8 +536,10 @@ impl Replicas {
 
     /// Answers `question` that this worker cannot answer, as it cannot
     /// read or store what it answers with: the answer is not complete,
-    /// names nothing, and no push follows. The asker asks again as a link
-    /// opens or closes, as to this worker's next start.
+    /// names nothing, and no push follows unless the question is kept
+    /// again, as for a store of the workers known that failed and is tried
+    /// again. The asker asks again as a link opens or closes, as to this
+    /// worker's next start.
     fn cannot_answer(mesh: &Mesh, link: &Link, question: &Question) {
         let asker = link.worker;
         mesh.state.kept.forget(asker);

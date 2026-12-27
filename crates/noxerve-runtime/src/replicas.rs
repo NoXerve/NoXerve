@@ -118,6 +118,9 @@ pub const RESEND_TICKS: u64 = 30;
 
 /// The file, among the registers' state, that keeps the universe.
 const UNIVERSE: &str = "universe";
+/// The store of the workers known, and of those not heard since a loss,
+/// as [`Mesh::stores`] names it.
+pub(crate) const KNOWN: &str = "the workers known";
 
 /// The file, among the registers' state, that records that this worker
 /// lost its state once: replicas it makes recover first.
@@ -795,12 +798,23 @@ impl Replicas {
         let stored = store();
         // A disk that fails is reported once, not with each request.
         let told = std::mem::replace(&mut kept.failed, stored.is_err());
-        if let Err(e) = stored
-            && !told
-        {
-            mesh.fault(format!("cannot store the workers known: {e}"));
+        drop(kept);
+        match stored {
+            Err(e) => {
+                if !told {
+                    mesh.fault(format!("cannot store the workers known: {e}"));
+                }
+                // Tried again on each round of membership until it is.
+                mesh.stores.failed(KNOWN, |mesh| {
+                    mesh.state.keeps_lists(mesh);
+                });
+                false
+            }
+            Ok(()) => {
+                mesh.stores.stored(KNOWN);
+                true
+            }
         }
-        !kept.failed
     }
 
     /// Stores what worker `from`, not heard since the loss until now, named.

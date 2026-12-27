@@ -89,7 +89,7 @@ use crate::wire::{
     Frame, Hello, HoldFrame, Invoke, LocalHold, LocalHoldAnswer, LocalHoldReply, MEMBERS, Refused,
     RefusedReason, Release, Reply, Returned, StateFrame, Target,
 };
-use crate::worker::{Admit, Decision, Detail, Event, OnEvent, PeerInfo};
+use crate::worker::{Admit, Decision, Detail, Event, Health, OnEvent, PeerInfo};
 
 /// How long a call waits by default.
 pub const CALL_DEADLINE: Duration = Duration::from_secs(10);
@@ -207,6 +207,12 @@ pub(crate) struct Mesh {
     secret: Option<SharedSecret>,
     detail: Mutex<Detail>,
     announced: Mutex<BTreeMap<String, String>>,
+    /// How this worker's program says it is doing, and whether this worker
+    /// said last that one of its stores fails.
+    health: Mutex<(Health, bool)>,
+    /// This worker's durable stores that failed, until each is stored
+    /// again.
+    pub(crate) stores: crate::storage::Failing<Mesh>,
     /// The calls and invocations this worker is running.
     pub(crate) in_flight: crate::nodes::InFlight,
     addrs: Mutex<Vec<String>>,
@@ -356,6 +362,11 @@ impl Mesh {
             credential: config.credential,
             secret: config.secret,
             detail: Mutex::new(config.detail),
+            health: Mutex::new((
+                Health::of_meta(config.announced.get(wire::META_HEALTH).map(String::as_str)),
+                false,
+            )),
+            stores: crate::storage::Failing::default(),
             announced: Mutex::new(config.announced),
             in_flight: Default::default(),
             addrs: Mutex::new(Vec::new()),
@@ -586,6 +597,28 @@ impl Mesh {
                 .collect()
         })
         .unwrap_or_default()
+    }
+
+    /// Announces how this worker is doing, as its program says, and degraded
+    /// at least while one of its durable stores fails, so that the group's
+    /// placement and routing see it.
+    pub(crate) fn announce_health(self: &Arc<Self>) {
+        let failing = self.stores.any();
+        let health = {
+            let mut health = self.health.lock().expect("health lock");
+            health.1 = failing;
+            match failing {
+                true => health.0.max(Health::Degraded),
+                false => health.0,
+            }
+        };
+        self.announce(wire::META_HEALTH, health.meta());
+    }
+
+    /// The program says how this worker is doing.
+    pub(crate) fn set_health(self: &Arc<Self>, health: Health) {
+        self.health.lock().expect("health lock").0 = health;
+        self.announce_health();
     }
 
     /// Reports a fault to the program; what a worker that has left could
@@ -1344,6 +1377,10 @@ impl Mesh {
                 }
                 view::Output::Round => {
                     self.leaving.rounds.send_modify(|n| *n += 1);
+                    self.stores.retry(self);
+                    if self.stores.any() != self.health.lock().expect("health lock").1 {
+                        self.announce_health();
+                    }
                     self.refresh_via();
                     for hold in self.holds.values() {
                         hold.heartbeat(self);
