@@ -173,7 +173,13 @@ fn forgetting_withdrawn_rounds_changes_no_answer() {
         let found = |prune: bool| {
             let m = HoldModel { prune, ..m.clone() };
             let start = Instant::now();
-            let c = m.clone().checker().threads(threads()).spawn_bfs().join();
+            // Depth first: the same states as breadth first
+            // (`depth_first_visits_what_breadth_first_does`), without a
+            // frontier of whole states, which outgrows a runner's memory
+            // where withdrawn rounds are kept. Both check `always` and
+            // `sometimes` properties on each state they visit, and hand
+            // `eventually` ones to the same liveness search of their own.
+            let c = m.clone().checker().threads(threads()).spawn_dfs().join();
             eprintln!(
                 "liar {:?}, handovers {}, {} faults, forgetting {prune}: {} states ({} unique), {:.1?}",
                 m.liar,
@@ -199,6 +205,34 @@ fn forgetting_withdrawn_rounds_changes_no_answer() {
             "a pre-vote of a withdrawn round went out"
         );
     }
+}
+
+/// The depth-first search of [`forgetting_withdrawn_rounds_changes_no_answer`]
+/// visits the states the breadth-first one does, and finds the same
+/// properties broken, on a model small enough for both.
+#[test]
+fn depth_first_visits_what_breadth_first_does() {
+    let m = HoldModel {
+        handovers: true,
+        prune: false,
+        ..HoldModel::new(CALM_BY, 1)
+    };
+    let names: Vec<&'static str> = m.properties().iter().map(|p| p.name).collect();
+    fn found<C: Checker<HoldModel>>(names: &[&'static str], c: &C) -> Vec<&'static str> {
+        (names.iter())
+            .copied()
+            .filter(|&n| c.discovery(n).is_some())
+            .collect()
+    }
+    let bfs = m.clone().checker().threads(threads()).spawn_bfs().join();
+    let dfs = m.clone().checker().threads(threads()).spawn_dfs().join();
+    eprintln!(
+        "breadth first {} unique states, depth first {}",
+        bfs.unique_state_count(),
+        dfs.unique_state_count()
+    );
+    assert_eq!(bfs.unique_state_count(), dfs.unique_state_count());
+    assert_eq!(found(&names, &bfs), found(&names, &dfs));
 }
 
 /// A planted bug: a voter answers a grant before it stores it, and the
