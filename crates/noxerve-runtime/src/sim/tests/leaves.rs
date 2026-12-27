@@ -139,7 +139,7 @@ fn a_worker_that_owes_a_catch_up_its_answer_leaves_with_no_goodbye() {
         }
         group.see_each_other(&[1, 2, 3]).await;
         let (asker, leaver) = (group.worker(3).unwrap(), group.worker(2).unwrap());
-        let start = asker.mesh().incarnation().expect("a start");
+        let start = asker.mesh().incarnation;
         let owed = crate::machines::pins::Input::Incomplete {
             asker: asker.id(),
             start,

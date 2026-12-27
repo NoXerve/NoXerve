@@ -274,40 +274,38 @@ impl Mesh {
 
     /// The open of a stream to `peer` through `relay`, as far as its
     /// answer. `held` hears that a hop holds it.
-    fn try_relay<'a>(
-        self: &'a Arc<Self>,
+    async fn try_relay(
+        self: &Arc<Self>,
         relay: WorkerId,
-        (peer, me): (&'a PeerId, &'a PeerId),
+        (peer, me): (&PeerId, &PeerId),
         (hops, number): (u8, u64),
-        ends: &'a Ends<'a>,
+        ends: &Ends<'_>,
         held: oneshot::Sender<()>,
-    ) -> impl Future<Output = Tried> + Send + 'a {
-        async move {
-            let first = match self.relay_link(relay, ends).await {
-                Some(Ok(link)) => link,
-                Some(Err(f)) => return Tried::Unlinked(f),
-                None => return Tried::Ended,
-            };
-            // A link held already comes at once, even after the end.
-            if self.ended(ends) {
-                return Tried::Ended;
-            }
-            let through = ends.and(Some(&first), relay);
-            // Nor is a relay asked that is given up already.
-            if self.ended(&through) {
-                return Tried::GivenUp;
-            }
-            let _ = number;
-            #[cfg(test)]
-            self.relays.probes.opened_by(number);
-            let answer = self
-                .open_stream(&first, (peer, me), hops, &through, held)
-                .await;
-            drop(through);
-            match answer {
-                Ok((key, credit)) => Tried::Opened(first, key, credit),
-                Err((refusal, sent)) => Tried::Refused(refusal, sent),
-            }
+    ) -> Tried {
+        let first = match self.relay_link(relay, ends).await {
+            Some(Ok(link)) => link,
+            Some(Err(f)) => return Tried::Unlinked(f),
+            None => return Tried::Ended,
+        };
+        // A link held already comes at once, even after the end.
+        if self.ended(ends) {
+            return Tried::Ended;
+        }
+        let through = ends.and(Some(&first), relay);
+        // Nor is a relay asked that is given up already.
+        if self.ended(&through) {
+            return Tried::GivenUp;
+        }
+        let _ = number;
+        #[cfg(test)]
+        self.relays.probes.opened_by(number);
+        let answer = self
+            .open_stream(&first, (peer, me), hops, &through, held)
+            .await;
+        drop(through);
+        match answer {
+            Ok((key, credit)) => Tried::Opened(first, key, credit),
+            Err((refusal, sent)) => Tried::Refused(refusal, sent),
         }
     }
 

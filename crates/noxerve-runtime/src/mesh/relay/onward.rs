@@ -344,45 +344,43 @@ impl Drop for Reserved<'_> {
 impl Mesh {
     /// The open through `next`, as far as its answer. `held` hears that
     /// the next hop holds it.
-    fn try_onward<'a>(
-        self: &'a Arc<Self>,
+    async fn try_onward(
+        self: &Arc<Self>,
         next: Next,
-        (to, from): (&'a PeerId, &'a PeerId),
+        (to, from): (&PeerId, &PeerId),
         hops: u8,
-        ends: &'a Ends<'a>,
+        ends: &Ends<'_>,
         held: oneshot::Sender<()>,
-    ) -> impl Future<Output = Onward> + Send + 'a {
-        async move {
-            let next = match next {
-                Next::Held(next) => next,
-                Next::Dial(worker) => {
-                    let end = worker == worker_id(to);
-                    match self.relay_link(worker, ends).await {
-                        Some(Ok(next)) if !end || next.peer == *to => next,
-                        Some(Ok(_)) => return Onward::Unlinked(None),
-                        Some(Err(f)) => return Onward::Unlinked(end.then_some(f.message)),
-                        None => return Onward::Ended,
-                    }
+    ) -> Onward {
+        let next = match next {
+            Next::Held(next) => next,
+            Next::Dial(worker) => {
+                let end = worker == worker_id(to);
+                match self.relay_link(worker, ends).await {
+                    Some(Ok(next)) if !end || next.peer == *to => next,
+                    Some(Ok(_)) => return Onward::Unlinked(None),
+                    Some(Err(f)) => return Onward::Unlinked(end.then_some(f.message)),
+                    None => return Onward::Ended,
                 }
-            };
-            // A link held already comes at once, even after the end.
-            if self.ended(ends) {
-                return Onward::Ended;
             }
-            let through = ends.and(Some(&next), next.worker);
-            // Nor is a candidate asked that is given up already.
-            if self.ended(&through) {
-                return Onward::GivenUp;
-            }
-            let answer = self
-                .open_stream(&next, (to, from), hops, &through, held)
-                .await;
-            // It hears membership no longer.
-            drop(through);
-            match answer {
-                Ok((next_key, credit)) => Onward::Opened(next, next_key, credit),
-                Err((refusal, sent)) => Onward::Refused(next, refusal, sent),
-            }
+        };
+        // A link held already comes at once, even after the end.
+        if self.ended(ends) {
+            return Onward::Ended;
+        }
+        let through = ends.and(Some(&next), next.worker);
+        // Nor is a candidate asked that is given up already.
+        if self.ended(&through) {
+            return Onward::GivenUp;
+        }
+        let answer = self
+            .open_stream(&next, (to, from), hops, &through, held)
+            .await;
+        // It hears membership no longer.
+        drop(through);
+        match answer {
+            Ok((next_key, credit)) => Onward::Opened(next, next_key, credit),
+            Err((refusal, sent)) => Onward::Refused(next, refusal, sent),
         }
     }
 
