@@ -53,6 +53,7 @@ use crate::wire;
 
 mod links;
 mod meter;
+mod trace;
 
 use links::{Accepting, End};
 
@@ -81,12 +82,15 @@ impl Rng {
 }
 
 /// What happened, for comparing two runs.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Step {
     /// Task `.1` of home `.2` went on, at this time.
     Ran(Duration, u64, u64),
     /// A frame went out on this pipe: see [`trace_of`].
     Sent(Duration, u64, [u8; 8]),
+    /// The steps a long trace no longer keeps: how many, and their digest
+    /// (see [`trace::Trace`]).
+    Gone(u64, u64),
 }
 
 /// Whether what goes from the first machine to the second waits from this
@@ -191,7 +195,7 @@ struct State {
     noise: Vec<String>,
     /// The calls and invocations sent without their request, root or mark.
     rootless: Vec<String>,
-    steps: Vec<Step>,
+    steps: trace::Trace,
     /// What ran in the last [`STILL_FOR`].
     still: Still,
     /// The frames sent, and their bytes, by the machines at their ends.
@@ -324,7 +328,7 @@ impl World {
                 silent: BTreeSet::new(),
                 noise: Vec::new(),
                 rootless: Vec::new(),
-                steps: Vec::new(),
+                steps: trace::Trace::default(),
                 still: Still::default(),
                 traffic: BTreeMap::new(),
                 meter: meter::Meter::default(),
@@ -356,7 +360,7 @@ impl World {
 
     /// Everything that happened.
     pub(crate) fn steps(&self) -> Vec<Step> {
-        self.lock().steps.clone()
+        self.lock().steps.steps()
     }
 
     /// The worker of `home` was shut down, while its process goes on: from
