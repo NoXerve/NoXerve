@@ -123,6 +123,43 @@ fn a_register_first_used_by_two_workers_is_read_once_one_of_them_left() {
     }
 }
 
+/// A worker that still owes a catch-up its complete answer when it leaves
+/// says no goodbye. Its handover is incomplete, and the others hear that
+/// it failed, as of a worker that is down, so the catch-up that waits for
+/// it passes over nothing only it may know. Worker 2 answered worker 3
+/// that its answer was not complete, as one that lost its state and has
+/// not caught up answers.
+#[test]
+fn a_worker_that_owes_a_catch_up_its_answer_leaves_with_no_goodbye() {
+    let world = World::new(0);
+    let group = Group::new(0, &world);
+    world.run(async move {
+        for machine in 1..=3 {
+            group.start(machine).await;
+        }
+        group.see_each_other(&[1, 2, 3]).await;
+        let (asker, leaver) = (group.worker(3).unwrap(), group.worker(2).unwrap());
+        let start = asker.mesh().incarnation().expect("a start");
+        let owed = crate::machines::pins::Input::Incomplete {
+            asker: asker.id(),
+            start,
+            lost: true,
+        };
+        leaver.mesh().step_pins(owed);
+        let mut events = group.worker(1).unwrap().events();
+        let gone = leaver.id();
+        assert_eq!(group.stop(2).await, Some(Handover::Incomplete));
+        let how = loop {
+            match events.recv().await {
+                Ok(crate::Event::Left { worker, how }) if worker == gone => break how,
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(e) => panic!("worker 1 stopped: {e:?}"),
+            }
+        };
+        assert_eq!(how, crate::worker::Gone::Failed);
+    });
+}
+
 impl Group {
     /// Workers 1 to `n` start; if `early`, worker 2 first reads the keys
     /// once it sees worker 1, before the others start. Worker 2 writes the

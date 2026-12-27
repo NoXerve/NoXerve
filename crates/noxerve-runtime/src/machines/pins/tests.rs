@@ -746,6 +746,7 @@ fn inputs(seed: u64, n: usize) -> Vec<Input> {
             },
             8 => Input::Asked(next(5) + 1),
             9 => Input::Gone(next(5) + 1),
+            12 => Input::Left(next(5) + 1),
             3 => Input::Closed(next(5) + 1),
             10 => Input::Took(next(5) + 1),
             11 => Input::Lost(next(5) + 1, 1 + next(3)),

@@ -2,7 +2,8 @@
 each with the check that must find it. They are a catch-up that drops a
 dead or lost worker it waits for, a voter that cannot vote and drops or
 keeps silent a request it kept, a relay stream closed before it was
-taken, data for a stream nobody holds, and a durable store that failed.
+taken, data for a stream nobody holds, a durable store that failed, and
+a worker that leaves while it owes a catch-up its answer.
 Each check runs through fails.sh, so that a plant that does not build
 fails as itself and not as found.
 """
@@ -71,6 +72,17 @@ PLANTS = {
             f"        for again in agains.into_iter().filter(|_| !{on_runtime('forgets-a-failed-store')}) {{\n",
         )
     ],
+    # A worker leaves with its goodbye while it still owes a catch-up its
+    # complete answer, and the asker lets go of what only it may know.
+    "leaves-owing-an-answer": [
+        (
+            RUNTIME + "mesh/leave.rs",
+            "        let owed = self.owed_answers().await;\n",
+            "        let owed: Vec<_> = (self.owed_answers().await.into_iter())\n"
+            f"            .filter(|_| !{on_runtime('leaves-owing-an-answer')})\n"
+            "            .collect();\n",
+        )
+    ],
 }
 
 CHECKS = {
@@ -86,6 +98,8 @@ CHECKS = {
     "mesh::relay::tests::closes::a_close_that_comes_before_the_bridge_ends_the_stream",
     "drops-stray-data": FAILS + "-p noxerve-runtime --lib -- --exact "
     "mesh::relay::tests::closes::data_for_a_stream_nobody_holds_is_answered_with_one_close",
+    "leaves-owing-an-answer": FAILS + "-p noxerve-runtime --lib -- --exact "
+    "sim::tests::leaves::a_worker_that_owes_a_catch_up_its_answer_leaves_with_no_goodbye",
     "forgets-a-failed-store": FAILS + "-p noxerve-runtime --lib -- --exact "
     "sim::tests::first_sets::a_worker_that_cannot_store_whom_it_knows_accepts_no_first_set",
 }

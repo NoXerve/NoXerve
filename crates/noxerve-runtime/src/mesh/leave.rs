@@ -21,15 +21,17 @@ use crate::wire::{MapEntry, StateFrame, StateMessage};
 /// them over. An entry larger than that has a frame of its own.
 const PIECE: usize = 256 * 1024;
 
-/// What became of the `map` entries of a worker that left.
+/// What became of what only a worker that left held, the `map` entries
+/// and the complete answers it owed to workers that catch up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Handover {
     /// A worker that stays holds everything this worker held, or this
-    /// worker held nothing.
+    /// worker held nothing, and it owed no catch-up an answer.
     Complete,
-    /// No worker that stays was found to hold everything this worker held:
-    /// it was alone, the others left too, or none could be reached. What
-    /// only this worker held is gone.
+    /// No worker that stays was found to hold everything this worker held
+    /// (it was alone, the others left too, or none could be reached), or a
+    /// catch-up still waited for its complete answer, and it left with no
+    /// goodbye. What only this worker held is gone.
     Incomplete,
 }
 
@@ -121,17 +123,30 @@ impl Mesh {
         for hold in self.holds.values() {
             hold.hand_off(self).await;
         }
-        let handover = hand_over(self).await;
+        let mut handover = hand_over(self).await;
         if handover == Handover::Incomplete {
             self.fault(
                 "the worker leaves, and no worker that stays is known to hold the entries of its maps"
                     .into(),
             );
         }
+        // A catch-up that waits for this worker lets it go on its goodbye,
+        // so the goodbye says that it answered every catch-up question it
+        // held. It answers each it can as its first view completes; one it
+        // cannot, as it lost its state and has not caught up, ends the
+        // leave unfinished and with no goodbye, as a crash ends a start:
+        // the askers wait for it, as for one that is down.
+        let owed = self.owed_answers().await;
+        if !owed.is_empty() {
+            handover = Handover::Incomplete;
+            self.fault(format!(
+                "the worker leaves while the catch-ups of workers {owed:?} wait for its complete answer, and wait for it as for a worker that is down"
+            ));
+        }
         self.halt();
         // The group hears no goodbye from a start that a later one passed:
         // the worker did not leave.
-        if !self.is_passed() {
+        if !self.is_passed() && owed.is_empty() {
             self.leaving.say_goodbye();
             self.step_view_then(view::Input::Leave, || self.in_group.notify_waiters());
             // The announcements are on the links that close below.

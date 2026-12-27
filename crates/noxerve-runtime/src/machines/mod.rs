@@ -188,6 +188,9 @@ impl Core {
             .filter_map(|o| match o {
                 view::Output::ViewChanged(v) => Some(pins::Input::View(v.members().to_vec())),
                 view::Output::Complete(_) => Some(pins::Input::Complete),
+                view::Output::Member(noxerve_membership::Event::Left(id, _)) => {
+                    Some(pins::Input::Left(*id))
+                }
                 _ => None,
             })
             .collect();

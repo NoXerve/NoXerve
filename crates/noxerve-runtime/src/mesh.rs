@@ -248,6 +248,8 @@ pub(crate) struct Mesh {
     rankings: ranking::Rankings,
     /// The core: the state machines built so far.
     core: Mutex<machines::Core>,
+    /// Woken after each step of the core, once its outputs are carried out.
+    stepped: Notify,
     /// Where the calls that this worker routes hear of their next attempts.
     routed: routing::Routed,
     /// Told once the first view is complete.
@@ -394,6 +396,7 @@ impl Mesh {
             listen: OnceLock::new(),
             view: RwLock::new(View::new(0, [me])),
             changes: AtomicU64::new(0),
+            stepped: Notify::new(),
             rankings: ranking::Rankings::default(),
             core: Mutex::new(core),
             routed: routing::Routed::default(),
@@ -955,12 +958,34 @@ impl Mesh {
         for blob in blobs {
             blob.carry(self);
         }
+        self.stepped.notify_waiters();
     }
 
     /// Feeds `input` to the `pins` state machine and carries out what it
     /// gives.
     pub(crate) fn step_pins(self: &Arc<Self>, input: crate::machines::pins::Input) {
         self.step_core_then(machines::Input::Pins(input), || {});
+    }
+
+    /// The askers whose catch-up this worker still owes a complete
+    /// answer, once it completed each it can. It waits while it owes one
+    /// that its first view's completion or a newcomer's entry completes,
+    /// as membership's events bring them. Those left are owed by a worker
+    /// that lost its state and has not caught up, which may never.
+    pub(crate) async fn owed_answers(&self) -> Vec<WorkerId> {
+        loop {
+            let stepped = self.stepped.notified();
+            tokio::pin!(stepped);
+            stepped.as_mut().enable();
+            let owed = {
+                let core = self.core.lock().expect("core lock");
+                core.pins.as_ref().map(|p| p.owed()).unwrap_or_default()
+            };
+            if owed.0.is_empty() {
+                return owed.1;
+            }
+            stepped.await;
+        }
     }
 
     /// Reads the `pins` state machine.

@@ -88,3 +88,28 @@ fn a_loss_of_the_start_that_asked_keeps_its_push() {
     m.step(Input::View(vec![2, 3, 4]), &mut out);
     assert_eq!(pushes(&out), vec![3]);
 }
+
+/// A catch-up waits for a worker that left the view without a goodbye, as
+/// one that is down, and lets it go once its goodbye comes, as a worker
+/// says one only once it owes no catch-up an answer.
+#[test]
+fn a_catch_up_lets_go_of_a_worker_that_left_and_waits_for_one_that_is_down() {
+    let seen = [1, 2, 3];
+    let mut m = Pins::new(1, 7);
+    m.restore([2, 3], true);
+    let mut out = Vec::new();
+    m.step(Input::View(vec![1, 2, 3]), &mut out);
+    m.step(catch_up(vec![], false), &mut out);
+    m.step(answer(2, &seen, true), &mut out);
+    m.step(Input::Complete, &mut out);
+    m.step(Input::Gone(3), &mut out);
+    let mut out = Vec::new();
+    m.step(Input::View(vec![1, 2]), &mut out);
+    let learned = |out: &[Output]| out.iter().any(|o| matches!(o, Output::Learned(_)));
+    assert!(!learned(&out), "{out:?}");
+    assert_eq!(m.awaited(), [3]);
+    let mut out = Vec::new();
+    m.step(Input::Left(3), &mut out);
+    assert_eq!(out, [Output::Learned(BTreeMap::new())]);
+    assert!(m.awaited().is_empty());
+}

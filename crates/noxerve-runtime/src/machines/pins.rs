@@ -94,6 +94,11 @@
 //! placed over, but not waited for: one that is gone for good would keep
 //! every later worker from settling.
 //!
+//! A worker that leaves on purpose answers every question it holds first,
+//! its goodbye says so, and a catch-up waits for it no more
+//! ([`Input::Left`]). One that still owes a complete answer says no
+//! goodbye, and is waited for as one that is down.
+//!
 //! **After a loss.** A worker that lost its state may have held a pin that
 //! only a worker that is down knows as well. So it keeps the workers it
 //! knows of and has not **heard** since the loss, those whose complete
@@ -140,6 +145,10 @@ pub(crate) enum Input {
     Asked(WorkerId),
     /// The last link to this worker closed.
     Gone(WorkerId),
+    /// This worker left on purpose, and its leave handed over what only
+    /// it knew, as it answered every catch-up question it held, or it
+    /// would have said no goodbye.
+    Left(WorkerId),
     /// This worker lost its state, and started again in this incarnation:
     /// the driver recorded that, as another worker said so.
     Lost(WorkerId, Incarnation),
@@ -414,6 +423,21 @@ impl Pins {
     /// The workers this one has not heard since it lost its state, sorted.
     pub(crate) fn unheard(&self) -> Vec<WorkerId> {
         self.unheard.iter().copied().collect()
+    }
+
+    /// The askers this worker still owes a complete answer, first those it
+    /// answers in full once its first view is complete and no newcomer is
+    /// awaited, then those it answered that it lost its state, which wait
+    /// for its catch-up. A leave that ends while it owes one is not
+    /// complete.
+    pub(crate) fn owed(&self) -> (Vec<WorkerId>, Vec<WorkerId>) {
+        let of = |lost: bool| -> Vec<WorkerId> {
+            (self.pushes.iter())
+                .filter(|(_, (_, l))| *l == lost)
+                .map(|(&w, _)| w)
+                .collect()
+        };
+        (of(false), of(true))
     }
 
     /// The workers whose answers a worker that catches up still waits for,
@@ -840,6 +864,21 @@ impl Machine for Pins {
                 }
                 self.count(out);
                 self.push(out);
+            }
+            // It answered every catch-up question it held, or its leave
+            // would have said no goodbye, so the catch-up waits for it no
+            // more. One that leaves the view with no goodbye is waited for,
+            // as one that is down.
+            Input::Left(worker) => {
+                if let Some(c) = self.catch_up.as_mut().filter(|c| !c.learned)
+                    && let Some(pending) = c.pending.as_mut()
+                    && pending.remove(&worker)
+                {
+                    c.again.remove(&worker);
+                    c.cannot.remove(&worker);
+                }
+                self.unsent.remove(&worker);
+                self.learned(out);
             }
             Input::Lost(worker, start) => {
                 self.losses.insert(worker, start);
