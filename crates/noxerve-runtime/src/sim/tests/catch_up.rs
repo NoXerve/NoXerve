@@ -310,6 +310,68 @@ fn a_voter_that_refused_a_release_as_recovering_answers_it_once_it_can() {
     }
 }
 
+/// As in the test before, voter 3 cannot come to vote, and refuses worker
+/// 2's release as `recovering`, but keeps it. Each event that may leave
+/// it unable to vote, as an answer to its recovery that does not end it,
+/// answers its kept requests only if one is not refused yet: the release
+/// it refused already waits on, and is not decided again. Before, each
+/// such event answered all that wait for the voter once more, and the
+/// answers could bring the event back, so that one worker ran on with the
+/// clock standing still.
+#[test]
+fn a_release_refused_as_recovering_is_not_answered_again_while_the_voter_cannot_vote() {
+    let world = World::new(1);
+    let group = Group::new(1, &world);
+    world.run(async move {
+        for machine in 1..=3 {
+            group.start(machine).await;
+        }
+        group.whole().await;
+        group.caught_up().await;
+        let lead = |m: u64| group.worker(m).unwrap().hold("lead").unwrap();
+        lead(2).acquire().await.unwrap();
+        let (one, two) = (group.worker(1).unwrap(), group.worker(2).unwrap());
+        group.crash(3);
+        group.world.set_files(3, BTreeMap::new());
+        let pair = |w: &Worker, a: &Worker, b: &Worker| {
+            let mut ids = vec![a.id(), b.id()];
+            ids.sort_unstable();
+            w.peers() == ids
+        };
+        let apart = || pair(&one, &one, &two) && pair(&two, &one, &two);
+        group
+            .until("workers 1 and 2 declare worker 3 dead", apart)
+            .await;
+        group.crash(1);
+        group.start(3).await;
+        let three = group.worker(3).unwrap();
+        let (rt, mesh) = (three.mesh().holds["lead"].clone(), three.mesh().clone());
+        let both = || pair(&two, &two, &three) && pair(&three, &two, &three);
+        group
+            .until("workers 2 and 3 see each other alone", both)
+            .await;
+        let hold = lead(2);
+        group.world.spawn(async move {
+            let _ = hold.release().await;
+        });
+        let refused = || rt.refused_kept() == [two.id()];
+        group
+            .until(
+                "voter 3 refuses the release as recovering and keeps it",
+                refused,
+            )
+            .await;
+        // The events that may leave it unable to vote, one after another,
+        // as answers to its recovery that do not end it come.
+        let woken = rt.woken();
+        for _ in 0..8 {
+            rt.refuse_kept_if_unable(&mesh);
+        }
+        assert_eq!(rt.woken(), woken, "the refused release answered again");
+        assert_eq!(rt.refused_kept(), [two.id()]);
+    });
+}
+
 /// Worker 2's catch-up asks worker 1, whose answer is slow. A link to 1
 /// opens while 2's question still looks for a way, and only then does the
 /// send fail: the link came before the question was marked not sent. The

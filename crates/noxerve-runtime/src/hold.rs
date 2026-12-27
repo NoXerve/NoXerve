@@ -2140,10 +2140,13 @@ impl HoldRt {
     /// waits on. Called on the events that may change
     /// that, never on a timer: the view and its first completion, a link
     /// that closes, an answer to the catch-up or the recovery, and a
-    /// recovery that starts.
+    /// recovery that starts. Only a request not refused yet calls for it:
+    /// a release refused already would only wait on again, and the
+    /// answers that would give could bring this event back, as the
+    /// voter's answer to its own recovery does.
     pub(crate) fn refuse_kept_if_unable(&self, mesh: &Arc<Mesh>) {
-        let kept =
-            (self.waiting.lock().expect("waiting lock").values()).any(|w| w.request.is_some());
+        let kept = (self.waiting.lock().expect("waiting lock").values())
+            .any(|w| w.request.as_ref().is_some_and(|k| !k.refused));
         if kept && self.unable(mesh) {
             self.answer_waiting(mesh);
         }
@@ -2222,6 +2225,22 @@ impl HoldRt {
         let waiting = self.waiting.lock().expect("waiting lock");
         let kept = waiting.iter().filter(|(_, w)| w.request.is_some());
         kept.map(|(&from, _)| from).collect()
+    }
+
+    /// The candidates whose release the voter refused as `recovering` and
+    /// keeps.
+    #[cfg(test)]
+    pub(crate) fn refused_kept(&self) -> Vec<WorkerId> {
+        let waiting = self.waiting.lock().expect("waiting lock");
+        let refused = |w: &Unanswered| w.request.as_ref().is_some_and(|k| k.refused);
+        let kept = waiting.iter().filter(|(_, w)| refused(w));
+        kept.map(|(&from, _)| from).collect()
+    }
+
+    /// How many times the voter answered those that wait for it.
+    #[cfg(test)]
+    pub(crate) fn woken(&self) -> u64 {
+        self.woken.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Drops the request of `from` that the voter keeps, if `drops` says
