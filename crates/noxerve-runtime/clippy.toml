@@ -1,6 +1,6 @@
-# The zero-time rule for the runtime library: time never decides anything,
-# randomness comes from draws by pedigree, and tasks run on the driver's
-# executor, so that one seed gives one run of a whole worker in a
+# Logical time for the runtime library: physical time never decides
+# anything, randomness comes from draws by pedigree, and tasks run on the
+# driver's executor, so that one seed gives one run of a whole worker in a
 # simulation. The whole crate denies these items; src/lib.rs names the few
 # modules that act on the process themselves.
 disallowed-methods = [

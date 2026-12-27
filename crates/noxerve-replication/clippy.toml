@@ -1,6 +1,6 @@
-# This crate holds sans-IO state machines on the zero-time rule: time never
-# decides anything, and randomness comes from a seed the caller gives. The
-# caller's driver turns its own clock into ticks that carry no value.
+# This crate holds sans-IO state machines under logical time: physical time
+# never decides anything, and randomness comes from a seed the caller gives.
+# The caller's driver turns its own clock into ticks that carry no value.
 disallowed-methods = [
     { path = "std::time::Instant::now", reason = "count ticks or messages; the driver owns the clock" },
     { path = "std::time::Instant::elapsed", reason = "count ticks or messages; the driver owns the clock" },

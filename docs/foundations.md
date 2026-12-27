@@ -29,7 +29,7 @@ A **process** is the unit of this model that implements the protocol: a worker o
 
 - **The node convention.** d(p, q) = 0 exactly when p and q run on the same machine, which the operating system tells; for p and q on different machines, d(p, q) = D(node(p), node(q)), a matrix over machines with values in ℕ ∪ {∞}, so all arithmetic is exact.
 - **Declared cost.** An operator states that machines are in one place by giving each a path of places, such as `["asia", "taipei", "rack-3"]`; the declared cost between two paths of length k is k minus the length of their common prefix, which is already an ultrametric.
-- **The agreed cost** (planned). Declared and measured costs go into a replicated table, and every use on which correctness depends reads it only through a snapshot D_η taken at an epoch η of an epoch counter. Whatever the costs say, every process computes the same hierarchy from the same snapshot, so safety never depends on d, only performance: a cost that a clock measured may decide which processes are near, never what is correct. This is the zero-time rule applied to cost.
+- **The agreed cost** (planned). Declared and measured costs go into a replicated table, and every use on which correctness depends reads it only through a snapshot D_η taken at an epoch η of an epoch counter. Whatever the costs say, every process computes the same hierarchy from the same snapshot, so safety never depends on d, only performance: a cost that a clock measured may decide which processes are near, never what is correct. This is logical time applied to cost.
 
 **Laws.** d(p, p) = 0 and symmetry. Tests: planned, with the agreed cost.
 
@@ -1075,7 +1075,7 @@ Every guarantee of NoXerve is of one of three kinds, and each kind is stated and
 
 **Adaptation. Definition.** An adaptive mechanism is a map F: X × U → X, where X is its state and U its inputs, such as the view, the load each worker observes and the declared `[workers] min` and `max`. It steps once per membership round t ∈ ℕ: x_{t+1} = F(x_t, u_t). For a constant input u, its **targets** are its fixed points, the equalizer of F(−, u) and id_X.
 
-**Unfolding.** Time enters only as the count t of the worker's own rounds. The length of a round in seconds decides nothing, as [zero time](concepts.md#what-the-properties-mean) requires, so a law in rounds holds on a slow node and on a fast one.
+**Unfolding.** Time enters only as the count t of the worker's own rounds. The length of a round in seconds decides nothing, as [logical time](concepts.md#what-the-properties-mean) requires, so a law in rounds holds on a slow node and on a fast one.
 
 **Laws.** For every constant input u and every start x₀:
 

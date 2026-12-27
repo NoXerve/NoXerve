@@ -433,7 +433,7 @@ fn run(seed: u64, plan: Plan) -> Ended {
                 group.start(machine).await;
             }
             // Until workers agree on the first replica set of a key (roadmap,
-            // "Zero time, replica sets"): while a group grows, two of them
+            // "Logical time, replica sets"): while a group grows, two of them
             // may compute sets for a key nobody has used yet whose majorities
             // do not meet. This wait goes once they do.
             group.whole().await;
