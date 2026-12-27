@@ -173,6 +173,35 @@ jobs:
           git diff --cached --full-index | sed 's/^/|/'
           echo "::endgroup::"
           exit "$status"
+      # The value of each seed of the counts at 1,000 workers that take the
+      # median of several, so that their spread can be read beside it.
+      - name: Each seed at 1,000 workers
+        if: ${{ !cancelled() }}
+        run: |
+          python3 -I - counted/*/runs.json <<'PY'
+          import json, sys
+          def flat(tree, path=""):
+              if isinstance(tree, (int, float)) and not isinstance(tree, bool):
+                  yield path, tree
+              elif isinstance(tree, dict):
+                  for name, below in tree.items():
+                      yield from flat(below, f"{path}/{name}" if path else name)
+          found = {}
+          for name in sys.argv[1:]:
+              for run in json.load(open(name))["runs"]:
+                  if run["members"] != 1000:
+                      continue
+                  for cost, tree in run["costs"].items():
+                      for metric, value in flat(tree):
+                          if not metric.startswith("kinds/"):
+                              found.setdefault((cost, metric), []).append((run["seed"], value))
+          for (cost, metric), values in sorted(found.items()):
+              if len(values) > 1:
+                  values.sort()
+                  numbers = ", ".join(f"{v:g}" for _, v in values)
+                  seeds = ", ".join(str(s) for s, _ in values)
+                  print(f"{cost}: {metric}: {numbers} (seeds {seeds})")
+          PY
       # Reported without a limit: a count of real processes, by thread.
       - name: Wake-ups of an idle worker
         if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}

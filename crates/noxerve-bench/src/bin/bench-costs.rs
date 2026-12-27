@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use noxerve_bench::compare::{Counts as Instructions, read_baseline};
 use noxerve_bench::counts::{BySeed, Counts, by_seed, seeds_of};
 use noxerve_bench::docs::{filled, graphs, judge, tables};
-use noxerve_bench::drift::{drift, missing, tolerance};
+use noxerve_bench::drift::{drift, missing, seed_counts, tolerance};
 use noxerve_bench::{crashes, instructions};
 
 const COUNTS: &str = "crates/noxerve-bench/counts.json";
@@ -93,6 +93,7 @@ fn check(
         faults.extend(missing(&counts, &new, &sizes));
         if !write {
             faults.extend(drift(&counts, &new, &seeds));
+            faults.extend(seed_counts(&counts, &new));
         }
         counts.update(new);
     }

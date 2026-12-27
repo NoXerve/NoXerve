@@ -17,6 +17,10 @@ use crate::growth::{Bound, Growth, Series};
 /// The numbers of one cost, by metric.
 pub type Metrics = BTreeMap<String, f64>;
 
+/// The metric that tells how many seeds the other metrics of a cost at a
+/// size are the medians of.
+pub const SEEDS: &str = "seeds";
+
 /// A promise about one metric of a cost.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Declared {
@@ -84,7 +88,9 @@ impl Counts {
                 };
                 (metric, rounded(value))
             });
-            costs.entry(cost).or_default().insert(n, medians.collect());
+            let mut medians: Metrics = medians.collect();
+            medians.insert(SEEDS.into(), runs as f64);
+            costs.entry(cost).or_default().insert(n, medians);
         }
         Ok(Self { costs, declared })
     }
@@ -189,16 +195,23 @@ pub fn seeds_of(found: &BySeed, cost: &str, metric: &str) -> String {
     let sizes = found
         .iter()
         .filter(|((c, m, _), _)| c == cost && m == metric);
-    let text = sizes.map(|((_, _, n), values)| {
-        let numbers: Vec<String> = values.iter().map(|(_, v)| v.to_string()).collect();
-        let seeds: Vec<String> = values.iter().map(|(s, _)| s.to_string()).collect();
-        format!(
-            "at {n}: {} (seeds {})",
-            numbers.join(", "),
-            seeds.join(", ")
-        )
-    });
+    let text = sizes.map(|((_, _, n), values)| format!("at {n}: {}", listed(values)));
     text.collect::<Vec<_>>().join("; ")
+}
+
+/// The values of each seed of `metric` of `cost` at size `n`, as text, if
+/// there are several: `4, 1, 2 (seeds 1, 2, 3)`.
+pub fn seeds_at(found: &BySeed, cost: &str, metric: &str, n: u64) -> Option<String> {
+    let values = found.get(&(cost.to_string(), metric.to_string(), n))?;
+    (values.len() > 1).then(|| listed(values))
+}
+
+/// Values by seed, without separators of thousands, so that the commas
+/// part only the seeds: `1873, 2288 (seeds 1, 2)`.
+fn listed(values: &[(u64, f64)]) -> String {
+    let numbers: Vec<String> = values.iter().map(|(_, v)| v.to_string()).collect();
+    let seeds: Vec<String> = values.iter().map(|(s, _)| s.to_string()).collect();
+    format!("{} (seeds {})", numbers.join(", "), seeds.join(", "))
 }
 
 fn declarations(list: &Value) -> Result<Vec<Declared>, String> {
@@ -299,6 +312,8 @@ mod tests {
         assert_eq!(counts.declared[0].bound, Bound::Grows(Growth::Log));
         assert_eq!(counts.declared[1].known.as_deref(), Some("t"));
         assert_eq!(counts.declared[2].bound, Bound::AtMostFrom(0.0, 30));
+        // How many seeds each size's medians are of.
+        assert_eq!(counts.series("a call", SEEDS), [(3, 3.0), (30, 1.0)].into());
     }
 
     #[test]
@@ -306,6 +321,10 @@ mod tests {
         let found = by_seed(&[file()]).unwrap();
         let text = seeds_of(&found, "a call", "frames");
         assert_eq!(text, "at 3: 4, 1, 2 (seeds 1, 2, 3); at 30: 7 (seeds 1)");
+        let at = seeds_at(&found, "a call", "frames", 3);
+        assert_eq!(at.as_deref(), Some("4, 1, 2 (seeds 1, 2, 3)"));
+        // One seed is no spread.
+        assert_eq!(seeds_at(&found, "a call", "frames", 30), None);
     }
 
     #[test]
