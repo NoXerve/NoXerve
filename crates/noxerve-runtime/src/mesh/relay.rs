@@ -668,7 +668,16 @@ impl Mesh {
             FailureKind::Unavailable,
             format!("no open link to worker {id}"),
         );
-        match self.relayed_link(id, held).await {
+        // A link that opens meanwhile, by the peer's dial, a relay or an
+        // open of this worker's, carries it at once. The open under way
+        // goes on for whoever else waits for it, and ends on its own events.
+        let relayed = self.relayed_link(id, held);
+        tokio::pin!(relayed);
+        let got = tokio::select! {
+            got = &mut relayed => got,
+            link = self.usable_link(id) => return Ok(link),
+        };
+        match got {
             Ok(link) => Ok(link),
             // A direct link only where no relay can take it: in a group of
             // two, or past the hop limit of every relay. Any other refusal

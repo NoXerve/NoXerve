@@ -548,6 +548,7 @@ impl Link {
         self.queues.main.fetch_add(size, Ordering::Relaxed);
         self.out.send(Outgoing { bytes, written }).map_err(|_| {
             self.queues.main.fetch_sub(size, Ordering::Relaxed);
+            self.ended();
             Failure::new(FailureKind::Unavailable, "the link closed")
         })
     }
@@ -580,6 +581,7 @@ impl Link {
         }
         self.bulk.send(Bulk { pieces }).map_err(|_| {
             self.queues.bulk.fetch_sub(bytes, Ordering::Relaxed);
+            self.ended();
             Failure::new(FailureKind::Unavailable, "the link closed")
         })
     }
