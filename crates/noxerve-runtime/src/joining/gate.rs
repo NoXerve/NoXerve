@@ -3,7 +3,7 @@
 use noxerve_net::Connection;
 use noxerve_placement::WorkerId;
 
-use crate::credentials::Credentials;
+use crate::credentials::{Credentials, Key};
 use crate::secret::{SharedSecret, Side};
 use crate::serve::worker_id;
 use crate::wire::{self, Hello};
@@ -33,6 +33,18 @@ impl Gate<'_> {
     /// Whether the peer at the other end of `conn` is a worker of this
     /// worker's group, and what the program decides about it.
     pub(crate) fn decide(&self, conn: &dyn Connection, hello: &Hello) -> (bool, Decision) {
+        let (member, decision, _) = self.decide_keyed(conn, hello);
+        (member, decision)
+    }
+
+    /// [`Gate::decide`], and for a hello whose admission credential
+    /// verified, what a later change of the trust set would touch it by,
+    /// with the version of the trust set it was checked at.
+    pub(crate) fn decide_keyed(
+        &self,
+        conn: &dyn Connection,
+        hello: &Hello,
+    ) -> (bool, Decision, Option<(Vec<Key>, u64)>) {
         let (peer, local) = (conn.peer_id(), conn.local_peer());
         let worker = worker_id(&peer);
         let member = self.named
@@ -47,29 +59,31 @@ impl Gate<'_> {
             },
             _ => Role::Client,
         };
-        // The hello's credential, checked as an admission credential: for
+        // The hello's credential, checked as an admission credential, for
         // the peer's service, or for a client this worker's, from the peer
         // ID the link proved.
-        let admission = match self.credentials {
+        let (admission, keyed) = match self.credentials {
             Some(c) if !hello.credential.is_empty() => {
                 let service = match &role {
                     Role::Worker { service, .. } => service.as_str(),
                     Role::Client => self.service,
                 };
                 let request = noxerve_credential::Request::admit(service).with_peer(peer.0);
-                Some(c.check(&hello.credential, &request))
+                let checked = c.admission(&hello.credential, &request);
+                let keyed = (!checked.keys.is_empty()).then_some((checked.keys, checked.version));
+                (Some(checked.result), keyed)
             }
-            _ => None,
+            _ => (None, None),
         };
         if hello.asks == Some(wire::Asks::Unknown) {
-            return (member, Decision::Deny(UNKNOWN_ASK.into()));
+            return (member, Decision::Deny(UNKNOWN_ASK.into()), keyed);
         }
         // A hello carries an admission credential or none: other bytes,
         // such as a secret sent by mistake, are refused unread.
         let unparsed = !hello.credential.is_empty()
             && noxerve_credential::Credential::from_bytes(&hello.credential).is_err();
         if unparsed {
-            return (member, Decision::Deny(NO_CREDENTIAL.into()));
+            return (member, Decision::Deny(NO_CREDENTIAL.into()), keyed);
         }
         let decision = (self.admit)(&Presented {
             peer,
@@ -83,7 +97,7 @@ impl Gate<'_> {
             detail: &hello.detail,
             local,
         });
-        (member, decision)
+        (member, decision, keyed)
     }
 }
 

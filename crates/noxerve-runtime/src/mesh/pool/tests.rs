@@ -36,7 +36,7 @@ async fn served(mesh: &Arc<Mesh>, peer: PeerId) -> (u64, Arc<Fed>, Sender) {
 
 /// Waits until `done` holds, woken by each frame sent on `fed` and by its
 /// close.
-async fn on(fed: &Fed, mut done: impl FnMut() -> bool) {
+pub(in crate::mesh) async fn on(fed: &Fed, mut done: impl FnMut() -> bool) {
     loop {
         let news = fed.news.notified();
         tokio::pin!(news);
@@ -49,7 +49,7 @@ async fn on(fed: &Fed, mut done: impl FnMut() -> bool) {
 }
 
 /// Waits until the link of `fed` closes: the number of frames sent before.
-async fn closes(fed: &Fed) -> usize {
+pub(in crate::mesh) async fn closes(fed: &Fed) -> usize {
     on(fed, || fed.closed_at.get().is_some()).await;
     *fed.closed_at.get().unwrap()
 }

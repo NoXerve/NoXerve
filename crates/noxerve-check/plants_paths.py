@@ -21,6 +21,7 @@ RUNTIME = "crates/noxerve-runtime/src/"
 PLACEMENT = "crates/noxerve-placement/src/"
 ISOLATION = RUNTIME + "host/isolation.rs"
 TOOL = "crates/cargo-noxerve/src/"
+CREDENTIAL = "crates/noxerve-credential/src/"
 
 # The start of a check that a `cargo test` fails. It runs through fails.sh,
 # which builds the tests first, so that a planted build that does not

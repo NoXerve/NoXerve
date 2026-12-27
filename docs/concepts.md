@@ -273,7 +273,9 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **Caller credential.** A signed credential that says who a caller is, a user, a machine, an AI tool or a worker, and narrows what it may do; any bearer can narrow it and none can widen it ([definition](foundations.md#13-links-admission-and-permissions)).
 
-**Trust set.** The issuer keys, revocations and revocation epoch a root cluster's processes check credentials and packages against, with no clock ([definition](foundations.md#13-links-admission-and-permissions)).
+**Trust set.** The issuer keys, revocations, revocation epoch and floors a root cluster's processes check credentials and packages against, with no clock ([definition](foundations.md#13-links-admission-and-permissions)).
+
+**Floor.** The least subject epoch a trust set accepts in one subject's credentials. The issuer raises a subject's counter on every change of its account, and the trust set, which a quorum of the trust roots changes, raises the floor with it. That revokes every credential of that subject issued before, and no other subject's ([definition](foundations.md#13-links-admission-and-permissions)).
 
 ## Faults
 

@@ -2307,7 +2307,7 @@ The points below describe what the code does today where its behaviour looks acc
 19. **Sessions across workers.** Sessions are returned only to the peer whose connection opened them (section 9.3), a client or a component in kernel mode; a session cannot be passed on to another worker.
 20. **Callables in state.** A callable stored in replicated state is kept by name and pins the callable on its owner for the owner's lifetime (section 9.4).
 21. **Copies of maps.** Every worker keeps a full copy of every declared map, and anti-entropy compares whole maps (section 9.5), so a map's size is bounded by one worker's memory.
-22. **Trust set distribution.** How the trust set and the policy reach each implementation is not specified (section 14.5). The program that embeds the host gives them to NoXerve. Two workers of a group that hold different epochs disagree about a credential until both have the newer one.
+22. **Trust set distribution.** How the trust set and the policy reach each implementation is not specified (section 14.5). The program that embeds the host gives them to NoXerve. Two workers of a group that hold different epochs or floors disagree about a credential until both have the newer trust set (section 14.10). A trust set carries no sequence number, so a stale one of the same epoch that differs only in an issuer key removed without being revoked is not refused (section 14.5).
 23. **Issuer keys.** A key is trusted or revoked as a whole, so rotating keys is adding the new key, issuing new credentials, then revoking the old key or raising the epoch past the old credentials. Key ids are 32 bits of the key, so two issuer keys can share one; the check then tries each.
 24. **Datalog versions and limits.** The check accepts any block that Biscuit version 3 accepts, including third-party blocks. The bounds on evaluation are the reference library's, so a credential near the bounds can pass on one runtime and fail on another.
 25. **Peer-bound credentials through kernel mode.** A credential restricted to its holder's peer ID cannot be passed on by a component in kernel mode (section 9.9): the copy is presented by the component's worker, whose peer ID the restriction does not name.
@@ -2330,7 +2330,7 @@ This section is provisional: it describes the reference implementation, the crat
 
 A **credential** says who a caller is and limits what it may do. A service issues it (for example NoxIdentity), signed with a key in the root cluster's **trust set**. Every implementation checks it locally, with public keys only and no call to the issuer. Any bearer can derive a weaker credential from its own, offline. An **admission credential**, which lets a worker join the group of its service, is a credential in the same format (section 14.8).
 
-**No clocks.** Nothing in a credential's check reads a clock. A credential is valid until it is revoked: by its id, by its issuer's key, or by its **epoch**. The trust set carries a **revocation epoch**, a counter that only grows; every credential names the highest trust set epoch it is valid at, and raising the trust set's epoch past it revokes it, and every other credential of a lower epoch, at once and everywhere the new trust set has reached. A credential may state when it was issued, as a date, for people and logs; no check reads it.
+**No clocks.** Nothing in a credential's check reads a clock. A credential is valid until it is revoked, by its id, by its issuer's key, by its **epoch**, or by its subject's **floor**. The trust set carries a **revocation epoch**, a counter that only grows; every credential names the highest trust set epoch it is valid at, and raising the trust set's epoch past it revokes it, and every other credential of a lower epoch, at once and everywhere the new trust set has reached. The trust set also carries a floor for each subject that has one, and a credential may name the **subject epoch** it was issued at, the value of its subject's counter, which the issuer raises on every change of the subject's account; raising a subject's floor past it revokes every credential of that subject issued below the new floor, and no other subject's (section 14.10). A credential may state when it was issued, as a date, for people and logs; no check reads it.
 
 ### 14.1 Format
 
@@ -2354,10 +2354,12 @@ The authority block states, in Datalog:
 | `subject(s)` | the bearer, a string: a user, a machine, an AI tool, or a worker. Exactly one. |
 | `group(g)` | a user group the bearer is in, a string. Zero or more. |
 | `check if epoch($e), $e <= N` | the credential is valid while the trust set's epoch is at most `N`, an integer. Exactly one. |
+| `subject_epoch(n)` | the subject epoch the credential was issued at, an integer from 0 to 2^63 - 1. At most one; a credential without one counts as issued at 0 (section 14.10). |
+| `check if floor($f), subject_epoch($e), $f <= $e` | the credential is valid while its subject's floor is at most its subject epoch. Exactly one if the block states `subject_epoch`, and none otherwise. |
 | `issued(d)` | when the issuer issued it, a date; advisory, read by no check. Optional. |
 | restriction checks | as in section 14.3, optional |
 
-An issuer MAY add other facts, rules and checks; the check of section 14.7 ignores facts other than `subject` and `group`, and applies every check. An issuer issues new credentials at an epoch at least the trust set's current one, and revokes them all by publishing a trust set with a higher epoch.
+An issuer MAY add other facts, rules and checks; the check of section 14.7 ignores facts other than `subject`, `group` and `subject_epoch`, and applies every check. An issuer issues new credentials at an epoch at least the trust set's current one, and revokes them all by publishing a trust set with a higher epoch.
 
 Example (vector `credentials.json`, `alice`):
 
@@ -2367,6 +2369,16 @@ group("ops");
 group("staff");
 issued(2027-01-15T08:00:00Z);
 check if epoch($e), $e <= 8;
+```
+
+Example (vector `credentials.json`, `carol`, issued at the subject epoch 3):
+
+```text
+subject("carol");
+group("ops");
+subject_epoch(3);
+check if epoch($e), $e <= 7;
+check if floor($f), subject_epoch($e), $f <= $e;
 ```
 
 ### 14.3 Restrictions
@@ -2395,7 +2407,7 @@ check if service("org.x.kv") or name("org.x.kv");
 
 Any bearer can derive a weaker credential by appending a block, as Biscuit specifies: the block is signed with the token's current next key, and carries a fresh one. The reference implementation's attenuation blocks hold restriction checks only.
 
-Attenuation can only narrow. In Biscuit version 3, the facts of an attenuation block are visible only to the rules and checks of that same block; the authority block's checks and the checker's own rules and queries do not see them. So an attenuation block cannot add a subject, a group or an epoch that the check uses, and its checks must pass in addition to every other block's. A holder can lower a credential's epoch in an attenuation block, never raise it. A credential with blocks `0..k` allows a request only if the credential with blocks `0..j`, `j < k`, allows it too.
+Attenuation can only narrow. In Biscuit version 3, the facts of an attenuation block are visible only to the rules and checks of that same block; the authority block's checks and the checker's own rules and queries do not see them. So an attenuation block cannot add a subject, a group, an epoch or a subject epoch that the check uses, nor a floor, and its checks must pass in addition to every other block's. A holder can lower a credential's epoch in an attenuation block, never raise it. A credential with blocks `0..k` allows a request only if the credential with blocks `0..j`, `j < k`, allows it too.
 
 Example (vector `credentials.json`, `alice-read`, block 1: read-only calls, until the epoch passes 7):
 
@@ -2411,9 +2423,10 @@ The **trust set** holds:
 - `epoch`: the revocation epoch, an unsigned 64-bit integer. An implementation MUST NOT replace its trust set with one of a lower epoch;
 - `issuers`: the trusted issuer public keys, each a threshold key (section 8.10) with its declared `k` and `n`, or a single key;
 - `revoked_issuers`: revoked issuer public keys. A credential signed by one is refused, also when the key is still among `issuers`;
-- `revoked`: revoked credential ids. A credential is refused if any id of its chain is revoked, so revoking a credential also revokes every credential derived from it, but not the credential it was derived from.
+- `revoked`: revoked credential ids. A credential is refused if any id of its chain is revoked, so revoking a credential also revokes every credential derived from it, but not the credential it was derived from;
+- `floors`: a map from subjects to floors, each an integer from 0 to 2^63 - 1, the range of a subject epoch. A subject without an entry has the floor 0, so an entry of 0 is the same as none, and a trust set may drop it. An implementation MUST NOT replace its trust set with one that gives any subject a lower floor than the one it holds, one that drops a floor above 0, or one with a floor above 2^63 - 1 (section 14.10).
 
-The service that issues credentials publishes the trust set; how it reaches each implementation is outside this section. The root cluster's trust set also has a package part, with publisher and revocation keys in roles of their own (section 8.8).
+The service that issues credentials publishes the trust set; how it reaches each implementation is outside this section. Within one epoch, revocations only grow. An implementation MUST NOT replace its trust set with one of the same epoch that drops a revoked id or a revoked issuer key, since a trust set given again after a newer one replaced it would lift the revocations made since; only a higher epoch, which revokes every credential below it, may drop them. An issuer key that leaves `issuers` without being revoked, and comes back in a stale trust set of the same epoch, cannot be told from one added on purpose; only a sequence number of trust sets would catch that (item 22). A program gives each implementation the trust sets of their publisher in the publisher's order. The root cluster's trust set also has a package part, with publisher and revocation keys in roles of their own (section 8.8).
 
 A **policy** is a list of allow rules `(principal, action, target)`. A request is allowed if any rule allows it; an empty policy allows nothing.
 
@@ -2432,6 +2445,7 @@ The checker states a request as facts:
 | Fact | Value |
 |---|---|
 | `epoch(E)` | the trust set's epoch, as an integer; a larger epoch is stated as 2^63 - 1 |
+| `floor(F)` | the floor of the credential's subject in the trust set, 0 if it has none, as an integer; a larger floor is stated as 2^63 - 1 |
 | `action(a)` | the request's action |
 | `action("read")` | also, for a call whose hint is `read-only` |
 | `service(s)` | the service id |
@@ -2439,7 +2453,7 @@ The checker states a request as facts:
 | `hint(h)` | the call hint, for a call |
 | `peer(p)` | the caller's 32-byte peer ID, if known |
 
-A credential with epoch `N` is accepted while `E <= N`. No fact states a time, so a credential that checks a time is refused with `restricted`.
+A credential with epoch `N` is accepted while `E <= N`. No fact states a time, so a credential that checks a time is refused with `restricted`. The fact `floor` is about the credential, not the request, so a checker states it from the subject that step 7 of section 14.7 reads.
 
 ### 14.7 The check
 
@@ -2451,22 +2465,24 @@ A checker holds a trust set and a policy. It checks a credential's bytes for a r
 4. Verify the token's signatures with each candidate as the root key, in ascending byte order of the keys, until one succeeds. If none does, refuse with `bad-signature`; if verification fails for a reason other than a signature, refuse with `malformed`.
 5. If the key that verified is in `revoked_issuers`, refuse with `issuer-revoked`.
 6. If an id of the credential's chain is in `revoked`, refuse with `revoked`, naming the first such id.
-7. Authorize the token, as Biscuit specifies, with the request facts of section 14.6 and the single policy `allow if true`, so that the result is decided by the checks of the token's blocks. The reference implementation bounds the evaluation to 1000 facts and 100 iterations; if a bound is reached, refuse with `limits`. If any check fails, refuse with the first of the reasons below, in this order, that names a failed check:
+7. Query `subject($s)` and `subject_epoch($e)` over the authority block, its rules included, under the bounds of step 9; if a bound is reached, refuse with `limits`. Unless there is exactly one subject and it is a string, and at most one subject epoch and it is an integer that is not negative, refuse with `malformed`. The authority block MUST hold the check `check if floor($f), subject_epoch($e), $f <= $e` of section 14.2 exactly once if there is a subject epoch, and not at all if there is none; otherwise refuse with `malformed` too, since checkers that predate floors would accept a credential with a subject epoch and without the check below its floor. The check is compared as Biscuit's Datalog text writes it, with those variable names, as the reference library prints the block; a check that differs in any other way is not the floor check. Since the comparison depends on how the library prints a block, an implementation that upgrades its Biscuit library runs the vectors of `credentials.json` again before it relies on the new one. The credential's subject epoch is that integer, or 0 without one.
+8. If the floor of the subject, stated as in section 14.6, is greater than the credential's subject epoch, refuse with `revoked`, naming the first id of the credential's chain, the issued credential's.
+9. Authorize the token, as Biscuit specifies, with the request facts of section 14.6 and the single policy `allow if true`, so that the result is decided by the checks of the token's blocks. The reference implementation bounds the evaluation to 1000 facts and 100 iterations; if a bound is reached, refuse with `limits`. If any check fails, refuse with the first of the reasons below, in this order, that names a failed check:
    - `epoch`: the check reads `epoch` and no other request predicate;
    - `peer`: it reads `peer` only;
    - `action`: it reads `action` only;
    - `target`: it reads `service`, `name` or both, and no other;
    - `hint`: it reads `hint` only;
-   - `restricted`: any other check, including checks that read none of these predicates or several kinds of them.
+   - `restricted`: any other check, including checks that read none of these predicates or several kinds of them, and checks that read `floor`.
 
-   The request predicates are `epoch`, `peer`, `action`, `service`, `name` and `hint`.
-8. Query `subject($s)` and `group($g)` over the authority block and the request facts. Unless there is exactly one subject and it and every group are strings, refuse with `malformed`.
-9. If no rule of the policy allows the request for this subject and these groups, refuse with `not-permitted`.
-10. Allow, with the subject, the groups, the credential's id and the issuer's key.
+   The request predicates are `epoch`, `floor`, `peer`, `action`, `service`, `name` and `hint`.
+10. Query `group($g)` over the authority block and the request facts. Unless every group is a string, refuse with `malformed`.
+11. If no rule of the policy allows the request for the subject of step 7 and these groups, refuse with `not-permitted`.
+12. Allow, with the subject, the groups, the credential's id and the issuer's key.
 
 A credential's restrictions limit it; only the policy grants. A credential without restrictions allows exactly what the policy allows its subject and groups.
 
-Steps 1 to 6 depend on the credential and the trust set only, and steps 7 to 10 on the request too, so an implementation verifies a credential once and authorizes it for each request; it reads the revocations again whenever the trust set changes. An implementation may also stop after step 8, to **authenticate** a credential without the policy (section 14.9).
+Steps 1 to 8 depend on the credential and the trust set only, and steps 9 to 12 on the request too, so an implementation verifies a credential once and authorizes it for each request; it reads the revocations and the subject's floor again whenever the trust set changes. An implementation may also stop after step 10, to **authenticate** a credential without the policy (section 14.9).
 
 ### 14.8 Admission credentials
 
@@ -2482,6 +2498,8 @@ check if service("org.x.kv") or name("org.x.kv");
 ```
 
 A worker that holds a trust set checks the `credential` of every hello (section 9.7) as an admission credential: with the request `admit` for the service the peer's hello names (for a client, the receiver's own service), the peer ID that the link authenticated, and a policy rule with the action `admit`, such as `group workers admit *`. Since the credential names the peer ID, a copy presented by another worker is refused with `peer`. The result goes to the program's admission decision. Each side checks the other's, on every link, so a worker joins a group only if the worker it contacts admits it, and talks to each other worker only once that worker admits it too.
+
+A link stays admitted only while its admission credential would still be admitted. When a worker takes a new trust set that touches the credential a link's hello presented, or a new policy, it MUST check the credential again and ask for the program's decision again, and refuse a link that the decision now refuses as it refuses a hello, with `refused` and `denied`, which closes it (section 14.10). Calls it is already running for the link run to their end; an answer that comes after the link closed is lost. Nothing is checked again on a timer.
 
 ### 14.9 Credentials on calls
 
@@ -2504,8 +2522,8 @@ sequenceDiagram
 
 **Where a call enters the group.** A call from a peer that is not a worker of the receiver's group, a client or a worker of another service, is checked in full:
 
-1. If the call presents a credential, authenticate it (section 14.7, steps 1 to 8) for the request `call` of the service and the function, with the function's hint and the peer ID the link authenticated. A refusal fails the call with `denied`, whose message names the refusal, whatever the function's access list says.
-2. Decide whether the caller may call the function: if an entry of the function's access list (section 8.4) admits the caller, or else if the root cluster's policy allows the request for the credential's subject and user groups (step 9), it may. Otherwise the call fails with `denied`.
+1. If the call presents a credential, authenticate it (section 14.7, steps 1 to 10) for the request `call` of the service and the function, with the function's hint and the peer ID the link authenticated. A refusal fails the call with `denied`, whose message names the refusal, whatever the function's access list says.
+2. Decide whether the caller may call the function: if an entry of the function's access list (section 8.4) admits the caller, or else if the root cluster's policy allows the request for the credential's subject and user groups (step 11), it may. Otherwise the call fails with `denied`.
 
 **Within the group.** A call from a worker, forwarded or made within the group, is authenticated only: the worker that took the call from outside decided who may call. The request names the peer ID in `caller-peer`, or without it the worker's own.
 
@@ -2518,6 +2536,28 @@ sequenceDiagram
 **Caching.** A worker keeps, per connection and credential, the verified credential and the result of each request it authorized, until the trust set or the policy changes; a credential that is verified stays verified, and its revocations are read again. The cache is the reference implementation's local choice; the results are those of section 14.7 at the trust set the worker holds.
 
 **Delegation.** A service that calls another service for its caller presents the caller's credential, narrowed, and never one of its own: section 9.9 for components in kernel mode. A program's own client presents what it was given (`Client::present` in the reference implementation), and any holder can narrow a credential before it passes it on (section 14.4). Delegation therefore only narrows.
+
+### 14.10 Floors
+
+A **floor** revokes every credential of one subject at once. The issuer keeps a counter for each account, raises it on every change of the account (a new password or key, a group joined or left, the account removed), and issues each credential at the counter's current value, its subject epoch (section 14.2). To make the change take effect, it publishes a trust set whose floor for the subject is the new value. Every credential of that subject issued before the change is then refused with `revoked` by every checker that holds the new trust set, whatever groups or restrictions it states. So any change of an account signs out all of that account's credentials, not only those the change makes untrue; the holders sign in again.
+
+- **One subject at a time.** A floor is compared with the credentials of its own subject only. Raising one subject's floor never refuses another subject's credential, and two subjects in the same group have floors of their own.
+- **Size.** The trust set holds one floor per subject whose account has changed, so it grows with accounts, never with credentials. Issuing a credential changes nothing in the trust set, and a subject may hold any number of credentials.
+- **Only up.** A floor is never lowered or dropped, also when its subject is removed, since a credential issued for the subject earlier, one of a lasting epoch among them, would be valid again. A trust set that lowers one, or drops one above 0, is refused (section 14.5). A floor of 0 is the same as none, so dropping it changes nothing and is allowed. A floor stays within the range of a subject epoch, 0 to 2^63 - 1, and an issuer refuses to issue a credential above it.
+- **One counter per subject.** A subject has one counter and one floor, shared by every issuer key of the trust set. A floor revokes the subject's credentials whichever key signed them, and stays when issuer keys are added, revoked or rotated. A new key, or an issuer that takes over from another, goes on from the counter's value, never from 0, or every credential it issues would be refused at once.
+- **Checked locally.** A checker compares the floor it holds with the credential's subject epoch, a read of its own trust set, and calls no one. Raising a floor costs one new trust set; how its publisher orders its trust sets is the publisher's (section 14.5).
+
+**Links already admitted.** A raised floor also ends the links that its subject's admission credentials admitted (section 14.8). When a worker takes a trust set that raises a subject's floor, it decides again, at once, about every link whose hello presented an admission credential of that subject, and refuses those its program now refuses, which close. Calls the worker is already running for such a link run to their end, and their answers are lost once it has closed; the subject's caller credentials are refused with `revoked` on every link from then on. A revoked id touches the links whose admission credential's chain holds it. Any other change of the trust set (other issuer keys, a raised epoch, a revoked id no longer listed) and any change of the policy touch every link that presented an admission credential. A worker that has not yet taken the trust set keeps such links, as it keeps accepting the credentials.
+
+So a raised epoch, or a raised floor of a subject that workers share, closes every link between members that a credential it revokes admitted, and the workers cannot admit each other again with those credentials. Before raising the epoch past the admission credentials of a group, its operator issues new admission credentials at an epoch at or above the coming one, restarts the workers with them one at a time, and only then raises the epoch. Each worker should have its admission credential under a subject of its own, so that raising one worker's floor closes that worker's links and no other's. A running worker cannot yet take a new admission credential without a restart.
+
+**Cost of a change.** A whole trust set says nothing of what changed, so a worker given one compares it with the one it holds, reading each floor and each revoked id of both once, in time linear in the size of both. Checks go on meanwhile; changes are taken one at a time, so another change waits for the comparison, and no check waits behind it. A worker may also be given one raised floor or one revoked id, which costs a time logarithmic in the size of the trust set and no comparison. Either way it then checks again only what the change touches, and finds it in proportion to the change. A raised floor costs one check of each credential of that subject at its next use, and one decision about each link that subject's admission credentials admitted, made one link at a time, giving way to other work between two. The results kept for other subjects' credentials stay, and the links of other subjects are not read, so beyond the comparison of a whole trust set, one account's change costs the other users nothing. A raised epoch or other issuer keys touch every credential, as they revoke every credential they apply to.
+
+**How stale a checker may be.** A checker refuses a credential below a floor from the moment it holds a trust set that carries that floor, and accepts it until then. How far behind it is, is counted in trust sets, as the number its publisher published, in its own sequence, after the one the checker holds. It is never counted in time, and it ends with an event, the program giving the checker a newer trust set. No timeout ends it, so a checker that is given no newer trust set keeps accepting what its own trust set accepts. How trust sets reach each implementation is open (item 22).
+
+**Checkers of two versions.** A checker that predates floors states no `floor` fact, so the check `check if floor($f), subject_epoch($e), $f <= $e` of a credential that carries a subject epoch fails there, and the credential is refused with `restricted`. Such a checker never accepts it, below a floor or not, rather than accepting it below a floor. A credential without a subject epoch is accepted by checkers of both versions, and only those that know floors refuse it once its subject's floor is above 0. The cost falls on users. While checkers that predate floors remain, the holders of credentials with a subject epoch are signed out of every service whose workers run such a checker, until those workers are updated. An issuer that must serve such workers issues credentials without a subject epoch, and revokes them by id or by epoch instead.
+
+In the vectors of `credentials.json`, `carol` states the subject epoch 3. A trust set with the floor 3 for `carol` accepts it, one with the floor 4 refuses it with `revoked`, and so does it refuse `carol-read`, derived from it; a floor of 9 for `alice` leaves it valid. `alice` states none, so the floor 1 for `alice` refuses it. Each `revoked` result names the id it revokes, for a floor the first of the chain. `carol-negative-epoch` states the subject epoch -1, `carol-unchecked-epoch` states one without the floor check, `carol-checked-twice` holds the check twice, and `carol-check-without-epoch` holds it without a subject epoch, so all four are refused with `malformed`.
 
 ## 15. References
 

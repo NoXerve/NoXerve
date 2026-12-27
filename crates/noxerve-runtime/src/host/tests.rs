@@ -320,7 +320,8 @@ async fn the_manifest_says_who_may_call_and_the_guest_sees_its_caller() {
     let credentials = crate::Credentials::new(
         noxerve_credential::TrustSet::new([issuer.public_key()]),
         Default::default(),
-    );
+    )
+    .unwrap();
     let bytes = noxerve_credential::Credential::issue(
         &issuer,
         &noxerve_credential::Claims::new("ada", 0).groups(["ops"]),
