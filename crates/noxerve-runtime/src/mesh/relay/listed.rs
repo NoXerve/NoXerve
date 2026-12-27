@@ -90,6 +90,12 @@ async fn a_dial_that_hangs_holds_up_no_path_a_worker_holds() {
     listed.sort_unstable();
     // T's list comes to X with membership's news, quietly.
     hears(&x.worker, || lists(&x, &t, &listed)).await;
+    // T's catch-up dial to X hangs, and holds up no question to another
+    // worker. Each goes by a task of its own, so V1, V2 and V3 answer and
+    // T waits for X alone.
+    let x_only = [x.worker.id()];
+    let mesh = t.worker.mesh();
+    hears(&t.worker, || mesh.pins(|p| p.awaited()) == x_only).await;
     let s = start(ks, Some(&x.worker)).await;
     all_see(&[&s, &x, &v1, &v2, &v3, &t]).await;
     assert!(
@@ -203,10 +209,9 @@ async fn a_relay_whose_path_came_back_is_tried_again() {
 }
 
 /// T can open no relayed stream (its hop limit is 0), and S opens none
-/// itself; both joined through X, the only worker either links to. Every
-/// relay T asks for S refuses for the hop limit, which no event changes:
-/// only a direct link reaches S, and T's catch-up dials it. S's question
-/// to T, which nothing took, goes once that link opens. Both catch up.
+/// itself. Both joined through X, the only worker either links to. Only a
+/// direct link reaches S, and T's catch-up dials it, as any frame to S
+/// would. Both catch up.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_catch_up_dials_a_worker_that_no_relay_can_reach() {
     let [kx, ks, kt] = keys();
@@ -221,7 +226,6 @@ async fn a_catch_up_dials_a_worker_that_no_relay_can_reach() {
         hears(&m.worker, || !mesh.pins(|p| p.is_catching_up())).await;
     }
     let mesh = t.worker.mesh();
-    assert!(mesh.relays.only_direct(s.worker.id()));
     assert!(mesh.holds_direct_link(s.worker.id()));
 
     for m in [t, s, x] {

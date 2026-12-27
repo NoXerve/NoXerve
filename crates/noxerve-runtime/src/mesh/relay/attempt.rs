@@ -163,10 +163,6 @@ impl Mesh {
         // A relay's answer tells more than a relay that cannot be reached.
         let (mut answered, mut last) = (None, direct);
         let mut budget = Budget::default();
-        // Whether a relay refused for the hop limit, and whether any
-        // failed otherwise: if all that answered refused so, no event will
-        // give a path, and only a direct link reaches `to`.
-        let (mut past_hops, mut otherwise) = (false, false);
         // Whether a relay refused it for now, as one whose view does not
         // hold this worker yet: then no relay is dialled, as a dial that
         // hangs would hold up the attempt for good, while the paths this
@@ -185,7 +181,6 @@ impl Mesh {
             let first = match self.relay_link(relay, &ends).await {
                 Some(Ok(link)) => link,
                 Some(Err(f)) => {
-                    otherwise = true;
                     last = f;
                     continue;
                 }
@@ -202,7 +197,6 @@ impl Mesh {
             let through = ends.and(Some(&first), relay);
             // Nor is a relay asked that is given up already.
             if self.ended(&through) {
-                otherwise = true;
                 last = doubted(relay);
                 continue;
             }
@@ -215,10 +209,8 @@ impl Mesh {
                     if sent {
                         self.no_path_through(relay, to, hops, &refusal);
                     }
-                    match refusal.0 {
-                        RelayRefusal::HopLimit => past_hops = true,
-                        RelayRefusal::Denied => (otherwise, for_now) = (true, true),
-                        _ => otherwise = true,
+                    if refusal.0 == RelayRefusal::Denied {
+                        for_now = true;
                     }
                     answered = Some(refusal_failure(refusal, relay));
                     continue;
@@ -239,12 +231,8 @@ impl Mesh {
                     };
                     // Pooled at the peer's hello, which ends on events too.
                     let link = self.adopt_with(conn, hop.opened, Some(hop));
-                    otherwise = true;
                     match self.unless(&through, self.greeted(&link)).await {
-                        Some(Ok(())) => {
-                            self.relays.past_hops(to, false);
-                            return Ok(link);
-                        }
+                        Some(Ok(())) => return Ok(link),
                         Some(Err(f)) => answered = Some(f),
                         None => {
                             link.conn.abort();
@@ -253,18 +241,12 @@ impl Mesh {
                     }
                 }
                 Err(e) => {
-                    otherwise = true;
                     answered = Some(Failure::new(
                         FailureKind::Unavailable,
                         format!("no session with worker {to} through worker {relay}: {e}"),
                     ));
                 }
             }
-        }
-        // An attempt that asked no relay leaves what the last one found.
-        if past_hops || otherwise {
-            let past_hops = past_hops && !otherwise && !self.ended(&ends);
-            self.relays.past_hops(to, past_hops);
         }
         Err(answered.unwrap_or(last))
     }

@@ -362,22 +362,6 @@ impl Mesh {
         links.into_iter().find(|l| pool.may_serve(l))
     }
 
-    /// Completes with an open link to member `id` that may serve it, the
-    /// pooled one first, once there is one. It looks again each time a
-    /// link of the member is greeted, whichever end or path opened it.
-    pub(crate) async fn usable_link(&self, id: WorkerId) -> Arc<Link> {
-        loop {
-            let woken = self.linked.notified();
-            tokio::pin!(woken);
-            woken.as_mut().enable();
-            let pooled = self.pool.lock().expect("pool lock").open(id);
-            if let Some(link) = pooled.or_else(|| self.serving_link(id)) {
-                return link;
-            }
-            woken.await;
-        }
-    }
-
     /// An open link to member `id` that may serve it, direct or relayed,
     /// whichever end opened it, and no dial.
     pub(crate) fn serving_link(&self, id: WorkerId) -> Option<Arc<Link>> {

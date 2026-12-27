@@ -384,12 +384,8 @@ pub(crate) struct Relays {
     listing: Mutex<Listing>,
     /// The opens that wait for membership's doubt of a worker.
     pub(crate) doubts: ends::Doubts,
-    /// The members to which the last relayed open was refused by every
-    /// relay asked for the hop limit, which no event changes: only a direct
-    /// link reaches them.
-    past_hops: Mutex<BTreeSet<WorkerId>>,
-    /// The members a direct dial for a link no relay takes is under way
-    /// to: one at a time each.
+    /// The members to which a link for a frame to every worker is being
+    /// opened, one at a time each.
     dialling: Mutex<BTreeSet<WorkerId>>,
     session: OnceLock<Arc<RelaySession>>,
     /// Whether this worker changes the bytes it passes on, to test that
@@ -415,7 +411,6 @@ impl Relays {
             via: Mutex::new((String::new(), false, None)),
             listing: Mutex::new(Listing::default()),
             doubts: ends::Doubts::default(),
-            past_hops: Mutex::new(BTreeSet::new()),
             dialling: Mutex::new(BTreeSet::new()),
             session: OnceLock::new(),
             #[cfg(test)]
@@ -425,22 +420,6 @@ impl Relays {
             #[cfg(test)]
             probes: probes::Probes::default(),
         }
-    }
-
-    /// Records whether every relay asked for a link to `to` refused for
-    /// the hop limit.
-    pub(super) fn past_hops(&self, to: WorkerId, past: bool) {
-        let mut set = self.past_hops.lock().expect("hops lock");
-        match past {
-            true => set.insert(to),
-            false => set.remove(&to),
-        };
-    }
-
-    /// Whether only a direct link reaches `to`: every relay asked for the
-    /// last relayed open refused for the hop limit.
-    pub(crate) fn only_direct(&self, to: WorkerId) -> bool {
-        self.past_hops.lock().expect("hops lock").contains(&to)
     }
 
     /// The `via` list this worker announces, and whether it names all of
@@ -651,38 +630,32 @@ impl Mesh {
         self.relayed_link(id, direct).await
     }
 
-    /// A direct link to member `id`, which no relay takes, through at most
-    /// one dial at a time. While one is under way, another caller dials
-    /// nothing: it fails at once, and what it sends goes once the dial's
+    /// A link to member `id` as any frame to it takes one, through at most
+    /// one such open at a time. While one is under way, another caller
+    /// opens nothing: it fails at once, and what it sends goes once the
     /// link opens, an event of its own. A dial that hangs so holds up one
-    /// task, not one per caller, and the next dial begins only after it
+    /// task, not one per caller, and the next open begins only after it
     /// ended, on a later event.
     async fn dial_once(self: &Arc<Self>, id: WorkerId) -> Result<Arc<Link>, Failure> {
         let dialling = &self.relays.dialling;
         if !dialling.lock().expect("dialling lock").insert(id) {
             return Err(Failure::new(
                 FailureKind::Unavailable,
-                format!("a direct dial to worker {id} is under way"),
+                format!("a link to worker {id} is being opened"),
             ));
         }
         let _ended = Dialling(dialling, id);
         self.member_link(id).await
     }
 
-    /// Whether the view holds nobody but this worker and `id`: no worker
-    /// can relay to it.
-    fn alone_with(&self, id: WorkerId) -> bool {
-        let view = self.view();
-        view.members().len() == 2 && view.members().contains(&id)
-    }
-
-    /// A link to member `id` that opens no direct link of its own: one in
-    /// the pool or another that may serve it, else one through relays,
-    /// and a direct link only if no relay can take it: in a group too small for one, or where every
-    /// relay refuses for the hop limit. A catch-up asks every worker it
-    /// hears of (machines/pins.rs); over this, a join adds no direct link
-    /// per worker of the group to the pool.
-    pub(crate) async fn held_or_relayed_link(
+    /// A link to member `id` for a frame that goes to every worker, as a
+    /// catch-up's questions do (machines/pins.rs). The pooled link, or
+    /// another open one that may serve it, whichever end opened it, else a
+    /// new one as any frame takes ([`Mesh::member_link`]), one open to `id`
+    /// at a time. Each frame is sent by a task of its own, so an open that
+    /// hangs holds up the frames to `id` alone, and one that comes while it
+    /// is under way fails at once.
+    pub(crate) async fn question_link(
         self: &Arc<Self>,
         id: WorkerId,
     ) -> Result<Arc<Link>, Failure> {
@@ -697,31 +670,7 @@ impl Mesh {
         if status.is_some_and(|s| !s.in_view()) {
             return Err(not_in_view(id));
         }
-        let held = Failure::new(
-            FailureKind::Unavailable,
-            format!("no open link to worker {id}"),
-        );
-        // A link that opens meanwhile, by the peer's dial, a relay or an
-        // open of this worker's, carries it at once. The open under way
-        // goes on for whoever else waits for it, and ends on its own events.
-        let relayed = self.relayed_link(id, held);
-        tokio::pin!(relayed);
-        let got = tokio::select! {
-            got = &mut relayed => got,
-            link = self.usable_link(id) => return Ok(link),
-        };
-        match got {
-            Ok(link) => Ok(link),
-            // A direct link only where no relay can take it: in a group of
-            // two, or past the hop limit of every relay. Any other refusal
-            // may end with an event, a link or another view, and the
-            // caller waits for it. A view of two that does not hold `id`
-            // is one still to learn the group.
-            Err(_) if self.alone_with(id) || self.relays.only_direct(id) => {
-                self.dial_once(id).await
-            }
-            Err(why) => Err(why),
-        }
+        self.dial_once(id).await
     }
 
     /// Calls `function` on worker `target` of this service, with no key.
@@ -1491,7 +1440,7 @@ struct Listing {
     by: BTreeMap<WorkerId, BTreeSet<WorkerId>>,
 }
 
-/// Ends a direct dial of [`Mesh::dial_once`] as it is dropped.
+/// Ends an open of [`Mesh::dial_once`] as it is dropped.
 struct Dialling<'a>(&'a Mutex<BTreeSet<WorkerId>>, WorkerId);
 
 impl Drop for Dialling<'_> {
