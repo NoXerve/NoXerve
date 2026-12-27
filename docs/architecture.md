@@ -293,7 +293,7 @@ The user world plus:
 | `privilege` | granting and revoking what a host grants, kernel mode among them; issuing admission credentials | an identity service | planned |
 | `exec` | starting an executable in an operating-system sandbox, with only declared files, devices, limits and outbound reach; watching and stopping it | a service that runs executables | planned |
 | `sync` | at the edge, mirroring read-only content, or a `map` of blob handles, out to a folder of the operating system, and taking one node's folder in, with that node as its only writer; it follows file events and rescans only on an event that says events were lost, or when it starts; never a folder that many workers write ([handles.md](handles.md#files)) | a service manager that applies the deployment's folders; a service that runs executables | planned |
-| `resources` | setting other workers' limits and priority; skipping per-call metering for itself; ahead-of-time code | a service manager, services on hot paths | planned |
+| `resources` | setting other workers' limits within their deployment's bound; ahead-of-time code | a service manager, services on hot paths | planned |
 
 #### How the boundary is enforced
 

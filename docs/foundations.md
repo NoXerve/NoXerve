@@ -393,9 +393,9 @@ A behaviour of the whole is a law about all the workers of a group or a chimera 
 
 Planned, in [users.md](users.md).
 
-**Definition.** The **accounts** form a finite set A = U ⊔ M, the coproduct of the users U and the machine accounts M, with a parent map par: M → U ⊔ {cluster}. The **compartments** are C = U ⊔ R, the users together with a finite set R of reserved compartments, `cluster` and `public`, and comp: A → C sends a user to itself and a machine account to its parent's compartment. Ownership is a function own: O → C from the objects to the compartments, and the **compartment** of c is its fibre own⁻¹(c).
+**Definition.** The **accounts** form a finite set A = U ⊔ M, the coproduct of the users U and the machine accounts M, with a parent map par: M → U ⊔ {cluster}. The **compartments** are C = U ⊔ R, the users together with a finite set R of reserved compartments, `cluster` and `public`. The map comp: A ⊔ R → C sends a user to itself, a machine account to its parent's compartment, and a reserved compartment to itself. **Ownership** is a function own: O → A ⊔ R, which gives each object its owning account, or a reserved compartment for an object of the cluster or of `public`. The compartment an object is in is comp ∘ own, and the **compartment** of c is the fibre (comp ∘ own)⁻¹(c).
 
-**Unfolding.** Every object belongs to exactly one compartment, because own is a function, and the compartments of two users are disjoint fibres. A machine account sits in its parent's compartment, so making more of them gives a user nothing outside it, and every account answers to a user or to the administrators.
+**Unfolding.** Every object has exactly one owning account or reserved compartment, because own is a function, and so exactly one compartment, and the compartments of two users are disjoint fibres. State that a service keeps for a caller is a family of objects, one for each calling account, each owned by that account, so it lies in the caller's compartment and not in the service's, whichever installation keeps it. A machine account sits in its parent's compartment, so making more of them gives a user nothing outside it, and every account answers to a user or to the administrators.
 
 **Definition.** The **names** are the coproduct N = ∐_{c ∈ C} N_c of the names inside each compartment, so a name is a pair (c, n).
 
@@ -409,7 +409,7 @@ Planned, in [users.md](users.md).
 
 **Unfolding.** Each move takes credit from one place before it adds it to the next, so the credit in all places together is T less what was lost, and never more. Recording ahead makes every loss go the safe way, since a dead party can have used only what its row shows reserved. Only party i reserves from row i, and only while r(i) ≤ c(i), so no copy shows a party holding less than nothing. The ledger has one row per party, so its size grows with H and never with H². This is escrow, the runtime primitive [R15](#r15-credits-planned). A credit of a relayed stream is the case of two parties.
 
-**Laws.** own is a function; the injections of N are disjoint; enc is injective and keeps R apart from U; conservation, u ≤ r and r ≤ c on every row. Tests: planned, named in [users.md](users.md#laws-and-tests) and in R15.
+**Laws.** own and comp are functions; the injections of N are disjoint; enc is injective and keeps R apart from U; conservation, u ≤ r and r ≤ c on every row. Tests: planned, named in [users.md](users.md#laws-and-tests) and in R15.
 
 ## Laws and the freedoms they license
 

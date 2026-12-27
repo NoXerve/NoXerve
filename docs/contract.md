@@ -132,7 +132,7 @@ The contract is a pair: assumptions and guarantees. The guarantees hold in every
 | | Guarantee |
 |---|---|
 | G7 | A worker that stops or becomes unreachable is detected, and its calls and keys move to other workers. |
-| G8 | The service is available: every call from a client that can reach an eligible worker is answered within its deadline. |
+| G8 | The service is available: every call from a client that can reach an eligible worker is answered within its deadline. With many users (planned, [users.md](users.md#admission)), an answer may be the definite refusal `busy`, from a worker full beyond the caller's account's share, or `quota` or `insufficient-credit`, from a limit of the caller's own account; each is an answer, and none is recorded. |
 | G9 | Every update to declared state reaches every copy that is up and connected. |
 | G10 | The number of workers returns to within `[workers] min` and `max` and follows the load, and workers lost to failures are replaced. |
 

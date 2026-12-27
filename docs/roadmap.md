@@ -243,6 +243,7 @@ The design is [users.md](users.md); none of it is built.
 - [ ] Caches and dedup per compartment. Store ids, effect records, read caches, the package store and the cache of compiled code; refusals that look like absence; `dynamic` listing only the caller's installations and the shared services
 - [ ] Administrators, owners and audit. The owner key as a trust set role, the roles entry, approvals and consents used once through each account's consent register, erasure by the owners or the user on the suspension epoch, key rotation by compare-and-set on the chain's tip, audit logs per account and for the cluster, declared `byzantine`, chained, never compacted, charged to whoever causes each record, and appended before any access or change
 - [ ] Processes of one compartment. No grouping puts workers of two accounts in one process
+- [ ] Erasure that reaches every replica, rejoining nodes, blobs, caches and state kept for the account as a caller, by the erased status of its account entry; and the platform floor, set by k of n owners
 
 ## Later
 

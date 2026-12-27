@@ -341,7 +341,7 @@ Planned, in [users.md](users.md).
 
 **Installation.** One entry of a deployment that runs one service for its owning account; its workers form one group, keyed by the compartment, the installation's name and the package digest ([users.md](users.md#the-owning-account)).
 
-**Owning account.** The one account, or the cluster, that an object belongs to, pays for it and alone gives handles to it, recorded beside its owning service ([definition](foundations.md#18-accounts-compartments-and-credits)).
+**Owning account.** The one account, or the cluster, that an object belongs to, pays for it and alone gives handles to it, recorded beside its owning service; state kept for a caller is owned by the calling account, and an object's compartment is its owning account's ([definition](foundations.md#18-accounts-compartments-and-credits)).
 
 **Shared service.** An installation owned by the cluster, which the administrators publish in the cluster record and every account may call; what it keeps for each caller is that caller's, paid by the caller's carried credit ([users.md](users.md#calls-between-accounts)).
 
