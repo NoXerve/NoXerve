@@ -296,6 +296,10 @@ impl Drop for Opening<'_> {
     fn drop(&mut self) {
         let mut streams = self.mesh.relays.streams.lock().expect("streams lock");
         streams.opening.remove(&self.key);
+        if !self.answered {
+            // An answer that came as it was given up is taken by nobody.
+            streams.answered.remove(&self.key);
+        }
         drop(streams);
         if !self.answered {
             let _ = self.link.post(&Frame::RelayClose(RelayClose {

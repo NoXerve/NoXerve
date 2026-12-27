@@ -256,6 +256,15 @@ PLANTS |= {
             f"                    && !{on_runtime('direct-not-asked-back')}\n",
         )
     ],
+    # A relay or an opener takes a stream whose next hop answered it and
+    # then closed it as one still open (docs/protocol.md, section 9.8).
+    "keeps-no-early-close": [
+        (
+            RUNTIME + "mesh/relay.rs",
+            "        self.answered.remove(&key) != Some(true)\n",
+            f"        self.answered.remove(&key) != Some(true) || {on_runtime('keeps-no-early-close')}\n",
+        )
+    ],
     "no-successor-answer": [
         (
             RUNTIME + "joining/watch.rs",
@@ -607,6 +616,8 @@ CHECKS = {
     "mesh::pool::tests::a_link_opened_again_by_the_same_start_serves_it_at_once",
     "direct-not-asked-back": "! cargo test --release --locked -p noxerve-runtime --lib -- --exact "
     "mesh::pool::tests::a_direct_link_that_echoes_takes_its_place_back_from_a_relayed_one",
+    "keeps-no-early-close": "! cargo test --release --locked -p noxerve-runtime --lib -- --exact "
+    "mesh::relay::tests::closes::a_close_that_comes_before_the_bridge_ends_the_stream",
     "tells-behind-past-an-open-tenure": "! cargo test --release --locked "
     "-p noxerve-replication --lib -- --exact "
     "hold::tests::waits::a_waiter_that_an_open_tenure_blocks_hears_no_behind && "

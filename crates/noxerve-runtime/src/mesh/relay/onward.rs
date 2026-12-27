@@ -67,6 +67,11 @@ impl Mesh {
                 stream,
                 credit: self.relays.limits.window as u64,
             }));
+            // A test may have the stream close as soon as it opened.
+            #[cfg(test)]
+            if self.relays.probes.closes_at_once() {
+                return;
+            }
             let handshake = session.accept(Box::new(carrier), Some(from));
             // The stream shows that `from` and the sender are alive.
             let shown = vec![worker_id(&from), link.worker];
@@ -204,12 +209,30 @@ impl Mesh {
                 }
             }
         }
+        // A test may hold the stream here until its next hop closed it.
+        #[cfg(test)]
+        let held = match &opened {
+            Some((_, next_key, _)) => {
+                (self.relays.probes.held(to, *next_key).await).map(|over| (over, *next_key))
+            }
+            None => None,
+        };
         let mut streams = self.relays.streams.lock().expect("streams lock");
+        // The next hop may have closed it as soon as it opened it. Then the
+        // stream is refused here, and its opener tries its next candidate.
+        let open =
+            (opened.as_ref()).is_none_or(|(_, next_key, _)| streams.take_answered(*next_key));
+        if !open {
+            last = (
+                RelayRefusal::Unreachable,
+                format!("the next hop to worker {to_worker} closed the stream"),
+            );
+        }
         match opened {
             // Given up meanwhile, the stream is not used. The lock orders
             // this with a `relay-close` for it.
             Some((next, next_key, credit))
-                if !link.is_closed() && !next.is_closed() && !given.is_up() =>
+                if open && !link.is_closed() && !next.is_closed() && !given.is_up() =>
             {
                 // A window each way, reserved above: the previous hop may
                 // send a window towards `to`, the next hop one back.
@@ -255,6 +278,10 @@ impl Mesh {
                 }
                 refuse(last.0, last.1);
             }
+        }
+        #[cfg(test)]
+        if let Some((over, next_key)) = held {
+            let _ = over.send((key, next_key));
         }
     }
 }
