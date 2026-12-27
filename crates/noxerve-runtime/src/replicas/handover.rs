@@ -19,7 +19,9 @@
 //! to each peer go in batches: a frame carries the requests of many keys,
 //! up to [`BATCH`] bytes, and the next frame to that peer takes everything
 //! queued meanwhile once the link has written the one before. Every wait
-//! ends on an event: a reply, the view's change, or this worker's stop.
+//! ends on an event: a reply, a change of the view or of this worker's
+//! reach, in which a member it hears nothing of ends, or this worker's
+//! stop.
 
 use super::*;
 use crate::wire::{RegisterAnswered, RegisterBatched};
@@ -96,9 +98,14 @@ impl Replicas {
         for _ in 0..=MOVES {
             let to = (moving.take()).or_else(|| self.growth_of(mesh, name, key, &set, true));
             if let Some(to) = to {
-                // The worker waits for the growth until it ended: the set
-                // must be whole without it.
-                if self.grow(mesh, k, to, true).await.is_err() {
+                // The worker waits for the growth until it ended, as the set
+                // must be whole without it, or until the old set has no
+                // majority in its view and its reach.
+                let grown = tokio::select! {
+                    grown = self.grow(mesh, k, to, true) => grown.is_ok(),
+                    _ = self.out_of_reach_by(mesh, name, &set, false, true) => false,
+                };
+                if !grown {
                     return false;
                 }
                 set = self.register_set(mesh, name, key);

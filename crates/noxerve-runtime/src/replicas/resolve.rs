@@ -469,8 +469,9 @@ impl Replicas {
         self.out_of_reach_of(mesh, name, set, false).await
     }
 
-    /// As [`out_of_reach`](Self::out_of_reach), with this worker counted
-    /// out of `set` if it `leaves`.
+    /// As [`out_of_reach`](Self::out_of_reach), for a worker that leaves
+    /// and hands its keys over: a member out of its reach (section 9.2)
+    /// counts as down too, and this worker counts out of `set` if `me_out`.
     pub(super) async fn out_of_reach_of(
         &self,
         mesh: &Mesh,
@@ -478,11 +479,32 @@ impl Replicas {
         set: &[WorkerId],
         leaves: bool,
     ) -> Failure {
+        self.out_of_reach_by(mesh, name, set, leaves, leaves).await
+    }
+
+    /// The wait of [`out_of_reach_of`](Self::out_of_reach_of), with members
+    /// out of reach counted as down if `by_reach`, and this worker counted
+    /// out of `set` if `me_out`.
+    pub(super) async fn out_of_reach_by(
+        &self,
+        mesh: &Mesh,
+        name: &str,
+        set: &[WorkerId],
+        me_out: bool,
+        by_reach: bool,
+    ) -> Failure {
+        let leaves = me_out || by_reach;
         let down = self
             .when_viewed(mesh, |members| {
-                let out = |w: &WorkerId| *w != self.me && !members.contains(w);
+                let away = |w: &WorkerId| {
+                    by_reach
+                        && mesh
+                            .with_membership(|m| m.is_out_of_reach(*w))
+                            .unwrap_or(true)
+                };
+                let out = |w: &WorkerId| *w != self.me && (!members.contains(w) || away(w));
                 let down: Vec<WorkerId> = set.iter().copied().filter(out).collect();
-                let me = usize::from(leaves && set.contains(&self.me));
+                let me = usize::from(me_out && set.contains(&self.me));
                 (set.len() - down.len() - me <= set.len() / 2).then_some(down)
             })
             .await;
@@ -491,7 +513,7 @@ impl Replicas {
                 FailureKind::Unavailable,
                 format!(
                     "this worker leaves, and the set {set:?} of [state.{name}] has no majority \
-                     without it: workers {down:?} are out of its view"
+                     without it: workers {down:?} are out of its view or its reach"
                 ),
             );
         }

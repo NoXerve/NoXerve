@@ -24,8 +24,10 @@ impl Group {
     /// worker 3 joins. With [`Held::Increment`], worker 1's last operation
     /// on the key completed on another set, so a growth of the key needs an
     /// increment of its counter on the two first. Worker 1 writes the key,
-    /// and what `held` names does not reach worker 2, which then leaves: the
-    /// growth waits for it until worker 2 is out of worker 1's view. Gives
+    /// and what `held` names does not reach worker 2, which then crashes:
+    /// the growth waits for it until worker 2 is out of worker 1's view. A
+    /// worker that leaves on purpose would grow the key to worker 3 first,
+    /// as it hands its keys over. Gives
     /// how the write failed, worker 2, and how far apart in time the write
     /// failed and worker 1 saw worker 2 leave.
     async fn fence_out_of_view(self, held_back: Held) -> (Failure, WorkerId, Duration) {
@@ -89,10 +91,8 @@ impl Group {
         });
         self.until("the frame held is sent", || held.load(Ordering::Relaxed))
             .await;
-        self.up.lock().unwrap().remove(&2);
-        world.spawn(async move {
-            two.shutdown().await;
-        });
+        drop(two);
+        self.crash(2);
         self.until("the write ended", || put.lock().unwrap().is_some())
             .await;
         let (written, failed) = put.lock().unwrap().take().unwrap();
