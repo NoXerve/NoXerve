@@ -34,6 +34,7 @@ const PLATFORM_VERSION: &str = "0.1.0";
 const LEVEL_TWO: &str = "1.2.0";
 
 mod interface;
+mod marks;
 mod service;
 mod values;
 mod wit;
