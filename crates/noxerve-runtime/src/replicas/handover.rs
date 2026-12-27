@@ -31,11 +31,18 @@ const AT_ONCE: usize = 1024;
 /// or reply larger than that has a frame of its own.
 const BATCH: usize = 256 * 1024;
 
-/// The register requests of a worker that leaves, queued by peer, and
-/// whether a task sends them.
+/// The register requests of a worker that leaves, queued by peer.
 #[derive(Default)]
 pub(super) struct Batches {
-    queued: Mutex<BTreeMap<WorkerId, (Vec<(String, RegisterBatched)>, bool)>>,
+    queued: Mutex<BTreeMap<WorkerId, Queue>>,
+}
+
+/// The requests queued for one peer, by register, and whether a task sends
+/// them.
+#[derive(Default)]
+struct Queue {
+    items: Vec<(String, RegisterBatched)>,
+    sends: bool,
 }
 
 impl Replicas {
@@ -151,9 +158,9 @@ impl Replicas {
         };
         let start = {
             let mut queued = self.batches.queued.lock().expect("batches lock");
-            let (items, sends) = queued.entry(to).or_default();
-            items.push((k.0.clone(), item));
-            !std::mem::replace(sends, true)
+            let queue = queued.entry(to).or_default();
+            queue.items.push((k.0.clone(), item));
+            !std::mem::replace(&mut queue.sends, true)
         };
         if start {
             let mesh = mesh.clone();
@@ -171,12 +178,12 @@ impl Replicas {
         loop {
             let items = {
                 let mut queued = self.batches.queued.lock().expect("batches lock");
-                let (items, sends) = queued.entry(to).or_default();
-                if items.is_empty() {
-                    *sends = false;
+                let queue = queued.entry(to).or_default();
+                if queue.items.is_empty() {
+                    queue.sends = false;
                     return;
                 }
-                std::mem::take(items)
+                std::mem::take(&mut queue.items)
             };
             let Ok(link) = mesh.member_link(to).await else {
                 continue;
