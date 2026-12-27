@@ -265,6 +265,15 @@ PLANTS |= {
             f"        self.answered.remove(&key) != Some(true) || {on_runtime('keeps-no-early-close')}\n",
         )
     ],
+    # Data for a stream the receiver does not hold goes unanswered, and a
+    # hop bridged onto a stream whose close was lost waits for good.
+    "drops-stray-data": [
+        (
+            RUNTIME + "mesh/relay.rs",
+            "                let answer = streams.stray(key);\n",
+            f"                let answer = streams.stray(key) && !{on_runtime('drops-stray-data')};\n",
+        )
+    ],
     "no-successor-answer": [
         (
             RUNTIME + "joining/watch.rs",
@@ -618,6 +627,8 @@ CHECKS = {
     "mesh::pool::tests::a_direct_link_that_echoes_takes_its_place_back_from_a_relayed_one",
     "keeps-no-early-close": "! cargo test --release --locked -p noxerve-runtime --lib -- --exact "
     "mesh::relay::tests::closes::a_close_that_comes_before_the_bridge_ends_the_stream",
+    "drops-stray-data": "! cargo test --release --locked -p noxerve-runtime --lib -- --exact "
+    "mesh::relay::tests::closes::data_for_a_stream_nobody_holds_is_answered_with_one_close",
     "tells-behind-past-an-open-tenure": "! cargo test --release --locked "
     "-p noxerve-replication --lib -- --exact "
     "hold::tests::waits::a_waiter_that_an_open_tenure_blocks_hears_no_behind && "

@@ -238,6 +238,10 @@ struct Streams {
     /// meanwhile. The next hop may close a stream as soon as it opened it,
     /// and that close ends the stream when it is taken.
     answered: BTreeMap<Key, bool>,
+    /// The streams that `relay-data` came for that this worker does not
+    /// hold, answered with `relay-close` once each, until their link
+    /// closes; and the frames that came so, ever.
+    strays: (BTreeSet<Key>, u64),
     /// Streams passed on, and reserved for opens in progress.
     bridges: usize,
     /// The same, by the link the stream came in on.
@@ -259,6 +263,7 @@ impl Streams {
             opening: BTreeMap::new(),
             pending: BTreeMap::new(),
             answered: BTreeMap::new(),
+            strays: (BTreeSet::new(), 0),
             bridges: 0,
             per_link: BTreeMap::new(),
             reserved: 0,
@@ -308,6 +313,22 @@ impl Streams {
     /// whether it is still open, as no `relay-close` came for it meanwhile.
     fn take_answered(&mut self, key: Key) -> bool {
         self.answered.remove(&key) != Some(true)
+    }
+
+    /// `relay-data` came for stream `key`, which this worker does not hold:
+    /// counts it, and whether to answer it with `relay-close`. The hop
+    /// that sent it may pass the stream on still, as onto one whose close
+    /// was lost, and hears that it ended; one that this worker opened and
+    /// nobody took yet is not answered. The first frame of each stream is
+    /// answered, and past [`MAX_STREAMS`] remembered every frame is. That
+    /// cannot storm either, as nothing answers a `relay-close` and a hop
+    /// sends no more than the credit it was granted before it hears.
+    fn stray(&mut self, key: Key) -> bool {
+        self.strays.1 += 1;
+        if self.answered.contains_key(&key) || self.opening.contains_key(&key) {
+            return false;
+        }
+        self.strays.0.len() >= MAX_STREAMS || self.strays.0.insert(key)
     }
 
     /// Removes the stream `key`, and its other half if this worker passes
@@ -1118,7 +1139,7 @@ impl Mesh {
                 stream,
                 opener,
                 data,
-            }) => self.relay_data((link.id, stream, !opener), data),
+            }) => self.relay_data(link, (link.id, stream, !opener), data),
             Frame::RelayCredit(RelayCredit {
                 stream,
                 opener,
@@ -1150,10 +1171,22 @@ impl Mesh {
 
     /// Bytes of stream `key`: to the session, or on to the other stream,
     /// within the credit this worker granted.
-    fn relay_data(self: &Arc<Self>, key: Key, data: Vec<u8>) {
+    fn relay_data(self: &Arc<Self>, link: &Arc<Link>, key: Key, data: Vec<u8>) {
         let mut streams = self.relays.streams.lock().expect("streams lock");
         let other = match streams.entries.get(&key) {
-            None => return,
+            None => {
+                // No frame goes in silence, and the sender hears that the
+                // stream ended.
+                let answer = streams.stray(key);
+                drop(streams);
+                if answer {
+                    let _ = link.post(&Frame::RelayClose(RelayClose {
+                        stream: key.1,
+                        opener: key.2,
+                    }));
+                }
+                return;
+            }
             Some(Entry::End { tx, end }) => {
                 let (tx, end) = (tx.clone(), end.clone());
                 drop(streams);
@@ -1323,6 +1356,7 @@ impl Mesh {
             let mut streams = self.relays.streams.lock().expect("streams lock");
             streams.opening.retain(|key, _| key.0 != id);
             streams.answered.retain(|key, _| key.0 != id);
+            streams.strays.0.retain(|key| key.0 != id);
             streams.pending.retain(|key, given| {
                 // Its opener's link closed: as from a `relay-close`.
                 if key.0 == id {

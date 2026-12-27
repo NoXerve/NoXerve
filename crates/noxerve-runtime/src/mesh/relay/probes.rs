@@ -227,6 +227,18 @@ impl Mesh {
         told
     }
 
+    /// How many `relay-close` frames came for stream `key` (tests only).
+    pub(crate) fn closes_of(&self, key: Key) -> u64 {
+        let closes = self.relays.probes.closes.lock().expect("probes lock");
+        closes.get(&key).copied().unwrap_or(0)
+    }
+
+    /// The `relay-data` frames that came for a stream this worker did not
+    /// hold (tests only).
+    pub(crate) fn stray_frames(&self) -> u64 {
+        self.relays.streams.lock().expect("streams lock").strays.1
+    }
+
     /// Whether this worker holds half of stream `key` (tests only).
     pub(crate) fn holds_stream(&self, key: Key) -> bool {
         let streams = self.relays.streams.lock().expect("streams lock");
