@@ -201,7 +201,7 @@ Each Rust form has a language-independent source of truth. Another language's bi
 
 | Rust | What carries it for every language | What another language's bindings give |
 |---|---|---|
-| `pub fn` in the `#[noxerve::service] impl` | the generated WIT interface | the exported function, as `wit-bindgen` generates it |
+| `pub fn` in the `#[noxerve::service] impl` | the generated WIT interface | the exported function, as NoXerve's bindings for that language generate it over `wit-bindgen` |
 | `#[read_only]` and the other law attributes | the package manifest's `[laws]`. The Rust attributes reach it through a `noxerve:laws` custom section, which the packer reads. Other languages write `[laws]` in `manifest.toml`. | the same law, and the host refuses imports the law does not allow |
 | `self.hits(c).by_key(c)` | the WIT 0.2 `call` interface: a target record and the callee's typed arguments | a generated stub per function with `by_key`, `on_all` and `scope` |
 | `.spread(f).all()` | the `call` interface's `gather` | a helper over the stubs. Combiner laws are checked by the packer's law tests, not by types |
@@ -1323,7 +1323,7 @@ Every refusal is a test:
 | `pack_refuses_a_read_only_function_that_writes`, `pack_refuses_an_increment_declared_idempotent`, `pack_refuses_a_late_copy_that_changes_state`, `pack_refuses_a_false_commutative_law`, `pack_refuses_a_merge_that_is_not_a_join` (new) | false laws on the compiled component | pack |
 | `nondeterministic_only_read_only` (new) | `nondeterministic` on a function that writes | pack |
 | `weaker_law_needs_a_major_version` (kept) | `pack --previous` | pack |
-| `a_read_only_call_cannot_write`, `an_idempotent_call_cannot_call_once`, `an_idempotent_call_cannot_clobber` (new) | the grade monitor, for a component built without the SDK | host |
+| `a_read_only_call_cannot_write`, `an_idempotent_call_cannot_call_once`, `an_idempotent_call_cannot_clobber` (new) | the grade monitor, for a component whose code calls the raw imports past the SDK's types | host |
 | `a_read_only_call_to_its_own_worker_runs_in_place`, `a_call_cycle_is_refused_at_once_with_its_path` (new) | calls that come back | runtime |
 | `an_import_weaker_than_declared_is_not_linked` (new) | an exporter's laws below the importer's stubs | host |
 
@@ -1414,7 +1414,7 @@ These questions were open in review and are now settled.
 6. **No spare instances.** A second instance per worker for `read-only` calls costs memory (principle 9), and the asynchronous platform interface gives most of the gain within one instance. This is revisited only with measurements.
 7. **`idempotent` means that a late copy after other writes changes nothing** (`f; g; f = f; g`). The packer checks it with other writes in between. A function that only meets `f; f = f` declares an effect key.
 8. **No clocks in components.** The packer refuses `wasi:clocks`; the host stamps log lines, and a service that shows a time to a person takes it as an argument from the edge. Insecure randomness is linked to draws by pedigree, and secure randomness only by declaration. A spike confirms first that a Rust component that uses `std` builds without clock imports.
-9. **The host's clobber check** in `idempotent` calls is built after the pack-time checks, as the floor for components built without the SDK.
+9. **The host's clobber check** in `idempotent` calls is built after the pack-time checks, as the floor for components whose code calls the raw imports past the SDK's types. The packer packs only components that carry their SDK's section ([c-and-cpp.md](c-and-cpp.md#laws-without-a-type-system)), so such code is the only way around the types.
 10. **Capabilities, not labels on every derived value** ([Mixing rungs](#mixing-rungs)). This is revisited if review finds a strong sink fed by a merge value in a real service.
 11. **Platform 0.1 beside 0.2 for one release.** Then 0.1 is refused at install, and `cargo noxerve pack` warns throughout that release.
 12. **`noxerve::seeded` is SplitMix64** (Steele, Lea and Flood, 2014): short, published and easy to port, with test vectors in the repository.
@@ -1445,7 +1445,7 @@ It also names other runtime work that has not started. A step that waits on noth
 | 10 | Law checks at pack time: the scratch host, the double-run and late-copy checks, the report | the five planted-bug `pack_refuses_..` tests; `examples/*` pack clean | step 1 |
 | 11 | The `laws` export: combiners and lattices compiled in with their generators, and tested by the packer | `pack_refuses_a_false_commutative_law`, `pack_refuses_a_merge_that_is_not_a_join` | step 10 |
 | 12 | Derived effect keys: `#[once(key = ..)]`, `self.key`, `from_fact`; keyed parameters typed in stubs | `trybuild`: `fabricated_key`, `string_for_key`, `effect_key_type`; `a_resubmitted_call_derives_the_same_key` | effect keys that belong to their caller (in progress) |
-| 13 | The host's grade monitor | `a_read_only_call_cannot_write`, `an_idempotent_call_cannot_call_once`, with a component built without the SDK | nothing |
+| 13 | The host's grade monitor | `a_read_only_call_cannot_write`, `an_idempotent_call_cannot_call_once`, with a test component that calls the raw imports, which the host runs without packing it | nothing |
 | 14 | **Concurrent calls, which make π's speedup real**: spread and join run at once; dropping a future cancels its call; a satisfied gather cancels the rest; `on_held` hooks may wait while the hold is held | `an_error_cancels_the_siblings`; `a_gather_cancels_what_it_no_longer_needs`; π on 5 workers takes at most a third of its time on one, counted in the bus's steps. That check waits on the deterministic runtime core, which lets the bus drive hosted workers under one seed | the asynchronous platform interface (in flight); the deterministic runtime core |
 | 15 | Deadlines leave service code: `by`, `Deadline` and `scope(within, ..)` go, and `.within(d)` only shortens; `Error::Cancelled`; clients need `deadline(d)` | `trybuild`: `no_duration`, `client_without_deadline`, `start_call_without_within`; `a_call_ends_by_the_deadline_of_the_call_it_runs_for`, `shortening_ends_a_call_sooner_and_never_extends_it`, `a_call_outside_any_call_without_a_bound_is_refused` | hosted-function deadlines (in flight) |
 | 16 | WIT 0.2: `call` replaces `peer`, `peers` leaves, the errors change; 0.1 is linked beside it | WIT tests, including `the_user_world_takes_no_duration`; components of both worlds run in the host tests | step 15 |

@@ -237,6 +237,8 @@ The mechanisms of one worker and its calls, built in NoXerve's Rust code today; 
 - [ ] More link drivers (TCP, WebSocket) with framing and encryption added by NoXerve where needed
 - [ ] UI services
 - [ ] Generated SDK stubs in more languages: Rust first, then Go, Python and JavaScript ([step 13](#the-move-to-the-webassembly-library))
+- [ ] C and C++ ([c-and-cpp.md](c-and-cpp.md)), built for `wasm32-wasip3` once level 2 is released and the host links WASI 0.3. Headers generated from the WIT and the manifest, with a view type for each law, and C++ templates over them; `cargo noxerve bindings c` and `bindings cpp`, and a CMake package; the packer's refusal of a component without the section its NoXerve SDK writes (`noxerve:bindings` for C and C++, and `noxerve:laws` for Rust once the next SDK's migration away from `[laws]` in `manifest.toml` is done); the port layer for existing programs
+- [ ] ReGameDLL_CS's game library as a component, in its own repository ([c-and-cpp.md](c-and-cpp.md#worked-case-regamedll_cs)), with an engine outside its scope. First the library built for `wasm32-wasip3` against a stub engine, with no package published while the engine headers carry their vendor's notice
 - [ ] Base services: logging, a database (each in its own repository)
 - [ ] Home lab: packaging and a guide for a few nodes at home
 - [ ] Direct third-party handoff of callables
