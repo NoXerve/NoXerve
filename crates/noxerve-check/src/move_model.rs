@@ -90,7 +90,6 @@
 //! gets it, and the sink takes its effects.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::hash::{DefaultHasher, Hash, Hasher};
 
 use noxerve_placement::WorkerId;
 use noxerve_replication::Stamp;
@@ -110,9 +109,12 @@ mod installs;
 mod links;
 mod losses;
 mod names;
+mod net;
 mod search;
 mod settle;
 mod sink;
+
+use net::Net;
 
 /// The recoveries a voter recorded, with the incarnation of each.
 type Recorded = Vec<(WorkerId, u64)>;
@@ -170,70 +172,6 @@ pub struct Envelope {
     pub to: WorkerId,
     /// The message.
     pub msg: Msg,
-}
-
-/// The messages in flight, in one fixed order, each marked if postponed to
-/// the next round.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-struct Net(Vec<(u64, Envelope, bool)>);
-
-impl Net {
-    fn key(e: &Envelope) -> u64 {
-        let mut h = DefaultHasher::new();
-        e.hash(&mut h);
-        h.finish()
-    }
-
-    fn find(&self, e: &Envelope) -> Result<usize, usize> {
-        let key = Self::key(e);
-        self.0.binary_search_by(|(k, x, _)| {
-            k.cmp(&key).then_with(|| {
-                if x == e {
-                    std::cmp::Ordering::Equal
-                } else {
-                    format!("{x:?}").cmp(&format!("{e:?}"))
-                }
-            })
-        })
-    }
-
-    fn insert(&mut self, e: Envelope) {
-        if let Err(i) = self.find(&e) {
-            self.0.insert(i, (Self::key(&e), e, false));
-        }
-    }
-
-    fn remove(&mut self, e: &Envelope) {
-        if let Ok(i) = self.find(e) {
-            self.0.remove(i);
-        }
-    }
-
-    /// Puts `e` in flight for the next round.
-    fn insert_later(&mut self, e: Envelope) {
-        if let Err(i) = self.find(&e) {
-            self.0.insert(i, (Self::key(&e), e, true));
-        }
-    }
-
-    fn postpone(&mut self, e: &Envelope) {
-        if let Ok(i) = self.find(e) {
-            self.0[i].2 = true;
-        }
-    }
-
-    fn next(&self) -> Option<&Envelope> {
-        self.0
-            .iter()
-            .find(|(_, _, later)| !later)
-            .map(|(_, e, _)| e)
-    }
-
-    fn new_round(&mut self) {
-        for entry in &mut self.0 {
-            entry.2 = false;
-        }
-    }
 }
 
 /// A voter, with the set it is pinned to.
