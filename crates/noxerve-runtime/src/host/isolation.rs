@@ -14,6 +14,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 
 use noxerve_version::ApiLevel;
+use wasmtime::component::{Resource, ResourceTable, ResourceTableError};
 use wasmtime::wasmparser::Validator;
 use wasmtime::{Config, WasmFeatures};
 use wasmtime_wasi::{HostMonotonicClock, HostWallClock};
@@ -69,15 +70,6 @@ const CORE_FEATURES: WasmFeatures = WasmFeatures::MUTABLE_GLOBAL
     .union(WasmFeatures::TAIL_CALL)
     .union(WasmFeatures::MULTI_MEMORY);
 
-/// The finished standard that a refused component is validated against a
-/// second time, to tell a feature off the list from bytes that are no valid
-/// WebAssembly. It is WebAssembly 3.0, whose `GC_TYPES` comes with it, and
-/// the component model with its async ABI, so that parser code for
-/// proposals still in progress never runs on a package's bytes.
-const STANDARD: WasmFeatures = WasmFeatures::WASM3
-    .union(WasmFeatures::COMPONENT_MODEL)
-    .union(WasmFeatures::CM_ASYNC);
-
 /// Every WebAssembly feature a component of API level `level` may use. It
 /// is [`CORE_FEATURES`] and the component model, whose async ABI comes
 /// with level 2. Each component-model feature not named here is refused.
@@ -87,6 +79,13 @@ pub(super) fn features(level: ApiLevel) -> WasmFeatures {
     let mut features = CORE_FEATURES | WasmFeatures::COMPONENT_MODEL;
     features.set(WasmFeatures::CM_ASYNC, level >= ApiLevel::SECOND);
     features
+}
+
+/// Whether components of API level `level` have async exports and
+/// imports, which the level's list decides. The linkers, the engine a
+/// level compiles under and the tasks of a worker's store all ask here.
+pub(super) fn calls(level: ApiLevel) -> bool {
+    features(level).contains(WasmFeatures::CM_ASYNC)
 }
 
 /// The engine's settings for API level `level`. The WebAssembly features a
@@ -104,7 +103,8 @@ pub(super) fn features(level: ApiLevel) -> WasmFeatures {
 ///
 /// Every NaN that a float operation makes is the canonical one, whatever
 /// the chip, so a guest computes the same bits on every node (rule D1 in
-/// `docs/decisions.md`). That costs a little time in float-heavy code.
+/// `docs/decisions.md`). That costs time in float-heavy and SIMD code,
+/// which is not yet measured.
 ///
 /// Cranelift's own hardening of heap and table bounds checks against
 /// speculation (its settings `enable_heap_access_spectre_mitigation` and
@@ -130,17 +130,23 @@ pub(super) fn config(level: ApiLevel) -> Config {
     config
 }
 
-/// Why the engine of `level` refused to compile a component. It is
-/// [`HostError::Feature`] if the component is valid under the finished
-/// standard ([`STANDARD`]) and uses a feature off the level's list, and
-/// wasmtime's own error otherwise. Only a refused component is validated
-/// again, so a component that compiles, or comes from the cache, costs
-/// nothing more.
+/// Why the engine of `level` refused to compile a component. Every
+/// feature off the level's list is refused alike, standard or not, as
+/// [`HostError::Feature`]. That is the error whenever the component fails
+/// under the level's list and is valid with every feature the parser
+/// knows. Anything else is wasmtime's own error. Only a refused component
+/// is validated again, so a component that compiles, or comes from the
+/// cache, costs nothing more.
+/// Before compiling, `Host::compile` reads the component's interfaces in
+/// `check_imports`, through `noxerve_pkg::ComponentInterfaces`, whose
+/// decoder (wit-parser's) validates the whole component with every
+/// feature. So the second validator here, with every feature too, parses
+/// nothing that the host has not parsed already.
 pub(super) fn refused(wasm: &[u8], level: ApiLevel, error: wasmtime::Error) -> HostError {
     let Err(reason) = Validator::new_with_features(features(level)).validate_all(wasm) else {
         return error.into();
     };
-    if Validator::new_with_features(STANDARD)
+    if Validator::new_with_features(WasmFeatures::all())
         .validate_all(wasm)
         .is_err()
     {
@@ -169,6 +175,210 @@ pub(super) const MAX_MEMORIES: usize = 16;
 /// `wasm32-wasip2` defines two at most (its own and the shim's).
 pub(super) const MAX_TABLES: usize = 32;
 
+/// The entries a worker's resource table may hold at once for each MiB of
+/// its memory. They are the host's side of the worker's handles, such as
+/// streams, sessions and callables. This bounds how many there are, not how
+/// much each one holds, so a stream's buffer is not counted against the
+/// worker's memory (the Limits item of `docs/security.md`).
+pub(super) const RESOURCES_PER_MIB: usize = 64;
+
+/// The fewest resources a worker may hold, whatever its memory.
+pub(super) const MIN_RESOURCES: usize = 256;
+
+/// Pushes `items` into `table` all together, or none of them. If the
+/// table fills partway, the entries already pushed are taken out again and
+/// dropped with the rest, so the guest is never left holding handles it
+/// was never given, and what they hold (such as a reference to a remote
+/// callable) is let go. Each place in the host that hands a guest several
+/// resources at once pushes them through here. They are the callables of
+/// a payload, an answer or a call's arguments, a result's sessions, and
+/// the preopened directories. wasmtime-wasi's own imports push one
+/// resource per call, except the socket calls that give several streams,
+/// which never succeed since a worker has no network sockets.
+pub(crate) fn push_all<T: Send + 'static>(
+    table: &mut ResourceTable,
+    items: Vec<T>,
+) -> Result<Vec<Resource<T>>, ResourceTableError> {
+    let mut pushed = Vec::with_capacity(items.len());
+    for item in items {
+        match table.push(item) {
+            Ok(r) => pushed.push(r),
+            Err(e) => {
+                for r in pushed {
+                    let _ = table.delete(r);
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(pushed)
+}
+
+/// The resource table of a worker whose manifest gives it `memory_mb` MiB.
+/// It holds at most [`RESOURCES_PER_MIB`] entries for each MiB, and
+/// [`MIN_RESOURCES`] at least, so the host-side state behind a worker's
+/// handles stays bounded with its memory. A push past it fails as
+/// `ResourceTableError::Full`.
+pub(super) fn resource_table(memory_mb: u32) -> ResourceTable {
+    let mut table = ResourceTable::new();
+    table.set_max_capacity(resource_cap(memory_mb));
+    table
+}
+
+/// How many entries the resource table of a worker with `memory_mb` MiB
+/// holds ([`resource_table`]).
+pub(super) fn resource_cap(memory_mb: u32) -> usize {
+    (memory_mb as usize)
+        .saturating_mul(RESOURCES_PER_MIB)
+        .max(MIN_RESOURCES)
+}
+
+/// The fewest entries of the callers' part that one account may hold,
+/// however many accounts have calls staged.
+pub(super) const MIN_SHARE: usize = 8;
+
+/// Who a call's staged handles count against. One rule holds for every
+/// caller. It is the subject of the caller's credential under the issuer
+/// that signed it, if the call presented one, and otherwise the peer that
+/// its link proved. A call that came on no link, from the worker's own
+/// code or its program, counts as the worker's.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Account {
+    /// A credential's subject, under its issuer's key.
+    Subject([u8; 32], String),
+    /// A peer, as its link proved it.
+    Peer(noxerve_net::PeerId),
+    /// The worker itself.
+    Worker,
+}
+
+/// The account of a call made by `caller`, on a link from `peer`.
+pub(super) fn account_of(
+    caller: Option<&crate::credentials::Caller>,
+    peer: Option<noxerve_net::PeerId>,
+) -> Account {
+    match (caller, peer) {
+        (Some(c), _) => Account::Subject(c.issuer, c.subject.clone()),
+        (None, Some(p)) => Account::Peer(p),
+        (None, None) => Account::Worker,
+    }
+}
+
+/// The handles that callers' calls have staged in a worker's resource
+/// table, by account. Half of the table is the guest's own, for the
+/// handles it makes itself (its callables, hold tokens, files and
+/// streams), and callers' staged handles share the other half. Within
+/// it, an account may hold at most the half divided by one more than the
+/// number of accounts with calls staged, its own included, and never
+/// less than [`MIN_SHARE`]. So one caller alone holds at most half of
+/// the callers' part. An account that holds some already does not take
+/// the last [`MIN_SHARE`] entries, so a call of an account not yet staged
+/// always has room for that many. A call that would go past any of these
+/// limits is refused as busy before anything is staged, and its room
+/// comes back as calls end. A call with more callables than half of the
+/// callers' part could never be staged, and is refused as invalid.
+#[derive(Debug)]
+pub(super) struct Staging {
+    /// The callers' part of the table.
+    part: usize,
+    held: std::collections::BTreeMap<Account, usize>,
+    total: usize,
+}
+
+impl Staging {
+    /// The staging of a worker whose manifest gives it `memory_mb` MiB.
+    pub(super) fn of_megabytes(memory_mb: u32) -> Self {
+        let cap = resource_cap(memory_mb);
+        Staging {
+            part: cap - cap / 2,
+            held: Default::default(),
+            total: 0,
+        }
+    }
+
+    /// The most that `account` may hold now.
+    fn share(&self, account: &Account) -> usize {
+        let others = self.held.keys().filter(|a| *a != account).count();
+        (self.part / (others + 2)).max(MIN_SHARE)
+    }
+
+    /// Takes room for `n` handles of a call of `account`, or refuses.
+    fn take(&mut self, account: &Account, n: usize) -> Result<(), HostError> {
+        if n == 0 {
+            return Ok(());
+        }
+        if n > self.part / 2 {
+            return Err(HostError::TooManyHandles(self.part / 2));
+        }
+        let mine = self.held.get(account).copied().unwrap_or(0);
+        // The last few entries wait for an account that holds none.
+        let room = if mine > 0 {
+            self.part.saturating_sub(MIN_SHARE)
+        } else {
+            self.part
+        };
+        if self.total + n > room {
+            return Err(HostError::Busy(format!(
+                "the worker holds as many handles from callers as it takes ({room})"
+            )));
+        }
+        let share = self.share(account);
+        if mine + n > share {
+            return Err(HostError::Busy(format!(
+                "this caller has as many handles staged on the worker as its share ({share})"
+            )));
+        }
+        *self.held.entry(account.clone()).or_default() += n;
+        self.total += n;
+        Ok(())
+    }
+
+    /// Gives back the room of `n` handles of `account`.
+    fn give_back(&mut self, account: &Account, n: usize) {
+        if let Some(mine) = self.held.get_mut(account) {
+            *mine -= n.min(*mine);
+            if *mine == 0 {
+                self.held.remove(account);
+            }
+        }
+        self.total -= n.min(self.total);
+    }
+}
+
+/// The room a call's staged handles take in [`Staging`], given back when
+/// the call ends or its task is dropped.
+#[derive(Debug)]
+pub(super) struct StagedRoom {
+    staging: std::sync::Arc<std::sync::Mutex<Staging>>,
+    account: Account,
+    n: usize,
+}
+
+impl StagedRoom {
+    /// Takes room for `n` handles of a call of `account`, or refuses with
+    /// [`HostError::Busy`].
+    pub(super) fn take(
+        staging: &std::sync::Arc<std::sync::Mutex<Staging>>,
+        account: Account,
+        n: usize,
+    ) -> Result<Self, HostError> {
+        staging.lock().expect("staging lock").take(&account, n)?;
+        Ok(StagedRoom {
+            staging: staging.clone(),
+            account,
+            n,
+        })
+    }
+}
+
+impl Drop for StagedRoom {
+    fn drop(&mut self) {
+        if let Ok(mut s) = self.staging.lock() {
+            s.give_back(&self.account, self.n);
+        }
+    }
+}
+
 /// The bytes a table element takes in wasmtime, a pointer's worth, which a
 /// worker's budget counts for each element of each table.
 const TABLE_ELEMENT: usize = std::mem::size_of::<usize>();
@@ -176,7 +386,8 @@ const TABLE_ELEMENT: usize = std::mem::size_of::<usize>();
 /// What a worker's store may hold in total. It is the memory its manifest
 /// gives the worker (`[limits] memory-mb`), counted over every linear memory
 /// and every table of every core instance in the store, and the caps on
-/// instances, memories and tables above. wasmtime's own `StoreLimits`
+/// instances, memories and tables above. The store's resource table is
+/// bounded apart ([`resource_table`]). wasmtime's own `StoreLimits`
 /// limits each memory alone, so several memories or core instances could
 /// together take many times the manifest's memory.
 ///

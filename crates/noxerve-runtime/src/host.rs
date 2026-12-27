@@ -56,6 +56,7 @@ mod tasks;
 pub(crate) use guest::MAX_WITHIN;
 pub use holds::{HoldingRef, TokenRef};
 pub use isolation::CLOCK_STEP;
+pub(crate) use isolation::push_all;
 pub use kernel::SessionRef;
 pub(crate) use tasks::in_place_path;
 
@@ -191,6 +192,16 @@ pub enum HostError {
         /// What the validator found.
         reason: String,
     },
+    /// The worker refused to start the call, since the handles it brings
+    /// would go past the callers' part of the worker's resource table or
+    /// past its caller's share of it. Nothing changed, and the room comes
+    /// back as calls end.
+    #[error("busy: {0}")]
+    Busy(String),
+    /// A call brings more callables than the worker takes in one call, so
+    /// it could never be staged, whatever else runs.
+    #[error("more callables than this worker takes in one call ({0} at most)")]
+    TooManyHandles(usize),
 }
 
 impl HostError {
@@ -223,14 +234,19 @@ impl HostError {
 
     /// The failure a caller sees.
     pub fn failure(&self) -> Failure {
+        if let HostError::Busy(_) = self {
+            // A refusal, so the call never started.
+            return Failure::refused(self);
+        }
         let kind = match self {
             HostError::NoSuchFunction(_) => FailureKind::NotFound,
             HostError::Level(_) => FailureKind::Unavailable,
             // A component that uses a feature off its level's list is
             // wrong for that level, as a value of the wrong type is.
-            HostError::Types { .. } | HostError::Data(_) | HostError::Feature { .. } => {
-                FailureKind::Invalid
-            }
+            HostError::Types { .. }
+            | HostError::Data(_)
+            | HostError::Feature { .. }
+            | HostError::TooManyHandles(_) => FailureKind::Invalid,
             HostError::KernelMode(_) | HostError::Holds(_) | HostError::OtherService { .. } => {
                 FailureKind::Denied
             }
@@ -326,6 +342,9 @@ pub struct Host {
 
 /// The engine and linkers of one API level.
 struct Level {
+    /// The WebAssembly features the engine allows, the list of the level
+    /// it was made for ([`isolation::features`]).
+    features: wasmtime::WasmFeatures,
     engine: Engine,
     /// The user world, `service-worker`, for every component.
     user: Linker<WorkerState>,
@@ -338,7 +357,7 @@ impl Level {
     /// The engine and linkers of API level `level`, caching compiled
     /// components in `cache_dir`.
     fn new(cache_dir: Option<&Path>, level: ApiLevel) -> Result<Self, HostError> {
-        let calls = isolation::features(level).contains(wasmtime::WasmFeatures::CM_ASYNC);
+        let calls = isolation::calls(level);
         let mut config = isolation::config(level);
         if let Some(dir) = cache_dir {
             // wasmtime runs the native code it finds there: the directory
@@ -374,6 +393,7 @@ impl Level {
             manage::add_to_linker::<_, HasSelf<_>>(&mut kernel, |s| s)?;
         }
         Ok(Self {
+            features: isolation::features(level),
             engine,
             user,
             kernel,
@@ -416,13 +436,18 @@ impl Host {
         })
     }
 
-    /// The engine and linkers of API level `level`.
-    fn at(&self, level: ApiLevel) -> &Level {
-        if isolation::features(level).contains(wasmtime::WasmFeatures::CM_ASYNC) {
-            &self.second
-        } else {
-            &self.first
-        }
+    /// The engine and linkers of API level `level`, which are the ones made
+    /// for the level's own list of features, so that a level never compiles
+    /// under another's list. A level that no engine of this host was made for is
+    /// refused.
+    fn at(&self, level: ApiLevel) -> Result<&Level, HostError> {
+        let features = isolation::features(level);
+        [&self.first, &self.second]
+            .into_iter()
+            .find(|l| l.features == features)
+            .ok_or_else(|| {
+                HostError::Level(format!("this host has no engine for API level {level}"))
+            })
     }
 
     /// The service whose workers this host runs, once it runs one.
@@ -440,7 +465,7 @@ impl Host {
     /// give.
     #[cfg(test)]
     pub(crate) fn user_linker(&mut self, level: ApiLevel) -> &mut Linker<WorkerState> {
-        if level.get() >= 2 {
+        if isolation::calls(level) {
             &mut self.second.user
         } else {
             &mut self.first.user
@@ -452,7 +477,8 @@ impl Host {
     /// an interface of a higher level is refused, as the packer refuses it.
     pub fn compile(&self, wasm: &[u8], level: ApiLevel) -> Result<Component, HostError> {
         check_imports(wasm, level)?;
-        Component::new(&self.at(level).engine, wasm).map_err(|e| isolation::refused(wasm, level, e))
+        Component::new(&self.at(level)?.engine, wasm)
+            .map_err(|e| isolation::refused(wasm, level, e))
     }
 }
 
@@ -513,6 +539,8 @@ pub(crate) struct WorkerState {
     next_session: u64,
     /// The sessions running calls borrow, and those closed meanwhile.
     lends: Arc<std::sync::Mutex<tasks::Lends>>,
+    /// The handles callers' calls have staged in `table`, by account.
+    staging: Arc<std::sync::Mutex<isolation::Staging>>,
     /// Which of the worker's instances this is, counted from 0: the ids of
     /// the callables it makes name it ([`renew::mint`]).
     generation: u64,
@@ -570,7 +598,7 @@ impl Hosted {
     ) -> Result<Self, HostError> {
         check_level(&manifest)?;
         host.claim(&manifest.service.id)?;
-        let level = host.at(manifest.service.min_level);
+        let level = host.at(manifest.service.min_level)?;
         check_mode(&level.engine, component, &manifest, config.kernel.is_some())?;
         let place = renew::Place {
             root: config.root,

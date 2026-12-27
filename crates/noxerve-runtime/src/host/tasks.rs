@@ -780,12 +780,14 @@ impl Exports<'_> {
                 handles,
                 sessions,
                 caller,
+                peer,
                 pedigree,
                 deadline,
                 path,
                 reply,
                 ..
             } => {
+                let account = super::isolation::account_of(caller.as_deref(), peer);
                 let mut path = path;
                 path.push(function.clone());
                 let context = Context {
@@ -796,7 +798,7 @@ impl Exports<'_> {
                     cancel,
                 };
                 let called = self
-                    .call(acc, &function, args, handles, sessions, context)
+                    .call(acc, &function, args, handles, sessions, context, account)
                     .await;
                 let answer = match called {
                     Ok(r) => Ok((r.value, r.callables)),
@@ -808,10 +810,12 @@ impl Exports<'_> {
                 local_id,
                 args,
                 handles,
+                peer,
                 pedigree,
                 deadline,
                 reply,
             } => {
+                let invoker = super::isolation::account_of(None, peer);
                 let context = Context {
                     caller: None,
                     pedigree: Some(pedigree),
@@ -819,7 +823,8 @@ impl Exports<'_> {
                     path: Vec::new(),
                     cancel,
                 };
-                let answer = match self.invoke(acc, local_id, &args, handles, context).await {
+                let invoked = self.invoke(acc, local_id, &args, handles, context, invoker);
+                let answer = match invoked.await {
                     Ok(Ok(r)) => Ok((r.value, r.callables)),
                     Ok(Err(e)) => Err(e.into()),
                     Err(e) => Err(e.failure()),

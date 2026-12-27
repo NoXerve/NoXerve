@@ -642,18 +642,21 @@ impl types::HostDirectoryEntryStream for SpacesView<'_> {
 impl preopens::Host for SpacesView<'_> {
     fn get_directories(&mut self) -> wasmtime::Result<Vec<(Resource<Descriptor>, String)>> {
         let spaces = self.ctx.spaces.clone();
-        let mut dirs = Vec::with_capacity(self.ctx.preopens.len());
+        let mut opened = Vec::with_capacity(self.ctx.preopens.len());
+        let mut paths = Vec::with_capacity(self.ctx.preopens.len());
         for (space, path) in self.ctx.preopens.clone() {
             let handle = spaces
                 .root(space)
                 .map_err(|e| wasmtime::Error::msg(format!("opening {path}: {e}")))?;
-            let fd = self.push(spaces.clone(), handle).map_err(|e| match e {
-                FsError::Trap(e) => e,
-                FsError::Code(c) => wasmtime::Error::msg(format!("opening {path}: {c:?}")),
-            })?;
-            dirs.push((fd, path));
+            opened.push(Descriptor(Arc::new(Opened {
+                spaces: spaces.clone(),
+                handle,
+            })));
+            paths.push(path);
         }
-        Ok(dirs)
+        // All of them go into the guest's resource table, or none.
+        let fds = crate::host::push_all(&mut *self.table, opened)?;
+        Ok(fds.into_iter().zip(paths).collect())
     }
 }
 

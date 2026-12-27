@@ -36,6 +36,9 @@ fn state_on(mesh: &Arc<Mesh>) -> WorkerState {
         sessions: BTreeMap::new(),
         next_session: 0,
         lends: Default::default(),
+        staging: Arc::new(std::sync::Mutex::new(
+            crate::host::isolation::Staging::of_megabytes(u32::MAX),
+        )),
         generation: 0,
         told: BTreeMap::new(),
     }

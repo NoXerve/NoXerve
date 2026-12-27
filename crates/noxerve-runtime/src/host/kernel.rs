@@ -45,6 +45,7 @@ use crate::mesh::{Answer, Link, Mesh};
 use crate::pedigree::Pedigree;
 use crate::wire::{DESCRIBE, DROP_SESSION, Failure, FailureKind};
 use noxerve_placement::draw::{self, Purpose};
+use wasmtime::component::Resource;
 
 mod manager;
 mod services;
@@ -587,26 +588,21 @@ impl WorkerState {
         if let Some(ty) = &result {
             sessions_in(&mut value, ty, &description, &mut found);
         }
-        let mut sessions = Vec::with_capacity(found.len());
-        for (number, resource) in found {
-            let (interface, name) = split_resource(&resource);
-            let session = SessionRef {
-                link: link.clone(),
-                number,
-                service: description.service.clone(),
-                digest: description.digest.clone(),
-                interface: interface.to_string(),
-                resource: name.to_string(),
-            };
-            sessions.push(
-                self.table
-                    .push(session)
-                    .map_err(|e| WitError::Unavailable(e.to_string()))?,
-            );
-        }
-        let payload = self
-            .give(&value, handles)
-            .map_err(|e| WitError::Invalid(e.to_string()))?;
+        let sessions: Vec<SessionRef> = found
+            .into_iter()
+            .map(|(number, resource)| {
+                let (interface, name) = split_resource(&resource);
+                SessionRef {
+                    link: link.clone(),
+                    number,
+                    service: description.service.clone(),
+                    digest: description.digest.clone(),
+                    interface: interface.to_string(),
+                    resource: name.to_string(),
+                }
+            })
+            .collect();
+        let (sessions, payload) = self.give_returned(sessions, &value, handles)?;
         Ok((
             dynamic::Returned {
                 value: payload,
@@ -614,6 +610,29 @@ impl WorkerState {
             },
             value,
         ))
+    }
+
+    /// Gives the guest a result's sessions, and its value with its
+    /// callables, all of them or none. If the resource table cannot take
+    /// them all, or the value cannot be given, every session already pushed
+    /// is taken out again, which closes it on its worker.
+    pub(super) fn give_returned<S: Send + 'static>(
+        &mut self,
+        sessions: Vec<S>,
+        value: &Value,
+        handles: Vec<Handle>,
+    ) -> Result<(Vec<Resource<S>>, WitPayload), WitError> {
+        let sessions = super::isolation::push_all(&mut self.table, sessions)
+            .map_err(|e| WitError::Unavailable(e.to_string()))?;
+        match self.give(value, handles) {
+            Ok(payload) => Ok((sessions, payload)),
+            Err(e) => {
+                for session in sessions {
+                    let _ = self.table.delete(session);
+                }
+                Err(WitError::Invalid(e.to_string()))
+            }
+        }
     }
 
     /// The guest's arguments: a list, one value per parameter.

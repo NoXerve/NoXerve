@@ -17,9 +17,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use noxerve_pkg::Manifest;
-use noxerve_version::ApiLevel;
 use wasmtime::Store;
-use wasmtime::component::{Component, Instance, ResourceTable};
+use wasmtime::component::{Component, Instance};
 
 use super::{Host, HostError, Hosted, WorkerState, holds, kernel, sandbox, tasks};
 use crate::mesh::Mesh;
@@ -76,7 +75,7 @@ pub(super) async fn instantiate(
     place: &Place,
     carried: Option<Carried>,
 ) -> Result<(Store<WorkerState>, Instance), HostError> {
-    let level = host.at(manifest.service.min_level);
+    let level = host.at(manifest.service.min_level)?;
     let linker = if place.kernel.is_some() {
         &level.kernel
     } else {
@@ -86,7 +85,7 @@ pub(super) async fn instantiate(
     // The manifest's memory is the worker's, for all its memories and
     // tables together.
     let limits = super::isolation::Budget::of_megabytes(manifest.limits.memory_mb);
-    let level_two = manifest.service.min_level >= ApiLevel::SECOND;
+    let level_two = super::isolation::calls(manifest.service.min_level);
     let mut groups = tasks::Groups::new(level_two);
     let (generation, next_session) = match carried {
         Some(c) => {
@@ -99,7 +98,7 @@ pub(super) async fn instantiate(
     let state = WorkerState {
         wasi,
         spaces,
-        table: ResourceTable::new(),
+        table: super::isolation::resource_table(manifest.limits.memory_mb),
         limits,
         me: mesh.me(),
         service: manifest.service.id.clone(),
@@ -115,6 +114,9 @@ pub(super) async fn instantiate(
         sessions: BTreeMap::new(),
         next_session,
         lends: Arc::default(),
+        staging: Arc::new(std::sync::Mutex::new(
+            super::isolation::Staging::of_megabytes(manifest.limits.memory_mb),
+        )),
         generation,
         told: BTreeMap::new(),
     };
