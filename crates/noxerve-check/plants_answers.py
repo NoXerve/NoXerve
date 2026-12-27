@@ -24,8 +24,9 @@ PLANTS = {
     "drops-a-kept-request": [
         (
             RUNTIME + "hold.rs",
-            "            if let Some(kept) = request {\n",
-            f"            if let Some(kept) = request.filter(|_| !{on_runtime('drops-a-kept-request')}) {{\n",
+            "            match request {\n                Some(kept) if unable =>",
+            f"            match request.filter(|_| !{on_runtime('drops-a-kept-request')}) {{\n"
+            "                Some(kept) if unable =>",
         )
     ],
     "silent-when-unable": [
