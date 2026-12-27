@@ -1702,12 +1702,36 @@ mod tests {
     mod admission;
     mod closes;
 
-    /// How many times each worker ran each counted function.
+    /// How many times each worker ran each counted function, and the gate
+    /// that the slow ones wait at.
     #[derive(Default)]
     struct Counts {
         charges: AtomicI64,
         slow: AtomicI64,
         slow_once: AtomicI64,
+        open: std::sync::atomic::AtomicBool,
+        opened: tokio::sync::Notify,
+    }
+
+    impl Counts {
+        /// Waits until the gate is open.
+        async fn gate(&self) {
+            loop {
+                let opened = self.opened.notified();
+                tokio::pin!(opened);
+                opened.as_mut().enable();
+                if self.open.load(Ordering::SeqCst) {
+                    return;
+                }
+                opened.await;
+            }
+        }
+
+        /// Opens the gate, or closes it.
+        fn set_gate(&self, open: bool) {
+            self.open.store(open, Ordering::SeqCst);
+            self.opened.notify_waiters();
+        }
     }
 
     fn functions(counts: Arc<Counts>) -> Functions {
@@ -1730,7 +1754,7 @@ mod tests {
                 let counts = c2.clone();
                 async move {
                     counts.slow.fetch_add(1, Ordering::SeqCst);
-                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    counts.gate().await;
                     Ok(Reply::new(Value::Int(req.worker.id() as i64)))
                 }
             })
@@ -1738,7 +1762,7 @@ mod tests {
                 let counts = c3.clone();
                 async move {
                     counts.slow_once.fetch_add(1, Ordering::SeqCst);
-                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    counts.gate().await;
                     Ok(Reply::new(Value::Int(req.worker.id() as i64)))
                 }
             })
@@ -2055,7 +2079,8 @@ mod tests {
         let in_use = take(&mut relays);
 
         // A read-only call survives its relay's end: it is sent again
-        // through the next relay.
+        // through the next relay. The call waits at c until the relay is
+        // gone, so its first reply never comes back.
         let call = {
             let worker = a.worker.clone();
             let to = c.worker.id();
@@ -2066,9 +2091,11 @@ mod tests {
         })
         .await;
         in_use.worker.shutdown().await;
+        c.counts.set_gate(true);
         let got = call.await.unwrap();
         assert_eq!(got.unwrap().value, expected);
         assert_eq!(c.counts.slow.load(Ordering::SeqCst), 2);
+        c.counts.set_gate(false);
         assert!(pooled(&a, &c).unwrap().relayed);
 
         // A `once` call is never sent again: it fails with its relay.
@@ -2088,8 +2115,9 @@ mod tests {
             matches!(&got, Err(f) if f.kind == FailureKind::Unavailable),
             "{got:?}"
         );
-        tokio::time::sleep(Duration::from_millis(1600)).await;
+        // It failed, and was not sent again meanwhile.
         assert_eq!(c.counts.slow_once.load(Ordering::SeqCst), 1);
+        c.counts.set_gate(true);
 
         // The last relay carries the next calls.
         until("a reaches c through the last relay", async || {
