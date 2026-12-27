@@ -243,7 +243,11 @@ async fn waits_alone(g: &Entry, far: Far, one_address: bool) {
 
 /// A crash right after an admission is one fault, and no step of an
 /// operator. Nothing is lost, no second set is made, and all goes on by
-/// itself once the member is back, with its state or without.
+/// itself once the member is back, with its state or without. Admitted in
+/// limbo, worker 3 is admitted again by the member that comes back, which
+/// knows it from the admission before: so worker 3 counts as one that lost
+/// its state, as section 9.5 of the protocol allows, and catches up and
+/// serves all the same.
 #[test]
 fn a_worker_whose_member_crashes_goes_on_once_that_one_is_back() {
     for far in FAR {
