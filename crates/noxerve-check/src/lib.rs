@@ -254,6 +254,10 @@ pub enum Mutant {
     /// A voter that could not vote yet drops the requests it kept once it
     /// can, instead of deciding them: it answers them never.
     DropsKept,
+    /// A voter that cannot come to vote with the workers in reach refuses
+    /// a release as `recovering` and keeps nothing of it: once it can vote,
+    /// it answers it never.
+    ForgetsRefused,
     /// A candidate that starts again uses the set that the voters name, and
     /// knows no moves to it.
     ForgottenMoves,

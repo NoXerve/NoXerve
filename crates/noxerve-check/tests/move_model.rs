@@ -80,11 +80,14 @@ fn walk(m: &MoveModel, seed: u64) -> (World, Option<&'static str>) {
     }
 }
 
-/// Walks `m` from `seeds` seeds, to horizons of several lengths, and from
+/// Walks `m` from each of `seeds`, to horizons of several lengths, and from
 /// where each walk ends runs on without faults: whichever candidate wants the hold has
 /// to get it. Returns the first rule that broke.
-fn walks(m: &MoveModel, seeds: u64) -> Option<(u64, &'static str, String)> {
-    for seed in 1..=seeds {
+fn walks(
+    m: &MoveModel,
+    seeds: impl IntoIterator<Item = u64>,
+) -> Option<(u64, &'static str, String)> {
+    for seed in seeds {
         let m = MoveModel {
             horizon: 2 + seed % m.horizon,
             ..m.clone()
@@ -465,10 +468,33 @@ fn a_hold_moves_while_its_workers_join_and_start_again() {
     let seeds = seeds();
     for (i, m) in joining().into_iter().enumerate() {
         let start = Instant::now();
-        if let Some((seed, broken, at)) = walks(&m, seeds) {
+        if let Some((seed, broken, at)) = walks(&m, 1..=seeds) {
             panic!("{:?}, seed {seed}: {broken}\n{at}", m.movers);
         }
         eprintln!("world {i}: {seeds} walks, {:.1?}", start.elapsed());
+    }
+}
+
+/// Seed 8745 of the world with two movers. A move takes the set of voter 1
+/// to 1 to 3, and holder 10 never hears of it. Voter 1 then loses its state,
+/// and 10 releases to it alone while its recovery waits for voter 2, which
+/// is down: it refuses as `recovering`. Once 2 is back and 1 recovered, the
+/// voters of the new set keep 10's epoch and tell contender 11 that 10
+/// holds, and no link to voter 1 closed. Voter 1 kept the release, and
+/// answers it once it recovered: it names the moves, and the release follows
+/// them to the new set. Planted, it keeps nothing, and nobody ever holds.
+#[test]
+fn a_release_refused_as_recovering_is_answered_once_the_voter_recovered() {
+    let [_, of_two, _] = joining();
+    for mutant in [Mutant::None, Mutant::ForgetsRefused] {
+        let m = MoveModel {
+            mutant,
+            ..of_two.clone()
+        };
+        let broken = walks(&m, [8745]).map(|(_, broken, _)| broken);
+        let planted = mutant == Mutant::ForgetsRefused;
+        let expected = planted.then_some("a candidate that wants the hold gets it");
+        assert_eq!(broken, expected, "{mutant:?}");
     }
 }
 
@@ -561,7 +587,7 @@ fn a_set_taken_without_its_moves_and_a_tenure_dropped_are_found() {
     ] {
         let found = joining().into_iter().find_map(|m| {
             let m = MoveModel { mutant, ..m };
-            walks(&m, 20_000)
+            walks(&m, 1..=20_000)
         });
         let (seed, broken, at) = found.unwrap_or_else(|| panic!("{mutant:?} is not found"));
         eprintln!("{mutant:?}, seed {seed}: {broken}\n{at}");

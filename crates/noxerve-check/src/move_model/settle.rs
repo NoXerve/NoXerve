@@ -44,20 +44,21 @@ impl MoveModel {
             }
             for i in 0..self.candidates.len() {
                 let node = &mut w.candidates[i];
-                // One that does not want the hold lets it go each round, as
-                // the runtime's worker does (`let_go_unwanted`): a hold, one
-                // that an attempt under way has won since, or else the
-                // attempt, the epoch it kept and the place it kept.
-                let out = match (node.awaits.is_some(), i == c) {
-                    (true, _) => continue,
-                    (false, true) => {
-                        let mut out = node.candidate.heartbeat();
-                        out.extend(node.candidate.resume());
-                        out
-                    }
-                    _ if node.candidate.holding().is_some() => node.candidate.release(),
-                    (false, false) => node.candidate.abandon(),
-                };
+                if node.awaits.is_some() {
+                    continue;
+                }
+                // Membership's heartbeat comes to every worker's candidate,
+                // as in the runtime. One that does not want the hold lets it
+                // go each round, as the runtime's worker does
+                // (`let_go_unwanted`): a hold, one that an attempt under way
+                // has won since, or else the attempt, the epoch it kept and
+                // the place it kept.
+                let mut out = node.candidate.heartbeat();
+                out.extend(match i == c {
+                    true => node.candidate.resume(),
+                    false if node.candidate.holding().is_some() => node.candidate.release(),
+                    false => node.candidate.abandon(),
+                });
                 self.outputs(&mut w, i, out);
                 self.own_move_round(&mut w, i);
             }

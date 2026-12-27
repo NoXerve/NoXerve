@@ -130,8 +130,8 @@ use noxerve_replication::Stamp;
 use noxerve_replication::hold::{
     Certificate, Fence, FenceRefusal, HoldCandidate, HoldConfig, HoldEvent, HoldRequest, HoldVoter,
     Holder, Instance, Output, PeerMessage, Proof, RecoveryAnswer, RoundId, SignedReply, SinkFence,
-    StopReason, Verdict, VoteSeal, VoterDurable, VoterRecovery, VoterSet, Wish, next_token,
-    recovering,
+    StopReason, Verdict, VoteSeal, VoterDurable, VoterRecovery, VoterSet, Wish,
+    answered_once_recovered, next_token, recovering,
 };
 use stateright::{Fairness, Model, Property};
 
@@ -419,8 +419,10 @@ pub struct World {
     /// By voter and candidate: the newest request of the candidate that
     /// the voter could not vote on yet, as it recovers. It decides it once
     /// it has recovered; a crash of either, or a close of their link, drops
-    /// it, and the candidate asks again over the next link.
-    kept: BTreeMap<(WorkerId, WorkerId), HoldRequest>,
+    /// it, and the candidate asks again over the next link. With it, whether
+    /// the voter refused it already as `recovering`, as a release it could
+    /// not come to vote on.
+    kept: BTreeMap<(WorkerId, WorkerId), (HoldRequest, bool)>,
     /// The first two candidates' view still ranks them opposite to the
     /// voters'.
     pub split: bool,
@@ -858,15 +860,21 @@ impl HoldModel {
                     // decides the newest request once it has recovered.
                     // One whose recovery waits only for voters that are
                     // down cannot come to vote, and refuses below.
-                    let kept = w.kept.entry((to, from)).or_insert_with(|| request.clone());
-                    if kept.round() <= request.round() {
-                        *kept = request;
-                    }
+                    Self::keep(&mut w.kept, (to, from), request, false);
                     return;
                 }
                 let reply = match &mut w.voters[v] {
                     Voter::Down(_) => return,
-                    Voter::Recovering(_) => recovering(&request),
+                    Voter::Recovering(_) => {
+                        // A release it keeps all the same, refused once, and
+                        // decides once it has recovered.
+                        if answered_once_recovered(&request)
+                            && self.mutant != Mutant::ForgetsRefused
+                        {
+                            Self::keep(&mut w.kept, (to, from), request.clone(), true);
+                        }
+                        recovering(&request)
+                    }
                     Voter::Up(voter) => {
                         // The link names the sender's lifetime.
                         voter.lifetime(from, incarnation);
@@ -909,7 +917,10 @@ impl HoldModel {
                     voter.withdraw(from, round);
                     self.due(w, v);
                 }
-                if w.kept.get(&(to, from)).is_some_and(|k| k.round() <= round) {
+                if w.kept
+                    .get(&(to, from))
+                    .is_some_and(|(k, _)| k.round() <= round)
+                {
                     w.kept.remove(&(to, from));
                 }
             }
@@ -950,7 +961,7 @@ impl HoldModel {
                     w.voters[v] = Voter::Up(Box::new(voter));
                     w.recorded[v].extend(done.recorded);
                     w.recovered.insert(to);
-                    self.answer_kept(w, to);
+                    self.answer_kept(w, to, true);
                 } else {
                     // It may wait only for voters that are down now.
                     self.refuse_kept(w);
@@ -1102,8 +1113,8 @@ impl HoldModel {
 
     /// Each recovering voter whose recovery waits only for voters that are
     /// down cannot come to vote: it decides again the requests it kept,
-    /// and refuses them as `recovering`, as the runtime's voter does on the
-    /// events that may change that.
+    /// and refuses them as `recovering`, but a release refused so already,
+    /// as the runtime's voter does on the events that may change that.
     fn refuse_kept(&self, w: &mut World) {
         let unable: Vec<WorkerId> = (self.voters().iter().zip(&w.voters))
             .filter(
@@ -1112,18 +1123,38 @@ impl HoldModel {
             .map(|(&id, _)| id)
             .collect();
         for voter in unable {
-            self.answer_kept(w, voter);
+            self.answer_kept(w, voter, false);
         }
     }
 
-    /// Voter `voter` recovered: it decides each request it kept, against
-    /// what it holds now, as if it came now.
-    fn answer_kept(&self, w: &mut World, voter: WorkerId) {
+    /// Voter `to` keeps `request` of candidate `from`, unless it keeps a
+    /// later one of it.
+    fn keep(
+        kept: &mut BTreeMap<(WorkerId, WorkerId), (HoldRequest, bool)>,
+        (to, from): (WorkerId, WorkerId),
+        request: HoldRequest,
+        refused: bool,
+    ) {
+        if kept
+            .get(&(to, from))
+            .is_none_or(|(k, _)| k.round() <= request.round())
+        {
+            kept.insert((to, from), (request, refused));
+        }
+    }
+
+    /// Voter `voter` recovered, if `recovered`: it decides each request it
+    /// kept, against what it holds now, as if it came now. Otherwise it
+    /// decides again those it has not refused yet.
+    fn answer_kept(&self, w: &mut World, voter: WorkerId, recovered: bool) {
+        let ours = |&(v, _): &(WorkerId, WorkerId), &(_, refused): &(HoldRequest, bool)| {
+            v == voter && (recovered || !refused)
+        };
         let mine: Vec<_> = (w.kept.iter())
-            .filter(|((v, _), _)| *v == voter)
-            .map(|((_, c), request)| (*c, request.clone()))
+            .filter(|(k, kept)| ours(k, kept))
+            .map(|((_, c), (request, _))| (*c, request.clone()))
             .collect();
-        w.kept.retain(|&(v, _), _| v != voter);
+        w.kept.retain(|k, kept| !ours(k, kept));
         for (from, request) in mine {
             let msg = Msg::Request(request);
             self.deliver(

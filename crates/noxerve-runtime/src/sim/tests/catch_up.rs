@@ -5,9 +5,11 @@
 //! asked, and decides it once it can, or refuses it once it cannot come to
 //! with the workers in reach.
 
+use std::sync::atomic::Ordering;
+
 use super::*;
 use crate::machines::pins;
-use crate::wire::{Frame, HoldMessage, HoldRequest, PinsMessage};
+use crate::wire::{Frame, HoldMessage, HoldRefusal, HoldReply, HoldRequest, PinsMessage};
 
 impl Group {
     async fn holder_comes_back(self) {
@@ -202,6 +204,108 @@ fn a_voter_that_cannot_come_to_vote_with_the_workers_in_reach_refuses() {
             assert!(matches!(got, Some(Err(_))), "seed {seed}: {got:?}");
             let kept = three.mesh().holds["lead"].kept_requests();
             assert!(kept.is_empty(), "seed {seed}: {kept:?}");
+        });
+    }
+}
+
+/// Worker 2 holds on `{1, 2, 3}`. Voter 3 loses its directory while 3 is
+/// down, and 1 goes down before 3 is back, as in the test before: 3 cannot
+/// come to vote. Worker 2 releases, and 3 refuses the release with
+/// `recovering`, but keeps it: 2 counts it as one that has not answered,
+/// and nothing else would tell 2 once it can vote, as no link to it closes.
+/// Worker 1 starts again, 3 recovers, and answers the release it kept.
+/// Planted, it keeps nothing, and answers the release never.
+#[test]
+fn a_voter_that_refused_a_release_as_recovering_answers_it_once_it_can() {
+    for plant in [false, true] {
+        let world = World::new(1);
+        let group = Group::new(1, &world);
+        world.run(async move {
+            for machine in 1..=3 {
+                group.start(machine).await;
+            }
+            group.whole().await;
+            group.caught_up().await;
+            let lead = |m: u64| group.worker(m).unwrap().hold("lead").unwrap();
+            lead(2).acquire().await.unwrap();
+            assert_eq!(lead(2).voters().map(|v| v.len()), Some(3));
+            // The release rounds 2 sends 3, and what 3 answers them:
+            // whether each answer is `recovering`.
+            let rounds = Arc::new(Mutex::new(Vec::new()));
+            let answers = Arc::new(Mutex::new(Vec::new()));
+            let (asked, told) = (rounds.clone(), answers.clone());
+            group.world.hold(move |from, to, f| {
+                let Frame::Hold(h) = f else { return false };
+                match (&h.message, (from, to)) {
+                    (
+                        HoldMessage::Request {
+                            request: HoldRequest::Release { round, .. },
+                            ..
+                        },
+                        (2, 3),
+                    ) => asked.lock().unwrap().push(*round),
+                    (HoldMessage::Reply { reply, .. }, (3, 2)) => {
+                        let (round, recovering) = match reply {
+                            HoldReply::Released { round } => (round, false),
+                            HoldReply::Refused { round, refusal, .. } => {
+                                (round, *refusal == HoldRefusal::Recovering)
+                            }
+                            _ => return false,
+                        };
+                        if asked.lock().unwrap().contains(round) {
+                            told.lock().unwrap().push(recovering);
+                        }
+                    }
+                    _ => {}
+                }
+                false
+            });
+            let (one, two) = (group.worker(1).unwrap(), group.worker(2).unwrap());
+            group.crash(3);
+            group.world.set_files(3, BTreeMap::new());
+            let pair = |w: &Worker, a: &Worker, b: &Worker| {
+                let mut ids = vec![a.id(), b.id()];
+                ids.sort_unstable();
+                w.peers() == ids
+            };
+            let apart = || pair(&one, &one, &two) && pair(&two, &one, &two);
+            group
+                .until("workers 1 and 2 declare worker 3 dead", apart)
+                .await;
+            group.crash(1);
+            group.start(3).await;
+            let three = group.worker(3).unwrap();
+            let rt = three.mesh().holds["lead"].clone();
+            rt.forgets_refused.store(plant, Ordering::SeqCst);
+            let both = || pair(&two, &two, &three) && pair(&three, &two, &three);
+            group
+                .until("workers 2 and 3 see each other alone", both)
+                .await;
+            let released = Arc::new(Mutex::new(false));
+            let (done, hold) = (released.clone(), lead(2));
+            group.world.spawn(async move {
+                let _ = hold.release().await;
+                *done.lock().unwrap() = true;
+            });
+            let refused = || answers.lock().unwrap().contains(&true);
+            group
+                .until("voter 3 refuses the release as recovering", refused)
+                .await;
+            assert_eq!(rt.kept_requests().contains(&two.id()), !plant);
+            group.start(1).await;
+            let recovered = || !rt.is_lost();
+            group.until("voter 3 recovers", recovered).await;
+            let answered = || answers.lock().unwrap().contains(&false);
+            if plant {
+                group
+                    .until("worker 2's release ends", || *released.lock().unwrap())
+                    .await;
+                assert!(!answered(), "planted");
+            } else {
+                group
+                    .until("voter 3 answers the release it kept", answered)
+                    .await;
+            }
         });
     }
 }

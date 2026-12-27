@@ -188,7 +188,8 @@ use noxerve_replication::hold::{
     Instance, MoveCertificate, MoveContext, MoveDurable, MoveOutcome, MoveReply, MoveRequest,
     MoveSeal, Mover, OpenTenure, Output, PeerMessage, RecoveryAnswer, RoundId, Scheme, Sealed,
     SealedState, Signature, SignedReply, SignedVote, Signer, StopReason, Tenure, Verdict, VoteSeal,
-    VoterDurable, VoterKey, VoterRecovery, Wish, follow, recovering, succession, worker_of_key,
+    VoterDurable, VoterKey, VoterRecovery, Wish, answered_once_recovered, follow, recovering,
+    succession, worker_of_key,
 };
 pub use noxerve_replication::hold::{
     Certificate, CertificateError, Fence, FenceRefusal, Proof, Refusal, SinkFence, SinkRefusal,
@@ -967,6 +968,10 @@ pub(crate) struct HoldRt {
     /// could not vote on, kept after one of those began, is decided again,
     /// as the change may have come between its decision and its keeping.
     woken: std::sync::atomic::AtomicU64,
+    /// A planted bug, for the test that finds it: a release refused as
+    /// `recovering` is not kept, and never answered once the voter can vote.
+    #[cfg(test)]
+    pub(crate) forgets_refused: std::sync::atomic::AtomicBool,
 }
 
 /// What a worker asked a voter that could not answer yet, to be answered
@@ -997,6 +1002,11 @@ struct Kept {
     link: u64,
     voters: Vec<WorkerId>,
     request: HoldRequest,
+    /// The voter refused it as `recovering` already, as it could not come
+    /// to vote with the workers in reach then, and keeps it all the same
+    /// ([`answered_once_recovered`]): it decides it once it can vote, and
+    /// refuses it no more meanwhile.
+    refused: bool,
 }
 
 struct RtState {
@@ -1370,6 +1380,8 @@ impl HoldRt {
             firsts: tokio::sync::RwLock::new(()),
             #[cfg(test)]
             woken_by: Default::default(),
+            #[cfg(test)]
+            forgets_refused: Default::default(),
             events,
             waiting: Mutex::default(),
             woken: Default::default(),
@@ -2100,7 +2112,8 @@ impl HoldRt {
     /// worker out of that view, or its recovery only for voters that
     /// membership has out of reach. It then answers `recovering`, which
     /// ends the candidate's round, where one that may still come to vote
-    /// answers nothing yet and keeps the request.
+    /// answers nothing yet and keeps the request. A release it keeps all the
+    /// same, and answers once it can vote ([`answered_once_recovered`]).
     fn unable(&self, mesh: &Mesh) -> bool {
         // Before the first view is complete, a worker out of it may be one
         // still to enter it.
@@ -2123,7 +2136,8 @@ impl HoldRt {
 
     /// Answers the requests the voter keeps, if it cannot come to vote with
     /// the workers in reach now ([`HoldRt::unable`]): each is decided again
-    /// and refused as `recovering`. Called on the events that may change
+    /// and refused as `recovering`, but a release refused so already, which
+    /// waits on. Called on the events that may change
     /// that, never on a timer: the view and its first completion, a link
     /// that closes, an answer to the catch-up or the recovery, and a
     /// recovery that starts.
@@ -2140,6 +2154,46 @@ impl HoldRt {
     /// of that candidate that `request` does not take the place of
     /// ([`takes_the_place`]): one request each.
     fn keep_request(&self, from: WorkerId, link: u64, voters: &[WorkerId], request: &HoldRequest) {
+        self.keep(from, link, voters, request, false);
+    }
+
+    /// Keeps `request` as [`keep_request`](Self::keep_request) does, as
+    /// one the voter refuses now as `recovering`, if it decides it once it
+    /// can vote all the same ([`answered_once_recovered`]). Returns whether
+    /// the voter refused it already, and so need not again.
+    fn keep_refused(
+        &self,
+        from: WorkerId,
+        link: u64,
+        voters: &[WorkerId],
+        request: &HoldRequest,
+    ) -> bool {
+        #[cfg(test)]
+        if self
+            .forgets_refused
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return false;
+        }
+        if !answered_once_recovered(request) {
+            return false;
+        }
+        let mut refused = false;
+        self.waits(from, |w| {
+            refused = (w.request.as_ref()).is_some_and(|k| k.refused && k.request == *request);
+        });
+        self.keep(from, link, voters, request, true);
+        refused
+    }
+
+    fn keep(
+        &self,
+        from: WorkerId,
+        link: u64,
+        voters: &[WorkerId],
+        request: &HoldRequest,
+        refused: bool,
+    ) {
         self.waits(from, |w| {
             if w.request
                 .as_ref()
@@ -2150,9 +2204,16 @@ impl HoldRt {
                     link,
                     voters,
                     request,
+                    refused,
                 });
             }
         });
+    }
+
+    /// Whether the voter lost its state and has not recovered yet.
+    #[cfg(test)]
+    pub(crate) fn is_lost(&self) -> bool {
+        self.desk.is_lost()
     }
 
     /// The candidates whose request the voter keeps.
@@ -2181,6 +2242,7 @@ impl HoldRt {
             link,
             voters,
             request,
+            ..
         } = kept;
         if from == self.me {
             return self.ask_self(mesh, voters, request);
@@ -2207,8 +2269,17 @@ impl HoldRt {
             },
         ) in waiting
         {
-            if let Some(kept) = request {
-                self.answer_kept(mesh, from, kept);
+            // A release refused already waits on while the voter still
+            // cannot come to vote, unless the link it came on closed.
+            let open = |k: &Kept| from == self.me || mesh.link(k.link).is_some();
+            let unable =
+                request.as_ref().is_some_and(|k| k.refused && open(k)) && self.unable(mesh);
+            match request {
+                Some(kept) if unable => self.waits(from, |w| {
+                    w.request.get_or_insert(kept);
+                }),
+                Some(kept) => self.answer_kept(mesh, from, kept),
+                None => {}
             }
             if let Some((link, asked)) = recovery
                 && let Some(link) = link.upgrade()
@@ -2638,7 +2709,15 @@ impl HoldRt {
             // A universe it cannot store is a store that failed.
             Decision::NotYet if unstored => recovering(request),
             // Nor would it later, with the workers in reach now: it says so.
-            Decision::NotYet if self.unable(mesh) => recovering(request),
+            // A release it keeps all the same, and answers once it can vote,
+            // as nothing else would tell the candidate that it can; one it
+            // refused already it refuses no more.
+            Decision::NotYet if self.unable(mesh) => {
+                if self.keep_refused(from, link, voters, request) {
+                    return None;
+                }
+                recovering(request)
+            }
             Decision::NotYet => {
                 self.keep_request(from, link, voters, request);
                 if self.woken.load(std::sync::atomic::Ordering::SeqCst) != woken {

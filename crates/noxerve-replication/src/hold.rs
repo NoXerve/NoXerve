@@ -415,6 +415,22 @@ pub fn recovering(request: &HoldRequest) -> HoldReply {
     }
 }
 
+/// Whether a voter that refuses `request` as `recovering`, as it cannot
+/// come to vote with the workers in reach now, keeps it all the same, and
+/// decides it once it can vote: a release without a successor, for which
+/// the candidate counts the voter as one that has not answered. No other
+/// event tells the candidate that the voter recovered, and no link to it
+/// closes. Any other request ends with that refusal.
+pub fn answered_once_recovered(request: &HoldRequest) -> bool {
+    matches!(
+        request,
+        HoldRequest::Release {
+            successor: None,
+            ..
+        }
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Voter
 // ---------------------------------------------------------------------------
@@ -1714,7 +1730,9 @@ impl HoldCandidate {
             _ => false,
         };
         // A voter that lost its state may yet recover one that keeps a
-        // grant for this member: a release asks it again.
+        // grant for this member: it keeps the release, and answers it once
+        // it recovered ([`answered_once_recovered`]); a link to it that
+        // opens again sends it once more.
         let unanswered = matches!(
             (&self.state, &reply),
             (

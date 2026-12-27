@@ -338,8 +338,9 @@ pub struct World {
     /// Pairs of workers cut off from each other, the smaller first
     /// (`links`).
     cut: BTreeSet<(WorkerId, WorkerId)>,
-    /// By voter and candidate, the request that the voter keeps (`links`).
-    kept: BTreeMap<(WorkerId, WorkerId), (Vec<WorkerId>, HoldRequest)>,
+    /// By voter and candidate, the request that the voter keeps, and
+    /// whether it refused it already as `recovering` (`links`).
+    kept: BTreeMap<(WorkerId, WorkerId), (Vec<WorkerId>, HoldRequest, bool)>,
     /// The lifetime that acquired each epoch.
     pub epochs: BTreeMap<Stamp, Holder>,
     /// Two lifetimes acquired one epoch.

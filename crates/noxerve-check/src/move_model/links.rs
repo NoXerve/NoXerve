@@ -13,7 +13,9 @@
 //! One that recovers and whose recovery waits only for voters it cannot
 //! reach, down or cut off from it, cannot come to vote: it refuses with
 //! `recovering`, also what it kept, on the events that may bring that
-//! about (a crash, a cut, an answer to its recovery).
+//! about (a crash, a cut, an answer to its recovery). A release it keeps
+//! all the same, refused once, and decides once it can vote
+//! (`answered_once_recovered`).
 //! A candidate's withdrawal goes over the net as any message.
 //!
 //! Two workers may be cut off from each other until the cut heals. A link
@@ -23,7 +25,7 @@
 //! A voter takes in no set named by one cut off from it. As the cut heals,
 //! the link opens again.
 
-use noxerve_replication::hold::recovering;
+use noxerve_replication::hold::{answered_once_recovered, recovering};
 
 use super::*;
 
@@ -74,18 +76,33 @@ impl MoveModel {
                 to: from,
                 msg: Msg::Reply(signed, life, recorded),
             });
+            if answered_once_recovered(request) && self.mutant != Mutant::ForgetsRefused {
+                Self::keep(w, (from, to), set, request, true);
+            }
             return true;
         }
-        // As the runtime's voter: a later round takes the place of the one
-        // kept, but a probe for the voter's key only that of a probe.
+        Self::keep(w, (from, to), set, request, false);
+        true
+    }
+
+    /// Voter `to` keeps `request` of candidate `from`, on `set`, as the
+    /// runtime's voter does: a later round takes the place of the one kept,
+    /// but a probe for the voter's key only that of a probe.
+    fn keep(
+        w: &mut World,
+        (from, to): (WorkerId, WorkerId),
+        set: &[WorkerId],
+        request: &HoldRequest,
+        refused: bool,
+    ) {
         let probe = |r: &HoldRequest| matches!(r, HoldRequest::PreVote { probe: true, .. });
-        let newer = |(_, kept): &(Vec<WorkerId>, HoldRequest)| {
+        let newer = |(_, kept, _): &(Vec<WorkerId>, HoldRequest, bool)| {
             kept.round() <= request.round() && (probe(kept) || !probe(request))
         };
         if w.kept.get(&(to, from)).is_none_or(newer) {
-            w.kept.insert((to, from), (set.to_vec(), request.clone()));
+            w.kept
+                .insert((to, from), (set.to_vec(), request.clone(), refused));
         }
-        true
     }
 
     /// Whether voter `v` recovers and its recovery waits only for voters
@@ -105,7 +122,8 @@ impl MoveModel {
     }
 
     /// Each voter that cannot come to vote now ([`MoveModel::unable`])
-    /// refuses the requests it kept, as `recovering`.
+    /// refuses the requests it kept, as `recovering`, but a release it
+    /// refused so already, which waits on.
     pub(super) fn refuse_kept(&self, w: &mut World) {
         for v in 0..w.voters.len() {
             if !self.unable(w, v) {
@@ -113,11 +131,12 @@ impl MoveModel {
             }
             let voter = self.voters[v];
             let mine: Vec<_> = (w.kept.iter())
-                .filter(|((to, _), _)| *to == voter)
+                .filter(|((to, _), (_, _, refused))| *to == voter && !refused)
                 .map(|((_, from), kept)| (*from, kept.clone()))
                 .collect();
-            w.kept.retain(|&(to, _), _| to != voter);
-            for (from, (set, request)) in mine {
+            w.kept
+                .retain(|&(to, _), (_, _, refused)| to != voter || *refused);
+            for (from, (set, request, _)) in mine {
                 self.request(w, from, voter, set, request);
             }
         }
@@ -138,7 +157,7 @@ impl MoveModel {
         if self.mutant == Mutant::DropsKept {
             return;
         }
-        for (from, (set, request)) in mine {
+        for (from, (set, request, _)) in mine {
             self.request(w, from, voter, set, request);
         }
     }
@@ -152,7 +171,7 @@ impl MoveModel {
     pub(super) fn withdrawn(&self, w: &mut World, to: WorkerId, from: WorkerId, round: RoundId) {
         if w.kept
             .get(&(to, from))
-            .is_some_and(|(_, k)| k.round() <= round)
+            .is_some_and(|(_, k, _)| k.round() <= round)
         {
             w.kept.remove(&(to, from));
         }
