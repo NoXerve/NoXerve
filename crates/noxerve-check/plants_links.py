@@ -220,13 +220,32 @@ PLANTS |= {
 
 # A link whose writer ended stays open until its reader ends, so a caller
 # takes it to post again and its frames go nowhere (docs/protocol.md,
-# section 9.1).
+# section 9.2).
 PLANTS |= {
     "keeps-a-link-whose-writer-ended": [
         (
             RUNTIME + "mesh.rs",
             "        if !self.closed.swap(true, Ordering::Relaxed) {\n",
             f"        if !{on('keeps-a-link-whose-writer-ended')} && !self.closed.swap(true, Ordering::Relaxed) {{\n",
+        )
+    ],
+}
+
+# A start that has left keeps a link, or a pooled link, whose reader has
+# not ended, though it shut every link (docs/protocol.md, section 2.5).
+PLANTS |= {
+    "keeps-links-past-the-end": [
+        (
+            RUNTIME + "mesh/leave.rs",
+            '        self.links.lock().expect("links lock").clear();\n',
+            f'        if !{on("keeps-links-past-the-end")} {{ self.links.lock().expect("links lock").clear(); }}\n',
+        )
+    ],
+    "keeps-pooled-links-past-the-end": [
+        (
+            RUNTIME + "mesh/leave.rs",
+            '        self.pool.lock().expect("pool lock").clear();\n',
+            f'        if !{on("keeps-pooled-links-past-the-end")} {{ self.pool.lock().expect("pool lock").clear(); }}\n',
         )
     ],
 }
