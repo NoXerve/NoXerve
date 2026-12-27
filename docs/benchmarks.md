@@ -336,20 +336,13 @@ What opens a link or keeps the group together is not in these numbers but in the
 
 <!-- end -->
 
-At 1,000 workers each seed is one draw, so the table above stops at 300 workers and the median of seeds 1 to 5 stands here with the least and the most of them. A cut-off holder is not counted at 1,000 workers.
+At 1,000 workers each seed is one draw, so the table above stops at 300 workers, and the median of seeds 1 to 5 stands here with the least and the most of them. A cut-off holder is not counted at 1,000 workers.
 
-| At 1,000 workers: median (least to most) | after a crash | after a power loss | by plan |
-|---|---|---|---|
-| rounds until it is known to be lost | 17.01 (14.95 to 26.52) | 15.88 (15.37 to 17.16) | – |
-| rounds from then until the next one holds | 0.02 (0.01 to 0.03) | 0.02 (0.01 to 0.02) | 0.02 (0.02 to 0.03) |
-| frames of the hold until it is known | 5 (2 to 14) | 7 (3 to 8) | – |
-| frames of the hold after that | 4 (3 to 8) | 3 (2 to 7) | 42 (40 to 71) |
-| frames of the hold in all | 10 (9 to 17) | 10 on every seed | the same |
-| bytes of the hold until it is known | 982 (472 to 2,884) | 1,428 (640 to 1,694) | – |
-| bytes of the hold after that | 891 (834 to 1,637) | 613 (347 to 1,401) | 9,111 (8,973 to 14,829) |
-| syncs of all workers | 6 on every seed | 6 on every seed | 10 on every seed |
+<!-- counted: replaced-1000 -->
 
-Three seeds stand far from the others. Seed 4 asks 17 frames after a crash, 14 of them before the loss is known, against a median of 10. Seed 3 knows a crash after 26.52 rounds, against a median of 17.01. Seed 2 asks 71 frames in the planned handover, against a median of 42. The costs check prints the value of each seed at 1,000 workers in its log.
+<!-- end -->
+
+Three seeds stand far from the others. Seed 4 asks 14 frames of the hold before a crash is known, against a median of 5, and 17 in all, against 10. Seed 3 knows a crash only after 26.5 rounds, against a median of 17. Seed 2 asks 71 frames in the planned handover, against a median of 42. The costs check prints the value of each seed at 1,000 workers in its log.
 
 How many frames the hold costs once the loss is known depends on the draws of the seed, after a crash and after a power loss alike: in some runs the hold passes through several holders before it settles, while the waiting workers ask the voters again and again. After a power loss, each run asks:
 
@@ -478,7 +471,7 @@ CI measures each cost at several sizes and checks two things:
 1. **Step.** Between neighbouring sizes a < b, the cost c(b) is at most c(a) × f(b) / f(a) for the declared growth f. A constant part of the cost only makes this generous.
 2. **Difference.** Over three sizes a < b < d, c(d) is at most c(b) + (c(b) − c(a)) × (f(d) − f(b)) / (f(b) − f(a)), which is what the first two sizes predict. The constant part cancels, so it cannot hide a growth either.
 
-Both allow 5% for instructions and 10% for seeded counts, and counts of rounds one round more, since rounds pass in whole protocol periods and one draw moves a median by about a round, where each value is the median of the seeds: 10 seeds at 3 and 30 workers, so that no one seed's draws decide whether a promise holds, 3 at 300, and at 1,000 workers 5 for the losses of a holder, whose draws vary most, and 1 for every other part. A seed of the losses is the mean of four draws up to 300 workers and a single draw at 1,000, so the median of five there is of five draws, against forty at 3 and 30 workers. A promise that breaks is reported with the value of each seed. Growth is judged from 30 workers up: below that some mechanisms are not needed, so 3 workers say nothing about growth, and their cost is a number of its own. Limits hold at every size, without a tolerance.
+Both allow 5% for instructions and 10% for seeded counts, and counts of rounds one round more, since rounds pass in whole protocol periods and one draw moves a median by about a round, where each value is the median of the seeds: 10 seeds at 3 and 30 workers, so that no one seed's draws decide whether a promise holds, 3 at 300, and at 1,000 workers 5 for the losses of a holder, whose draws vary most, and 1 for every other part. The rounds until a group drops crashed workers, which the membership simulation counts, are the median of 5 seeds at every size. A seed of the losses is the mean of four draws up to 300 workers and a single draw at 1,000, so the median of five there is of five draws, against forty at 3 and 30 workers. Every count names how many seeds it is the median of, and the check fails when a size is counted over another number. Above 300 workers a median of several seeds also keeps the least and the most of them, and the check holds those to the same tolerance. A promise that breaks is reported with the value of each seed. Growth is judged from 30 workers up: below that some mechanisms are not needed, so 3 workers say nothing about growth, and their cost is a number of its own. Limits hold at every size, without a tolerance.
 
 CI does not choose the curve by fitting: several curves fit a few points about equally well, and the question is only whether the cost stays below the declared one. The local exponent in the table is for readers.
 
