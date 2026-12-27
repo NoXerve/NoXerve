@@ -11,6 +11,19 @@ fn lists(m: &Member, of: &Member, listed: &[WorkerId]) -> bool {
     via == listed
 }
 
+/// Waits until `m` has caught up and marks no member unlinked. A catch-up
+/// asks every worker it hears of, and its question dials one as any frame
+/// does, so a dial it could not open marks that member until the next
+/// round. A test that reads the marks of what came after waits for this
+/// first, so that the marks it reads are its own.
+async fn settled(m: &Member) {
+    let mesh = m.worker.mesh();
+    hears(&m.worker, || {
+        !mesh.pins(|p| p.is_catching_up()) && mesh.unlinked().is_empty()
+    })
+    .await;
+}
+
 /// S links only to X; T links only to V1, V2 and V3, which it lists, and
 /// which S cannot link to; X links to S and to all three. Three tries of the
 /// members T lists miss; the path S, X, V, T is listed, and the first
@@ -42,6 +55,7 @@ async fn a_worker_reaches_a_member_through_one_it_links_to_when_it_reaches_none_
         lists(&s, &t, &listed),
         "s does not know the three members t lists"
     );
+    settled(&s).await;
     let mesh = s.worker.mesh();
     // A link S opened while T listed fewer counts for nothing.
     if let Some(early) = pooled(&s, &t) {
@@ -102,6 +116,8 @@ async fn a_dial_that_hangs_holds_up_no_path_a_worker_holds() {
         lists(&s, &t, &listed),
         "s does not know the three members t lists"
     );
+    settled(&s).await;
+    settled(&x).await;
     if let Some(early) = pooled(&s, &t) {
         early.conn.close().await;
         early.gone().await;
