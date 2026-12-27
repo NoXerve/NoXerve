@@ -969,20 +969,26 @@ impl Mesh {
 
     /// The askers whose catch-up this worker still owes a complete
     /// answer, once it completed each it can. It waits while it owes one
-    /// that its first view's completion or a newcomer's entry completes,
-    /// as membership's events bring them. Those left are owed by a worker
-    /// that lost its state and has not caught up, which may never.
+    /// that its first view's completion or a newcomer's entry completes.
+    /// Membership's events end that wait, as a worker in its group sees
+    /// each worker its join answer named enter its view or leave it, by a
+    /// verdict also when it is cut off, and its view then stays the same
+    /// for a round; a newcomer enters the view, or its links close. A
+    /// worker whose join has not finished, or whose start a later one
+    /// passed, waits for nothing. Those left are owed, also those of a
+    /// worker that lost its state and has not caught up, which may never.
     pub(crate) async fn owed_answers(&self) -> Vec<WorkerId> {
         loop {
             let stepped = self.stepped.notified();
             tokio::pin!(stepped);
             stepped.as_mut().enable();
-            let owed = {
+            let (waits, lost) = {
                 let core = self.core.lock().expect("core lock");
                 core.pins.as_ref().map(|p| p.owed()).unwrap_or_default()
             };
-            if owed.0.is_empty() {
-                return owed.1;
+            let joined = self.with_membership(|m| m.is_joined()) == Some(true);
+            if waits.is_empty() || !joined || self.is_passed() {
+                return waits.into_iter().chain(lost).collect();
             }
             stepped.await;
         }
