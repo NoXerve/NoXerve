@@ -102,48 +102,52 @@ impl Entry {
         if both {
             self.world.cut(1, 3);
         }
-        // Worker 2's answers to worker 3: whether a complete one was sent,
-        // and whether one waits, and all that follows it, until worker 2
-        // crashes, so that none arrives.
-        let (answered, held) = (
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(false)),
-        );
+        // Whether worker 2 sent worker 3 a complete answer. Unanswered,
+        // worker 2 holds its answers back: a link keeps its order, so
+        // holding the answer on its way would hold the list of members
+        // behind it as well.
+        let answered = Arc::new(AtomicBool::new(false));
         self.world.hold({
-            let (answered, held) = (answered.clone(), held.clone());
-            move |from, to, frame| match frame {
-                Frame::Pins(PinsMessage::Answer { complete, .. }) if (from, to) == (2, 3) => {
+            let answered = answered.clone();
+            move |from, to, frame| {
+                if let Frame::Pins(PinsMessage::Answer { complete, .. }) = frame
+                    && (from, to) == (2, 3)
+                {
                     answered.fetch_or(*complete, Ordering::Relaxed);
-                    far == Far::Unanswered && !held.swap(true, Ordering::Relaxed)
                 }
-                _ => false,
+                false
             }
         });
+        if far == Far::Unanswered {
+            self.one(2).mesh().state.slow_answers.send_replace(true);
+        }
         self.start(3, "data", through).await;
         if both {
             self.world.heal(1, 3);
         }
         let two = crate::serve::worker_id(&World::key(2).peer_id());
         let three = self.one(3);
+        // Past its admission, worker 3 has the list of members and its
+        // first view is complete before worker 2 crashes.
+        let listed = || three.is_view_complete();
         match far {
             Far::Admitted => {}
             Far::Answered => {
                 let counted = || {
-                    answered.load(Ordering::Relaxed)
+                    listed()
+                        && answered.load(Ordering::Relaxed)
                         && !three.mesh().pins(|p| p.awaited()).contains(&two)
                 };
-                self.until("worker 3 takes worker 2's whole answer", counted)
+                self.until("worker 3 has the list and worker 2's whole answer", counted)
                     .await;
             }
             Far::Unanswered => {
-                let waits = || held.load(Ordering::Relaxed);
-                self.until("worker 2's answer to worker 3 waits", waits)
-                    .await;
+                self.until("worker 3 has the list", listed).await;
+                assert!(!answered.load(Ordering::Relaxed));
             }
             Far::Settled => self.world.sleep(millis(1_000)).await,
         }
         self.crash(2);
-        self.world.pass(2, 3);
         self.world.hold(|_, _, _| false);
         self.world.sleep(millis(30_000)).await;
         // Those keys have a replica on each of two workers, and one is down:
@@ -192,7 +196,8 @@ enum Far {
     /// It has the list, and took worker 2's complete answer to its
     /// question.
     Answered,
-    /// It has the list, and asked worker 2, whose answer never arrives.
+    /// It has the list, and worker 2 holds back its answer to the
+    /// question until it crashes.
     Unanswered,
     /// It has caught up.
     Settled,
