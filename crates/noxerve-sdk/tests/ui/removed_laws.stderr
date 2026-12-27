@@ -15,4 +15,3 @@ error: `#[once]` is gone, since a function that changes something takes `&mut se
    |
 18 |     #[once]
    |     ^^^^^^^
-
