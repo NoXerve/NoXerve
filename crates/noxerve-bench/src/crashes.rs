@@ -155,4 +155,21 @@ mod tests {
         // Up to 300 workers a median keeps no least and most seed.
         assert!(counts.series(CRASHES[0].0, "least seed/rounds").is_empty());
     }
+
+    #[test]
+    fn keeps_the_least_and_the_most_seed_above_300_workers() {
+        let report = |seed: u64, value: u32| {
+            let metric = "1000 members, 1 crash, calm: dropped by all, median";
+            format!(
+                "{{\"seed\":{seed},\"checks\":[{{\"scenario\":\"{SCENARIO}\",\"metric\":\"{metric}\",\"value\":{value}}}]}}"
+            )
+        };
+        let reports = [report(1, 19), report(2, 17), report(3, 22)];
+        let (counts, _) = of_reports(&reports).unwrap();
+        let of = |metric: &str| counts.series(CRASHES[0].0, metric);
+        assert_eq!(of(METRIC), [(1_000, 19.0)].into());
+        assert_eq!(of("least seed/rounds"), [(1_000, 17.0)].into());
+        assert_eq!(of("most seed/rounds"), [(1_000, 22.0)].into());
+        assert_eq!(of(SEEDS), [(1_000, 3.0)].into());
+    }
 }

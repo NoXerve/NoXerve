@@ -174,21 +174,44 @@ jobs:
           echo "::endgroup::"
           exit "$status"
       # The value of each seed of the counts at 1,000 workers that take the
-      # median of several, so that their spread can be read beside it.
+      # median of several, those of the runs and the crash costs of the
+      # membership simulation, so that their spread can be read beside it.
       - name: Each seed at 1,000 workers
         if: ${{ !cancelled() }}
         run: |
-          python3 -I - counted/*/runs.json <<'PY'
-          import json, sys
+          python3 -I - counted/*/runs.json counted/crashes-*.json <<'PY'
+          import json, os, re, sys
           def flat(tree, path=""):
               if isinstance(tree, (int, float)) and not isinstance(tree, bool):
                   yield path, tree
               elif isinstance(tree, dict):
                   for name, below in tree.items():
                       yield from flat(below, f"{path}/{name}" if path else name)
+          # As crates/noxerve-bench/src/crashes.rs names them.
+          def crash(n, crashed):
+              if crashed == 1:
+                  return "one worker crashes, all others drop it"
+              if crashed == n // 10:
+                  return "a tenth of the group crashes, all others drop it"
+              if crashed == (n - 1) // 2:
+                  return "almost half of the group crashes, all others drop it"
+          calm = re.compile(r"(\d+) members, (\d+) crash, calm: dropped by all, median")
           found = {}
           for name in sys.argv[1:]:
-              for run in json.load(open(name))["runs"]:
+              # A glob that matched nothing, as when the crashes did not run,
+              # leaves the others to print.
+              if not os.path.exists(name):
+                  print(f"{name}: no such file, left out")
+                  continue
+              report = json.load(open(name))
+              for check in report.get("checks", []):
+                  told = calm.fullmatch(str(check.get("metric")))
+                  if check.get("scenario") == "crashes at once" and told:
+                      n, crashed = map(int, told.groups())
+                      cost = crash(n, crashed)
+                      if n == 1000 and cost:
+                          found.setdefault((cost, "rounds"), []).append((report["seed"], check["value"]))
+              for run in report.get("runs", []):
                   if run["members"] != 1000:
                       continue
                   for cost, tree in run["costs"].items():

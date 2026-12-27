@@ -103,6 +103,8 @@ mod policy;
 mod target;
 pub mod threshold;
 
+#[doc(hidden)]
+pub use check::checker_limits;
 pub use check::{Allowed, Checker, MAX_BLOCKS, MAX_CREDENTIAL_SIZE, Refusal, TrustSet, Verified};
 pub use credential::{
     Claims, Credential, CredentialId, IssuerKey, MAX_SUBJECT_EPOCH, Restrictions, SigningKey,
