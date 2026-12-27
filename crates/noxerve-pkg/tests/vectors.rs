@@ -123,58 +123,49 @@ fn manifests_match() {
     }
 }
 
-/// A component for `world` of a tiny service package, against the
-/// platform WIT.
-fn component(world: &str) -> Vec<u8> {
-    const WIT: &str = r#"
-package example:tiny@0.1.0;
-
-interface echo {
-    echo: func(text: string) -> string;
-}
-
-world service {
-    include noxerve:platform/service-worker@0.1.0;
-    export echo;
-}
-
-world kernel-service {
-    include noxerve:platform/kernel-worker@0.1.0;
-    export echo;
-}
-"#;
-    let mut resolve = wit_parser::Resolve::default();
-    resolve
-        .push_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit"))
-        .unwrap();
-    let pkg = resolve.push_str("tiny.wit", WIT).unwrap();
-    let world = resolve.select_world(&[pkg], Some(world)).unwrap();
-    let mut module = wit_component::dummy_module(
-        &resolve,
-        world,
-        wit_parser::ManglingAndAbi::Standard32,
-        wit_component::IndexType::I32,
-    );
-    wit_component::embed_component_metadata(
-        &mut module,
-        &resolve,
-        world,
-        wit_component::StringEncoding::UTF8,
-        false,
-    )
-    .unwrap();
-    wit_component::ComponentEncoder::default()
-        .module(&module)
+/// The component of the tiny package for `world`, `service` or
+/// `kernel-service`, as the vectors already hold it.
+///
+/// These bytes are pinned. They were made once with wit-component's dummy
+/// module for a tiny world that includes the platform world, and making
+/// them again gives other bytes with this file unchanged, for two reasons.
+/// The platform WIT in `wit/` grows with the platform (the user world has
+/// imported `hold` since these bytes were made), and wit-component writes
+/// its own version into the component's producers section. Either would
+/// move the package digest, and with it the signature of `signing.json`
+/// and every implementation that checks the digest, while packing stayed
+/// the same. The vectors fix packing, so the component is an input that
+/// stays as it is. The tests still pack it, so a platform change that
+/// refuses it fails them.
+fn pinned_component(vectors: &Json, world: &str) -> Vec<u8> {
+    let files = match world {
+        "service" => &vectors["package"]["files"],
+        "kernel-service" => {
+            let refused = vectors["refused"].as_array().unwrap();
+            let case = refused
+                .iter()
+                .find(|case| case["name"] == "a kernel interface without kernel mode")
+                .expect("the kernel component's case");
+            &case["files"]
+        }
+        _ => panic!("no pinned component for {world}"),
+    };
+    let wasm = files
+        .as_array()
         .unwrap()
-        .validate(true)
-        .encode()
-        .unwrap()
+        .iter()
+        .find(|file| file["path"] == "service.wasm")
+        .expect("service.wasm");
+    unhex(wasm["content"].as_str().unwrap())
 }
 
 /// Writes `spec/vectors/pkg.json` from the current code.
 #[test]
 #[ignore = "generates spec/vectors/pkg.json"]
 fn generate_vectors() {
+    let pinned = load();
+    let service = pinned_component(&pinned, "service");
+    let kernel_service = pinned_component(&pinned, "kernel-service");
     let manifest = r#"[service]
 id = "org.example.tiny"
 name = "Tiny"
@@ -189,7 +180,7 @@ exports = ["example:tiny/echo@0.1.0"]
 "#;
     let files: Vec<(&str, Vec<u8>)> = vec![
         ("manifest.toml", manifest.as_bytes().to_vec()),
-        ("service.wasm", component("service")),
+        ("service.wasm", service.clone()),
         ("assets/b.txt", b"second\n".to_vec()),
         ("assets/a/z.txt", b"first\n".to_vec()),
         ("assets/empty", Vec::new()),
@@ -218,13 +209,13 @@ exports = ["example:tiny/echo@0.1.0"]
         (
             "a kernel interface without kernel mode",
             kernel_manifest.clone(),
-            component("kernel-service"),
+            kernel_service.clone(),
             "imports `noxerve:platform/dynamic@0.1.0`, a kernel interface, without kernel mode",
         ),
         (
             "a function without a law",
             manifest.replace("\"example:tiny/echo@0.1.0#echo\" = \"read-only\"\n", ""),
-            component("service"),
+            service,
             "exports `example:tiny/echo@0.1.0#echo` without a law",
         ),
     ]
@@ -244,7 +235,7 @@ exports = ["example:tiny/echo@0.1.0"]
     );
     let kernel_src = source(&json!([
         { "path": "manifest.toml", "content": hex(declared.as_bytes()) },
-        { "path": "service.wasm", "content": hex(&component("kernel-service")) },
+        { "path": "service.wasm", "content": hex(&kernel_service) },
     ]));
     pack(kernel_src.path(), out.path()).expect("kernel mode declared");
 
