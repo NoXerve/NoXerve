@@ -89,13 +89,17 @@ impl Group {
         assert_eq!(status, Some(Status::Suspect), "machine {machine} of {id}");
     }
 
-    /// Cuts machines 1 and 5 off from each other, and waits until the link
-    /// between them is gone.
+    /// Cuts machines 1 and 5 off from each other, and waits until no link
+    /// between them is left. The cut ends a direct one. A relayed one, as
+    /// a catch-up opens at the start, does not pass between the two
+    /// machines, so it is ended here.
     async fn cut_one_from_five(&self) {
         let (one, five) = (self.worker(1).unwrap(), self.worker(5).unwrap().id());
-        let link = one.mesh().pooled_link(five);
         self.world.cut(1, 5);
-        if let Some(link) = link {
+        while let Some(link) = one.mesh().pooled_link(five) {
+            if link.relayed {
+                one.mesh().abort_pooled(five);
+            }
             link.gone().await;
         }
     }
@@ -153,7 +157,7 @@ fn a_stream_moves_on_from_a_relay_that_stands_still_once_it_is_suspected() {
             group.befell(&format!("relays to 5 from 1: {order:?}"));
             let relay = group.machine_with(first);
             group.stands_still(relay, millis(6_500));
-            let began = group.world.now();
+            let (began, at) = (group.world.now(), crate::sim::order());
             let link = one.mesh().relay_to(five).await;
             let rounds = (group.world.now() - began).as_secs_f64() / ROUND.as_secs_f64();
             let via = link.as_ref().map(|l| l.via);
@@ -169,8 +173,20 @@ fn a_stream_moves_on_from_a_relay_that_stands_still_once_it_is_suspected() {
             // No wait for a doubt outlives its open. Other opens to and
             // through 1 may still wait until then.
             assert_eq!(one.mesh().relays.doubts.waiting(), 0, "seed {seed}");
-            let streams = group.worker(relay).unwrap().mesh().relay_streams();
-            assert_eq!(streams, 0, "seed {seed}: the relay kept a stream given up");
+            // Other members' relayed links may pass through it, as the
+            // catch-ups at the start open them. Of 1's streams to 5 it
+            // passed none on, and it keeps none waiting.
+            let mesh = group.worker(relay).unwrap().mesh().clone();
+            let passed = mesh.bridged_since(one.id(), five, at);
+            assert_eq!(
+                passed, 0,
+                "seed {seed}: the relay passed on a stream given up"
+            );
+            assert_eq!(
+                mesh.relay_pending(),
+                0,
+                "seed {seed}: the relay kept a stream given up"
+            );
         });
     }
 }

@@ -31,6 +31,10 @@ pub(crate) struct Probes {
     posted: Mutex<Vec<(u64, PeerId)>>,
     /// The members a direct link failed to, ever.
     unlinked: Mutex<BTreeSet<WorkerId>>,
+    /// Each stream this worker passed on, as it bridged it, with the
+    /// worker that opened it, the one it goes to, and when, in the order
+    /// of the world's events.
+    bridged: Mutex<Vec<(WorkerId, WorkerId, u64)>>,
     /// Whether the next stream this worker ends closes as soon as it
     /// answered that it opened it.
     closes_next_end: AtomicBool,
@@ -79,6 +83,15 @@ impl Probes {
     /// A direct link to `id` failed.
     pub(crate) fn unlinked(&self, id: WorkerId) {
         self.unlinked.lock().expect("probes lock").insert(id);
+    }
+
+    /// This worker bridges a stream that `from` opened to `to`.
+    pub(super) fn bridges(&self, from: WorkerId, to: WorkerId) {
+        let at = crate::sim::order();
+        self.bridged
+            .lock()
+            .expect("probes lock")
+            .push((from, to, at));
     }
 
     /// Whether a test asked the stream this worker ends now to close as
@@ -201,13 +214,6 @@ impl Mesh {
         pool.get(&id).filter(|l| !l.is_closed()).cloned()
     }
 
-    /// The streams this worker passes on, ends or waits to pass on (tests
-    /// only).
-    pub(crate) fn relay_streams(&self) -> usize {
-        let streams = self.relays.streams.lock().expect("streams lock");
-        streams.entries.len() + streams.pending.len()
-    }
-
     /// Makes the next stream this worker ends close as soon as it answered
     /// that it opened it (tests only).
     pub(crate) fn close_next_end(&self) {
@@ -237,6 +243,25 @@ impl Mesh {
     /// hold (tests only).
     pub(crate) fn stray_frames(&self) -> u64 {
         self.relays.streams.lock().expect("streams lock").strays.1
+    }
+
+    /// How many streams that `from` opened to `to` this worker bridged
+    /// since `since`, in the order of the world's events (tests only).
+    pub(crate) fn bridged_since(&self, from: WorkerId, to: WorkerId, since: u64) -> usize {
+        let bridged = self.relays.probes.bridged.lock().expect("probes lock");
+        let of = |&&(f, t, at): &&(WorkerId, WorkerId, u64)| f == from && t == to && at >= since;
+        bridged.iter().filter(of).count()
+    }
+
+    /// The streams that came in to this worker and wait to be passed on or
+    /// refused (tests only).
+    pub(crate) fn relay_pending(&self) -> usize {
+        self.relays
+            .streams
+            .lock()
+            .expect("streams lock")
+            .pending
+            .len()
     }
 
     /// Whether this worker holds half of stream `key` (tests only).
