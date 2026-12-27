@@ -395,7 +395,7 @@ fn proofs() -> Json {
     let mut forged = proof.clone();
     forged.second.holder = proof.first.holder;
     // Voter 2 lost its state, and voted again in epoch 4 in its next
-    // incarnation: without a certificate that counts its first vote, that
+    // incarnation: without a certificate that counts its earlier vote, that
     // shows no lie.
     let again = SignedVote::sign(
         &instance(),
@@ -409,11 +409,29 @@ fn proofs() -> Json {
         second: again,
         ..proof.clone()
     };
-    // With the certificate that counts its first vote, they do: a vote in a
+    // With the certificate that counts its earlier vote, they do: a vote in a
     // certificate is one that every recovery sees.
     let certified = Proof {
         certificate: Some(a.clone()),
         ..across.clone()
+    };
+    // A certificate that counts the later vote instead shows nothing: a
+    // voter that recovered may vote again in an epoch whose vote it forgot,
+    // and a quorum may take that vote.
+    let three = SignedVote::sign(
+        &instance(),
+        0,
+        token(4),
+        proof.second.holder,
+        VOTER_LIFE,
+        &key(3),
+    );
+    let later = Certificate::from_votes(token(4), proof.second.holder, [again, three]);
+    let backwards = Proof {
+        first: again,
+        second: proof.first,
+        certificate: Some(later.clone()),
+        ..proof.clone()
     };
     let valid = |c: &Certificate| c.verify(&voters(), Scheme::ED25519).is_ok();
     json!([
@@ -445,6 +463,14 @@ fn proofs() -> Json {
             "certificate": certificate_json(&a),
             "valid": certified.verify(Scheme::ED25519, valid),
             "liar": hex(&certified.liar()),
+        },
+        {
+            "name": "a vote of a later incarnation counted in a certificate and an earlier vote prove nothing",
+            "first": vote_json(&backwards.first),
+            "second": vote_json(&backwards.second),
+            "certificate": certificate_json(&later),
+            "valid": backwards.verify(Scheme::ED25519, valid),
+            "liar": null,
         },
     ])
 }

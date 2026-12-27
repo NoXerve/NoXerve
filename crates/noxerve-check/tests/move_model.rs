@@ -112,7 +112,7 @@ const SAFETY: [&str; 12] = [
     "a voter that can vote keeps no request",
     "a holder that runs keeps its epoch",
     "no voter signs two votes in one epoch within one incarnation",
-    "a voter whose vote is counted signs no other in that epoch",
+    "a voter whose vote is counted signs no other in that epoch later",
     "a holder has the moves to show",
     "a frozen voter votes on nothing",
     "a set moves to one set",
@@ -498,6 +498,34 @@ fn a_release_refused_as_recovering_is_answered_once_the_voter_recovered() {
     }
 }
 
+/// Seed 81163 of the world with two movers. Voter 1 votes for 11 in epoch
+/// 2, which no quorum takes, then loses its state and recovers below epoch
+/// 2 from voters 2 and 3. In its next incarnation it votes for 10 in epoch
+/// 2, and so does voter 3: a certificate counts that vote. Voter 1 kept its
+/// rules, and no law reads it as a lie, as the vote counted is the later
+/// one.
+#[test]
+fn a_vote_signed_again_after_a_recovery_may_be_counted() {
+    let [_, of_two, _] = joining();
+    let seed = 81_163;
+    if let Some((seed, broken, at)) = walks(&of_two, [seed]) {
+        panic!("seed {seed}: {broken}\n{at}");
+    }
+    let m = MoveModel {
+        horizon: 2 + seed % of_two.horizon,
+        ..of_two.clone()
+    };
+    let (w, _) = walk(&m, seed);
+    let e2 = Stamp {
+        epoch: 2,
+        sequence: 0,
+    };
+    let lives: Vec<_> = (w.signed_for(1, e2).iter())
+        .map(|h| (h.worker, h.incarnation))
+        .collect();
+    assert_eq!(lives, [(11, 1), (10, 2)], "voter 1 signed again");
+}
+
 /// The hold on voter 1 moves to 1 to 3. The holder 10 is cut off from 2 and
 /// 3, which join, and the mover from 3, and from 2 once it said it is
 /// ready: no install reaches the two. Once 1 took the move, 2 and 3 catch
@@ -742,7 +770,7 @@ fn votes_again_in_a_forgotten_epoch(mutant: Mutant) -> (bool, Vec<Holder>) {
     eprintln!("{}", m.describe(&w));
     assert!(between.next().is_none(), "the order ran to its end");
     // Neither law reads it as a lie: the two votes are of two
-    // incarnations, and no certificate counts the first.
+    // incarnations, and no certificate counts the earlier.
     (w.lied || w.against_counted, w.signed_for(2, e2))
 }
 

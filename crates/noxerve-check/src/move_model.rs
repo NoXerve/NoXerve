@@ -57,12 +57,14 @@
 //!   its state may sign again in an epoch whose only vote it forgot: no
 //!   quorum took that vote, as a recovery reads a voter of every quorum,
 //!   so it made no holder, and votes of two incarnations prove nothing
-//!   unless a certificate counts the first (next law);
+//!   unless a certificate counts the earlier (next law);
 //! - always: a voter whose vote is counted in a certificate signs no vote
-//!   for another lifetime in that epoch, in any incarnation: the two are a
-//!   proof that it lied. A recovery reads a voter of every quorum, and a
-//!   move carries the epochs a quorum granted in its floor, so the vote it
-//!   may sign again is one that no certificate counts. Certificates for one
+//!   for another lifetime in that epoch in a later incarnation: the two
+//!   are a proof that it lied. A recovery reads a voter of every quorum,
+//!   and a move carries the epochs a quorum granted in its floor, so it
+//!   signs again only in an epoch whose vote no certificate counts. The
+//!   vote it signs again may be counted itself: that proves nothing against
+//!   the one it forgot, which decided nothing. Certificates for one
 //!   lifetime are left out: a holder renews its certificate from confirm
 //!   votes, so after a voter recovered one epoch's certificate may carry
 //!   its vote of the first incarnation and later one of the next;
@@ -360,7 +362,7 @@ pub struct World {
     /// showed.
     counted: BTreeMap<(Stamp, VoterKey), BTreeSet<(Holder, u64)>>,
     /// A voter whose vote a certificate counts signed one for another
-    /// lifetime in that epoch.
+    /// lifetime in that epoch, in a later incarnation.
     pub against_counted: bool,
     /// A voter or a candidate that awaited moves got them.
     pub heard: bool,

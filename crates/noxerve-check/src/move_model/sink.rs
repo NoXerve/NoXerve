@@ -16,8 +16,8 @@ impl World {
 impl MoveModel {
     /// Voter `voter` signed, in its incarnation `incarnation`, a vote for
     /// `holder` in epoch `token`: one for another lifetime in that epoch
-    /// and incarnation is a lie, and so is one in any incarnation while a
-    /// certificate counts its vote for another lifetime.
+    /// and incarnation is a lie, and so is one in a later incarnation than
+    /// a vote for another lifetime that a certificate counts.
     pub(super) fn signed(
         w: &mut World,
         voter: WorkerId,
@@ -28,18 +28,21 @@ impl MoveModel {
         let entry = w.signed.entry((voter, incarnation, token));
         w.lied |= *entry.or_insert(holder) != holder;
         let counted = w.counted.get(&(token, ModelKey(voter).public()));
-        w.against_counted |= counted.is_some_and(|c| c.iter().any(|&(h, _)| h != holder));
+        let against = |&(h, i): &(Holder, u64)| h != holder && i < incarnation;
+        w.against_counted |= counted.is_some_and(|c| c.iter().any(against));
     }
 
     /// Takes in the votes of a certificate that a holder acquired or
     /// showed: a voter that signed a vote for another lifetime in its
-    /// epoch, in any incarnation, lied.
+    /// epoch, in a later incarnation than the vote counted, lied. One of an
+    /// earlier incarnation is a vote it forgot as it lost its state, which
+    /// decided nothing, and the vote counted is the one it signed again.
     pub(super) fn count(w: &mut World, certificate: &Certificate) {
         let (token, holder) = (certificate.token, certificate.holder);
         for seal in &certificate.votes {
             let voter = crate::owner(&seal.key);
-            let other = |((v, _, e), h): (&(WorkerId, u64, Stamp), &Holder)| {
-                *v == voter && *e == token && *h != holder
+            let other = |((v, i, e), h): (&(WorkerId, u64, Stamp), &Holder)| {
+                *v == voter && *e == token && *h != holder && *i > seal.incarnation
             };
             w.against_counted |= w.signed.iter().any(other);
             // A holder renews its certificate from confirm votes, so one

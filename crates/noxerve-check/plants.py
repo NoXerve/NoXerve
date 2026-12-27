@@ -727,6 +727,7 @@ CHECKS = {
 # By name: the test that finds the bug, a library test of
 # noxerve-replication unless IN_RUNTIME names it.
 TESTS = {
+    "proves-by-a-later-counted-vote": "hold::signed::tests::a_vote_signed_again_after_a_recovery_and_counted_proves_nothing",
     "forgets-a-waiter-told-behind": "hold::tests::place::a_late_release_names_nobody_once_a_waiter_was_told_it_is_behind",
     "made-way-past-a-sent-away-round": "hold::tests::place::a_grant_refused_named_waits_after_its_pre_vote_was_told_it_is_behind",
     "names-on-a-release-older-than-an-answer": "hold::tests::place::a_late_release_names_nobody_once_a_newer_pre_vote_was_answered",

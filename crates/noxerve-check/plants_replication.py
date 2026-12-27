@@ -5,6 +5,7 @@ text there, and the text that plants the bug."""
 from plants_paths import (
     REPLICATION,
     EPOCH,
+    SIGNED,
     HOLD,
     VOTER,
     KEEP,
@@ -902,6 +903,13 @@ PLANTS = {
             ".max()\n            .unwrap_or_default();\n        let with",
             f".max_by_key(|&(a, e)| if {on('largest-epoch-for-value')} {{ (e, a) }} else {{ (a, e) }})\n"
             "            .unwrap_or_default();\n        let with",
+        )
+    ],
+    "proves-by-a-later-counted-vote": [
+        (
+            SIGNED,
+            "|| (earlier && counted()))",
+            f"|| ((earlier || {on('proves-by-a-later-counted-vote')}) && counted()))",
         )
     ],
 }

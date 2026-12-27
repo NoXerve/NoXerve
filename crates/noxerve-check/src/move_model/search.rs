@@ -299,7 +299,7 @@ impl Model for MoveModel {
                 |_, w: &World| !w.lied,
             ),
             Property::always(
-                "a voter whose vote is counted signs no other in that epoch",
+                "a voter whose vote is counted signs no other in that epoch later",
                 |_, w: &World| !w.against_counted,
             ),
             Property::always("a holder has the moves to show", |_, w: &World| !w.bare),
