@@ -6,7 +6,7 @@ Status: planned. Some parts are built today and keep working as they do. They ar
 
 Everything a worker uses, it uses through a **handle** it holds. A service's interface, a session or a callable, an object of one of the state kinds a service owns, a hold and an installed content package are each used only that way. A handle says what kind of thing it points to, and the kind's laws tell NoXerve how to distribute the thing. Holding a handle is the permission to use it, and nothing else is. There is no ambient authority, and no name grants anything. The mechanism has an established name, **object capabilities**, and this document is its design in NoXerve. The definitions are in the [ontology](foundations.md#13-links-admission-and-permissions), and the principle is [design principle 19](README.md#design-principles).
 
-Accounts, compartments, owning accounts, grants between accounts, who a call acts for and who pays, budgets and credits, fair shares, administrators and owners, reads of a user's data, audit logs and what whoever runs a node can read are designed in users.md (planned). This document points to that design wherever the two meet and defines none of it again.
+Accounts, compartments, owning accounts, grants between accounts, who a call acts for and who pays, budgets and credits, fair shares, administrators and owners, reads of a user's data, audit logs and what whoever runs a node can read are designed in [users.md]([users.md](users.md)). This document points to that design wherever the two meet and defines none of it again.
 
 Two rules govern the design. A service's author writes business logic only, so handles never appear in what an author writes; the SDK holds and passes them. And NoXerve takes the complexity at a low cost, keeping only what the laws below make unavoidable.
 
@@ -19,7 +19,7 @@ Each item is **proposed, the owner confirms**.
 3. **No key is shared by a group.** A handle needs no signature inside its group. A pass to another group is signed by the passing worker's own peer key, with its admission credential as proof that it is a worker of that group, once over a value's whole table of handles, and checked once per connection.
 4. **One floor per target, raised only by NoXerve.** A target's floor rises when its object is removed or made again, when its interface's access lists change, and when its revoked ids come to a fixed bound. Revoking one account's handles needs no floor of its own; it is done by the ids of grants and by the account's credential floor.
 5. **The host grants again after a floor rises**, what it granted at start, as far as the declaration and the deployment still allow it.
-6. **Node entries that may hold other accounts' data are changed by k of n owners,** not by an administrator alone, since whoever runs a node can read it.
+6. **Node entries** that may hold other accounts' data are changed by k of n owners, a decision of [users.md](users.md#decisions-to-confirm).
 7. **Nine kinds.** A device is used through the `interface` of the per-node service that wraps it, and a worker's own local files through the host's outer wall, so neither is a kind of its own ([The kinds](#the-kinds)).
 
 ## What a handle is
@@ -31,18 +31,18 @@ A handle carries seven things:
 | **kind** | what it points to, one of the [kinds](#the-kinds); the kind fixes the operations and their laws |
 | **target** | an object, or a service's interface, a session or a callable |
 | **rights** | which of the kind's operations it allows; rights only narrow |
-| **account** | the one account it acts for, or the cluster, with the subject epoch of the credential that proved that account (users.md) |
+| **account** | the one account it acts for, or the cluster, with the subject epoch of the credential that proved that account ([users.md](users.md)) |
 | **epoch** | its target's floor when it was issued ([below](#the-rule-of-revocation)) |
 | **possessor** | the group and account that may use it |
 | **chain id** | the id made from its issue and each pass, so that it, and every handle passed on from it, can be revoked alone |
 
-An **object** is a declared state object of a service (a `map`, a `log`, a `blob` object, a `register` or a hold) or an installed content package (planned, a signed package that holds content and no component). Every object has one **owning service**, whose code keeps it, and one owning account, or belongs to the cluster, as users.md defines.
+An **object** is a declared state object of a service (a `map`, a `log`, a `blob` object, a `register` or a hold) or an installed content package (planned, a signed package that holds content and no component). Every object has one **owning service**, whose code keeps it, and one owning account, or belongs to the cluster, as [users.md](users.md) defines.
 
 **A worker's handles** are the set of handles one worker holds, written H(w) for a worker w in the ontology. A worker adds a handle to its set in exactly four ways, and in no other:
 
 1. **It issues one** to an object or an interface of its own service, by the rules of its kind and its access lists.
 2. **It receives one** in the arguments of a call or in a reply, from a possessor that passed it on, narrowed or whole.
-3. **The host grants it** when the worker starts, within what the worker's manifest declares and its deployment grants: its declared state and holds, the interfaces of the services it imports, the grants of other accounts (users.md), and in kernel mode the kernel interfaces.
+3. **The host grants it** when the worker starts, within what the worker's manifest declares and its deployment grants: its declared state and holds, the interfaces of the services it imports, the grants of other accounts ([users.md](users.md)), and in kernel mode the kernel interfaces.
 4. **Its parent passes it** when the worker is started for another worker or a service manager (planned with `workers.spawn`), always a narrowing of the parent's own handles.
 
 A worker loses a handle when it drops it, when the handle is revoked, or when the worker ends.
@@ -54,10 +54,10 @@ A worker loses a handle when it drops it, when the handle is revoked, or when th
 A handle is checked at the worker that hosts its target, inside NoXerve, before the service's code runs. It is valid while three things hold, and every rule below follows from them.
 
 - **Its epoch is at least its target's floor.** A **floor** is the lowest value still accepted (the [glossary](concepts.md#permissions) gives the word one meaning). Each target t has one floor φ(t). A handle is issued at φ(t), and raising φ(t) by one revokes every handle to t at once, wherever its copies are.
-- **No id of its chain is revoked.** Removing a grant revokes that grant's id, and with it every handle passed on from it, and leaves every other handle to the same target alone (users.md).
+- **No id of its chain is revoked.** Removing a grant revokes that grant's id, and with it every handle passed on from it, and leaves every other handle to the same target alone ([users.md](users.md)).
 - **Its account's subject epoch is at least that subject's credential floor** in the trust set, for a handle that acts for an account (planned with the floors of caller credentials). Suspending an account, or any change of it that raises its subject epoch, revokes every handle that acts for it, of every target, in the same step that revokes its credentials.
 
-**Who revokes.** Accounts and administrators revoke, through the service manager, by removing grants and by suspending accounts (users.md). NoXerve raises a target's floor by itself when the target's object is removed or made again, when the access lists of an interface change in a new deployment epoch, and when the target's revoked ids come to their bound. No service's code revokes anything, and a service's author sees no revocation at all.
+**Who revokes.** Accounts and administrators revoke, through the service manager, by removing grants and by suspending accounts ([users.md](users.md)). NoXerve raises a target's floor by itself when the target's object is removed or made again, when the access lists of an interface change in a new deployment epoch, and when the target's revoked ids come to their bound. No service's code revokes anything, and a service's author sees no revocation at all.
 
 **Where floors live.** A floor and its revoked ids are one entry, merged by the largest floor and the union of ids, with no version and no compare-and-set. It is kept by the workers that serve its target, which are a key's replicas for a target of one key, the replicas of each of its keys for an object of many keys, and every worker of the group for an interface. It spreads among them by anti-entropy and as an event to a worker that serves the target. No other worker keeps it, and no group-wide table exists.
 
@@ -102,7 +102,7 @@ Each kind has a small set of operations, and each operation is declared **monoto
 - **What an author writes.** Nothing new. An author declares state, interfaces and laws as today, and calls, reads and writes through the SDK.
 - **What the SDK does.** It holds every handle the worker has and passes each one with the call that needs it, narrowed to the type the callee's WIT signature names and to nothing finer. When a call returns a handle, the SDK keeps it, typed as the value it is, such as a `Callable` or a field of declared state.
 - **What an author never does.** Acquire, refresh, present, narrow or revoke a handle by hand.
-- **What an author sees.** Only the failure `denied`, with the reason `revoked`, when a handle a call used was revoked, as any other failure of a call. A refusal of a use across compartments is an answer of absence, as users.md says.
+- **What an author sees.** Only the failure `denied`, with the reason `revoked`, when a handle a call used was revoked, as any other failure of a call. A refusal of a use across compartments is an answer of absence, as [users.md](users.md) says.
 
 ## Where the mechanism lives
 
@@ -116,8 +116,8 @@ The handle mechanism is in NoXerve, the WebAssembly library linked into every wo
 |---|---|
 | holding, in the instance's table of resources, which the host keeps | the identity service, NoxIdentity, says which account a caller is, by the credentials it issues |
 | passing, in the table of handles beside every value on a link | each service's `[access]` lists issue its interface handles, within its compartment and its grants |
-| narrowing, a meet of rights that never widens | each account's deployment grants handles to other accounts (users.md) |
-| checking, at the hosting worker, before the service's code runs | the service manager, NoxSystem, grants kernel interfaces as each deployment and the cluster record allow (users.md) |
+| narrowing, a meet of rights that never widens | each account's deployment grants handles to other accounts ([users.md](users.md)) |
+| checking, at the hosting worker, before the service's code runs | the service manager, NoxSystem, grants kernel interfaces as each deployment and the cluster record allow ([users.md](users.md)) |
 | revoking, by floors, ids and credential floors | accounts and administrators, through grants and suspensions |
 
 ## In one worker
@@ -132,7 +132,7 @@ A handle crosses to another worker only inside a value, in the value's table, as
 - **Named in the group**, for a handle passed between two workers of one group. The group's workers trust each other ([security.md](security.md#known-limits)), so the entry is the handle's fields, with no signature, and the chain it came with if it came from another group, so that it can be passed on again. This is also how a handle is kept in the group's replicated state, since its possessor is the group, not a worker that may leave.
 - **Sealed**, for a handle passed to another group or to a client. The entry carries the seven fields and a chain of blocks, the issue first and then one block for each pass to another group, which narrows the rights and names the next possessor. The sender signs once over the whole table of the value, with its own peer key, which the host keeps by reference, and adds its admission credential ([protocol.md, section 14.8](protocol.md#148-admission-credentials)), which binds that peer key to its group. No key is shared by a group, so nothing but peer keys is ever rotated, and a node that is removed has its admission credentials revoked and signs nothing more that verifies.
 
-**How the possessor is proven.** The group part is proven by the link's admission ([protocol.md, section 9.7](protocol.md#97-admission-and-joining)), which names the peer's service and, in users.md, its owning account and installation. The account part is proven by the caller credential presented on that connection, or, for a worker that acts for its own installation, by the owning account its admission names.
+**How the possessor is proven.** The group part is proven by the link's admission ([protocol.md, section 9.7](protocol.md#97-admission-and-joining)), which names the peer's service and, in [users.md](users.md), its owning account and installation. The account part is proven by the caller credential presented on that connection, or, for a worker that acts for its own installation, by the owning account its admission names.
 
 **Who checks.** The worker of the target's group where the use enters checks a handle, in the same place where it checks caller credentials today ([protocol.md, section 14.9](protocol.md#149-credentials-on-calls)). It accepts a sealed handle only if the issue is signed by a worker of the target's group, each later block by a worker of the possessor the block before it names, each signer's admission credential is valid in the trust set, the rights of each block lie within those of the block before, the last possessor named is the group and account the link proved, and the [rule of revocation](#the-rule-of-revocation) allows it. A receiver therefore cannot forge a handle, since the issue needs an admitted worker of the target's group; cannot widen one, since every block only narrows; and cannot replay one from another link, since a link from any other group or account fails the possessor check. A use forwarded inside the target's group is a named handle there, and the worker that runs it checks it against the floor again.
 
@@ -146,7 +146,7 @@ A handle crosses to another worker only inside a value, in the value's table, as
 
 **The design.** That check is the issue of an interface handle. The caller credential proves the account, the service's `[access]` lists decide the rights, and the result, kept for the connection, is the interface handle, bound to that account on that link. The lists issue handles only within a scope:
 
-- a user's installation issues them to the accounts of its owning compartment, and to accounts that hold a grant of it (users.md);
+- a user's installation issues them to the accounts of its owning compartment, and to accounts that hold a grant of it ([users.md](users.md));
 - a shared service issues them to every account, and its functions open to `anyone` also serve a call with no credential;
 - the root cluster's policy applies only to the `cluster` compartment and the shared services, and to no user's installation.
 
@@ -162,23 +162,18 @@ Rights only narrow. When a worker passes a handle, its NoXerve takes the meet of
 
 A parent narrows its child's handles. A worker started for another worker, or a service started by a service manager, begins with handles that are each below one of its starter's, and with the host's grant, which is below what its manifest declares. A kernel-mode service that acts for an account, such as a shell, passes that account's handles on, narrowed to the service it calls, and never a handle of its own in their place.
 
-**Across accounts.** Passing a handle never changes the account it acts for. A handle goes to another account only by a grant of the owning account, as users.md designs it. A service that holds a handle for one account cannot use it for another.
+**Across accounts.** Passing a handle never changes the account it acts for. A handle goes to another account only by a grant of the owning account, as [users.md](users.md) designs it. A service that holds a handle for one account cannot use it for another.
 
 ## Accounts
 
-Who a call acts for, who pays and how, what a read of a user's data needs, how a consent is used once, who keeps the audit logs, and what whoever runs a node can read are all users.md's. Handles add four things to it.
-
-- **Every use is checked against its handle's account.** The hosting worker refuses a call whose envelope names another calling account than its handle does (users.md).
-- **Reads under an approval or a consent.** A handle that reads an account's data, used by anyone but that account, needs an approval of k of n owners or that account's consent, used once through the account's consent register (users.md). Handles that the owning account granted itself, by its deployment, and the uses its own calls make need neither.
-- **Platform code and code over other accounts' state.** An administrator installs only the platform and shared services, whose code runs over state that other accounts own. That code is the NoXerve release, the service manager and the shared services, and it runs only if trusted publishers signed it, publishers whom k of n owners put in the trust set (users.md). An account that installs or updates its own service needs nothing more, even though that service keeps state for its callers.
-- **Nodes.** A node entry that lets a node hold other accounts' data is changed by k of n owners (decision 6), since whoever runs the node can read it ([security.md](security.md#known-limits)).
+Who a call acts for, who pays and how, what a read of a user's data needs, how a consent is used once, who keeps the audit logs, which code may run over other accounts' state, who changes node entries and what whoever runs a node can read are all [users.md]([users.md](users.md))'s. Handles add one rule to it. **Every use is checked against its handle's account**, so the hosting worker refuses a call whose envelope names another calling account than its handle does ([users.md](users.md#who-a-call-acts-for-and-who-pays)).
 
 ## Handles in front of handles
 
 Audit records and reads with approval or consent are not code in services, and not services of their own. Each is a handle that NoXerve places in front of another handle. The worker holds only the outer handle, and every use goes through a step that the hosting worker's NoXerve runs before the inner handle is used. No service code takes part, and the service whose data is read sees an ordinary use.
 
-- **Audit.** The hosting worker appends a record to the account's audit log, with its own handle that may only append, and uses the inner handle only once the append is stored (users.md).
-- **Approved access.** The outer handle holds the approval or the consent, uses it once in the account's consent register, and only then passes the use on (users.md).
+- **Audit.** The hosting worker appends a record to the account's audit log, with its own handle that may only append, and uses the inner handle only once the append is stored ([users.md](users.md)).
+- **Approved access.** The outer handle holds the approval or the consent, uses it once in the account's consent register, and only then passes the use on ([users.md](users.md)).
 
 These compose. A read of a user's data under an approval is the approval in front of an audit record in front of the read.
 
@@ -222,7 +217,7 @@ Much is reused. The lent form is the callables' export tables, the issue of inte
 1. **Tier.** A handle is a runtime primitive, an object of the [ontology](foundations.md#13-links-admission-and-permissions) with its laws. What the SDK gives a service, typed handles and their refusals, is a service primitive built on it.
 2. **Rung.** Issuing, holding, passing, narrowing and checking are local (rung 1). Floors and revoked ids merge (rung 2); a revocation is a write to a quorum of the replicas that keep them, with no compare-and-set. Holds and `register` operations stay on their own rungs.
 3. **Logical time.** No handle expires by date and no wait is timed. Validity is an epoch compared with a floor, a revocation is done when its quorum writes are stored, and a revoked possessor learns of it at its next use.
-4. **One owner.** The mechanism is NoXerve's, with the host keeping tables of resources. Each object has one owning service; its owning account, and the policy of who gets handles, are users.md's and the services' access lists.
+4. **One owner.** The mechanism is NoXerve's, with the host keeping tables of resources. Each object has one owning service; its owning account, and the policy of who gets handles, are [users.md](users.md)'s and the services' access lists.
 5. **Laws and tests.** The laws are in the [ontology](foundations.md#13-links-admission-and-permissions), and their tests [below](#laws-and-tests).
 6. **Declare what.** A service declares the kinds of its objects and the laws of its operations. It never names a worker, a replica or a node, and a handle names a target, never where it lives.
 7. **Depth and span.** A use checks its handle in the hosting worker's NoXerve, on the path the call already takes, so no module and no wait is added; a sealed table is checked once per connection.

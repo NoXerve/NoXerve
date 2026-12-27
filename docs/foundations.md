@@ -405,9 +405,9 @@ Planned, in [users.md](users.md).
 
 **Unfolding.** A user's code is the byte 0 and the user's id, a reserved compartment's the byte 1, its name's length and its name. No user, whatever they are called, hashes like a reserved compartment, and two purposes never give the same key.
 
-**Definition.** A **credit ledger** for a total T over a set of holders H is a family of rows, one per holder, where row i is an element of the product of chains ℕ × ℕ, what came to holder i, c(i), and what it reserved, r(i), written by compare-and-set and ordered pointwise. Holder i reserves only while r(i) ≤ c(i), and uses credit, u(i), only within what a quorum of its row shows reserved, so u(i) ≤ r(i). A credit is at each moment in one place, unreserved in a row, reserved and unused, used as a charge or as carried credit, in the mint register, in flight between two places, or lost.
+**Definition.** A **credit ledger** for a total T over a set of parties H is a family of rows, one per party, where row i is an element of the product of chains ℕ × ℕ, what came to party i, c(i), and what it reserved, r(i), written by compare-and-set and ordered pointwise. Party i reserves only while r(i) ≤ c(i), and uses credit, u(i), only within what a quorum of its row shows reserved, so u(i) ≤ r(i). A credit is at each moment in one place, unreserved in a row, reserved and unused, used as a charge or as carried credit, in the mint register, in flight between two places, or lost.
 
-**Unfolding.** Each move takes credit from one place before it adds it to the next, so the credit in all places together is T less what was lost, and never more. Recording ahead makes every loss go the safe way, since a dead holder can have used only what its row shows reserved. Only holder i reserves from row i, and only while r(i) ≤ c(i), so no copy shows a holder holding less than nothing. The ledger has one row per holder, so its size grows with H and never with H². This is escrow, the runtime primitive [R15](#r15-credits-planned). A credit of a relayed stream is the case of two holders.
+**Unfolding.** Each move takes credit from one place before it adds it to the next, so the credit in all places together is T less what was lost, and never more. Recording ahead makes every loss go the safe way, since a dead party can have used only what its row shows reserved. Only party i reserves from row i, and only while r(i) ≤ c(i), so no copy shows a party holding less than nothing. The ledger has one row per party, so its size grows with H and never with H². This is escrow, the runtime primitive [R15](#r15-credits-planned). A credit of a relayed stream is the case of two parties.
 
 **Laws.** own is a function; the injections of N are disjoint; enc is injective and keeps R apart from U; conservation, u ≤ r and r ≤ c on every row. Tests: planned, named in [users.md](users.md#laws-and-tests) and in R15.
 
@@ -558,7 +558,7 @@ Each runtime primitive is an object of the ontology, or built from them, with it
 | R12 | [Change group](#r12-change-group) | the free abelian group on rows; the edge from a lattice with rows | retractions as values; counts and sums kept from changes; changes derived from deltas delivered at least once | built (sans-IO) |
 | R13 | [Query](#r13-query) | morphisms of join-semilattices (monotone) and of abelian groups (linear), composed through the edge | results kept from changes; monotone results kept anywhere without coordination; results split into blocks and combined | built (sans-IO) |
 | R14 | [Reconciliation](#r14-reconciliation) | finite maps from a chain of names into a join-semilattice, restricted to ranges; a digest homomorphism | comparing large contents at the cost of what differs; taking a content in pieces, from many copies, in any order | built (sans-IO) |
-| R15 | [Credits](#r15-credits-planned) | a total split between holders, each with a row of what came in and what it reserved, recorded ahead of use | spending a bounded amount without asking; quotas with no shared counter | planned |
+| R15 | [Credits](#r15-credits-planned) | a total split between parties, each with a row of what came in and what it reserved, recorded ahead of use | spending a bounded amount without asking; quotas with no shared counter | planned |
 
 Each runtime primitive gets one property test per law. The service primitives each is used by are in [primitives.md](primitives.md).
 
@@ -1051,19 +1051,19 @@ Every operator splits, under every split. The edge splits, because the blocks' r
 
 ### R15. Credits (planned)
 
-**Object.** A credit ledger ([ontology, section 18](#18-accounts-compartments-and-credits)), a total T split between holders, each with a row of two counters, what came to it and what it reserved, written by compare-and-set.
+**Object.** A credit ledger ([ontology, section 18](#18-accounts-compartments-and-credits)), a total T split between parties, each with a row of two counters, what came to it and what it reserved, written by compare-and-set.
 
 **Laws.**
 
 1. **Conservation.** The credit in all places together is T less what was lost, and never more.
-2. **Never below zero.** No copy shows a holder holding less than nothing, since only the holder reserves from its row, and only what the row shows unreserved.
-3. **Record ahead.** A holder uses only what a quorum of its row shows reserved, so a death loses credit and never makes any.
+2. **Never below zero.** No copy shows a party holding less than nothing, since only the party reserves from its row, and only what the row shows unreserved.
+3. **Record ahead.** A party uses only what a quorum of its row shows reserved, so a death loses credit and never makes any.
 4. **One mint or burn.** A change of T is applied once, by a compare-and-set on the one register that holds the total last applied ([R10](#r10-epoch-counter)).
-5. **One claim.** When membership declares a holder dead, one other holder closes its row by compare-and-set, takes what it shows unreserved, and takes the rest once, by a second compare-and-set, if the holder's finer counters survive.
+5. **One claim.** When membership declares a party dead, one other party closes its row by compare-and-set, takes what it shows unreserved, and takes the rest once, by a second compare-and-set, if the party's finer counters survive.
 
 **Licenses.** Spending without asking, on the path a use already takes; quotas with no counter shared between workers and none kept per node. Only reservations, once per step, mints, burns and claims coordinate.
 
-**In NoXerve.** Planned, for the budgets of accounts ([users.md](users.md#quotas)). A call carries credit out of its calling account's ledger, which the serving worker holds with what it keeps for that caller, and every free goes back to the ledger and holder that paid, so what a service keeps for its callers is paid from their ledgers and never from its own. The credit of a relayed stream ([protocol.md, section 9.8](protocol.md#98-relayed-streams)) is the case of two holders, built today.
+**In NoXerve.** Planned, for the budgets of accounts ([users.md](users.md#quotas)). A call carries credit out of its calling account's ledger, which the serving worker holds with what it keeps for that caller, and every free goes back to the ledger and party that paid, so what a service keeps for its callers is paid from their ledgers and never from its own. The credit of a relayed stream ([protocol.md, section 9.8](protocol.md#98-relayed-streams)) is the case of two parties, built today.
 
 **Tests planned.** `credits_are_conserved` (1), `a_worker_never_spends_credits_it_does_not_hold` (2), `a_death_only_loses_credit` (3), `a_change_of_allotment_is_minted_or_burned_once` (4), `a_dead_starts_credits_are_claimed_once` (5), over seeded runs with loss, duplication, reordering, crashes and wrong verdicts.
 

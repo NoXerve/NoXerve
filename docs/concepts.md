@@ -335,7 +335,7 @@ Planned, in [users.md](users.md).
 
 **Account key.** The key an account signs its decisions with, its deployment's epochs and its consents among them; only the current key adds the next one, or k of n owners in a recovery ([users.md](users.md#what-an-administrator-cannot-do)).
 
-**Owners.** The k of n holders of the root cluster's owner key, a threshold key in the trust set, who grant and revoke the administrator role, approve reads and erasures of a user's data and recover lost account keys, and act only together ([users.md](users.md#who-acts)).
+**Owners.** The k of n people who hold shares of the root cluster's owner key, a threshold key in the trust set, who grant and revoke the administrator role, approve reads and erasures of a user's data and recover lost account keys, and act only together ([users.md](users.md#who-acts)).
 
 **Administrator.** A user that the owners granted the role, revocably, who manages accounts, budgets, nodes and shared services through the cluster record, signs each action with their own account key, and reads no user's data by holding the role ([users.md](users.md#who-acts)).
 
@@ -349,7 +349,7 @@ Planned, in [users.md](users.md).
 
 **Budget and allotment.** The bytes an account may make the cluster keep at once, its stored data and what other workers keep for it as a caller, set in its account entry, and the part of it the account's deployment gives each installation; worker memory and workers are bounded by a computed rule, not by credits ([users.md](users.md#budgets-and-allotments)).
 
-**Credit.** A unit of a bounded total that its holder may spend without asking anyone, which moves between holders by events and whose total is conserved; an installation's allotment is held as credits of bytes by its workers, each reserved on a quorum ahead of use so a death only loses credit, a call carries credits to pay for what it makes another worker keep, and every free goes back to the ledger that paid; room in a worker's queue is granted, not paid for ([R15](foundations.md#r15-credits-planned)).
+**Credit.** A unit of a bounded total that the party keeping it may spend without asking anyone, which moves between parties by events and whose total is conserved; an installation's allotment is held as credits of bytes by its workers, each reserved on a quorum ahead of use so a death only loses credit, a call carries credits to pay for what it makes another worker keep, and every free goes back to the ledger that paid; room in a worker's queue is granted, not paid for ([R15](foundations.md#r15-credits-planned)).
 
 **Kept resource.** Anything lasting that a call makes the serving worker keep for its caller, such as a session, a hold lent, a watch, a callable, a handle lent, or state kept for that caller; the caller pays for it, never the service ([users.md](users.md#the-caller-pays-for-what-it-makes-a-service-keep)).
 
