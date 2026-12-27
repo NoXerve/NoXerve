@@ -29,7 +29,7 @@ noxerve-pkg.workspace = true
 noxerve-placement.workspace = true
 noxerve-replication.workspace = true
 noxerve-version.workspace = true
-# `reexport-wasmparser`: the validator that says why a component was
+# With `reexport-wasmparser`, the validator that says why a component was
 # refused is wasmtime's own, so it reads features exactly as the engine does.
 wasmtime = { version = "51", default-features = false, features = ["runtime", "cranelift", "component-model", "component-model-async", "task-group-hook", "std", "async", "cache", "parallel-compilation", "reexport-wasmparser"] }
 wasmtime-wasi = "51"

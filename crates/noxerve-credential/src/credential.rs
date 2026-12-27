@@ -597,9 +597,9 @@ impl Credential {
     }
 }
 
-/// What a credential block holds beyond plain Datalog: the parts of Biscuit
-/// version 3 that let a block trust facts from blocks other than the
-/// authority block and its own. [`Credential::block_features`] reads them.
+/// What a credential block holds beyond plain Datalog. These are the parts
+/// of Biscuit version 3 that let a block trust facts from blocks other than
+/// the authority block and its own. [`Credential::block_features`] reads them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct BlockFeatures {
     /// A trust scope, such as `trusting previous` or `trusting` a public
@@ -608,8 +608,8 @@ pub struct BlockFeatures {
     /// Public keys in the block's own key table. Only scopes that trust a
     /// key put one there.
     pub public_keys: bool,
-    /// An external signature, which makes it a third-party block: a key
-    /// outside the credential's chain signed its contents.
+    /// An external signature, which makes it a third-party block, whose
+    /// contents a key outside the credential's chain signed.
     pub external_signature: bool,
 }
 
@@ -622,7 +622,7 @@ impl BlockFeatures {
 
 /// Whether block `index` of the serialized token `token` has a trust scope,
 /// on the block or on one of its rules or checks, or `None` if its encoding
-/// cannot be read. Field numbers are those of Biscuit's schema: in a token,
+/// cannot be read. Field numbers are those of Biscuit's schema. In a token,
 /// 2 is the authority block and 3 each later block; in a signed block, 1 is
 /// the block's bytes; in a block, 5 is a rule, 6 a check and 7 a scope; in a
 /// check, 1 is a query rule; in a rule, 4 is a scope.

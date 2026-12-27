@@ -125,12 +125,12 @@ fn a_component_using_a_feature_outside_its_level_is_refused() {
                 local.get 0 local.get 1 local.get 2 f32x4.relaxed_madd)",
             "relaxed SIMD",
         ),
-        (
-            "(func (param i64 i64 i64 i64) (result i64 i64)
-                local.get 0 local.get 1 local.get 2 local.get 3 i64.add128)",
-            "wide arithmetic",
-        ),
         ("(table 1 externref)", "gc types"),
+        (
+            "(type $t (func)) (func (param (ref null $t)))",
+            "function references",
+        ),
+        ("(type (struct))", "gc feature"),
         (
             "(tag $e) (func try_table (catch_all 0) throw $e end)",
             "exceptions",
@@ -149,9 +149,61 @@ fn a_component_using_a_feature_outside_its_level_is_refused() {
                 message.contains(&format!("API level {level} does not allow")),
                 "{message}"
             );
-            assert_eq!(e.failure().kind, crate::wire::FailureKind::Denied);
+            assert_eq!(e.failure().kind, crate::wire::FailureKind::Invalid);
         }
+        // A proposal not yet in the standard is refused too, but the
+        // validator that explains refusals does not read it, so wasmtime
+        // says why.
+        let wide = "(func (param i64 i64 i64 i64) (result i64 i64)
+            local.get 0 local.get 1 local.get 2 local.get 3 i64.add128)";
+        let e = host.compile(&component_of(wide), level).unwrap_err();
+        assert!(matches!(e, HostError::Wasm(_)), "{e:?}");
     }
+}
+
+/// Each level's list, as exact bits. A wasmparser upgrade that splits a
+/// flag, or adds one to a flag the list names, fails here, and the list is
+/// then decided again by name (see `CORE_FEATURES`).
+#[test]
+fn the_feature_lists_are_pinned() {
+    assert_eq!(features(ApiLevel::FIRST).bits(), 0xc_0001_9c7f);
+    assert_eq!(features(ApiLevel::SECOND).bits(), 0xc_0801_9c7f);
+    assert_eq!(
+        features(ApiLevel::SECOND),
+        features(ApiLevel::FIRST) | WasmFeatures::CM_ASYNC
+    );
+    for refused in [
+        WasmFeatures::THREADS,
+        WasmFeatures::SHARED_EVERYTHING_THREADS,
+        WasmFeatures::RELAXED_SIMD,
+        WasmFeatures::MEMORY64,
+        WasmFeatures::GC,
+        WasmFeatures::GC_TYPES,
+        WasmFeatures::FUNCTION_REFERENCES,
+        WasmFeatures::EXCEPTIONS,
+        WasmFeatures::WIDE_ARITHMETIC,
+    ] {
+        assert!(
+            !features(ApiLevel::SECOND).intersects(refused),
+            "{refused:?}"
+        );
+    }
+}
+
+/// The component model's async ABI comes with level 2. A component that
+/// uses it is refused at level 1, naming the feature, and compiles at
+/// level 2.
+#[test]
+fn component_model_async_is_level_two() {
+    let host = Host::new(None).unwrap();
+    let wasm = wat::parse_str("(component (core func (canon backpressure.inc)))").unwrap();
+    let e = host.compile(&wasm, ApiLevel::FIRST).unwrap_err();
+    assert!(
+        matches!(&e, HostError::Feature { level, reason }
+            if *level == ApiLevel::FIRST && reason.contains("async")),
+        "{e:?}"
+    );
+    host.compile(&wasm, ApiLevel::SECOND).unwrap();
 }
 
 /// What the list allows compiles at every level, and bytes that are no
@@ -246,4 +298,87 @@ fn a_float_operation_gives_the_canonical_nan() {
         let (bits,) = add32.call(&mut store, (2.5f32.to_bits(),)).unwrap();
         assert_eq!(f32::from_bits(bits), 3.5);
     }
+}
+
+/// A service of API level 2 whose workers get 1 MiB of memory.
+const ONE_MIB: &str = r#"
+[service]
+id = "org.example.memory"
+name = "Memory"
+version = "0.1.0"
+world = "test:memory/service@0.1.0"
+min-level = 2
+
+[limits]
+memory-mb = 1
+"#;
+
+/// Hosts the component of the text `wat` as a worker with 1 MiB of memory.
+async fn spawn_in_one_mib(wat: &str) -> Result<crate::host::Hosted, HostError> {
+    let host = Host::new(None).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let manifest = noxerve_pkg::Manifest::parse(ONE_MIB).unwrap();
+    let wasm = wat::parse_str(wat).unwrap();
+    crate::host::tests::spawn_on(&host, root.path(), &wasm, manifest, None, None).await
+}
+
+/// The manifest's memory is the worker's, for all its memories together.
+/// Memories of 640 KiB each fit in 1 MiB alone, but not two of them,
+/// whether in two core instances or in one with two memories.
+#[tokio::test]
+async fn a_worker_cannot_exceed_its_memory_across_memories() {
+    let one = "(component (core module $m (memory 10)) (core instance (instantiate $m)))";
+    spawn_in_one_mib(one).await.unwrap();
+    let two_instances = "(component (core module $m (memory 10))
+        (core instance (instantiate $m)) (core instance (instantiate $m)))";
+    let two_memories = "(component (core module $m (memory 10) (memory 10))
+        (core instance (instantiate $m)))";
+    for wat in [two_instances, two_memories] {
+        let Err(e) = spawn_in_one_mib(wat).await else {
+            panic!("2 x 640 KiB fit in 1 MiB: {wat}");
+        };
+        assert!(matches!(e, HostError::Wasm(_)), "{e:?}");
+    }
+    // Tables count too, a pointer's worth for each element.
+    let tables = format!(
+        "(component (core module $m (table {} funcref)) (core instance (instantiate $m)))",
+        (1 << 20) / std::mem::size_of::<usize>() + 1
+    );
+    assert!(spawn_in_one_mib(&tables).await.is_err());
+}
+
+/// A worker's store holds at most [`MAX_INSTANCES`] core instances and
+/// [`MAX_MEMORIES`] memories, however little each one takes.
+#[tokio::test]
+async fn a_worker_has_few_instances_and_memories() {
+    let instances = |n: usize, module: &str| {
+        format!(
+            "(component (core module $m {module}) {})",
+            "(core instance (instantiate $m))".repeat(n)
+        )
+    };
+    spawn_in_one_mib(&instances(MAX_INSTANCES, ""))
+        .await
+        .unwrap();
+    assert!(
+        spawn_in_one_mib(&instances(MAX_INSTANCES + 1, ""))
+            .await
+            .is_err()
+    );
+    spawn_in_one_mib(&instances(MAX_MEMORIES, "(memory 0)"))
+        .await
+        .unwrap();
+    assert!(
+        spawn_in_one_mib(&instances(MAX_MEMORIES + 1, "(memory 0)"))
+            .await
+            .is_err()
+    );
+    spawn_in_one_mib(&instances(MAX_TABLES, "(table 0 funcref)"))
+        .await
+        .unwrap();
+    assert!(
+        spawn_in_one_mib(&instances(MAX_TABLES + 1, "(table 0 funcref)"))
+            .await
+            .is_err()
+    );
 }

@@ -30,7 +30,7 @@ use noxerve_placement::WorkerId;
 use noxerve_version::ApiLevel;
 use tokio::sync::mpsc;
 use wasmtime::component::{Component, HasSelf, Instance, Linker, ResourceAny, ResourceTable};
-use wasmtime::{Engine, Store, StoreLimits};
+use wasmtime::{Engine, Store};
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder};
 
 use crate::callables::Handle;
@@ -185,7 +185,7 @@ pub enum HostError {
         "the component uses a WebAssembly feature that API level {level} does not allow: {reason}"
     )]
     Feature {
-        /// The API level the component was compiled for: its package's
+        /// The API level the component was compiled for, its package's
         /// `min-level`.
         level: ApiLevel,
         /// What the validator found.
@@ -226,11 +226,14 @@ impl HostError {
         let kind = match self {
             HostError::NoSuchFunction(_) => FailureKind::NotFound,
             HostError::Level(_) => FailureKind::Unavailable,
-            HostError::Types { .. } | HostError::Data(_) => FailureKind::Invalid,
-            HostError::KernelMode(_)
-            | HostError::Holds(_)
-            | HostError::OtherService { .. }
-            | HostError::Feature { .. } => FailureKind::Denied,
+            // A component that uses a feature off its level's list is
+            // wrong for that level, as a value of the wrong type is.
+            HostError::Types { .. } | HostError::Data(_) | HostError::Feature { .. } => {
+                FailureKind::Invalid
+            }
+            HostError::KernelMode(_) | HostError::Holds(_) | HostError::OtherService { .. } => {
+                FailureKind::Denied
+            }
             _ => FailureKind::Failed,
         };
         Failure::new(kind, self.to_string())
@@ -332,10 +335,11 @@ struct Level {
 }
 
 impl Level {
-    /// The engine of level 1 (`calls` false) or level 2 (`calls` true),
-    /// caching compiled components in `cache_dir`.
-    fn new(cache_dir: Option<&Path>, calls: bool) -> Result<Self, HostError> {
-        let mut config = isolation::config(calls);
+    /// The engine and linkers of API level `level`, caching compiled
+    /// components in `cache_dir`.
+    fn new(cache_dir: Option<&Path>, level: ApiLevel) -> Result<Self, HostError> {
+        let calls = isolation::features(level).contains(wasmtime::WasmFeatures::CM_ASYNC);
+        let mut config = isolation::config(level);
         if let Some(dir) = cache_dir {
             // wasmtime runs the native code it finds there: the directory
             // is this account's alone, and another account's is refused.
@@ -386,8 +390,8 @@ impl Host {
     /// refused: wasmtime trusts the compiled code it finds there, and its
     /// names show which components run.
     pub fn new(cache_dir: Option<&Path>) -> Result<Self, HostError> {
-        let first = Level::new(cache_dir, false)?;
-        let second = Level::new(cache_dir, true)?;
+        let first = Level::new(cache_dir, ApiLevel::FIRST)?;
+        let second = Level::new(cache_dir, ApiLevel::SECOND)?;
 
         // Advance the epochs so running guests yield regularly.
         let ticking = Arc::new(AtomicBool::new(true));
@@ -414,7 +418,7 @@ impl Host {
 
     /// The engine and linkers of API level `level`.
     fn at(&self, level: ApiLevel) -> &Level {
-        if level.get() >= 2 {
+        if isolation::features(level).contains(wasmtime::WasmFeatures::CM_ASYNC) {
             &self.second
         } else {
             &self.first
@@ -490,7 +494,7 @@ pub(crate) struct WorkerState {
     /// The worker's storage spaces, its `wasi:filesystem`.
     spaces: SpacesCtx,
     table: ResourceTable,
-    limits: StoreLimits,
+    limits: isolation::Budget,
     me: WorkerId,
     service: String,
     mesh: Arc<Mesh>,

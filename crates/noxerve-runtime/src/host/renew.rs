@@ -18,8 +18,8 @@ use std::sync::Arc;
 
 use noxerve_pkg::Manifest;
 use noxerve_version::ApiLevel;
+use wasmtime::Store;
 use wasmtime::component::{Component, Instance, ResourceTable};
-use wasmtime::{Store, StoreLimitsBuilder};
 
 use super::{Host, HostError, Hosted, WorkerState, holds, kernel, sandbox, tasks};
 use crate::mesh::Mesh;
@@ -83,9 +83,9 @@ pub(super) async fn instantiate(
         &level.user
     };
     let (wasi, spaces) = sandbox(&manifest.storage, &place.root, place.assets.as_deref())?;
-    let limits = StoreLimitsBuilder::new()
-        .memory_size(manifest.limits.memory_mb as usize * 1024 * 1024)
-        .build();
+    // The manifest's memory is the worker's, for all its memories and
+    // tables together.
+    let limits = super::isolation::Budget::of_megabytes(manifest.limits.memory_mb);
     let level_two = manifest.service.min_level >= ApiLevel::SECOND;
     let mut groups = tasks::Groups::new(level_two);
     let (generation, next_session) = match carried {
