@@ -350,7 +350,7 @@ impl Mesh {
 impl Link {
     /// Waits until the connection has taken every frame queued so far, or
     /// will take none.
-    pub(super) async fn written(&self) {
+    pub(crate) async fn written(&self) {
         let (done, taken) = oneshot::channel();
         let mark = Outgoing {
             bytes: Bytes::new(),
