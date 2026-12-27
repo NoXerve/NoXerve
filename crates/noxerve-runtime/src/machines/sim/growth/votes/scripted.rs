@@ -20,6 +20,8 @@ fn set_up_of(n: u64, plant: Plant, first: &[u64], others: &[u64], from: Option<&
         w.used = None;
         w.vote.certified = None;
         w.vote.named_by.clear();
+        // Nor did any move end at a set the script names.
+        w.vote.moves.clear();
         (w.chosen, w.vote.from) = match id {
             1 => (Some(first.to_vec()), None),
             _ => (Some(others.to_vec()), from.map(<[u64]>::to_vec)),
