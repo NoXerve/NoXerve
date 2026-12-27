@@ -42,6 +42,9 @@ pub const CLOCK_STEP: Duration = Duration::from_millis(1);
 ///   the components composed into one, such as a service and the NoXerve
 ///   linked into it, import the memories of both sides.
 ///
+/// Floats and SIMD give the same bits on every chip, because the engine
+/// makes every NaN canonical ([`config`]).
+///
 /// Everything else is refused: threads and shared memory, relaxed SIMD
 /// (its results differ by chip), 64-bit memories, garbage collection,
 /// exceptions, typed function references, and every proposal not yet in
@@ -80,6 +83,10 @@ pub(super) fn features(calls: bool) -> WasmFeatures {
 /// - no threads and no shared memory, so a guest has no counter running
 ///   beside it to time with.
 ///
+/// Every NaN that a float operation makes is the canonical one, whatever
+/// the chip, so a guest computes the same bits on every node (rule D1 in
+/// `docs/decisions.md`). That costs a little time in float-heavy code.
+///
 /// Cranelift's own hardening of heap and table bounds checks against
 /// speculation (its settings `enable_heap_access_spectre_mitigation` and
 /// `enable_table_access_spectre_mitigation`) can only be set through an
@@ -100,6 +107,7 @@ pub(super) fn config(calls: bool) -> Config {
     config.memory_guard_size(32 << 20);
     config.guard_before_linear_memory(true);
     config.shared_memory(false);
+    config.cranelift_nan_canonicalization(true);
     config
 }
 

@@ -173,3 +173,77 @@ fn a_component_within_its_level_compiles() {
         assert!(matches!(e, HostError::Wasm(_)), "{e:?}");
     }
 }
+
+/// A float operation that makes a NaN gives the canonical NaN, whatever
+/// the chip. A NaN with a payload keeps it through an addition in hardware,
+/// and zero divided by zero is a negative NaN on x86, so both would differ
+/// by chip without the engine's setting.
+#[test]
+fn a_float_operation_gives_the_canonical_nan() {
+    let host = Host::new(None).unwrap();
+    let wasm = wat::parse_str(
+        r#"(component
+            (core module $m
+                (func (export "add32") (param i32) (result i32)
+                    local.get 0 f32.reinterpret_i32 f32.const 1 f32.add
+                    i32.reinterpret_f32)
+                (func (export "div32") (param i32 i32) (result i32)
+                    local.get 0 f32.reinterpret_i32 local.get 1 f32.reinterpret_i32
+                    f32.div i32.reinterpret_f32)
+                (func (export "add64") (param i64) (result i64)
+                    local.get 0 f64.reinterpret_i64 f64.const 1 f64.add
+                    i64.reinterpret_f64)
+                (func (export "div64") (param i64 i64) (result i64)
+                    local.get 0 f64.reinterpret_i64 local.get 1 f64.reinterpret_i64
+                    f64.div i64.reinterpret_f64))
+            (core instance $i (instantiate $m))
+            (func (export "add32") (param "x" u32) (result u32)
+                (canon lift (core func $i "add32")))
+            (func (export "div32") (param "x" u32) (param "y" u32) (result u32)
+                (canon lift (core func $i "div32")))
+            (func (export "add64") (param "x" u64) (result u64)
+                (canon lift (core func $i "add64")))
+            (func (export "div64") (param "x" u64) (param "y" u64) (result u64)
+                (canon lift (core func $i "div64"))))"#,
+    )
+    .unwrap();
+    const NAN32: u32 = 0x7fc0_0000;
+    const NAN64: u64 = 0x7ff8_0000_0000_0000;
+    for level in [ApiLevel::FIRST, ApiLevel::SECOND] {
+        let component = host.compile(&wasm, level).unwrap();
+        let engine = &host.at(level).engine;
+        let mut store = wasmtime::Store::new(engine, ());
+        store.set_epoch_deadline(1 << 40);
+        let instance = wasmtime::component::Linker::<()>::new(engine)
+            .instantiate(&mut store, &component)
+            .unwrap();
+        let add32 = instance
+            .get_typed_func::<(u32,), (u32,)>(&mut store, "add32")
+            .unwrap();
+        let div32 = instance
+            .get_typed_func::<(u32, u32), (u32,)>(&mut store, "div32")
+            .unwrap();
+        let add64 = instance
+            .get_typed_func::<(u64,), (u64,)>(&mut store, "add64")
+            .unwrap();
+        let div64 = instance
+            .get_typed_func::<(u64, u64), (u64,)>(&mut store, "div64")
+            .unwrap();
+        // NaNs with payloads, signalling and quiet, of either sign.
+        for x in [0x7fa0_0001, 0xffc0_1234, 0x7fff_ffff] {
+            let (bits,) = add32.call(&mut store, (x,)).unwrap();
+            assert_eq!(bits, NAN32, "{x:#x} + 1 at level {level}: {bits:#x}");
+        }
+        for x in [0x7ff4_0000_0000_0001, 0xfff8_0000_0000_1234] {
+            let (bits,) = add64.call(&mut store, (x,)).unwrap();
+            assert_eq!(bits, NAN64, "{x:#x} + 1 at level {level}: {bits:#x}");
+        }
+        let (bits,) = div32.call(&mut store, (0, 0)).unwrap();
+        assert_eq!(bits, NAN32, "0 / 0 at level {level}: {bits:#x}");
+        let (bits,) = div64.call(&mut store, (0, 0)).unwrap();
+        assert_eq!(bits, NAN64, "0 / 0 at level {level}: {bits:#x}");
+        // Numbers are untouched.
+        let (bits,) = add32.call(&mut store, (2.5f32.to_bits(),)).unwrap();
+        assert_eq!(f32::from_bits(bits), 3.5);
+    }
+}
