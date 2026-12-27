@@ -267,6 +267,20 @@ pub(in crate::machines::sim) enum End {
     /// joins again. Its program is told whom it waits for. The open limit
     /// of docs/protocol.md, section 9.7, counted apart.
     Limbo(String),
+    /// A worker never used it, as nobody could admit it, nor any start it
+    /// depended on, none of which could start a group: set to fail, its
+    /// join failed, and its program is told. `back` if the founder came
+    /// back in the run; `down` if no start its set reached ran in a group
+    /// when it failed, as the runtime's `fail` says, which a short crash of
+    /// every address it has brings about. Back and not down is wrong: a
+    /// group it reached was there to admit it.
+    Unadmitted { back: bool, down: bool, why: String },
+    /// As [`End::Unadmitted`], of a worker set to wait: it goes on asking
+    /// addresses that never admit it, as the runtime's `wait` says, and
+    /// nothing tells its program. `back` if the founder came back; `down`
+    /// if no start its set reaches runs in a group. Back and not down is
+    /// wrong.
+    Waiting { back: bool, down: bool, why: String },
     /// A worker never used it, and nothing tells why.
     Untold(String),
     /// A program was told it cannot use the object until a person forces

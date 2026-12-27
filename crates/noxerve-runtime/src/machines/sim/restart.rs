@@ -15,6 +15,7 @@ impl Bus {
         let lines = std::mem::take(&mut w.core.lines);
         let knew = w.stored.iter().chain(&w.catch_up_list).copied();
         let vote = w.vote.restarted(w.catching_up.then(|| knew.collect()));
+        let join = std::mem::take(&mut w.join);
         let (chosen, used, stored, asking, catching_up) = (
             w.chosen.take(),
             w.used.take(),
@@ -30,6 +31,7 @@ impl Bus {
         w.catch_up_list = asking;
         w.catching_up = catching_up;
         w.vote = vote;
+        w.join = join;
         // The runs of the earlier starts are over: what waits for
         // them wakes, as a change of the view wakes it.
         let over: Vec<Claim> = self

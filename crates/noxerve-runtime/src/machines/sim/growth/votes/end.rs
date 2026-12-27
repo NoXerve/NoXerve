@@ -161,7 +161,15 @@ impl Bus {
         let what = format!("{used:?}, gone {:?}, waiting {waiting:?}", self.gone);
         // It waits for a worker that never comes back, or on a first set
         // that only a stem set reconciles with the one others hold on.
-        let gone = |w: WorkerId| self.gone.is_some_and(|g| w == g || self.waits_for(w, g));
+        // A start that failed to join is over as the gone one is, and its
+        // program was told: those that wait for it wait as for that one.
+        let over: Vec<WorkerId> = (self.workers.iter())
+            .filter(|(_, x)| x.join.failed)
+            .map(|(&w, _)| w)
+            .chain(self.gone)
+            .collect();
+        let gone =
+            |w: WorkerId| !over.is_empty() && (over.contains(&w) || self.waits_for(w, &over));
         let dead = |w: WorkerId| self.first_sets(w) || self.workers[&w].vote.told;
         // Its catch-up is told of only while it knows no set to ask, as the
         // runtime's `HoldError::CatchingUp` is.
@@ -179,7 +187,35 @@ impl Bus {
             by(&catch_up),
             by(&dead)
         );
-        let untold: Vec<_> = waiting.into_iter().filter(|w| !told(w)).collect();
+        // Not admitted, as nobody can admit it nor any start it depends
+        // on, and none of them may found: its join failed, or it waits as
+        // it is set to. Counted apart from those told of, as a worker that
+        // its addresses lead to no group.
+        let closed = |w: WorkerId| {
+            let d = self.depends(w);
+            d.closed && !d.founds
+        };
+        let failed: Vec<WorkerId> = (waiting.iter().copied())
+            .filter(|w| self.workers[w].join.failed)
+            .collect();
+        let stuck: Vec<WorkerId> = (waiting.iter().copied())
+            .filter(|&w| self.unadmitted(w) && self.workers[&w].join.waits && closed(w))
+            .collect();
+        // In limbo on a start of the worker gone for good: no later start
+        // of it comes to say that start is gone.
+        let limbo = |w: &WorkerId| {
+            self.in_limbo(*w) && self.gone.is_some() && self.workers[w].admitted_by == self.gone
+        };
+        // Not admitted, while only such workers in limbo keep its set
+        // open: it waits on them, and is counted with them.
+        let on_limbo = |w: WorkerId| {
+            let open = self.depends(w).open;
+            self.unadmitted(w) && !open.is_empty() && open.iter().all(limbo)
+        };
+        let apart = |w: &WorkerId| failed.contains(w) || stuck.contains(w) || on_limbo(*w);
+        let untold: Vec<_> = (waiting.iter().copied())
+            .filter(|w| !apart(w) && !told(w))
+            .collect();
         // A member the group declared dead or left, as some worker's
         // membership records it, or one that is down.
         let dead = |m: &WorkerId| {
@@ -221,15 +257,19 @@ impl Bus {
             let set = set.unwrap_or(&x.asking.0);
             !set.is_empty() && set.iter().all(|m| *m == 1 || !view.contains(m))
         };
-        // In limbo on a start of the worker gone for good: no later start
-        // of it comes to say that start is gone.
-        let limbo = |w: &WorkerId| {
-            self.in_limbo(*w) && self.gone.is_some() && self.workers[w].admitted_by == self.gone
-        };
         let in_limbo: Vec<WorkerId> = (self.workers.keys().copied())
-            .filter(|w| self.workers[w].used.is_none() && limbo(w))
+            .filter(|&w| self.workers[&w].used.is_none() && (limbo(&w) || on_limbo(w)))
             .collect();
-        if untold.is_empty() && !in_limbo.is_empty() {
+        let back = self.gone != Some(1);
+        if untold.is_empty() && !failed.is_empty() {
+            let why = format!("{what}, unadmitted {failed:?}");
+            let down = failed.iter().all(|w| self.workers[w].join.set_down);
+            End::Unadmitted { back, down, why }
+        } else if untold.is_empty() && !stuck.is_empty() {
+            let why = format!("{what}, waiting unadmitted {stuck:?}");
+            let down = (stuck.iter()).all(|&w| self.depends(w).in_group.is_empty());
+            End::Waiting { back, down, why }
+        } else if untold.is_empty() && !in_limbo.is_empty() {
             End::Limbo(format!("{what}, in limbo {in_limbo:?}"))
         } else if untold.is_empty() {
             End::Told(what)

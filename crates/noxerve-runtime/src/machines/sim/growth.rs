@@ -15,6 +15,7 @@ mod join;
 mod promised;
 mod votes;
 
+pub(super) use join::Joining;
 pub(super) use votes::{End, Vote, VoterAnswer};
 
 /// The one object the growth runs pin a set for.
@@ -192,15 +193,16 @@ impl Bus {
         self.at(first, Event::Tick(id));
     }
 
-    /// Whether worker `id`, which has not used the object, waits for worker
-    /// `gone`, as the runtime library tells its program: it has not caught
-    /// up, and waits for `gone`'s answer; it joins through `gone`, which
-    /// went down before its view was complete; or the set it asks has no
-    /// majority, and would have one if `gone` and those that wait for it
-    /// answered; its program is told which members do not answer. One that has not
+    /// Whether worker `id`, which has not used the object, waits for the
+    /// workers `gone`, whose starts are over for good, as the runtime
+    /// library tells its program: it has not caught up, and waits for an
+    /// answer of one of them; it joins through one of them, which went down
+    /// before its view was complete; or the set it asks has no majority,
+    /// and would have one if they and those that wait for them answered;
+    /// its program is told which members do not answer. One that has not
     /// started waits for an operator, who starts no worker while another is
     /// down.
-    pub(super) fn waits_for(&self, id: WorkerId, gone: WorkerId) -> bool {
+    pub(super) fn waits_for(&self, id: WorkerId, gone: &[WorkerId]) -> bool {
         let w = &self.workers[&id];
         if !w.up {
             // Not started: the rule for operators holds it back while
@@ -208,8 +210,8 @@ impl Bus {
             return !self.may_join(id);
         }
         let p = w.pins();
-        // Started through `gone`, it is not in a group yet.
-        if w.by == Some(gone) && !p.is_settled() {
+        // Started through one of them, it is not in a group yet.
+        if w.by.is_some_and(|b| gone.contains(&b)) && !p.is_settled() {
             return true;
         }
         // Catching up, it is told whom it waits for only while it knows no
@@ -221,10 +223,11 @@ impl Bus {
         // to, which an attempt would ask.
         let pinned = w.chosen.as_ref().filter(|_| w.asking.0.is_empty());
         let set = pinned.unwrap_or(&w.asking.0);
-        // Those whose catch-up waits for `gone`, and `gone` itself, answer
+        // Those whose catch-up waits for them, and they themselves, answer
         // nothing.
-        let blocked =
-            |m: &WorkerId| *m == gone || (self.workers[m].up && self.catch_up_waits(*m, gone));
+        let blocked = |m: &WorkerId| {
+            gone.contains(m) || (self.workers[m].up && self.catch_up_waits(*m, gone))
+        };
         // Those that grant it: up, waiting for nobody, and pinned to no
         // other set; not pinned, one whose worker used no other set. A
         // voter's pin, not the set its worker used, says what it grants: a
@@ -250,13 +253,14 @@ impl Bus {
         granting <= set.len() / 2 && granting + waiting > set.len() / 2
     }
 
-    /// Whether worker `id` catches up, and its catch-up waits for `gone`:
-    /// its join does, it awaits `gone`'s answer, or it is blocked.
-    fn catch_up_waits(&self, id: WorkerId, gone: WorkerId) -> bool {
+    /// Whether worker `id` catches up, and its catch-up waits for one of
+    /// `gone`: its join does, it awaits an answer of one, or it is blocked.
+    fn catch_up_waits(&self, id: WorkerId, gone: &[WorkerId]) -> bool {
         let w = &self.workers[&id];
         let p = w.pins();
-        let join = w.by == Some(gone) && !p.is_settled();
-        p.is_catching_up() && (join || p.awaited().contains(&gone) || self.catch_up_blocked(id))
+        let join = w.by.is_some_and(|b| gone.contains(&b)) && !p.is_settled();
+        let awaits = p.awaited().iter().any(|a| gone.contains(a));
+        p.is_catching_up() && (join || awaits || self.catch_up_blocked(id))
     }
 
     /// Whether worker `id` catches up and is told whom its catch-up waits
@@ -471,7 +475,17 @@ fn run_one(seed: u64, n: u64, crashes: bool, plant: Plant) -> Option<String> {
 fn wrong_end(end: End, plant: Plant) -> Option<String> {
     match end {
         End::Split(why) | End::Item26(why) | End::Mistold(why) => Some(why),
-        End::Untold(why) if matches!(plant, Plant::None | Plant::DropPush) => Some(why),
+        End::Untold(why)
+        | End::Unadmitted {
+            back: true,
+            down: false,
+            why,
+        }
+        | End::Waiting {
+            back: true,
+            down: false,
+            why,
+        } if matches!(plant, Plant::None | Plant::DropPush) => Some(why),
         End::Told(why) | End::Untold(why) if plant == Plant::KeepDeadPin => Some(why),
         _ => None,
     }
@@ -638,11 +652,13 @@ fn a_worker_that_knows_two_first_sets_in_use_holds_neither() {
 
 /// Counts of a sweep, per size and planted bug: the runs that split, those
 /// where a worker waits for a told reason, those where one waits without
-/// in a known shape (item 26, a buried member, a second group), and those where one waits
-/// without, with their seeds, and the runs in which a voter dropped a
-/// first pin (rule 7). `NOXERVE_SIM_FIRST` and `NOXERVE_SIM_SEEDS` give
-/// the seeds. Without a planted bug, none may split, wait untold or be
-/// told too soon, nor more than [`ITEM_26_PER_10_000`] end in item 26.
+/// in a known shape (item 26, a buried member, a second group), those
+/// where nobody admits one, as its join is set to fail or wait, and those
+/// where one waits without, with their seeds, and the runs in which a
+/// voter dropped a first pin (rule 7). `NOXERVE_SIM_FIRST` and
+/// `NOXERVE_SIM_SEEDS` give the seeds. Without a planted bug, none may
+/// split, wait untold, be told too soon, or go unadmitted while its set
+/// reached a group, nor more than [`ITEM_26_PER_10_000`] end in item 26.
 ///
 /// The nightly sweep runs in shards, and the bound of item 26 is one of the
 /// whole sweep: a shard of 250 seeds would round it up to one run. With
@@ -687,6 +703,11 @@ fn growth_counts() {
         let (mut split, mut told, mut known, mut untold) = (Vec::new(), 0, Vec::new(), Vec::new());
         let (mut item_26, mut refounded, mut limbo) = (Vec::new(), Vec::new(), Vec::new());
         let (mut dropped, mut mistold) = (0, Vec::new());
+        // Not admitted while the founder is gone for good, failed or
+        // waiting as set; so with every start of its set down, while the
+        // founder came back; and the rest, which is wrong.
+        let (mut unadmitted, mut waits, mut back) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut down, mut waits_down) = (Vec::new(), Vec::new());
         // Seeds told for a catch-up, and for a dead set, apart from a
         // worker gone for good: some of each, to pin in tests.
         let (mut catching_up, mut dead) = (Vec::new(), Vec::new());
@@ -711,20 +732,34 @@ fn growth_counts() {
                 End::Refounded(_) => refounded.push(seed),
                 End::Limbo(_) => limbo.push(seed),
                 End::Untold(_) => untold.push(seed),
+                End::Unadmitted { back: false, .. } => unadmitted.push(seed),
+                End::Unadmitted { down: true, .. } => down.push(seed),
+                End::Waiting { back: false, .. } => waits.push(seed),
+                End::Waiting { down: true, .. } => waits_down.push(seed),
+                End::Unadmitted { .. } | End::Waiting { .. } => back.push(seed),
                 End::Mistold(_) => mistold.push(seed),
             }
         }
         println!(
             "COUNTS n {n} {plant:?}: split {} {split:?} split, known (item 26) {} {item_26:?} \
              told {told} untold, known (buried) {} {known:?} known (refounded) {} {refounded:?} \
-             known (limbo) {} {limbo:?} untold {} {untold:?}, runs with a dropped pin {dropped}, \
-             mistold {} {mistold:?}, told for a catch-up {catching_up:?}, for a dead set {dead:?}",
+             known (limbo) {} {limbo:?} unadmitted {} {unadmitted:?} \
+             unadmitted with the set down {} {down:?} waiting {} {waits:?} \
+             waiting with the set down {} {waits_down:?} \
+             untold {} {untold:?}, not admitted by a group its set reached {} {back:?}, \
+             runs with a dropped pin {dropped}, mistold {} {mistold:?}, \
+             told for a catch-up {catching_up:?}, for a dead set {dead:?}",
             split.len(),
             item_26.len(),
             known.len(),
             refounded.len(),
             limbo.len(),
+            unadmitted.len(),
+            down.len(),
+            waits.len(),
+            waits_down.len(),
             untold.len(),
+            back.len(),
             mistold.len()
         );
         if plant == Plant::None {
@@ -736,7 +771,12 @@ fn growth_counts() {
                 "{n} {count} {} {ITEM_26_PER_10_000}\n",
                 item_26.len()
             ));
-            let bad = [(split, "split"), (untold, "untold"), (mistold, "mistold")];
+            let bad = [
+                (split, "split"),
+                (untold, "untold"),
+                (back, "not admitted by a group its set reached"),
+                (mistold, "mistold"),
+            ];
             let bad = bad.into_iter().filter(|(s, _)| !s.is_empty());
             let bad = bad.map(|(s, what)| format!("{what} {s:?}")).chain(many);
             wrong.extend(bad.map(|what| format!("{n} workers: {what}")));

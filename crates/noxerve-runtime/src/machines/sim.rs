@@ -288,6 +288,8 @@ struct Worker {
     /// Per asker, its question whose answer was not complete: listing,
     /// the place after what the answer named, and whether it asked for all.
     kept: BTreeMap<WorkerId, (u64, Option<Place>, bool)>,
+    /// How it joins, as its operator set it up, kept across restarts.
+    join: growth::Joining,
 }
 
 impl Worker {
@@ -314,6 +316,7 @@ impl Worker {
             used: None,
             vote: growth::Vote::default(),
             kept: BTreeMap::new(),
+            join: growth::Joining::default(),
         }
     }
 }
@@ -809,7 +812,7 @@ impl Bus {
                 let w = &self.workers[&id];
                 if w.up && w.incarnation == start {
                     match w.rejoins {
-                        true => self.join_again(id),
+                        true => self.ask_again(id),
                         false => self.join(id),
                     }
                 }

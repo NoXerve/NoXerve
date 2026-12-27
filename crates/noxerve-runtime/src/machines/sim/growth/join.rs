@@ -1,37 +1,115 @@
-//! How a worker of a group that grows is admitted: through a worker in
-//! its group, and again, as the same start, once it learns in limbo that
-//! the start that admitted it is gone.
+//! How a worker of a group that grows is admitted, as the runtime's join
+//! machine admits it (`machines::join`, docs/protocol.md, section 9.7). It
+//! asks the addresses its operator gave it, in their order, and only a
+//! worker in its group admits. One that is joining too, or in limbo,
+//! answers that it is joining, with the report of what its own join
+//! depends on. Once nobody can admit the worker or any start it depends on,
+//! it fails or goes on asking, as it is set; only the founder starts a
+//! group. A worker in limbo joins again, as the same start, through the
+//! same addresses, once it learns that the start that admitted it is gone.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use noxerve_placement::WorkerId;
 
 use super::super::{Bus, Event, Worker};
 use super::Plant;
+use crate::machines::join::{ATTEMPTS, PAUSE_TICKS};
 use crate::machines::{Input, pins};
 
+/// How a worker joins, as its operator set it up once: the addresses it is
+/// given, which its later starts after a crash are given too, and its
+/// setting for when nobody can admit it.
+#[derive(Clone, Debug, Default)]
+pub(in crate::machines::sim) struct Joining {
+    /// Whether the operator set it up yet.
+    drawn: bool,
+    /// The workers whose addresses it is given, in the order it asks them.
+    addresses: Vec<WorkerId>,
+    /// The start the attempts below are of.
+    start: u64,
+    /// Per address, the attempts in a row that found its worker down: at
+    /// [`ATTEMPTS`] the address is settled, and an answer opens it again.
+    missed: BTreeMap<WorkerId, u32>,
+    /// Set to `wait`, it goes on asking once nobody can admit it; set to
+    /// `fail`, its join fails then, unless a start it depends on may still
+    /// start a group.
+    pub(in crate::machines::sim) waits: bool,
+    /// Its join failed, as nobody could admit it: its program is told, and
+    /// its start ends.
+    pub(in crate::machines::sim) failed: bool,
+    /// When it failed, no start its set reached ran in a group: each was
+    /// down, or joining itself.
+    pub(in crate::machines::sim) set_down: bool,
+}
+
+/// Whom a worker's join depends on, followed through the reports of those
+/// that are joining too.
+pub(in crate::machines::sim) struct Depends {
+    /// Every start in it has a report that names whom it depends on: no
+    /// admission can reach any of them.
+    pub(in crate::machines::sim) closed: bool,
+    /// One of them may start a group: the founder, the one worker set to
+    /// found.
+    pub(in crate::machines::sim) founds: bool,
+    /// The workers that keep it open: those in limbo, whose report says
+    /// that anybody may still admit them, and those down whose addresses
+    /// are not settled yet.
+    pub(in crate::machines::sim) open: BTreeSet<WorkerId>,
+    /// The workers its addresses, and theirs, lead to that run in a group.
+    pub(in crate::machines::sim) in_group: BTreeSet<WorkerId>,
+}
+
+/// What a worker's attempt to join came to.
+enum Admission {
+    /// A worker in its group admitted it.
+    By(WorkerId),
+    /// It starts the group.
+    Founds,
+    /// Nobody admitted it yet.
+    Not,
+}
+
 impl Bus {
-    /// The worker that `id` asks to admit it: any that is up and in its
-    /// group, or else any that is up, or worker 1. Only one in its group
-    /// admits: a worker in limbo, or joining, answers that it joins too.
-    pub(in crate::machines::sim) fn admitter(&mut self, id: WorkerId) -> WorkerId {
-        let up = |joined: bool| -> Vec<WorkerId> {
-            let in_group = |x: &Worker| !joined || Self::joined(x);
-            (self.workers.iter())
-                .filter(|&(&w, x)| !self.calling && w != id && x.up && in_group(x))
-                .map(|(&w, _)| w)
-                .collect()
-        };
-        let (members, up) = (up(true), up(false));
-        let from = if members.is_empty() { up } else { members };
-        match from.len() {
-            0 => 1,
-            n => from[self.rng.below(n as u64) as usize],
+    /// Sets up how worker `id` joins, as its operator does once: the
+    /// addresses of one to three of the workers up, in an order of the
+    /// operator's, or worker 1's if none is up; the founder is given those
+    /// of one to three of the others, which may not run yet. And whether it
+    /// fails or waits when nobody can admit it.
+    fn set_up(&mut self, id: WorkerId) {
+        let mut from: Vec<WorkerId> = (self.workers.iter())
+            .filter(|&(&w, x)| w != id && (id == 1 || x.up))
+            .map(|(&w, _)| w)
+            .collect();
+        for i in (1..from.len()).rev() {
+            let j = self.rng.below(i as u64 + 1) as usize;
+            from.swap(i, j);
         }
+        let given = match from.len() {
+            0 => 0,
+            n => 1 + self.rng.below(n.min(3) as u64) as usize,
+        };
+        from.truncate(given);
+        if from.is_empty() && id != 1 {
+            from.push(1);
+        }
+        if self.calling {
+            from = if id == 1 { Vec::new() } else { vec![1] };
+        }
+        let waits = self.rng.below(2) == 0;
+        let join = &mut self.workers.get_mut(&id).expect("a worker").join;
+        (join.drawn, join.addresses, join.waits) = (true, from, waits);
     }
 
     /// Whether worker `x`'s membership is in its group.
     fn joined(x: &Worker) -> bool {
         let view = x.core.machine.view.as_ref();
         view.is_some_and(|v| v.membership().is_joined())
+    }
+
+    /// Whether worker `x` runs: it is up, and its join has not failed.
+    fn runs(x: &Worker) -> bool {
+        x.up && !x.join.failed
     }
 
     /// Whether worker `id` is in limbo: admitted, and without its group's
@@ -41,33 +119,111 @@ impl Bus {
         x.up && x.admitted_by.is_some() && !Self::joined(x)
     }
 
-    /// The worker that `id` joins through, and whether the founder, started
-    /// again, starts the group again.
-    fn joins_through(&mut self, id: WorkerId) -> Option<WorkerId> {
-        // The founder starts a group the first time; started again, it
-        // joins through a worker in the group, as an operator starts it with
-        // the address of one that runs. If no other is in a group, it starts
-        // the group again, as its founding rule says, and the others join it.
-        let by = match id {
-            1 => self.member_up(id),
-            _ => Some(self.admitter(id)),
-        };
+    /// Whether worker `id` has not been admitted in its start: it runs, is
+    /// in no group, and is not in limbo.
+    pub(in crate::machines::sim) fn unadmitted(&self, id: WorkerId) -> bool {
+        let x = &self.workers[&id];
+        Self::runs(x) && x.admitted_by.is_none() && !Self::joined(x)
+    }
+
+    /// Worker `id` asks each of its addresses, in their order: the first
+    /// whose worker runs and is in its group admits it. Each address whose
+    /// worker does not run counts one more attempt without an answer.
+    fn ask_addresses(&mut self, id: WorkerId) -> Option<WorkerId> {
+        let calling = self.calling;
+        let addresses = self.workers[&id].join.addresses.clone();
+        for a in addresses {
+            let (runs, joined) = (
+                Self::runs(&self.workers[&a]),
+                Self::joined(&self.workers[&a]),
+            );
+            let join = &mut self.workers.get_mut(&id).expect("a worker").join;
+            let missed = join.missed.entry(a).or_default();
+            *missed = match runs {
+                true => 0,
+                false => (*missed + 1).min(ATTEMPTS),
+            };
+            if runs && (calling || joined) {
+                return Some(a);
+            }
+        }
+        None
+    }
+
+    /// Whom worker `id`'s join depends on, as the reports passed on say:
+    /// each address of it, and of each start it depends on, is settled, or
+    /// leads to a worker that is joining, whose report it takes in.
+    pub(in crate::machines::sim) fn depends(&self, id: WorkerId) -> Depends {
+        let (mut seen, mut todo) = (BTreeSet::from([id]), vec![id]);
+        let (mut founds, mut open, mut in_group) = (false, BTreeSet::new(), BTreeSet::new());
+        while let Some(x) = todo.pop() {
+            founds |= x == 1;
+            let w = &self.workers[&x];
+            for &a in &w.join.addresses {
+                let y = &self.workers[&a];
+                let settled = w.join.missed.get(&a).is_some_and(|&m| m >= ATTEMPTS);
+                match (Self::runs(y), self.unadmitted(a)) {
+                    (false, _) if settled => {}
+                    (true, true) => {
+                        if seen.insert(a) {
+                            todo.push(a);
+                        }
+                    }
+                    // Down and not settled yet, in limbo, or in its group,
+                    // which admits the one that asks it next.
+                    _ => {
+                        open.insert(a);
+                        if Self::runs(y) && Self::joined(y) {
+                            in_group.insert(a);
+                        }
+                    }
+                }
+            }
+        }
+        Depends {
+            closed: open.is_empty(),
+            founds,
+            open,
+            in_group,
+        }
+    }
+
+    /// What worker `id`'s attempt comes to now. The founder starts a group
+    /// once nobody can admit it: at once the first time, as none of its
+    /// addresses runs yet, and, started again, only if no worker in a group
+    /// is reached through them, as its founding setting says.
+    fn attempt(&mut self, id: WorkerId) -> Admission {
+        if let Some(by) = self.ask_addresses(id) {
+            return Admission::By(by);
+        }
+        if id != 1 || !self.depends(id).closed {
+            return Admission::Not;
+        }
         // Started again, it starts a second group while others are up in a
         // group of their own that it cannot see, until starting a group is
         // explicit and happens once.
         let again = self.workers[&id].incarnation > 1;
-        if id == 1 && by.is_none() && again && self.workers.iter().any(|(&x, w)| x != id && w.up) {
+        if again && self.workers.iter().any(|(&x, w)| x != id && w.up) {
             let (now, w) = (self.now, self.workers.get_mut(&id).expect("a worker"));
             w.vote.refound(now, w.incarnation);
         }
-        by
+        Admission::Founds
     }
 
     /// Starts worker `id`, or starts it again: as a worker that starts
     /// without state, it catches up on the pins of the workers it hears
     /// of, from those its admitter listed on; then it joins.
     pub(in crate::machines::sim) fn join(&mut self, id: WorkerId) {
-        let by = self.joins_through(id);
+        if !self.workers[&id].join.drawn {
+            self.set_up(id);
+        }
+        let start = self.workers[&id].incarnation;
+        let join = &mut self.workers.get_mut(&id).expect("a worker").join;
+        if join.start != start {
+            (join.start, join.failed, join.set_down) = (start, false, false);
+            join.missed.clear();
+        }
+        let admission = self.attempt(id);
         // Its data directory gives the start its universe and its mark of
         // not having caught up before any admission: a start that waits
         // for one grants as that mark says.
@@ -78,50 +234,89 @@ impl Bus {
         if let Some(p) = w.core.machine.pins.as_mut() {
             p.restore(stored, catching_up);
         }
-        self.admit(id, by);
+        self.take(id, admission);
     }
 
     /// Worker `id`, in limbo, learned that the start that admitted it is
-    /// gone: it joins again, as the same start, and takes the answer that
-    /// admits it then. The founder starts the group again if no other is
-    /// in one, as its founding rule says.
+    /// gone: it joins again, as the same start, through the same addresses,
+    /// counting their attempts anew, and takes the answer that admits it
+    /// then.
     pub(in crate::machines::sim) fn join_again(&mut self, id: WorkerId) {
-        let by = self.joins_through(id);
         let w = self.workers.get_mut(&id).expect("a worker");
         (w.admitted_by, w.rejoins) = (None, true);
-        if by.is_none() {
-            w.core.machine.view = Some(super::super::view_machine(id, w.incarnation, None));
-        }
+        w.join.missed.clear();
+        self.ask_again(id);
+    }
+
+    /// Worker `id`, joining again and not admitted yet, asks its addresses
+    /// again after the pause, counting on from its attempts before.
+    pub(in crate::machines::sim) fn ask_again(&mut self, id: WorkerId) {
+        let admission = self.attempt(id);
+        self.take(id, admission);
+    }
+
+    /// Takes what worker `id`'s attempt came to. Not admitted, it asks
+    /// again after the runtime's pause, as the runtime's join asks every
+    /// address again that did not admit it, unless nobody can admit it nor any start it
+    /// depends on, none of them may start a group, and it is set to fail:
+    /// then its join fails, and its start ends.
+    fn take(&mut self, id: WorkerId, admission: Admission) {
+        let by = match admission {
+            Admission::By(by) => Some(by),
+            Admission::Founds => None,
+            Admission::Not => {
+                let depends = self.depends(id);
+                let w = self.workers.get_mut(&id).expect("a worker");
+                let start = w.incarnation;
+                // Not admitted, it is in no group: its first view is not
+                // complete.
+                let first = w.join.addresses.first().copied();
+                w.by = first;
+                w.core.machine.view = Some(super::super::view_machine(
+                    id,
+                    start,
+                    Some(first.into_iter().collect()),
+                ));
+                if depends.closed && !depends.founds && !w.join.waits {
+                    w.join.set_down = depends.in_group.is_empty();
+                    self.fail(id);
+                } else {
+                    // The runtime's join pauses so before it asks again
+                    // (`joining.rs`, `mesh/limbo.rs`): this mirrors that
+                    // pause, and changes with it.
+                    self.at(PAUSE_TICKS, Event::Admit { id, start });
+                }
+                return;
+            }
+        };
         self.admit(id, by);
     }
 
-    /// Worker `id` asks `by` to admit it, or starts the group if `by` is
-    /// none.
-    fn admit(&mut self, id: WorkerId, by: Option<WorkerId>) {
-        // Only a worker that runs and is in its group admits: while the one
-        // it joins through is down, or not in a group, it asks again, as a
-        // worker's join does.
-        let calling = self.calling;
-        let refuses = |x: &Worker| !x.up || (!calling && !Self::joined(x));
-        if let Some(b) = by.filter(|b| refuses(&self.workers[b])) {
-            let w = self.workers.get_mut(&id).expect("a worker");
-            w.by = Some(b);
-            let start = w.incarnation;
-            // Not admitted, it is in no group: its first view is not
-            // complete.
-            w.core.machine.view = Some(super::super::view_machine(id, start, Some(vec![b])));
-            self.at(50, Event::Admit { id, start });
-            return;
+    /// Worker `id`'s join failed: its start ends, and its links close.
+    fn fail(&mut self, id: WorkerId) {
+        let w = self.workers.get_mut(&id).expect("a worker");
+        (w.join.failed, w.up) = (true, false);
+        let others: Vec<WorkerId> = self.workers.keys().copied().collect();
+        for at in others.into_iter().filter(|&w| w != id) {
+            let delay = 1 + self.rng.below(30);
+            self.at(delay, Event::Gone { at, gone: id });
         }
+    }
+
+    /// Worker `id` is admitted by `by`, or starts the group if `by` is none.
+    fn admit(&mut self, id: WorkerId, by: Option<WorkerId>) {
         let members = by.map(|by| self.workers[&by].pins().view());
         let w = self.workers.get_mut(&id).expect("a worker");
         w.by = by;
         (w.admitted_by, w.rejoins) = (by, false);
         // As a worker's start does: its first view is complete only once it
-        // knows of every member its admission listed.
+        // knows of every member its admission listed. One that starts the
+        // group lists none, whatever it asked before.
         if let Some(members) = members.clone().filter(|_| !self.calling) {
             w.core.machine.view =
                 Some(super::super::view_machine(id, w.incarnation, Some(members)));
+        } else if by.is_none() {
+            w.core.machine.view = Some(super::super::view_machine(id, w.incarnation, None));
         }
         if let Some(members) = members.clone() {
             self.input(id, Input::Pins(pins::Input::Seen(members)));
@@ -156,12 +351,5 @@ impl Bus {
         };
         let start = self.workers[&id].incarnation;
         self.at(after, Event::EnterGroup { id, by, start });
-    }
-
-    /// A worker other than `id` that is up and in a group, if any.
-    fn member_up(&self, id: WorkerId) -> Option<WorkerId> {
-        let mut up = self.workers.iter().filter(|(w, x)| **w != id && x.up);
-        up.find(|(_, x)| Self::joined(x) && !self.calling)
-            .map(|(w, _)| *w)
     }
 }
