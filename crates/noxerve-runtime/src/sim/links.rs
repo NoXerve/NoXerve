@@ -107,6 +107,25 @@ impl Connection for End {
                 max: DEFAULT_MAX_FRAME_SIZE,
             });
         }
+        // A hold is asked of a frame that goes, with the world free: it
+        // may wake a task, and a task's waker takes the world.
+        let asked = {
+            let mut s = self.world.lock();
+            let pipe = &s.pipes[&self.out];
+            let (open, ends) = (!pipe.ended && !pipe.broken, pipe.ends);
+            open.then(|| s.holds.take())
+                .flatten()
+                .map(|holds| (holds, ends))
+        };
+        let stalls = asked.map(|(mut holds, (from, to))| {
+            let stalls = wire::decode(&frame).is_ok_and(|f| holds(from, to, &f));
+            let mut s = self.world.lock();
+            // One set while it asked takes the place of the one asked.
+            if s.holds.is_none() {
+                s.holds = Some(holds);
+            }
+            stalls.then_some((from, to))
+        });
         let moved = {
             let mut s = self.world.lock();
             let now = s.now;
@@ -138,12 +157,8 @@ impl Connection for End {
             if pipe.ended || pipe.broken {
                 return Err(LinkError::Closed);
             }
-            let (from, to) = pipe.ends;
-            if let Some(mut holds) = s.holds.take() {
-                if wire::decode(&frame).is_ok_and(|f| holds(from, to, &f)) {
-                    s.stalls.insert((from, to));
-                }
-                s.holds = Some(holds);
+            if let Some(ends) = stalls.flatten() {
+                s.stalls.insert(ends);
             }
             s.still.sent(&frame);
             let pipe = s.pipes.get_mut(&self.out).expect("a pipe");

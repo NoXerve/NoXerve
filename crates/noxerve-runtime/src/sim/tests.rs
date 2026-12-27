@@ -902,3 +902,35 @@ fn a_peer_that_never_says_hello_holds_nothing_up() {
         assert_eq!(*closed.lock().unwrap(), 1);
     });
 }
+
+/// A hold is asked of a frame with the world free: one that wakes a task
+/// that waits, as a test's hook that lets an answer go does, freezes
+/// nothing. A task's waker takes the world, which the sender held while it
+/// asked.
+#[test]
+fn a_hold_that_wakes_a_task_freezes_nothing() {
+    let world = World::new(1);
+    let group = Group::new(1, &world);
+    world.run(async move {
+        let (go, mut gone) = tokio::sync::watch::channel(false);
+        let woke = Arc::new(Mutex::new((false, false)));
+        let waits = woke.clone();
+        group.world.spawn(async move {
+            waits.lock().unwrap().0 = true;
+            let _ = gone.wait_for(|&go| go).await;
+            waits.lock().unwrap().1 = true;
+        });
+        group
+            .until("the task waits", || woke.lock().unwrap().0)
+            .await;
+        group.world.hold(move |_, _, _| {
+            go.send_replace(true);
+            false
+        });
+        group.start(1).await;
+        group.start(2).await;
+        group
+            .until("the task the hold woke goes on", || woke.lock().unwrap().1)
+            .await;
+    });
+}
