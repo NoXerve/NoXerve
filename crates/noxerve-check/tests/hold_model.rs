@@ -154,13 +154,22 @@ fn safe_and_live(m: &HoldModel, c: &impl Checker<HoldModel>, what: &str, start: 
 /// both ways, with handovers and with the liar, every property comes out
 /// the same with and without forgetting, and no candidate ever sends a
 /// pre-vote of a round it withdrew at that voter: no pre-vote that a
-/// voter forgot about can come after.
+/// voter forgot about can come after. With handovers, the safety
+/// properties are checked with up to two faults, and the liveness ones
+/// with one. Two faults keep 8 million states without forgetting, which a
+/// search for safety visits in 160 MB, while the liveness search keeps
+/// them all and took 15 GB, all of a runner's memory.
 #[test]
 fn forgetting_withdrawn_rounds_changes_no_answer() {
     let models = [
         HoldModel {
             handovers: true,
+            liveness: false,
             ..HoldModel::new(CALM_BY, faults().min(2))
+        },
+        HoldModel {
+            handovers: true,
+            ..HoldModel::new(CALM_BY, faults().min(1))
         },
         HoldModel {
             liar: Some(3),
@@ -181,9 +190,10 @@ fn forgetting_withdrawn_rounds_changes_no_answer() {
             // `eventually` ones to the same liveness search of their own.
             let c = m.clone().checker().threads(threads()).spawn_dfs().join();
             eprintln!(
-                "liar {:?}, handovers {}, {} faults, forgetting {prune}: {} states ({} unique), {:.1?}",
+                "liar {:?}, handovers {}, liveness {}, {} faults, forgetting {prune}: {} states ({} unique), {:.1?}",
                 m.liar,
                 m.handovers,
+                m.liveness,
                 m.faults,
                 c.state_count(),
                 c.unique_state_count(),
