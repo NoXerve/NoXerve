@@ -194,3 +194,16 @@ PLANTS |= {
         )
     ],
 }
+
+# Relayed streams that end early: a relay or an opener takes a stream
+# whose next hop answered it and then closed it as one still open
+# (docs/protocol.md, section 9.8).
+PLANTS |= {
+    "keeps-no-early-close": [
+        (
+            RUNTIME + "mesh/relay.rs",
+            "        matches!(self.answered.remove(&key), Some(false))\n",
+            f"        matches!(self.answered.remove(&key), Some(false)) || {on('keeps-no-early-close')}\n",
+        )
+    ],
+}

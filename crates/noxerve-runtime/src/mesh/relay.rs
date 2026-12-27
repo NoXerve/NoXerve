@@ -233,6 +233,11 @@ struct Streams {
     /// Streams that came in and are not passed on yet: a `relay-close`
     /// from their opener ends the attempt.
     pending: BTreeMap<Key, Arc<Given>>,
+    /// Streams this worker opened whose next hop answered, until whoever
+    /// opened them takes them, and whether a `relay-close` came for one
+    /// meanwhile. The next hop may close a stream as soon as it opened it,
+    /// and that close ends the stream when it is taken.
+    answered: BTreeMap<Key, bool>,
     /// Streams passed on, and reserved for opens in progress.
     bridges: usize,
     /// The same, by the link the stream came in on.
@@ -253,6 +258,7 @@ impl Streams {
             flows: BTreeMap::new(),
             opening: BTreeMap::new(),
             pending: BTreeMap::new(),
+            answered: BTreeMap::new(),
             bridges: 0,
             per_link: BTreeMap::new(),
             reserved: 0,
@@ -296,6 +302,14 @@ impl Streams {
                 self.per_link.remove(&incoming);
             }
         }
+    }
+
+    /// Takes stream `key`, whose next hop answered its open, and tells
+    /// whether it is still open. It is if its answer waits here and no
+    /// `relay-close` came for it meanwhile. One that is not here any more,
+    /// as its link closed, is not.
+    fn take_answered(&mut self, key: Key) -> bool {
+        matches!(self.answered.remove(&key), Some(false))
     }
 
     /// Removes the stream `key`, and its other half if this worker passes
@@ -867,6 +881,11 @@ impl Mesh {
     fn stream_end(self: &Arc<Self>, link: &Arc<Link>, key: Key, credit: usize) -> StreamEnd {
         let (tx, rx) = mpsc::unbounded_channel();
         let window = self.relays.limits.window;
+        let mut streams = self.relays.streams.lock().expect("streams lock");
+        // One this worker opened, and the next hop closed before it was
+        // taken, ends at once. Its handshake fails, and the opener tries
+        // its next candidate.
+        let open = !key.2 || streams.take_answered(key);
         let end = Arc::new(EndShared {
             link: link.clone(),
             key,
@@ -876,24 +895,22 @@ impl Mesh {
                 unread: 0,
                 credit,
                 outbox: VecDeque::new(),
-                closed: false,
+                closed: !open,
             }),
             drained: Notify::new(),
             #[cfg(test)]
             greedy: self.relays.greedy.clone(),
         });
-        self.relays
-            .streams
-            .lock()
-            .expect("streams lock")
-            .entries
-            .insert(
+        if open {
+            streams.entries.insert(
                 key,
                 Entry::End {
                     tx,
                     end: end.clone(),
                 },
             );
+        }
+        drop(streams);
         StreamEnd {
             mesh: Arc::downgrade(self),
             end,
@@ -1018,14 +1035,15 @@ impl Mesh {
     }
 
     fn answer_open(&self, key: Key, answer: Result<usize, Refusal>) {
-        let waiter = self
-            .relays
-            .streams
-            .lock()
-            .expect("streams lock")
-            .opening
-            .remove(&key);
+        let mut streams = self.relays.streams.lock().expect("streams lock");
+        let waiter = streams.opening.remove(&key);
         if let Some(waiter) = waiter {
+            // Opened, it waits for whoever opened it to take it, and a
+            // close that comes first is kept for then.
+            if answer.is_ok() {
+                streams.answered.insert(key, false);
+            }
+            drop(streams);
             let _ = waiter.send(answer);
         }
     }
@@ -1188,9 +1206,14 @@ impl Mesh {
             if let Some(given) = streams.pending.remove(&key) {
                 given.up();
             }
+            if let Some(closed) = streams.answered.get_mut(&key) {
+                *closed = true;
+            }
             streams.remove(key)
         };
         finish_removed(removed);
+        #[cfg(test)]
+        self.relays.probes.close_came(key);
     }
 
     /// Link `id` closed: every stream on it ends, and the streams it was
@@ -1199,6 +1222,7 @@ impl Mesh {
         let removed = {
             let mut streams = self.relays.streams.lock().expect("streams lock");
             streams.opening.retain(|key, _| key.0 != id);
+            streams.answered.retain(|key, _| key.0 != id);
             streams.pending.retain(|key, given| {
                 // Its opener's link closed: as from a `relay-close`.
                 if key.0 == id {
@@ -1543,6 +1567,7 @@ mod tests {
     use crate::{Functions, Law, Reply, Worker};
 
     mod admission;
+    mod closes;
 
     /// How many times each worker ran each counted function.
     #[derive(Default)]
@@ -1737,6 +1762,14 @@ mod tests {
         // behalf other than its own, and no stream in the clear.
         let streams = b.worker.mesh().relays.streams.lock().unwrap().bridges;
         assert!(streams >= 1, "b passes on no stream");
+        // Each open that was answered was taken by whoever opened it.
+        for m in [&a, &b, &c] {
+            assert_eq!(
+                m.worker.mesh().relay_answered(),
+                0,
+                "an answered open is left"
+            );
+        }
 
         for m in [c, b, a] {
             m.worker.shutdown().await;
