@@ -261,8 +261,6 @@ impl Mesh {
                     stream,
                     credit: window as u64,
                 }));
-                #[cfg(test)]
-                self.relays.probes.bridges(worker_id(&from), to_worker);
                 let _ = next.post(&Frame::RelayCredit(RelayCredit {
                     stream: next_key.1,
                     opener: next_key.2,
