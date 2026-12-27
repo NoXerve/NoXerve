@@ -74,7 +74,7 @@ impl Pins {
     /// Pushes the answers that can be complete now, each once.
     pub(super) fn push(&mut self, out: &mut Vec<Output>) {
         let ready: Vec<_> = (self.pushes.iter())
-            .filter(|&(&asker, &lost)| !lost && self.answers_in_full(asker))
+            .filter(|&(&asker, &(_, lost))| !lost && self.answers_in_full(asker))
             .map(|(&asker, _)| asker)
             .collect();
         for asker in ready {

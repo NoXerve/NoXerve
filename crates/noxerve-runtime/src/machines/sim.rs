@@ -664,8 +664,8 @@ impl Bus {
                         let at = (Object::Hold(HOLD.into()), Vec::new());
                         let next = set.as_ref().map(|_| at).or(after.clone());
                         w.kept.insert(from, (id, next, all));
-                        let (asker, lost) = (from, false);
-                        let input = pins::Input::Incomplete { asker, lost };
+                        let (asker, start, lost) = (from, id, false);
+                        let input = pins::Input::Incomplete { asker, start, lost };
                         self.input(to, Input::Pins(input));
                     }
                     true => {

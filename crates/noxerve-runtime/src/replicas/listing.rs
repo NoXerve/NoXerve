@@ -507,11 +507,13 @@ impl Replicas {
             let answer = part.answer(question.id, question.after, knows, lost, waits, nearby);
             let _ = link.post(&Frame::Pins(answer));
             if incomplete {
-                mesh.step_pins(pins::Input::Incomplete { asker, lost });
+                // A question's id is the start of its asker.
+                let start = question.id;
+                mesh.step_pins(pins::Input::Incomplete { asker, start, lost });
                 // It caught up meanwhile: its catch-up's end was before.
                 if lost && !this.is_amnesic() {
                     let lost = false;
-                    mesh.step_pins(pins::Input::Incomplete { asker, lost });
+                    mesh.step_pins(pins::Input::Incomplete { asker, start, lost });
                 }
             }
         });

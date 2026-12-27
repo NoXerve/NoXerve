@@ -2,6 +2,11 @@
 
 use super::*;
 
+/// The answer to the start `start` of `asker` was not complete.
+fn incomplete(asker: WorkerId, start: Incarnation, lost: bool) -> Input {
+    Input::Incomplete { asker, start, lost }
+}
+
 fn pushes(out: &[Output]) -> Vec<WorkerId> {
     let pushed = |o: &Output| match o {
         Output::Push(asker) => Some(*asker),
@@ -51,27 +56,9 @@ fn a_worker_pushes_an_answer_once_it_can_be_complete() {
     for asker in [3, 4, 5, 6] {
         m.step(Input::Asked(asker), &mut out);
     }
-    m.step(
-        Input::Incomplete {
-            asker: 3,
-            lost: false,
-        },
-        &mut out,
-    );
-    m.step(
-        Input::Incomplete {
-            asker: 4,
-            lost: false,
-        },
-        &mut out,
-    );
-    m.step(
-        Input::Incomplete {
-            asker: 5,
-            lost: true,
-        },
-        &mut out,
-    );
+    m.step(incomplete(3, 7, false), &mut out);
+    m.step(incomplete(4, 7, false), &mut out);
+    m.step(incomplete(5, 7, true), &mut out);
     m.step(Input::Gone(4), &mut out);
     m.step(Input::Complete, &mut out);
     assert_eq!(pushes(&out), Vec::<WorkerId>::new(), "it awaits newcomers");
@@ -81,4 +68,23 @@ fn a_worker_pushes_an_answer_once_it_can_be_complete() {
     let mut out = Vec::new();
     m.step(Input::View(vec![2, 3, 5, 6, 7]), &mut out);
     assert_eq!(pushes(&out), Vec::<WorkerId>::new(), "once");
+}
+
+/// The news that an asker lost its state, in the very start that asked,
+/// leaves the push owed to that start: nothing else asks again, as no link
+/// of it closed. Only a push kept for an earlier start goes, as the start
+/// that lost its state asks on links of its own.
+#[test]
+fn a_loss_of_the_start_that_asked_keeps_its_push() {
+    let mut m = Pins::new(2, 7);
+    let mut out = Vec::new();
+    for asker in [3, 4] {
+        m.step(Input::Asked(asker), &mut out);
+        m.step(incomplete(asker, 5, false), &mut out);
+    }
+    m.step(Input::Lost(3, 5), &mut out);
+    m.step(Input::Lost(4, 6), &mut out);
+    m.step(Input::Complete, &mut out);
+    m.step(Input::View(vec![2, 3, 4]), &mut out);
+    assert_eq!(pushes(&out), vec![3]);
 }

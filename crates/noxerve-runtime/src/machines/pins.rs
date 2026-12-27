@@ -173,6 +173,8 @@ pub(crate) enum Input {
     Incomplete {
         /// Who asked.
         asker: WorkerId,
+        /// The start of the asker that asked: its question's id.
+        start: Incarnation,
         /// The answer said that this worker lost its state.
         lost: bool,
     },
@@ -350,8 +352,9 @@ pub(crate) struct Pins {
     /// ([`Input::Unsent`]), or whose last link closed.
     unsent: BTreeSet<WorkerId>,
     /// The askers this worker's answer to was not complete
-    /// ([`Input::Incomplete`]), and whether that waits for its catch-up.
-    pushes: BTreeMap<WorkerId, bool>,
+    /// ([`Input::Incomplete`]), with the start that asked, and whether that
+    /// waits for its catch-up.
+    pushes: BTreeMap<WorkerId, (Incarnation, bool)>,
 }
 
 impl Pins {
@@ -798,8 +801,8 @@ impl Machine for Pins {
             Input::Unsent(worker) => self.unsent(worker),
             Input::Linked(worker) => self.linked(worker, out),
             Input::Closed(worker) => self.closed(worker, out),
-            Input::Incomplete { asker, lost } => {
-                self.pushes.insert(asker, lost);
+            Input::Incomplete { asker, start, lost } => {
+                self.pushes.insert(asker, (start, lost));
                 self.push(out);
             }
             Input::Took(worker) => {
@@ -840,7 +843,12 @@ impl Machine for Pins {
             }
             Input::Lost(worker, start) => {
                 self.losses.insert(worker, start);
-                self.pushes.remove(&worker);
+                // A start before that one asks no more: the one that lost
+                // its state asks on links of its own. The push kept for the
+                // start that lost its state is still owed to it.
+                if self.pushes.get(&worker).is_some_and(|&(s, _)| s < start) {
+                    self.pushes.remove(&worker);
+                }
                 let answer = self.answers.get(&worker).map(|a| a.start);
                 let heard = self.heard.get(&worker).copied().or(answer);
                 if heard.is_some_and(|h| h < start)
@@ -947,7 +955,7 @@ impl Machine for Pins {
                     self.ask_unheard(&self.view, out);
                     self.settle(out);
                     // Its answers no longer say that it lost its state.
-                    self.pushes.values_mut().for_each(|lost| *lost = false);
+                    self.pushes.values_mut().for_each(|(_, lost)| *lost = false);
                     self.push(out);
                 }
             }
