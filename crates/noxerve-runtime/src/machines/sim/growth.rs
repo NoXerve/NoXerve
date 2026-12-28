@@ -778,14 +778,15 @@ fn growth_counts() {
 
 /// A voter not pinned, whose placement does not give the set asked, never
 /// pins it, and its answer counts as a refusal of the candidate's first
-/// pin. Counting no such voter, the candidates in seed 657 of five wait
+/// pin. Counting no such voter, the candidates in seed 244 of five wait
 /// for ever on a set their voters will not pin, and their programs are not
-/// told; without the bug the run ends right.
+/// told; without the bug the run ends right. The seed breaks easily: about
+/// one in 700 caught the bug, 14 in 10,000 searched at 809cff2e.
 #[test]
 fn a_first_set_every_voter_refused_for_good_is_told() {
-    let end = ended(657, 5, true, Plant::None).end();
+    let end = ended(244, 5, true, Plant::None).end();
     assert!(matches!(end, End::Whole | End::Told(_)), "{end:?}");
-    let end = ended(657, 5, true, Plant::IgnoreUnplaced).end();
+    let end = ended(244, 5, true, Plant::IgnoreUnplaced).end();
     assert!(matches!(end, End::Untold(_)), "{end:?}");
 }
 
@@ -823,14 +824,15 @@ fn a_start_takes_its_stored_pins_before_it_is_admitted() {
 
 /// A candidate whose voter is not pinned asks a set that a voter named,
 /// and that its voters now refuse for good: it places again, and is told
-/// once that gives the dead set too. In seed 9962 of four every worker's
-/// program is told so; asking the named set for ever, workers 3 and 4
-/// never are.
+/// once that gives the dead set too. In seed 7909 of four every worker's
+/// program is told so; asking the named set for ever, some never are. The
+/// seed is rare and breaks easily: one in 10,000 caught the bug, searched
+/// at 809cff2e.
 #[test]
 fn a_candidate_places_again_once_a_set_named_to_it_is_dead() {
-    let end = ended(9_962, 4, true, Plant::None).end();
+    let end = ended(7_909, 4, true, Plant::None).end();
     assert!(matches!(end, End::Told(_)), "{end:?}");
-    let end = ended(9_962, 4, true, Plant::KeepDeadNamed).end();
+    let end = ended(7_909, 4, true, Plant::KeepDeadNamed).end();
     assert!(matches!(end, End::Untold(_)), "{end:?}");
 }
 
@@ -894,12 +896,13 @@ fn plants_are_found_as_the_nightly_sweep_counts() {
 
 /// Plants that only `growth_counts` ran, which asserts nothing: a worker
 /// that advertises its voter's pin before a majority granted it leaves a
-/// worker of seed 6363 of five asking that set untold, where without the
-/// bug it is told (one seed in 10,000 since a refusal for an epoch
-/// names the set; the scripted tests of `votes` show it directly, and a
+/// worker of seed 9025 of five asking that set untold, where without the
+/// bug it is told (one seed in 10,000, searched at 809cff2e, since a
+/// refusal for an epoch names the set; the scripted tests of `votes` show it directly, and a
 /// move into the set of another lineage, which the sweep no longer
 /// reaches). A voter that keeps a first pin a majority of its
-/// set refused leaves seed 836's worker 1 of four waiting untold, where
+/// set refused leaves seed 836's worker 1 of four waiting untold (nine
+/// seeds in 10,000, searched at 809cff2e), where
 /// without the bug it uses the one set, and only worker 2, gone for good,
 /// does not.
 /// A start that has not caught up and asks only whom its own admission
@@ -914,9 +917,9 @@ fn plants_only_counted_are_found() {
     assert_eq!(ended(305_851, 4, true, Plant::None).end(), End::Whole);
     let end = ended(305_851, 4, true, Plant::BreakRule).end();
     assert!(matches!(end, End::Item26(_)), "{end:?}");
-    let end = ended(6_363, 5, true, Plant::None).end();
+    let end = ended(9_025, 5, true, Plant::None).end();
     assert!(matches!(end, End::Told(_)), "{end:?}");
-    let end = ended(6_363, 5, true, Plant::AdvertiseUncertified).end();
+    let end = ended(9_025, 5, true, Plant::AdvertiseUncertified).end();
     assert!(matches!(end, End::Untold(_)), "{end:?}");
     let end = ended(836, 4, true, Plant::None).end();
     assert!(matches!(end, End::Told(_)), "{end:?}");
