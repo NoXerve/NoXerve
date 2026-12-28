@@ -69,6 +69,7 @@ The badges are one centred paragraph, `<p align="center">`, after the tagline (a
 
 - **One concept per file.** A file of code (`.rs`, `.py`) starts with a header that says in a sentence or two what it holds, and its name says the same. A module that holds several concepts is split into submodules by responsibility, and re-exports their public items, so paths do not change.
 - **At most 1,000 lines per file**, and 300 to 700 is the size to aim for. Tests live in a file of their own once the file would pass the limit: `mod tests;`, with `tests.rs` in the module's folder, under the same limit. **Enforced by:** the CI step "Code files of at most 1,000 lines". The files still over the limit are listed in [`long-files.txt`](../.github/long-files.txt); the step also fails when a listed file is within the limit or gone, so the list only gets shorter.
+- **Tests drive the real code.** A simulation or a model check drives the real state machines, in one simulated world per layer, and only injects faults and chooses schedules. A harness that re-implements a decision of the runtime is debt ([foundations.md](foundations.md#how-the-laws-are-tested)). **Enforced by:** review ([below](#review-checks)).
 
 ## Diagrams
 
@@ -107,3 +108,6 @@ Some rules have no test that can keep them true, so review checks them.
 
 - **The host makes no NoXerve decision** (rule H2 in [decisions.md](decisions.md#one-method-noxerve-as-a-webassembly-library)). A host function that chooses a peer, a worker, a node, a moment, a retry or how often to act fails review, as does any parameter of the host's API that carries such a choice. The host takes references and carries out NoXerve's actions; NoXerve decides. A standard transport's own internal choices, such as QUIC's congestion control, are not NoXerve decisions. **Enforced by:** review, against this check (planned with `noxerve-host`; the planted bug is a host function that chooses a peer).
 - **Code outside WebAssembly names its rule** (W1). A module of the host that cites none of H1 to H4 fails review until the planned CI check over `noxerve-host/PLACEMENT.toml` takes this over.
+- **Structure first** ([decisions.md](decisions.md#fixing-a-bug)). A fix changes or generalizes a rule that already exists, or its pull request shows in writing why no existing rule covers the case; otherwise it fails review. A new rule for a single case also needs a model search that shows the general fix fails.
+- **A wait ends on an event** (question 3 of the [decision checklist](decisions.md#the-decision-checklist)). A new wait that ends on a count of the pacer's ticks or of the worker's own rounds, or on a fixed duration, fails review. Membership's heartbeat is the one rhythm.
+- **A harness decides nothing** ([foundations.md](foundations.md#how-the-laws-are-tested)). A simulation or a model check that re-implements a decision of the runtime, instead of driving the real state machine, fails review.
