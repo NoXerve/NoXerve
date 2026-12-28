@@ -3,6 +3,7 @@
 
 use noxerve_membership::{Message, Status, Update};
 
+use super::super::pool::tests::on;
 use super::super::tests::{Fed, alone, link_asking, link_from, until};
 use super::*;
 use crate::serve::worker_id;
@@ -187,22 +188,26 @@ async fn an_event_about_a_worker_nobody_watches_visits_no_watch() {
     for id in 1..=3 {
         let (asker, tx) = watching(&mesh, PeerKey::generate().unwrap().peer_id(), id);
         tx.send(watch(id, watched, 8 << 32)).unwrap();
+        // Each new watch looks at the watches on its worker kept by then,
+        // and the links race. A link's frames are taken in order, so the
+        // answer to a watch on a worker out of the view, sent after it,
+        // tells that the watch before it is kept and has looked.
+        tx.send(watch(10 + id, peer(), 8 << 32)).unwrap();
         askers.push((asker, tx));
     }
-    until("the watches are kept", || {
-        mesh.watches.lock().unwrap().len() == 3
-    })
-    .await;
+    for (asker, _) in &askers {
+        on(asker, || gone(&asker.sent).iter().any(|&(id, _)| id > 10)).await;
+    }
+    assert_eq!(mesh.watches.lock().unwrap().len(), 3);
     let visits = || mesh.watches.lock().unwrap().visits;
     let before = visits();
     tell(&mesh, other, other, Status::Dead);
     assert_eq!(mesh.hear(other, 9 << 32), Ok(()));
     assert_eq!(visits(), before);
     tell(&mesh, watched, watched, Status::Dead);
-    until("the askers hear that the start is gone", || {
-        askers.iter().all(|(asker, _)| gone(&asker.sent).len() == 1)
-    })
-    .await;
+    for (asker, _) in &askers {
+        on(asker, || gone(&asker.sent).len() == 2).await;
+    }
     assert_eq!(visits(), before + 3);
     assert_eq!(mesh.watches.lock().unwrap().len(), 0);
     mesh.leave().await;
