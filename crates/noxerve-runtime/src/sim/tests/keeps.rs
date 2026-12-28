@@ -8,7 +8,6 @@ use noxerve_replication::hold::succession;
 use super::*;
 use crate::hold::{Hold, HoldError, HoldEvent, LostReason};
 use crate::sim::meter::Of;
-use crate::wire::{Frame, PinsMessage};
 
 impl Group {
     /// `size` workers that all see each other and have caught up, and their
@@ -148,11 +147,11 @@ fn a_successors_questions_are_all_answered() {
 }
 
 /// The holder is cut off from all others before the worker ranked next has
-/// caught up, as when it crashes in its first stable round. A first run of
-/// the seed finds which workers rank first and second; in a second run the
-/// holder's answers to the next worker's catch-up wait on their way, so
-/// that catch-up still waits for the holder when the cut comes, whatever
-/// the seed. That catch-up waits for it while it is down, as it may be the
+/// caught up, as when it crashes in its first stable round. As soon as all
+/// see each other, in seed 6 of five workers, the next worker still waits
+/// for the holder's answer; from then on what the holder sends it waits on
+/// its way, so the holder gets the hold and is cut off before that answer
+/// comes. That catch-up waits for it while it is down, as it may be the
 /// only one that knows the hold's voters (docs/protocol.md, section 9.5,
 /// catching up), so the next worker cannot get the hold and says so,
 /// naming the holder. Once the holder is back, the next worker catches up,
@@ -160,29 +159,18 @@ fn a_successors_questions_are_all_answered() {
 #[test]
 fn a_holder_cut_off_before_the_next_caught_up_holds_succession_up_until_it_is_back() {
     let (seed, size) = (6, 5);
-    let ranks = {
-        let world = World::new(seed);
-        let group = Group::new(seed, &world);
-        world.run(async move {
-            let holds = group.ranked_early(size).await;
-            (holds[0].0, holds[1].0)
-        })
-    };
     let world = World::new(seed);
     let group = Group::new(seed, &world);
     world.run(async move {
-        let (first, second) = ranks;
-        group.world.hold(move |from, to, frame| {
-            let answer = matches!(frame, Frame::Pins(PinsMessage::Answer { .. }));
-            from == first && to == second && answer
-        });
         let holds = group.ranked_early(size).await;
         let (holder, hold) = holds[0].clone();
         let (next_machine, next) = holds[1].clone();
-        assert_eq!((holder, next_machine), ranks, "seed {seed} ranks otherwise");
-        let token = hold.acquire().await.unwrap();
         let holder_id = group.worker(holder).unwrap().id();
         let next_worker = group.worker(next_machine).unwrap();
+        let awaited = next_worker.mesh().pins(|p| p.awaited());
+        assert!(awaited.contains(&holder_id), "seed {seed}: {awaited:?}");
+        group.world.stop(holder, next_machine);
+        let token = hold.acquire().await.unwrap();
         assert!(next_worker.is_catching_up(), "seed {seed}");
         for machine in (1..=size).filter(|&m| m != holder) {
             group.world.cut(holder, machine);
@@ -200,7 +188,6 @@ fn a_holder_cut_off_before_the_next_caught_up_holds_succession_up_until_it_is_ba
             "seed {seed}: {tried:?}"
         );
         assert_eq!(next.waits_for(), vec![holder_id], "seed {seed}");
-        group.world.hold(|_, _, _| false);
         group.world.pass(holder, next_machine);
         for machine in (1..=size).filter(|&m| m != holder) {
             group.world.heal(holder, machine);
