@@ -379,6 +379,7 @@ pub(super) fn frames() -> Vec<(&'static str, Frame)> {
                     moves: vec![hold_move()],
                     ..certificate()
                 }),
+                voters: Some(vec![10, 20, 30]),
             }),
         ),
         (
@@ -453,6 +454,7 @@ pub(super) fn frames() -> Vec<(&'static str, Frame)> {
                 token: grant(5),
                 holding: true,
                 certificate: Some(certificate()),
+                voters: Some(vec![10, 20, 30]),
             }),
         ),
         (
