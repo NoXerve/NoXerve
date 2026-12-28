@@ -15,6 +15,8 @@ use serde_json::{Value as Json, json};
 
 #[path = "vectors/floors.rs"]
 mod floors;
+#[path = "vectors/revoked.rs"]
+mod revoked;
 
 /// The trust set's revocation epoch in most checks.
 const EPOCH: u64 = 7;
@@ -400,7 +402,7 @@ fn trust_from(j: &Json) -> TrustSet {
             .as_array()
             .unwrap()
             .iter()
-            .map(|h| CredentialId(unhex(h.as_str().unwrap())))
+            .map(revoked::entry_from)
             .collect(),
         floors: j["floors"]
             .as_object()
@@ -467,6 +469,17 @@ fn checks_match() {
 }
 
 #[test]
+fn lifts_match() {
+    let file = load();
+    assert_eq!(file["lifts"], revoked::lifts());
+    for case in file["lifts"].as_array().unwrap() {
+        let trust = revoked::trust_of(&case["trust"]);
+        let leaves = trust.refuses_all(&revoked::scope_from(&case["scope"]));
+        assert_eq!(case["leaves"], leaves, "{}", case["name"]);
+    }
+}
+
+#[test]
 fn targets_match() {
     let file = load();
     for case in file["targets"].as_array().unwrap() {
@@ -516,10 +529,6 @@ fn generate_vectors() {
         })
         .collect();
     let file_credentials = Json::Array(credentials.clone());
-    let id = |name: &str| -> String {
-        let c = made.iter().find(|m| m.name == name).unwrap();
-        hex(&Credential::from_bytes(&c.credential).unwrap().id().0)
-    };
     let pk = |name: &str| hex(&issuer(name).public_key());
 
     let policy = Policy::new(vec![
@@ -866,7 +875,7 @@ fn generate_vectors() {
                     "epoch": epoch,
                     "issuers": issuers.iter().map(|i| pk(i)).collect::<Vec<_>>(),
                     "revoked_issuers": revoked_issuers.iter().map(|i| pk(i)).collect::<Vec<_>>(),
-                    "revoked": revoked.iter().map(|c| id(c)).collect::<Vec<_>>(),
+                    "revoked": revoked.iter().map(|c| revoked::entry_of(c, &file_credentials)).collect::<Vec<_>>(),
                     "floors": {},
                 },
                 "policy": policy_json(&policy),
@@ -877,6 +886,7 @@ fn generate_vectors() {
         })
         .collect();
     checks.extend(floors::checks(&policy, &file_credentials));
+    checks.extend(revoked::checks(&policy, &file_credentials));
     let mut too_large = json!({
         "name": "too large",
         "credential": null,
@@ -919,12 +929,13 @@ fn generate_vectors() {
         .collect();
 
     let file = json!({
-        "about": "Caller credentials (docs/protocol.md, section 14). Issuer secrets are RFC 8032 test keys. Each credential is made by `issue` or `attenuate` with the given next key (an Ed25519 secret), or crafted with the token library; `bytes` is the Biscuit token, `chain` the revocation ids of its blocks (the last is the credential's id), `blocks` each block's Datalog as the reference library prints it. No check reads a clock: `issued` is a date for people (seconds since the Unix epoch), and a credential is valid while the trust set's `epoch` is at most its own, and while its `subject_epoch` (0 without one) is at least its subject's floor. Each check gives a trust set (its revocation epoch, public keys, credential ids and the floor of each subject that has one), a policy, a request, and the expected result: `allow` with the subject, groups and credential id, or the refusal's name, with the id it names for `revoked`. A check without `credential` presents `zeros` zero bytes.",
+        "about": "Caller credentials (docs/protocol.md, section 14). Issuer secrets are RFC 8032 test keys. Each credential is made by `issue` or `attenuate` with the given next key (an Ed25519 secret), or crafted with the token library; `bytes` is the Biscuit token, `chain` the revocation ids of its blocks (the last is the credential's id), `blocks` each block's Datalog as the reference library prints it. No check reads a clock: `issued` is a date for people (seconds since the Unix epoch), and a credential is valid while the trust set's `epoch` is at most its own, and while its `subject_epoch` (0 without one) is at least its subject's floor. Each check gives a trust set (its revocation epoch, public keys, revoked credential ids each with the scope it revokes in, its `subject`, `subject_epoch` and `epoch`, and the floor of each subject that has one), a policy, a request, and the expected result: `allow` with the subject, groups and credential id, or the refusal's name, with the id it names for `revoked`. A check without `credential` presents `zeros` zero bytes. Each lift gives a trust set's epoch and floors, the scope of a revoked id, and whether the id may leave that trust set, which it may once the set refuses, by its epoch or a floor, every credential the scope covers.",
         "issuers": issuers,
         "credentials": credentials,
         "checks": checks,
         "targets": targets,
         "invalid_targets": invalid_targets,
+        "lifts": revoked::lifts(),
     });
     let text = serde_json::to_string_pretty(&file).unwrap() + "\n";
     std::fs::write(vectors_path(), text).unwrap();

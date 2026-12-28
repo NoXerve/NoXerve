@@ -41,7 +41,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock};
 
 use noxerve_credential::{Allowed, CallHint, Checker, CredentialId, Policy, Refusal, Request};
-use noxerve_credential::{TrustSet, Verified};
+use noxerve_credential::{Revoked, TrustSet, Verified};
 use noxerve_net::PeerId;
 use noxerve_pkg::{Law, Who};
 use tokio::sync::watch;
@@ -51,7 +51,7 @@ use crate::wire::{Failure, FailureKind};
 mod change;
 pub(crate) use change::Key;
 pub use change::RefusedTrust;
-use change::{Change, Stamps, may_raise};
+use change::{Change, Stamps, may_lift, may_raise};
 
 /// The most credentials one side numbers on a connection. A sender that
 /// presents more reuses its numbers, the oldest first.
@@ -167,11 +167,14 @@ impl Credentials {
     }
 
     /// Replaces the trust set. The revocation epoch and every subject's
-    /// floor only grow, and within an epoch so do the revoked ids and
-    /// issuer keys. So a trust set with a lower epoch than the one held, a
-    /// lower floor for a subject, none for a subject whose floor is above
-    /// 0, or the same epoch without a revocation held, is refused, and
-    /// nothing changes. So is a floor above
+    /// floor only grow, and a revocation leaves only once the trust set
+    /// refuses by another rule what it refused. A revoked id leaves once
+    /// the epoch or its subject's floor refuses every credential its
+    /// scope covers, and a revoked issuer key never does. So a trust set
+    /// with a lower epoch than the one held, a lower floor for a subject,
+    /// none for a subject whose floor is above 0, or without a revocation
+    /// held that nothing else in it refuses, is refused, and nothing
+    /// changes. So is a floor above
     /// [`MAX_SUBJECT_EPOCH`](noxerve_credential::MAX_SUBJECT_EPOCH).
     ///
     /// The credentials checked before that the change touches are checked
@@ -231,16 +234,27 @@ impl Credentials {
     }
 
     /// Revokes the credential `id`, and every credential derived from it,
-    /// as a trust set that differs from the one held by that id only would.
-    pub fn revoke(&self, id: CredentialId) {
+    /// in the scope `revoked`, as a trust set that differs from the one
+    /// held by that entry only would. An id held in another scope keeps
+    /// it, and the change is refused, unless the trust set already refuses
+    /// every credential of the scope held.
+    pub fn revoke(&self, id: CredentialId, revoked: Revoked) -> Result<(), RefusedTrust> {
         let _one_at_a_time = self.writer.lock().expect("credentials writer lock");
         let mut state = self.write();
-        if !state.checker.trust.revoked.insert(id.clone()) {
-            return;
+        let trust = &mut state.checker.trust;
+        if let Some(held) = trust.revoked.get(&id) {
+            if *held == revoked {
+                return Ok(());
+            }
+            // The trust set with the new scope has the same epoch and
+            // floors as the one held.
+            may_lift(&id, held, Some(&revoked), trust)?;
         }
+        trust.revoked.insert(id.clone(), revoked);
         let now = state.next();
         state.stamps.stamp(Key::Id(id), now);
         state.tell(now);
+        Ok(())
     }
 
     /// Replaces the deployment's policy. The links that presented an

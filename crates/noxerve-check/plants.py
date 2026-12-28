@@ -541,14 +541,41 @@ PLANTS |= {
     ],
 }
 
-# Within an epoch, revocations only grow, so a trust set that lifts one
-# at the epoch held is refused (docs/protocol.md, section 14.5).
+# A revoked issuer key never leaves the trust set, since a key may come
+# back among the issuers (docs/protocol.md, section 14.5).
 PLANTS |= {
     "unrevoke-allowed": [
         (
             RUNTIME + "credentials/change.rs",
-            "if *epoch == held.epoch && lifts {",
-            f"if *epoch == held.epoch && lifts && !{on('unrevoke-allowed')} {{",
+            "if let Some(key) = held.revoked_issuers.difference(revoked_issuers).next() {",
+            "if let Some(key) = held.revoked_issuers.difference(revoked_issuers).next() "
+            f"&& !{on('unrevoke-allowed')} {{",
+        )
+    ],
+}
+
+# A revoked id leaves the trust set only once the set refuses, by its epoch
+# or a floor, every credential its scope covers (docs/protocol.md, section
+# 14.5).
+PLANTS |= {
+    "uncovered-lift": [
+        (
+            RUNTIME + "credentials/change.rs",
+            "if scope == Some(held) || offered.refuses_all(held) {",
+            f"if scope == Some(held) || offered.refuses_all(held) || {on('uncovered-lift')} {{",
+        )
+    ],
+}
+
+# A revoked id refuses only the credentials its scope covers, so that a
+# scope naming another subject can lift nothing (docs/protocol.md, section
+# 14.7).
+PLANTS |= {
+    "scope-unchecked": [
+        (
+            CREDENTIAL + "check.rs",
+            ".is_some_and(|entry| entry.covers(verified))",
+            f".is_some_and(|entry| entry.covers(verified) || {on('scope-unchecked')})",
         )
     ],
 }
@@ -724,7 +751,11 @@ CHECKS = {
     "stale-results": FAILS + "-p noxerve-runtime --lib "
     "credentials::tests::a_raised_floor_revokes_its_subject_at_the_next_use -- --exact",
     "unrevoke-allowed": FAILS + "-p noxerve-runtime --lib "
-    "credentials::tests::revocations_are_lifted_only_with_a_higher_epoch -- --exact",
+    "credentials::tests::a_revoked_issuer_key_never_leaves -- --exact",
+    "uncovered-lift": FAILS + "-p noxerve-runtime --lib "
+    "credentials::tests::a_revoked_id_leaves_once_its_scope_is_refused -- --exact",
+    "scope-unchecked": FAILS + "-p noxerve-credential --test revoked "
+    "a_scope_of_another_subject_lifts_nothing -- --exact",
 }
 
 # By name: the test that finds the bug, a library test of

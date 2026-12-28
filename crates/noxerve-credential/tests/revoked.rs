@@ -1,0 +1,204 @@
+//! Each revoked id carries the scope it revokes in, the subject, subject
+//! epoch and epoch of its credential, and refuses only the credentials that
+//! scope covers. An id may leave the trust set once the set refuses, by its
+//! epoch or a floor, every credential its scope covers, so leaving never
+//! makes a revoked credential valid again, whatever the scope names.
+
+use biscuit_auth::builder::Algorithm;
+use biscuit_auth::{Biscuit, PrivateKey};
+use noxerve_credential::*;
+use proptest::prelude::*;
+
+/// The trust set's revocation epoch in these tests.
+const EPOCH: u64 = 7;
+
+const SECRET: [u8; 32] = [11; 32];
+
+fn issuer() -> IssuerKey {
+    IssuerKey::from_seed(&SECRET)
+}
+
+fn checker() -> Checker {
+    Checker::new(
+        TrustSet::new([issuer().public_key()]).at_epoch(EPOCH),
+        Policy::new(vec![Rule::group("ops", Action::Call, Target::any())]),
+    )
+}
+
+/// A credential of `subject`, in the group ops, valid until the epoch
+/// `epoch`, at the subject epoch `subject_epoch` or without one.
+fn issue(subject: &str, subject_epoch: Option<u64>, epoch: u64) -> Credential {
+    let mut claims = Claims::new(subject, epoch).groups(["ops"]);
+    claims.subject_epoch = subject_epoch;
+    Credential::issue(&issuer(), &claims).unwrap()
+}
+
+fn get() -> Request {
+    Request::call("org.x.kv", "store.get", CallHint::ReadOnly)
+}
+
+fn scope(subject: &str, subject_epoch: u64, epoch: u64) -> Revoked {
+    Revoked {
+        subject: subject.into(),
+        subject_epoch,
+        epoch,
+    }
+}
+
+/// The scope a revocation of `credential`'s id covers.
+fn scope_of(credential: &Credential) -> Revoked {
+    Revoked::of(&checker().verify(&credential.to_bytes()).unwrap())
+}
+
+#[test]
+fn a_scope_is_read_from_what_the_issuer_signed() {
+    let alice = issue("alice", Some(3), 9);
+    assert_eq!(scope_of(&alice), scope("alice", 3, 9));
+    // Without a subject epoch, the credential counts as issued at 0.
+    assert_eq!(scope_of(&issue("alice", None, 9)), scope("alice", 0, 9));
+    // A copy has the scope of the credential it was derived from, also
+    // when it lowers its epoch, since the issued block bounds it from above.
+    let copy = alice
+        .attenuate(&Restrictions::none().epoch(EPOCH).read_only())
+        .unwrap();
+    assert_eq!(scope_of(&copy), scope("alice", 3, 9));
+    // An issued block that states no epoch bounds none.
+    let key = PrivateKey::from_bytes(&SECRET, Algorithm::Ed25519).unwrap();
+    let next = PrivateKey::from_bytes(&[12; 32], Algorithm::Ed25519).unwrap();
+    let lasting = Biscuit::builder()
+        .code(r#"subject("alice"); group("ops");"#)
+        .unwrap()
+        .root_key_id(key_id(&issuer().public_key()))
+        .build_with_key_pair(&key, Default::default(), &next)
+        .unwrap()
+        .to_vec()
+        .unwrap();
+    let verified = checker().verify(&lasting).unwrap();
+    assert_eq!(verified.epoch(), u64::MAX);
+    assert_eq!(Revoked::of(&verified), scope("alice", 0, u64::MAX));
+}
+
+#[test]
+fn a_revoked_id_refuses_what_its_scope_covers() {
+    let alice = issue("alice", Some(3), 9);
+    let copy = alice.attenuate(&Restrictions::none().read_only()).unwrap();
+    let mut checker = checker();
+    checker.trust.revoked.insert(alice.id(), scope_of(&alice));
+    for c in [&alice, &copy] {
+        assert_eq!(
+            checker.check(&c.to_bytes(), &get()),
+            Err(Refusal::Revoked(alice.id()))
+        );
+    }
+    // A wider scope covers it too.
+    checker
+        .trust
+        .revoked
+        .insert(alice.id(), scope("alice", 4, 10));
+    assert!(checker.check(&alice.to_bytes(), &get()).is_err());
+    // A narrower one, or one of another subject, does not.
+    for narrower in [
+        scope("alice", 2, 9),
+        scope("alice", 3, 8),
+        scope("bob", 3, 9),
+    ] {
+        checker.trust.revoked.insert(alice.id(), narrower);
+        assert!(checker.check(&alice.to_bytes(), &get()).is_ok());
+        assert!(checker.check(&copy.to_bytes(), &get()).is_ok());
+    }
+}
+
+#[test]
+fn a_raised_floor_or_epoch_refuses_all_a_scope_covers() {
+    let alice = scope("alice", 3, 9);
+    let trust = checker().trust;
+    assert!(!trust.refuses_all(&alice));
+    // A floor at the subject epoch leaves it valid; one above refuses it.
+    assert!(!trust.clone().with_floor("alice", 3).refuses_all(&alice));
+    assert!(trust.clone().with_floor("alice", 4).refuses_all(&alice));
+    // Another subject's floor refuses nothing of alice's.
+    assert!(!trust.clone().with_floor("bob", 99).refuses_all(&alice));
+    // An epoch at the scope's leaves it valid; one above refuses it.
+    assert!(!trust.clone().at_epoch(9).refuses_all(&alice));
+    assert!(trust.clone().at_epoch(10).refuses_all(&alice));
+    // An epoch beyond the largest Datalog integer refuses no more than
+    // that integer, which a credential may state.
+    let largest = scope("alice", 3, i64::MAX as u64);
+    assert!(!trust.clone().at_epoch(u64::MAX).refuses_all(&largest));
+    // A scope that bounds no epoch leaves only by a floor.
+    let lasting = scope("alice", 3, u64::MAX);
+    assert!(!trust.clone().at_epoch(u64::MAX).refuses_all(&lasting));
+    assert!(trust.with_floor("alice", 4).refuses_all(&lasting));
+}
+
+#[test]
+fn a_scope_of_another_subject_lifts_nothing() {
+    // Alice's id, listed under bob's name. The id is a signature over a
+    // block the trust set does not hold, so nothing in the set says whose
+    // it is; the checker reads that from the credential at every check.
+    let alice = issue("alice", Some(3), 9);
+    let forged = scope("bob", 0, 9);
+    let mut checker = checker();
+    checker.trust.revoked.insert(alice.id(), forged.clone());
+    // So the entry never revoked alice's credential.
+    assert!(checker.check(&alice.to_bytes(), &get()).is_ok());
+    // Raising bob's floor refuses all the forged scope covers, so the
+    // entry may leave, and alice's credential is as it was.
+    checker.trust = checker.trust.with_floor("bob", 1);
+    assert!(checker.trust.refuses_all(&forged));
+    checker.trust.revoked.remove(&alice.id());
+    assert!(checker.check(&alice.to_bytes(), &get()).is_ok());
+    // With her own scope, the entry revokes her credential, and bob's
+    // floor does not let it leave.
+    checker.trust.revoked.insert(alice.id(), scope_of(&alice));
+    assert!(checker.check(&alice.to_bytes(), &get()).is_err());
+    assert!(!checker.trust.refuses_all(&scope_of(&alice)));
+}
+
+proptest! {
+    /// An entry that the trust set refuses all of may leave it without
+    /// any check changing, whichever scope it names, and a credential's
+    /// own scope covers it.
+    #[test]
+    fn leaving_a_refused_scope_changes_no_check(
+        holder in 0usize..3,
+        subject_epoch in proptest::option::of(0u64..4),
+        epoch in 6u64..10,
+        lowered in proptest::option::of(6u64..10),
+        named in 0usize..3,
+        named_subject_epoch in 0u64..4,
+        named_epoch in 6u64..10,
+        trust_epoch in 6u64..11,
+        floors in proptest::collection::vec((0usize..3, 0u64..5), 0..4),
+    ) {
+        const SUBJECTS: [&str; 3] = ["alice", "bob", "carol"];
+        let issued = issue(SUBJECTS[holder], subject_epoch, epoch);
+        let credential = match lowered {
+            Some(e) => issued.attenuate(&Restrictions::none().epoch(e)).unwrap(),
+            None => issued.clone(),
+        };
+        let own = scope_of(&credential);
+        prop_assert!(own.covers(&checker().verify(&credential.to_bytes()).unwrap()));
+        let mut trust = checker().trust.at_epoch(trust_epoch);
+        for (subject, floor) in &floors {
+            trust.floors.insert(SUBJECTS[*subject].into(), *floor);
+        }
+        let bytes = credential.to_bytes();
+        for entry in [own, scope(SUBJECTS[named], named_subject_epoch, named_epoch)] {
+            if !trust.refuses_all(&entry) {
+                continue;
+            }
+            for id in credential.chain() {
+                let mut with = checker();
+                with.trust = trust.clone();
+                with.trust.revoked.insert(id, entry.clone());
+                let mut without = checker();
+                without.trust = trust.clone();
+                prop_assert_eq!(
+                    with.check(&bytes, &get()).is_ok(),
+                    without.check(&bytes, &get()).is_ok()
+                );
+            }
+        }
+    }
+}

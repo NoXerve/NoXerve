@@ -29,6 +29,17 @@
 //! refuses it instead of accepting it below a floor. An issued block that
 //! states a subject epoch without that check is malformed.
 //!
+//! # Revoked ids
+//!
+//! Each revoked id in the trust set carries a [`Revoked`] scope, the
+//! subject, subject epoch and epoch of the credential it was made from. A
+//! credential whose chain holds the id is refused only if the scope covers
+//! it, which the checker reads from what the issuer signed, so a scope that
+//! names another subject revokes nothing of this one. An id may leave the
+//! trust set once the set refuses, by its epoch or a floor, every
+//! credential its scope covers ([`TrustSet::refuses_all`]). Since neither
+//! ever goes down, what was revoked stays refused.
+//!
 //! # Choice of format
 //!
 //! The format must be checked offline with public keys only, let any holder
@@ -105,7 +116,9 @@ pub mod threshold;
 
 #[doc(hidden)]
 pub use check::checker_limits;
-pub use check::{Allowed, Checker, MAX_BLOCKS, MAX_CREDENTIAL_SIZE, Refusal, TrustSet, Verified};
+pub use check::{
+    Allowed, Checker, MAX_BLOCKS, MAX_CREDENTIAL_SIZE, Refusal, Revoked, TrustSet, Verified,
+};
 pub use credential::{
     BlockFeatures, Claims, Credential, CredentialId, IssuerKey, MAX_SUBJECT_EPOCH, Restrictions,
     SigningKey, key_id, verify_signature,

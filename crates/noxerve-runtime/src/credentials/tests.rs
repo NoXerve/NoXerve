@@ -28,6 +28,12 @@ fn issue(subject: &str, groups: &[&str]) -> Vec<u8> {
         .to_bytes()
 }
 
+/// The scope a revocation of `credential`'s id covers.
+fn scope(credential: &Credential) -> Revoked {
+    let checker = Checker::new(credentials().trust(), Policy::default());
+    Revoked::of(&checker.verify(&credential.to_bytes()).unwrap())
+}
+
 fn ask<'a>(function: &'a str, held: Option<Arc<Held>>, from_group: bool) -> Asked<'a> {
     Asked {
         service: "org.x.kv",
@@ -171,7 +177,7 @@ fn a_credential_is_checked_once_until_the_trust_set_changes() {
     assert!(admit_call(Some(&creds), &access, put).is_err());
     // Revoking the parent revokes the copy, at once.
     let mut trust = creds.trust();
-    trust.revoked.insert(alice.id());
+    trust.revoked.insert(alice.id(), scope(&alice));
     creds.set_trust(trust).unwrap();
     let again = admit_call(Some(&creds), &access, ask("store.get", Some(held), false));
     assert!(again.unwrap_err().message.contains("revoked"));
@@ -295,7 +301,7 @@ fn a_change_rechecks_only_the_credentials_it_touches() {
 
     // Revoking bob's id touches bob's credential, and what derives
     // from it.
-    creds.revoke(bob.id());
+    creds.revoke(bob.id(), scope(&bob)).unwrap();
     assert!(checks(&b) && !checks(&a));
     assert!(call(&b).is_err());
     let (touched, then) = creds.touched_since(now);
@@ -323,7 +329,7 @@ fn a_change_rechecks_only_the_credentials_it_touches() {
     // A change that changes nothing tells no one.
     let (same, _) = creds.changes();
     creds.raise_floor("dave", 1).unwrap();
-    creds.revoke(bob.id());
+    creds.revoke(bob.id(), scope(&bob)).unwrap();
     assert_eq!(creds.version(), same);
     assert!(matches!(
         creds.raise_floor("dave", 0),
@@ -388,34 +394,127 @@ fn numbers_are_reused_oldest_first() {
 }
 
 #[test]
-fn revocations_are_lifted_only_with_a_higher_epoch() {
+fn a_revoked_id_leaves_once_its_scope_is_refused() {
     let creds = credentials();
     let access = access();
-    let alice = Credential::issue(&issuer(), &Claims::new("alice", 5).groups(["ops"])).unwrap();
-    let held = Some(Arc::new(Held::new(alice.to_bytes())));
+    // Alice's credential lasts past the next epochs; carol's does not.
+    let claims = Claims::new("alice", 9).groups(["ops"]).subject_epoch(2);
+    let alice = Credential::issue(&issuer(), &claims).unwrap();
+    let carol = Credential::issue(&issuer(), &Claims::new("carol", 4).groups(["ops"])).unwrap();
+    let held = |c: &Credential| Some(Arc::new(Held::new(c.to_bytes())));
+    let call = |c: &Credential| admit_call(Some(&creds), &access, ask("store.get", held(c), false));
     let stale = creds.trust();
-    creds.revoke(alice.id());
-    let mut revoked_key = creds.trust();
-    revoked_key.revoked_issuers.insert([7; 32]);
-    creds.set_trust(revoked_key).unwrap();
-    // A trust set given again after a newer one replaced it, at the same
-    // epoch, would lift both revocations, so it is refused.
-    assert_eq!(
+    creds.revoke(alice.id(), scope(&alice)).unwrap();
+    creds.revoke(carol.id(), scope(&carol)).unwrap();
+    assert!(call(&alice).is_err() && call(&carol).is_err());
+    let unrevokes = |c: &Credential| -> Result<(), RefusedTrust> {
+        Err(RefusedTrust::Unrevokes {
+            revoked: c.id().to_string(),
+        })
+    };
+    // A trust set given again after a newer one replaced it would lift
+    // both revocations, so it is refused.
+    assert!(matches!(
         creds.set_trust(stale.clone()),
-        Err(RefusedTrust::Unrevokes { epoch: 4 })
-    );
-    let mut keeps_the_id = stale.clone();
-    keeps_the_id.revoked.insert(alice.id());
-    assert_eq!(
-        creds.set_trust(keeps_the_id),
-        Err(RefusedTrust::Unrevokes { epoch: 4 })
-    );
-    let again = admit_call(Some(&creds), &access, ask("store.get", held.clone(), false));
-    assert!(again.unwrap_err().message.contains("revoked"));
-    // A higher epoch may drop them.
-    creds.set_trust(stale.at_epoch(5)).unwrap();
+        Err(RefusedTrust::Unrevokes { .. })
+    ));
+    // A higher epoch refuses carol's credential, not alice's, which
+    // lasts, so her id stays. So does a floor at her subject epoch, or
+    // another subject's floor.
+    for offered in [
+        stale.clone().at_epoch(5),
+        stale.clone().at_epoch(5).with_floor("alice", 2),
+        stale.clone().at_epoch(5).with_floor("bob", 9),
+    ] {
+        assert_eq!(creds.set_trust(offered), unrevokes(&alice));
+    }
+    let mut kept = stale.clone().at_epoch(5);
+    kept.revoked.insert(alice.id(), scope(&alice));
+    assert!(call(&alice).is_err() && call(&carol).is_err());
+    // The higher epoch lets carol's id leave while alice's stays.
+    creds.set_trust(kept).unwrap();
+    assert_eq!(creds.trust().revoked.len(), 1);
+    assert!(call(&alice).is_err() && call(&carol).is_err());
+    // A floor rise past alice's subject epoch prunes her id, in the same
+    // change, and her credential stays refused, by the floor.
+    creds
+        .set_trust(stale.at_epoch(5).with_floor("alice", 3))
+        .unwrap();
     assert!(creds.trust().revoked.is_empty());
-    assert!(admit_call(Some(&creds), &access, ask("store.get", held, false)).is_ok());
+    let refused = call(&alice).unwrap_err();
+    assert!(refused.message.contains("(revoked)"), "{}", refused.message);
+    assert!(call(&carol).is_err());
+}
+
+#[test]
+fn a_forged_scope_unrevokes_nothing() {
+    let creds = credentials();
+    let access = access();
+    let alice = Credential::issue(&issuer(), &Claims::new("alice", 9).groups(["ops"])).unwrap();
+    let held = Some(Arc::new(Held::new(alice.to_bytes())));
+    let call = || admit_call(Some(&creds), &access, ask("store.get", held.clone(), false));
+    creds.revoke(alice.id(), scope(&alice)).unwrap();
+    assert!(call().is_err());
+    // Naming bob as the subject of alice's id, then raising bob's floor,
+    // would lift it. The scope held is alice's, which bob's floor does
+    // not refuse, so both are refused, by a whole trust set and by one
+    // revocation.
+    let bob = Revoked {
+        subject: "bob".into(),
+        ..scope(&alice)
+    };
+    let mut forged = creds.trust().with_floor("bob", 1);
+    forged.revoked.insert(alice.id(), bob.clone());
+    let unrevokes: Result<(), RefusedTrust> = Err(RefusedTrust::Unrevokes {
+        revoked: alice.id().to_string(),
+    });
+    assert_eq!(creds.set_trust(forged), unrevokes);
+    assert_eq!(creds.revoke(alice.id(), bob.clone()), unrevokes);
+    assert_eq!(creds.trust().revoked.get(&alice.id()), Some(&scope(&alice)));
+    assert!(call().is_err());
+    // An id first listed under bob's name never revoked alice's
+    // credential, so lifting it changes nothing.
+    let fresh = credentials();
+    let mut trust = fresh.trust();
+    trust.revoked.insert(alice.id(), bob);
+    fresh.set_trust(trust).unwrap();
+    let call = || admit_call(Some(&fresh), &access, ask("store.get", held.clone(), false));
+    assert!(call().is_ok());
+    fresh.set_trust(fresh.trust().with_floor("bob", 1)).unwrap();
+    let mut lifted = fresh.trust();
+    lifted.revoked.clear();
+    fresh.set_trust(lifted).unwrap();
+    assert!(call().is_ok());
+}
+
+#[test]
+fn a_revoked_issuer_key_never_leaves() {
+    let creds = credentials();
+    let access = access();
+    let alice = Credential::issue(&issuer(), &Claims::new("alice", 9).groups(["ops"])).unwrap();
+    let held = Some(Arc::new(Held::new(alice.to_bytes())));
+    let call = || admit_call(Some(&creds), &access, ask("store.get", held.clone(), false));
+    let stale = creds.trust();
+    let mut revoked = creds.trust();
+    revoked.revoked_issuers.insert(issuer().public_key());
+    creds.set_trust(revoked).unwrap();
+    assert!(call().is_err());
+    // Nothing else in a trust set refuses for good what the key signed,
+    // since it may come back among the issuers, so no epoch, nor leaving
+    // the issuers, lets it leave.
+    let unrevokes: Result<(), RefusedTrust> = Err(RefusedTrust::Unrevokes {
+        revoked: issuer()
+            .public_key()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    });
+    assert_eq!(creds.set_trust(stale.clone()), unrevokes);
+    assert_eq!(creds.set_trust(stale.clone().at_epoch(5)), unrevokes);
+    let mut gone = stale.at_epoch(5);
+    gone.issuers.clear();
+    assert_eq!(creds.set_trust(gone), unrevokes);
+    assert!(call().is_err());
     // A trust set with a floor beyond the bound is refused from the start.
     assert!(
         Credentials::new(

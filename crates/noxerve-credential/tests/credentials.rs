@@ -44,6 +44,11 @@ fn checker() -> Checker {
     Checker::new(trust(), open_policy())
 }
 
+/// The scope a revocation of `credential`'s id covers.
+fn scope(credential: &Credential) -> Revoked {
+    Revoked::of(&checker().verify(&credential.to_bytes()).unwrap())
+}
+
 fn get() -> Request {
     Request::call("org.x.kv", "store.get", CallHint::ReadOnly)
 }
@@ -134,7 +139,7 @@ fn verify_once_authorize_per_request() {
     assert_eq!(checker.authorize(&verified, &put()), Err(Refusal::Action));
     // Authorizing reads the trust set as it is now.
     let mut later = checker.clone();
-    later.trust.revoked.insert(parent.id());
+    later.trust.revoked.insert(parent.id(), scope(&parent));
     assert_eq!(
         later.authorize(&verified, &get()),
         Err(Refusal::Revoked(parent.id()))
@@ -187,7 +192,7 @@ fn issuers_and_revocation() {
     assert_ne!(child.id(), c.id());
 
     let mut revoke_child = self::checker();
-    revoke_child.trust.revoked.insert(child.id());
+    revoke_child.trust.revoked.insert(child.id(), scope(&child));
     assert!(revoke_child.check(&c.to_bytes(), &get()).is_ok());
     assert_eq!(
         revoke_child.check(&child.to_bytes(), &get()),
@@ -195,7 +200,7 @@ fn issuers_and_revocation() {
     );
 
     let mut revoke_parent = self::checker();
-    revoke_parent.trust.revoked.insert(c.id());
+    revoke_parent.trust.revoked.insert(c.id(), scope(&c));
     assert_eq!(
         revoke_parent.check(&child.to_bytes(), &get()),
         Err(Refusal::Revoked(c.id()))

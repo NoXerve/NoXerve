@@ -39,8 +39,12 @@ pub struct TrustSet {
     /// Revoked issuer keys: credentials they signed are refused, even if the
     /// key is still among `issuers`.
     pub revoked_issuers: BTreeSet<[u8; 32]>,
-    /// Revoked credential ids.
-    pub revoked: BTreeSet<CredentialId>,
+    /// Revoked credential ids, each with the scope it revokes in. A
+    /// credential whose chain holds the id is refused if the entry covers
+    /// it, as it covers the credential the entry was made from. An entry
+    /// leaves the set only once the set refuses, by its epoch or a floor,
+    /// every credential it covers.
+    pub revoked: BTreeMap<CredentialId, Revoked>,
     /// The declared threshold of each issuer key that is a threshold key,
     /// from its key record: how many of its holders sign. A key without an
     /// entry is a single key. The check of a credential is the same either
@@ -104,6 +108,53 @@ impl TrustSet {
         self.floors.insert(subject.to_owned(), floor);
         self
     }
+
+    /// Whether this trust set refuses, by its epoch or by a floor, every
+    /// credential that `revoked` covers, so that the entry may leave it.
+    /// Neither ever goes down, so every later trust set refuses them too.
+    /// The epoch counts as the checker states it, at most the largest
+    /// Datalog integer, since an epoch beyond it refuses no more.
+    pub fn refuses_all(&self, revoked: &Revoked) -> bool {
+        let epoch = crate::credential::epoch_term(self.epoch).unsigned_abs();
+        self.floor(&revoked.subject) > revoked.subject_epoch || epoch > revoked.epoch
+    }
+}
+
+/// The scope of a revoked id, the subject, the subject epoch and the epoch
+/// of the credential it was made from. The id alone does not say whose it
+/// is, since it is a signature over a block the trust set does not hold.
+/// So the checker compares the scope with what the credential's issuer
+/// signed, at every check, and an entry refuses only the credentials it
+/// covers. An entry with the wrong subject refuses nothing it misnames,
+/// and leaving the set can then make nothing valid again.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Revoked {
+    /// The subject its issuer named.
+    pub subject: String,
+    /// The highest subject epoch it covers.
+    pub subject_epoch: u64,
+    /// The highest epoch it covers, as the issued block states it.
+    pub epoch: u64,
+}
+
+impl Revoked {
+    /// The scope of `verified`, and of every credential derived from it,
+    /// which a revocation of its id, or of any id of its chain, covers.
+    pub fn of(verified: &Verified) -> Self {
+        Revoked {
+            subject: verified.subject.clone(),
+            subject_epoch: verified.subject_epoch(),
+            epoch: verified.epoch,
+        }
+    }
+
+    /// Whether this entry covers `verified`, of the same subject, with a
+    /// subject epoch and an epoch at most its own.
+    pub fn covers(&self, verified: &Verified) -> bool {
+        self.subject == verified.subject
+            && verified.subject_epoch() <= self.subject_epoch
+            && verified.epoch <= self.epoch
+    }
 }
 
 /// A credential whose signatures verified against an issuer key of the
@@ -117,6 +168,7 @@ pub struct Verified {
     chain: Vec<CredentialId>,
     subject: String,
     subject_epoch: i64,
+    epoch: u64,
 }
 
 impl Verified {
@@ -144,6 +196,13 @@ impl Verified {
     /// The subject epoch it was issued at, 0 for a credential without one.
     pub fn subject_epoch(&self) -> u64 {
         self.subject_epoch.unsigned_abs()
+    }
+
+    /// The epoch its issued block states, by the check of section 14.2 of
+    /// the protocol, the smallest if it states several, and the largest
+    /// epoch if it states none. Attenuation can only lower it.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
 }
 
@@ -329,9 +388,11 @@ impl Checker {
             chain: parsed.chain(),
             subject: String::new(),
             subject_epoch: 0,
+            epoch: u64::MAX,
         };
-        self.keys_and_ids(&verified)?;
-        (verified.subject, verified.subject_epoch) = holder(&verified.token)?;
+        self.keys(&verified)?;
+        (verified.subject, verified.subject_epoch, verified.epoch) = holder(&verified.token)?;
+        self.ids(&verified)?;
         self.floor(&verified)?;
         Ok(verified)
     }
@@ -340,24 +401,32 @@ impl Checker {
     /// none of its ids, and holds its subject's floor at or below its
     /// subject epoch.
     fn revocations(&self, verified: &Verified) -> Result<(), Refusal> {
-        self.keys_and_ids(verified)?;
+        self.keys(verified)?;
+        self.ids(verified)?;
         self.floor(verified)
     }
 
-    /// Whether the trust set still trusts the issuer of `verified`, and
-    /// revokes none of its ids.
-    fn keys_and_ids(&self, verified: &Verified) -> Result<(), Refusal> {
+    /// Whether the trust set still trusts the issuer of `verified`.
+    fn keys(&self, verified: &Verified) -> Result<(), Refusal> {
         if self.trust.revoked_issuers.contains(&verified.issuer) {
             return Err(Refusal::IssuerRevoked);
         }
         if !self.trust.issuers.contains(&verified.issuer) {
             return Err(Refusal::UnknownIssuer);
         }
-        if let Some(revoked) = verified
-            .chain
-            .iter()
-            .find(|c| self.trust.revoked.contains(c))
-        {
+        Ok(())
+    }
+
+    /// Whether the trust set revokes an id of the chain of `verified` by
+    /// an entry that covers it.
+    fn ids(&self, verified: &Verified) -> Result<(), Refusal> {
+        let revokes = |id: &&CredentialId| {
+            self.trust
+                .revoked
+                .get(*id)
+                .is_some_and(|entry| entry.covers(verified))
+        };
+        if let Some(revoked) = verified.chain.iter().find(revokes) {
             return Err(Refusal::Revoked(revoked.clone()));
         }
         Ok(())
@@ -463,7 +532,7 @@ fn query_refusal(e: Token) -> Refusal {
 /// the floor exactly once, so that checkers that predate floors refuse it,
 /// and one that states none holds no such check. Any other issued block is
 /// malformed.
-fn holder(token: &Biscuit) -> Result<(String, i64), Refusal> {
+fn holder(token: &Biscuit) -> Result<(String, i64, u64), Refusal> {
     let mut authorizer = AuthorizerBuilder::new()
         .set_limits(checker_limits())
         .build(token)
@@ -489,7 +558,23 @@ fn holder(token: &Biscuit) -> Result<(String, i64), Refusal> {
     if issued.lines().filter(|line| line.trim() == check).count() != checks {
         return Err(Refusal::Malformed);
     }
-    Ok((subject, epoch))
+    Ok((subject, epoch, issued_epoch(&issued)))
+}
+
+/// The epoch the issued block `issued` states, by the check that an issuer
+/// writes, as the token library prints it, the smallest if it states
+/// several, and the largest epoch if none. It bounds the epoch the
+/// credential is valid until from above, so a revocation that covers it
+/// covers the credential.
+fn issued_epoch(issued: &str) -> u64 {
+    issued
+        .lines()
+        .filter_map(|line| {
+            let n = line.trim().strip_prefix("check if epoch($e), $e <= ")?;
+            u64::try_from(n.strip_suffix(';')?.parse::<i64>().ok()?).ok()
+        })
+        .min()
+        .unwrap_or(u64::MAX)
 }
 
 /// The facts that describe a request, under the trust set's revocation
