@@ -872,11 +872,11 @@ impl Machine for Pins {
                     && let Some(pending) = c.pending.as_mut()
                 {
                     self.heard.remove(&worker);
-                    self.drop_answer(worker);
                     if pending.insert(worker) {
                         c.again.insert(worker);
                         self.awaited_grew.0.push(worker);
                     }
+                    self.drop_answer(worker);
                     self.lists_gone(worker);
                     self.ask_each([worker].iter(), out);
                     self.ask_lists(out);
