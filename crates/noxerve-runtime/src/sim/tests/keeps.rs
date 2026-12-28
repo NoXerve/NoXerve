@@ -147,16 +147,17 @@ fn a_successors_questions_are_all_answered() {
 }
 
 /// The holder is cut off from all others before the worker ranked next has
-/// caught up, as when it crashes in its first stable round: seed 0, of five
+/// caught up, as when it crashes in its first stable round: seed 3, of five
 /// workers, cuts it while the next worker's catch-up still waits for its
-/// answer. That catch-up waits for it while it is down, as it may be the
+/// answer (nine of the first 40 seeds do, searched when pinned, December
+/// 2026). That catch-up waits for it while it is down, as it may be the
 /// only one that knows the hold's voters (docs/protocol.md, section 9.5,
 /// catching up), so the next worker cannot get the hold and says so,
 /// naming the holder. Once the holder is back, the next worker catches up,
 /// and the holder, ranked first, gets the hold back under a newer epoch.
 #[test]
 fn a_holder_cut_off_before_the_next_caught_up_holds_succession_up_until_it_is_back() {
-    let (seed, size) = (0, 5);
+    let (seed, size) = (3, 5);
     let world = World::new(seed);
     let group = Group::new(seed, &world);
     world.run(async move {
