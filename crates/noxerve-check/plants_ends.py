@@ -4,14 +4,16 @@ whose task is dropped before it ends, and the functions of a worker's
 callables dropped under their own lock, a run of the simulated world that
 goes on past the bound of its trace, and two waits of a worker that leaves
 that would end on nothing, a link with no member that waits for a verdict
-and a goodbye that outlives its failed dials. Each check runs through
-fails.sh, so that a plant that does not build fails as itself and not as
-found.
+and a goodbye that outlives its failed dials, and a sink of the jobs
+challenge that wakes nobody, so that its test, which waits on that news
+and looks at no clock, gives up. Each check runs through fails.sh, so
+that a plant that does not build fails as itself and not as found.
 """
 
 from plants_paths import FAILS
 
 RUNTIME = "crates/noxerve-runtime/src/"
+CHALLENGES = "examples/challenges/"
 
 
 def on(name):
@@ -88,6 +90,15 @@ PLANTS = {
             f"            if let Some(told) = full.filter(|_| !{on('runs-past-the-trace-bound')}) {{\n",
         )
     ],
+    "sink-wakes-nobody": [
+        (
+            CHALLENGES + "src/jobs.rs",
+            "        self.news.notify_waiters();\n",
+            "        if !noxerve_runtime::planted(\"sink-wakes-nobody\") {\n"
+            "            self.news.notify_waiters();\n"
+            "        }\n",
+        )
+    ],
 }
 
 TESTS = {}
@@ -112,4 +123,6 @@ CHECKS = {
     "runs-past-the-trace-bound": FAILS
     + "-p noxerve-runtime --lib "
     "sim::trace::tests::a_run_whose_test_goes_on_fails_at_the_bound_of_its_trace -- --exact",
+    "sink-wakes-nobody": FAILS
+    + "-p noxerve-example-challenges --test jobs every_job_is_done_once_in_effect -- --exact",
 }

@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex};
 
 use noxerve_runtime::watch::Change;
 use noxerve_runtime::{Event, Failure, Functions, Law, Reply, Value, Worker, WorkerBuilder};
+use tokio::sync::Notify;
 
 /// The map that holds jobs and what is done.
 pub const JOBS: &str = "jobs";
@@ -48,6 +49,8 @@ pub struct Sink {
     pub taken: BTreeMap<String, u64>,
     /// Effects offered again for a job already taken, and refused.
     pub repeats: usize,
+    /// Wakes whoever waits on an effect offered.
+    pub news: Arc<Notify>,
 }
 
 impl Sink {
@@ -58,6 +61,7 @@ impl Sink {
         } else {
             self.taken.insert(id.to_string(), worker);
         }
+        self.news.notify_waiters();
     }
 }
 
