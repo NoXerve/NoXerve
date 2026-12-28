@@ -135,12 +135,15 @@ pub(super) fn trust_of(j: &Json) -> TrustSet {
     trust
 }
 
+/// (name, the set's epoch, its floors, the scope, whether it may leave)
+type Lift<'a> = (&'a str, u64, Vec<(&'a str, u64)>, Revoked, bool);
+
 /// Whether a revoked id may leave a trust set, by hand, as (name, the set's
 /// epoch, its floors, the scope, whether it may leave).
 pub(super) fn lifts() -> Json {
     const LARGEST: u64 = i64::MAX as u64;
     let carol = || scope("carol", 3, 7);
-    let cases: Vec<(&str, u64, Vec<(&str, u64)>, Revoked, bool)> = vec![
+    let cases: Vec<Lift> = vec![
         ("nothing refuses it", 7, vec![], carol(), false),
         (
             "its subject's floor at its subject epoch",
