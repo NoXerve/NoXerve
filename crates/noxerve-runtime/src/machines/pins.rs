@@ -632,7 +632,13 @@ impl Pins {
     fn ask_for_all(&mut self, out: &mut Vec<Output>) {
         self.all = true;
         self.heard.clear();
-        self.answers.retain(|_, a| a.lost);
+        let dropped: Vec<WorkerId> = (self.answers.iter())
+            .filter(|(_, a)| !a.lost)
+            .map(|(&w, _)| w)
+            .collect();
+        for worker in dropped {
+            self.drop_answer(worker);
+        }
         if let Some(c) = self.catch_up.as_mut()
             && let Some(pending) = c.pending.as_mut()
         {
@@ -803,7 +809,7 @@ impl Machine for Pins {
             }
             Input::Gone(worker) => {
                 self.newcomers.remove(&worker);
-                self.answers.remove(&worker);
+                self.drop_answer(worker);
                 self.pushes.remove(&worker);
                 self.lists_gone(worker);
                 if self.declares
@@ -866,7 +872,7 @@ impl Machine for Pins {
                     && let Some(pending) = c.pending.as_mut()
                 {
                     self.heard.remove(&worker);
-                    self.answers.remove(&worker);
+                    self.drop_answer(worker);
                     if pending.insert(worker) {
                         c.again.insert(worker);
                         self.awaited_grew.0.push(worker);

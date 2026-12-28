@@ -34,8 +34,11 @@ impl Pins {
         }
         if lost && !lost_too {
             // It pushes its answer, from the start, once it caught up.
-            self.answers.remove(&from);
+            self.drop_answer(from);
             return;
+        }
+        if self.answers.get(&from).is_some_and(|a| a.start < start) {
+            self.drop_answer(from);
         }
         let answer = self.answers.entry(from).or_default();
         if answer.start < start {

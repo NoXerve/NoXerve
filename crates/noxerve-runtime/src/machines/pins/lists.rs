@@ -195,6 +195,23 @@ impl Pins {
         self.learned(out);
     }
 
+    /// Forgets the answer of `worker`, and that it waits for any list: it
+    /// went, or another takes its place. A list fetched for it alone is
+    /// still fetched, and counts for any answer that gives it later.
+    pub(super) fn drop_answer(&mut self, worker: WorkerId) {
+        let Some(answer) = self.answers.remove(&worker) else {
+            return;
+        };
+        for need in &answer.needs {
+            if let Some(waiting) = self.waiting.get_mut(need) {
+                waiting.remove(&worker);
+                if waiting.is_empty() {
+                    self.waiting.remove(need);
+                }
+            }
+        }
+    }
+
     /// Fetches the list `need` from `worker`, unless it fetches it already,
     /// or its first view is not complete yet.
     fn want(&mut self, need: (List, Digest), worker: WorkerId) {
@@ -313,7 +330,11 @@ impl Pins {
 
     /// Takes the ranges `r` that `from` named of its list `list`, whose
     /// own copy here is `own`, taking in the keys each part names with
-    /// `take` before the next part.
+    /// `take` before the next part. Two lists fetched from one worker may
+    /// have one digest by now, as one whose universe grew is fetched at
+    /// what it is now: the reply goes to each, as it cannot tell which
+    /// asked, and a range one of them did not ask about changes nothing
+    /// there.
     #[allow(clippy::too_many_arguments)]
     fn take_ranges<K: Key>(
         &mut self,
@@ -325,13 +346,34 @@ impl Pins {
         known: &mut Vec<(List, Digest)>,
         out: &mut Vec<Output>,
     ) {
-        let fetched = (self.wanted.iter())
-            .find(|((l, _), w)| *l == list && w.from == from && w.target == r.of)
-            .map(|(n, _)| *n);
-        let Some(need) = fetched else {
+        let fetched: Vec<(List, Digest)> = (self.wanted.iter())
+            .filter(|((l, _), w)| *l == list && w.from == from && w.target == r.of)
+            .map(|(n, _)| *n)
+            .collect();
+        for need in fetched {
+            self.take_ranges_of(need, from, r.clone(), own, &take, known, out);
+        }
+    }
+
+    /// Takes the ranges `r` for the list `need`, as
+    /// [`take_ranges`](Self::take_ranges) does.
+    #[allow(clippy::too_many_arguments)]
+    fn take_ranges_of<K: Key>(
+        &mut self,
+        need: (List, Digest),
+        from: WorkerId,
+        r: Ranges<K>,
+        own: fn(&Pins) -> &Tree<K>,
+        take: &impl Fn(&mut Pins, Vec<K>, &mut Vec<Output>),
+        known: &mut Vec<(List, Digest)>,
+        out: &mut Vec<Output>,
+    ) {
+        let list = need.0;
+        // Taking the keys of the one before may have made this list one
+        // this worker has.
+        let Some(mut wanted) = self.wanted.remove(&need) else {
             return;
         };
-        let mut wanted = self.wanted.remove(&need).expect("a list fetched");
         let mut changed = r.now != r.of;
         if !changed {
             for (range, part) in r.parts {
@@ -374,7 +416,7 @@ impl Pins {
             // gave its digest.
             List::View => {
                 if (self.answers.get(&from)).is_some_and(|a| a.needs.contains(&need)) {
-                    self.answers.remove(&from);
+                    self.drop_answer(from);
                     self.ask_each([from].iter(), out);
                 }
                 wanted.fetch.again();
