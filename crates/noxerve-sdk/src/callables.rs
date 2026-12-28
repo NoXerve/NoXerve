@@ -3,24 +3,28 @@
 //! A callable handle names this worker and a local id. The runtime library
 //! routes every call of the handle back here, to level 2's async
 //! `callables.invoke`, which [`#[noxerve::service]`](crate::service)
-//! implements with [`invoke`]: it runs the closure registered under that
+//! implements with [`invoke`]. That runs the closure registered under the
 //! id. When no handle to an id remains anywhere, the host calls
 //! `callables.drop` and the closure is freed.
 //!
 //! A closure is async, so it may make calls and invoke callables, and its
 //! worker runs its other calls while it waits. Only the `async` before its
-//! parameters is new:
+//! parameters and the `.await` after an invocation are new, and no type
+//! needs naming.
 //!
 //! ```ignore
-//! // Before: a closure that could not wait.
-//! noxerve::callables::new(|_args| {
+//! // Before, a closure that could not wait, and an invocation that held
+//! // the worker until it returned.
+//! let greeter = noxerve::callables::new(|_args| {
 //!     noxerve::Payload::encode(&noxerve::Value::Text("hello".into()))
-//! })
+//! });
+//! let answer = self.invoke(&greeter, args)?;
 //!
 //! // Now.
-//! noxerve::callables::new(async |_args| {
+//! let greeter = noxerve::callables::new(async |_args| {
 //!     noxerve::Payload::encode(&noxerve::Value::Text("hello".into()))
-//! })
+//! });
+//! let answer = self.invoke(&greeter, args).await?;
 //! ```
 //!
 //! A function that changes something calls a handle with
@@ -44,8 +48,8 @@ use crate::__private::platform::call as host;
 use crate::payload::{payload_from_wit, payload_to_wit};
 use crate::{Callable, Error, Payload};
 
-/// What a closure gives when it runs: its answer, once it has waited on
-/// what it calls.
+/// What a closure gives when it runs, which is its answer once it has
+/// waited on what it calls.
 type Running = Pin<Box<dyn Future<Output = Result<Payload, Error>>>>;
 
 type Function = Rc<dyn Fn(Payload) -> Running>;
@@ -90,7 +94,8 @@ pub fn new(f: impl AsyncFn(Payload) -> Result<Payload, Error> + 'static) -> Call
 /// Runs the closure registered under `local_id`. This is the platform's
 /// `callables.invoke`; [`#[noxerve::service]`](crate::service) wires it up.
 pub async fn invoke(local_id: u64, args: Payload) -> Result<Payload, Error> {
-    // Release the registry before running: the closure may register more.
+    // Release the registry before running, since the closure may register
+    // more.
     let f = REGISTRY.with_borrow(|r| r.functions.get(&local_id).cloned());
     let f = f.ok_or_else(|| Error::NotFound(format!("no callable {local_id}")))?;
     f(args).await
@@ -106,8 +111,8 @@ pub async fn call(callable: &Callable, args: Payload) -> Result<Payload, Error> 
     payload_from_wit(reply)
 }
 
-/// [`invoke`] as level 2's export gives it: the value its caller passed,
-/// and the value it answers. [`#[noxerve::service]`](crate::service) wires
+/// [`invoke`] as level 2's export gives it, with the value its caller
+/// passed and the value it answers. [`#[noxerve::service]`](crate::service) wires
 /// it up.
 #[doc(hidden)]
 pub async fn invoke_value(

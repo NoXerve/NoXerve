@@ -132,7 +132,7 @@ impl Guest for Hello {
         let Some(greeter) = reply.callables.first() else {
             return Err(format!("the worker for {key} returned no callable"));
         };
-        let greeting = Hello::invoke(greeter, Payload::encode(&Value::Null)?)?;
+        let greeting = Hello::invoke(greeter, Payload::encode(&Value::Null)?).await?;
         match greeting.decode()? {
             Value::Text(text) => Ok(text),
             other => Err(format!("not a greeting: {other:?}")),
