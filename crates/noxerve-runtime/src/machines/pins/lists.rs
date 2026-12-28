@@ -150,12 +150,14 @@ impl Pins {
         self.asked.len()
     }
 
-    /// The views kept for askers' fetches ([`Input::Answered`]).
+    /// The views kept for askers' fetches ([`Input::Answered`]), for tests.
+    #[cfg(test)]
     pub(crate) fn answered_by(&self) -> impl Iterator<Item = &Tree<WorkerId>> {
         self.answered_by.values()
     }
 
-    /// The view, as a digest tree.
+    /// The view, as a digest tree, for tests.
+    #[cfg(test)]
     pub(crate) fn view_tree(&self) -> &Tree<WorkerId> {
         &self.view_tree
     }
