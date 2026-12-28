@@ -564,4 +564,16 @@ mod tests {
             Err(Error::Invalid(_))
         ));
     }
+
+    /// The host's refusal of a change in a call that reads, passed up with
+    /// `?`, stays definite at level 1, so no caller sends the call again,
+    /// while another refusal is one a later attempt may pass.
+    #[test]
+    fn a_read_only_refusal_passed_up_stays_definite() {
+        use crate::platform::types::Error as One;
+        let passed = One::from(Error::Refused("read-only: `p.f` reads".into()));
+        assert!(matches!(passed, One::Invalid(m) if m.starts_with("read-only: ")));
+        let busy = One::from(Error::Refused("worker at its limit".into()));
+        assert!(matches!(busy, One::Unavailable(m) if m.starts_with("refused: ")));
+    }
 }

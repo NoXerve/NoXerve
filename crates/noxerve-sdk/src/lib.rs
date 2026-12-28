@@ -236,6 +236,9 @@ impl From<Error> for platform::types::Error {
             Error::Invalid(m) => One::Invalid(m),
             Error::Remote(m) => One::Remote(m),
             Error::Cancelled => One::Timeout,
+            // The host's refusal of a change in a call that reads is
+            // definite, so it stays `invalid` and is never sent again.
+            Error::Refused(m) if m.starts_with("read-only: ") => One::Invalid(m),
             Error::Refused(m) => One::Unavailable(format!("refused: {m}")),
             Error::Cycle(path) => One::Unavailable(format!("cycle: {}", path.join(" -> "))),
             Error::Fenced(token) => One::Denied(format!("fenced by token {token}")),

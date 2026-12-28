@@ -502,9 +502,12 @@ impl Hosted {
         stopped: &mut Option<oneshot::Receiver<()>>,
     ) -> Result<Result<(), Failure>, HostError> {
         let (pedigree, root) = self.mesh.begin(None, START, &[]);
+        // Every worker runs `start`, so a change made there would take
+        // effect once per worker: it reads, and the host holds it to that.
         let context = Context {
             pedigree: Some(pedigree),
             path: vec![START.to_string()],
+            reads: true,
             ..Context::default()
         };
         let faults = Mutex::new(Vec::new());

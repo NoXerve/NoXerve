@@ -9,8 +9,10 @@
 //!
 //! A function that changes something calls a handle with
 //! `self.invoke(&callable, args)`, or `Service::invoke` in a service whose
-//! laws are in its manifest. A callable's law is not known, so a function
-//! that reads calls none, and the host refuses it whatever the form. A
+//! laws are in its manifest. A callable runs under the law of the call
+//! that minted it, and the types take the safe side, so a function that
+//! reads calls none, and the host refuses one minted in a call that
+//! changes something, whatever the form. A
 //! handle may name one of this worker's own callables, for instance one
 //! read back from declared state. The host cannot run such a call, because
 //! a component cannot be entered again while it is running, so the SDK

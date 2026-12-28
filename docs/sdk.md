@@ -408,7 +408,7 @@ fn greeter() -> noxerve::Callable {
 
 A closure may register more callables. A callable lives only as long as the worker that created it.
 
-Call a handle with `self.invoke` rather than `callable.call`. A callable's law is not known, so only a function that changes something calls one. `self.invoke` in a function that takes `&self` does not compile, and in a call whose law is `read-only` the host refuses every callable, whatever the form or the language. A worker may hold a handle to one of its own callables, for instance one read back from state. NoXerve cannot run that call, because a component cannot be entered again while it is running. It answers that the callable is the worker's own, and `self.invoke` runs the closure in place. Such a call cannot pass callables in its arguments.
+Call a handle with `self.invoke` rather than `callable.call`. A callable runs under the law of the call that created it, and the types take the safe side, so only a function that changes something calls one. `self.invoke` in a function that takes `&self` does not compile, and in a call whose law is `read-only` the host refuses every callable created in a call that changes something, whatever the form or the language. A worker may hold a handle to one of its own callables, for instance one read back from state. NoXerve cannot run that call, because a component cannot be entered again while it is running. It answers that the callable is the worker's own, and `self.invoke` runs the closure in place. Such a call cannot pass callables in its arguments.
 
 ### Values and payloads
 
