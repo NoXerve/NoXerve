@@ -110,6 +110,10 @@ const KEYS: [(&str, &str); 3] = [
     ("example:pay/billing@1.0.0.charge", "686f726465722d3432"),
 ];
 
+/// A key named by a call that presents a credential, with its function,
+/// the encoded value, and the account, the issuer's key and the subject.
+const ACCOUNT_KEY: (&str, &str, [u8; 32], &str) = ("kv.put", "6577726974652d31", [0x11; 32], "ada");
+
 fn slots() -> Vec<(String, Slot, Vec<u8>)> {
     let k1 = reference::named("noxerve 2026 effect key", "kv.put", &unhex(KEYS[0].1));
     let k2 = reference::named("noxerve 2026 effect key", "kv.put", &unhex(KEYS[1].1));
@@ -227,6 +231,22 @@ fn generate() -> Json {
             })
         })
         .collect();
+    let mut keys = keys;
+    let (function, value, issuer, subject) = ACCOUNT_KEY;
+    let mut rest = unhex(value);
+    rest.extend_from_slice(&issuer);
+    rest.extend_from_slice(&(subject.len() as u64).to_be_bytes());
+    rest.extend_from_slice(subject.as_bytes());
+    let k = reference::named("noxerve 2026 effect key", function, &rest);
+    let slot = reference::slot(&k);
+    keys.push(json!({
+        "function": function,
+        "value": value,
+        "account": { "issuer": hex(&issuer), "subject": subject },
+        "key-hash": hex(&k),
+        "slot": slot,
+        "slot-key": hex(&reference::slot_key(function, slot)),
+    }));
     let args = json!({
         "encoded": hex(b"args"),
         "hash": hex(&reference::hash("noxerve 2026 effect arguments", &[b"args"])),
@@ -250,7 +270,7 @@ fn generate() -> Json {
         .map(|(name, _, bytes)| json!({ "name": name, "bytes": hex(&bytes) }))
         .collect();
     json!({
-        "about": "Effect records (docs/protocol.md, section 9.11). keys: the effect key's hash for a function and the encoded value of its key parameter, the slot it falls in (0 to 1023) and the register key of that slot. args: the hash of a call's encoded arguments. requests: the request id of root (worker 7, incarnation 2, number 40), and of the call of kv.put with encoded arguments \"args\" that it sends. slots: slot values and their bytes; each decodes to itself and encodes to the same bytes. Hex throughout.",
+        "about": "Effect records (docs/protocol.md, section 9.11). keys: the effect key's hash for a function and the encoded value of its key parameter, and for the last the calling account's issuer key and subject, the slot it falls in (0 to 1023) and the register key of that slot. args: the hash of a call's encoded arguments. requests: the request id of root (worker 7, incarnation 2, number 40), and of the call of kv.put with encoded arguments \"args\" that it sends. slots: slot values and their bytes; each decodes to itself and encodes to the same bytes. Hex throughout.",
         "keys": keys,
         "args": args,
         "requests": {
@@ -277,7 +297,15 @@ fn the_crate_matches_the_vectors() {
     assert_eq!(file, generate(), "the reference no longer gives the file");
     for k in file["keys"].as_array().unwrap() {
         let function = k["function"].as_str().unwrap();
-        let hash = effect::key_hash(function, &unhex(k["value"].as_str().unwrap()));
+        let value = unhex(k["value"].as_str().unwrap());
+        let hash = match k.get("account") {
+            None => effect::key_hash(function, &value),
+            Some(a) => {
+                let issuer: [u8; 32] = unhex(a["issuer"].as_str().unwrap()).try_into().unwrap();
+                let subject = a["subject"].as_str().unwrap();
+                effect::key_hash_of(Some((&issuer, subject)), function, &value)
+            }
+        };
         assert_eq!(hex(&hash), k["key-hash"]);
         let slot = effect::slot_of(&hash);
         assert_eq!(slot, k["slot"].as_u64().unwrap());

@@ -825,8 +825,10 @@ impl Exports<'_> {
                 let invoker = super::isolation::account_of(None, peer);
                 // The closure runs under the law of the call that minted
                 // it, and a call that reads invokes only one minted so.
-                let minted = acc.with(|mut a| a.get().minted_reads(local_id));
-                if reads && !minted {
+                let minted = super::renew::reads_of(local_id);
+                let generation = acc.with(|mut a| a.get().generation);
+                let ended = super::renew::local_of(generation, local_id).is_none();
+                if reads && !minted && !ended {
                     let _ = reply.send(Err(Failure::read_only(
                         "the invoking call reads, and this callable was minted in a call that \
                          changes something",
@@ -954,18 +956,16 @@ impl Exports<'_> {
         // A reference to a callable of an instance that ended counts for
         // nothing here.
         let generation = acc.with(|mut a| a.get().generation);
-        let named = local_id;
         let Some(local_id) = super::renew::local_of(generation, local_id) else {
             return Ok(());
         };
         let gone = acc.with(|mut a| {
-            let state = a.get();
-            let count = state.counts.entry(local_id).or_default();
+            let counts = &mut a.get().counts;
+            let count = counts.entry(local_id).or_default();
             *count += i64::from(delta);
             let gone = *count <= 0;
             if gone {
-                state.counts.remove(&local_id);
-                state.minted.remove(&named);
+                counts.remove(&local_id);
             }
             gone
         });

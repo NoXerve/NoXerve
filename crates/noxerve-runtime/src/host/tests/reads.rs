@@ -244,12 +244,14 @@ enum Class {
     Neither,
 }
 
-/// Every function of the platform's imports, at every API level, has a
-/// class, and the host refuses those that change something in a call
-/// that reads. A function added to the interfaces without a class fails
+/// Every function of the platform's own imports, at every API level, has
+/// a class here. A function added to the interfaces without a class fails
 /// this test, and so does a class for a function that no longer exists.
-/// The storage spaces are the host's own `wasi:filesystem`, whose every
-/// change is refused in `SpacesView`, and the rest of WASI only reads.
+/// The test checks the list only. That the host refuses each function of
+/// the classes that change or call, in a call that reads, is checked by
+/// `a_read_only_call_cannot_write` and the tests beside it. The imports of
+/// WASI are not listed, and the storage spaces are covered by
+/// `a_read_only_call_cannot_write_to_its_spaces`.
 #[test]
 fn every_import_has_a_class() {
     use std::collections::BTreeMap;

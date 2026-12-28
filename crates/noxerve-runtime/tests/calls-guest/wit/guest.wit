@@ -22,6 +22,8 @@ interface park {
 /// that calls another gives the elements of its answer as text, or its
 /// failure as `err`.
 interface probe {
+    use noxerve:platform/types@0.1.0.{callable};
+
     record item {
         name: string,
         tags: list<string>,
@@ -100,6 +102,24 @@ interface probe {
     /// level 1's `peer.call-key`, with `args` as its payload's data: the
     /// data of the reply.
     peered: async func(key: list<u8>, args: list<u8>) -> result<list<u8>, string>;
+    /// Law: idempotent. Makes this guest's callable, which calls
+    /// `charge` with the payload data it is invoked with, and calls
+    /// `target(callable, args)` on the worker for `key`.
+    lend: async func(key: list<u8>, target: string, args: list<u8>) -> result<list<string>, string>;
+    /// Law: read-only. As `lend`, from a call that reads.
+    lend-reading: async func(key: list<u8>, target: string, args: list<u8>) -> result<list<string>, string>;
+    /// Law: read-only. Invokes `c` with `args` as its payload data, and gives
+    /// `ran` or the failure.
+    apply: async func(c: callable, args: list<u8>) -> result<string, string>;
+    /// Law: idempotent. As `apply`, from a call that changes something.
+    apply-changing: async func(c: callable, args: list<u8>) -> result<string, string>;
+    /// Law: once. Opens `/data/kept` to append, keeps it, writes `a`,
+    /// waits until the test releases `tag`, writes `c`, and gives what the
+    /// file holds.
+    keep: async func(tag: string) -> result<string, string>;
+    /// Law: read-only. Writes `b` to the file `keep` keeps, and gives
+    /// `b:ok`, or `b:` and the kind of error.
+    scribble: async func() -> string;
 }
 
 world guest {

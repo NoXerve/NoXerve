@@ -2,7 +2,6 @@
 //! calls that run now.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use noxerve_replication::effect::RequestId;
@@ -63,10 +62,6 @@ pub(crate) struct Groups {
     /// deadline of the call they run for, and whose tasks the CPU bound
     /// ends. Level 1 keeps its own rules.
     level_two: bool,
-    /// Whether what runs now reads, kept up to date as the running group
-    /// changes, for what outlives a call and is used in another, such as a
-    /// file stream.
-    reading: Arc<AtomicBool>,
 }
 
 impl Default for Groups {
@@ -85,7 +80,6 @@ impl Groups {
             outside: Running::default(),
             stopping: Arc::new(watch::channel(false).0),
             level_two,
-            reading: Arc::default(),
         }
     }
 
@@ -155,17 +149,6 @@ impl Groups {
         }
     }
 
-    /// Makes [`Groups::reading`] say whether what runs now reads.
-    fn refresh(&mut self) {
-        let reads = self.running().context.reads;
-        self.reading.store(reads, Ordering::Relaxed);
-    }
-
-    /// Whether what runs now reads, shared, for what outlives a call.
-    pub(crate) fn reading(&self) -> Arc<AtomicBool> {
-        self.reading.clone()
-    }
-
     /// How many sends the context of what runs outside a job counts.
     #[cfg(test)]
     pub(crate) fn outside_attempts(&self) -> usize {
@@ -182,22 +165,26 @@ impl TaskGroupHook for Hook {
     }
 
     fn handle_enter(&mut self, id: TaskGroupId) -> wasmtime::Result<()> {
-        let mut groups = self.0.lock().expect("groups lock");
-        groups.current = Some(id);
-        groups.refresh();
+        self.0.lock().expect("groups lock").current = Some(id);
         Ok(())
     }
 
     fn handle_exit(&mut self, _: TaskGroupId) -> wasmtime::Result<()> {
-        let mut groups = self.0.lock().expect("groups lock");
-        groups.current = None;
-        groups.refresh();
+        self.0.lock().expect("groups lock").current = None;
         Ok(())
     }
 
     fn handle_finish(&mut self, id: TaskGroupId) -> wasmtime::Result<()> {
         self.0.lock().expect("groups lock").of.remove(&id);
         Ok(())
+    }
+}
+
+/// What the component runs now reads if its call's law is `read-only`,
+/// asked when a file is written, by a stream kept from any call.
+impl crate::spaces::wasi::Reading for Mutex<Groups> {
+    fn reads(&self) -> bool {
+        self.lock().expect("groups lock").running().context.reads
     }
 }
 
@@ -364,7 +351,6 @@ impl WorkerState {
         };
         let mut groups = self.groups.lock().expect("groups lock");
         groups.of.insert(group, running);
-        groups.refresh();
     }
 
     /// Sets the context of what runs outside a job, and forgets the sends
@@ -375,7 +361,6 @@ impl WorkerState {
             context,
             ..Running::default()
         };
-        groups.refresh();
     }
 }
 

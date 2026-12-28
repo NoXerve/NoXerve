@@ -8,13 +8,15 @@ wit_bindgen::generate!({
     generate_all,
 });
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::io::Write;
 
 use exports::noxerve::platform0_1_0::{callables, holds};
 use exports::noxerve::platform1_2_0::lifecycle;
 use exports::test::calls::probe::{self, Item};
+use noxerve::platform0_1_0::types::{Callable, Error, Payload};
 use noxerve::platform0_1_0::{group, hold};
-use noxerve::platform0_1_0::types::{Error, Payload};
 use noxerve::platform1_2_0::call::Failure;
 use noxerve::platform1_2_0::call::{self, Gather, Route};
 use noxerve::platform1_2_0::values::{Element, Value};
@@ -23,6 +25,47 @@ use test::calls::park;
 /// How long the calls of `lifecycle.start` may take, which have no
 /// deadline to inherit: a minute, in nanoseconds.
 const START_BOUND: u64 = 60_000_000_000;
+
+/// The id of the guest's one callable, which calls `charge`.
+const CHARGER: u64 = 1;
+
+thread_local! {
+    /// The file `keep` keeps open, for later calls to write to.
+    static KEPT: RefCell<Option<std::fs::File>> = const { RefCell::new(None) };
+}
+
+/// Makes the guest's callable in the call that runs now, and calls
+/// `target(callable, args)` on the worker for `key`.
+async fn lend_to(key: Vec<u8>, target: String, args: Vec<u8>) -> Result<Vec<String>, String> {
+    let value = Value {
+        elements: vec![Element::List(2), Element::Callable(0), Element::Bytes(args)],
+        callables: vec![Callable::new(CHARGER)],
+    };
+    answer(call::call(Route::Key(key), target, value, None).await)
+}
+
+/// Invokes `c` with `args`.
+fn apply_to(c: Callable, args: Vec<u8>) -> Result<String, String> {
+    let payload = Payload {
+        data: args,
+        callables: Vec::new(),
+    };
+    c.call(payload)
+        .map(|_| "ran".to_string())
+        .map_err(|e| format!("{e:?}"))
+}
+
+/// Writes `what` to the kept file, and gives `ok`, `none`, or the kind of
+/// error.
+fn write_kept(what: &[u8]) -> String {
+    KEPT.with(
+        |k| match k.borrow_mut().as_mut().map(|f| f.write_all(what)) {
+            None => "none".into(),
+            Some(Ok(())) => "ok".into(),
+            Some(Err(e)) => format!("{:?}", e.kind()),
+        },
+    )
+}
 
 struct Guest;
 
@@ -353,6 +396,46 @@ impl probe::Guest for Guest {
             .map_err(|e| format!("{e:?}"))
     }
 
+    async fn lend(key: Vec<u8>, target: String, args: Vec<u8>) -> Result<Vec<String>, String> {
+        lend_to(key, target, args).await
+    }
+
+    async fn lend_reading(
+        key: Vec<u8>,
+        target: String,
+        args: Vec<u8>,
+    ) -> Result<Vec<String>, String> {
+        lend_to(key, target, args).await
+    }
+
+    async fn apply(c: Callable, args: Vec<u8>) -> Result<String, String> {
+        apply_to(c, args)
+    }
+
+    async fn apply_changing(c: Callable, args: Vec<u8>) -> Result<String, String> {
+        apply_to(c, args)
+    }
+
+    async fn keep(tag: String) -> Result<String, String> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/data/kept")
+            .map_err(|e| format!("open:{:?}", e.kind()))?;
+        KEPT.with(|k| *k.borrow_mut() = Some(file));
+        let first = write_kept(b"a");
+        park::park(tag).await;
+        let last = write_kept(b"c");
+        if (first.as_str(), last.as_str()) != ("ok", "ok") {
+            return Err(format!("a:{first} c:{last}"));
+        }
+        std::fs::read_to_string("/data/kept").map_err(|e| format!("read:{:?}", e.kind()))
+    }
+
+    async fn scribble() -> String {
+        format!("b:{}", write_kept(b"b"))
+    }
+
     async fn within(key: Vec<u8>, tag: String, shorten: u64) -> Result<Vec<String>, String> {
         let a = args(vec![vec![text(&tag)]]);
         match call::call(Route::Key(key), "probe.wait".into(), a, Some(shorten)).await {
@@ -366,7 +449,8 @@ impl lifecycle::Guest for Guest {
     /// When the test asks, waits on the tag `start`, then calls
     /// `whoami("start")` on every worker, this one in place, and notes
     /// each answer. A call without a bound of its own is refused here, and
-    /// so noted. Or, when the test asks, runs on and never waits.
+    /// so noted, and so is the refusal of its call of `charge`. Or, when
+    /// the test asks, runs on and never waits.
     async fn start() -> Result<(), Failure> {
         if park::spinning() {
             park::note("start-spin");
@@ -399,6 +483,13 @@ impl lifecycle::Guest for Guest {
                 Err(e) => park::note(&format!("start-failed:{}", failure(&e))),
             }
         }
+        // `start` reads, so its call of a function that changes something
+        // is refused, and so noted.
+        let a = args(vec![vec![text("start")]]);
+        match call::call(Route::Any, "probe.charge".into(), a, Some(START_BOUND)).await {
+            Ok(_) => park::note("start-charge:answered"),
+            Err(e) => park::note(&format!("start-charge:{}:{}", kind(&e), failure(&e))),
+        }
         Ok(())
     }
 
@@ -406,8 +497,13 @@ impl lifecycle::Guest for Guest {
 }
 
 impl callables::Guest for Guest {
-    fn invoke(_local_id: u64, _args: Payload) -> Result<Payload, Error> {
-        Err(Error::NotFound("this guest makes no callables".into()))
+    /// The guest's one callable calls `charge` with the data it is
+    /// invoked with, which a call that reads may not do.
+    fn invoke(local_id: u64, args: Payload) -> Result<Payload, Error> {
+        if local_id != CHARGER {
+            return Err(Error::NotFound(format!("no callable {local_id}")));
+        }
+        noxerve::platform0_1_0::peer::call_any("probe.charge", args)
     }
 
     fn drop(_local_id: u64) {}

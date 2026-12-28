@@ -30,16 +30,9 @@ impl WasiView for WorkerState {
 }
 
 impl WorkerState {
-    /// Whether this worker's callable `local_id`, as its handles name it,
-    /// was minted only in calls that read. One it never minted counts as
-    /// minted in a call that changes something.
-    pub(super) fn minted_reads(&self, local_id: u64) -> bool {
-        self.minted.get(&local_id).copied().unwrap_or(false)
-    }
-
     /// The worker's `wasi:filesystem`.
     pub(super) fn spaces(&mut self) -> SpacesView<'_> {
-        let reading = self.groups.lock().expect("groups lock").reading();
+        let reading: std::sync::Arc<dyn crate::spaces::wasi::Reading> = self.groups.clone();
         SpacesView {
             ctx: &self.spaces,
             table: &mut self.table,
@@ -115,16 +108,12 @@ impl types::HostCallable for WorkerState {
     async fn new(&mut self, local_id: u64) -> wasmtime::Result<Resource<Handle>> {
         // Its id names this instance, so that a handle to it reaches no
         // callable of a later one.
-        let Some(local_id) = super::renew::mint(self.generation, local_id) else {
+        let reads = self.reads().is_some();
+        let Some(local_id) = super::renew::mint(self.generation, local_id, reads) else {
             return Err(wasmtime::Error::msg(format!(
                 "the callable id {local_id} is past the ids a component may choose"
             )));
         };
-        // A callable minted in a call that reads stays a reader only while
-        // no call that changes something mints it again.
-        let reads = self.reads().is_some();
-        let minted = self.minted.entry(local_id).or_insert(reads);
-        *minted &= reads;
         Ok(self.table.push(Handle::own_uncounted(CallableRef {
             owner: self.me,
             local_id,
@@ -150,17 +139,18 @@ impl types::HostCallable for WorkerState {
         let reading = self.reads();
         let reads = reading.is_some();
         if own {
-            if let Some(function) = reading.filter(|_| !self.minted_reads(name.local_id)) {
+            // A callable of an instance that ended is gone.
+            let Some(local_id) = super::renew::local_of(self.generation, name.local_id) else {
+                return Ok(Err(WitError::NotFound(super::renew::GONE.into())));
+            };
+            let minted = super::renew::reads_of(name.local_id);
+            if let Some(function) = reading.filter(|_| !minted) {
                 let refusal = Failure::read_only(format!(
                     "{function} reads, and this callable was minted in a call that changes \
                      something"
                 ));
                 return Ok(Err(refusal.into()));
             }
-            // A callable of an instance that ended is gone.
-            let Some(local_id) = super::renew::local_of(self.generation, name.local_id) else {
-                return Ok(Err(WitError::NotFound(super::renew::GONE.into())));
-            };
             // The SDK runs its own closure when it sees this answer.
             return Ok(Err(WitError::Invalid(if handles.is_empty() {
                 format!("{OWN_CALLABLE}{local_id}")

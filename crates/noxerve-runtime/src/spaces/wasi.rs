@@ -77,8 +77,22 @@ pub(crate) struct SpacesView<'a> {
     pub table: &'a mut ResourceTable,
     /// Whether what the component runs now reads, so that every change to
     /// a space is refused with `read-only`. A write stream keeps it, and
-    /// checks it at each write, whichever call it was opened in.
-    pub reading: Arc<AtomicBool>,
+    /// asks it at each write, whichever call it was opened in.
+    pub reading: Arc<dyn Reading>,
+}
+
+/// Says whether what the component runs at this moment reads. It is asked
+/// at the moment of each change, never cached, so a stream kept from one
+/// call and written in another sees the law of the call that writes.
+pub(crate) trait Reading: Send + Sync {
+    /// Whether what runs now reads.
+    fn reads(&self) -> bool;
+}
+
+impl Reading for AtomicBool {
+    fn reads(&self) -> bool {
+        self.load(Ordering::Relaxed)
+    }
 }
 
 struct HasSpaces;
@@ -298,7 +312,7 @@ impl SpacesView<'_> {
     /// Refuses a change in a call whose law is `read-only`, which changes
     /// nothing, whatever space it names.
     fn changes(&self) -> FsResult<()> {
-        if self.reading.load(Ordering::Relaxed) {
+        if self.reading.reads() {
             return Err(ErrorCode::ReadOnly.into());
         }
         Ok(())
@@ -748,7 +762,7 @@ struct Writer {
     position: Option<u64>,
     /// Whether what the component runs now reads. A stream kept from a
     /// call that changed something writes nothing in a call that reads.
-    reading: Arc<AtomicBool>,
+    reading: Arc<dyn Reading>,
 }
 
 #[wasmtime_wasi_io::async_trait]
@@ -759,8 +773,11 @@ impl Pollable for Writer {
 
 #[wasmtime_wasi_io::async_trait]
 impl OutputStream for Writer {
+    // Each write runs inside the import that the component calls, while
+    // the call that calls it is the one the host runs, so asking `reading`
+    // here asks the law of the call that writes.
     fn write(&mut self, bytes: Bytes) -> StreamResult<()> {
-        if self.reading.load(Ordering::Relaxed) {
+        if self.reading.reads() {
             return Err(failed(Error::ReadOnly));
         }
         let spaces = &self.opened.spaces;
@@ -814,7 +831,7 @@ mod tests {
                 handle,
             }),
             position: Some(0),
-            reading: reading.clone(),
+            reading: reading.clone() as Arc<dyn Reading>,
         };
         assert!(writer.write(Bytes::from_static(b"ab")).is_ok());
         reading.store(true, Ordering::Relaxed);
