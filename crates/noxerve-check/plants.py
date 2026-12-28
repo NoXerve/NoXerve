@@ -62,7 +62,6 @@ from plants_paths import (
     VERDICT,
     RUNTIME,
     PLACEMENT,
-    ISOLATION,
     TOOL,
     FAILS,
     FAILS_ON_SEED_1,
@@ -71,6 +70,7 @@ from plants_paths import (
     on_runtime,
 )
 import plants_ends
+import plants_host
 import plants_register
 from plants_links import PLANTS as LINK_PLANTS
 from plants_replication import PLANTS as REPLICATION_PLANTS
@@ -502,32 +502,8 @@ PLANTS |= {
     ],
 }
 
-# The host: compiled code private to its account, one service per
-# process, and coarse clocks for its guests (docs/security.md). The tool: nonces used once (the same).
+# The tool uses each nonce once (docs/security.md).
 PLANTS |= {
-    "shared-cache-dir": [
-        (
-            RUNTIME + "host.rs",
-            "noxerve_net::create_private_dir(dir)?;",
-            f"if {on('shared-cache-dir')} {{ std::fs::create_dir_all(dir)?; }} "
-            "else { noxerve_net::create_private_dir(dir)?; }",
-        )
-    ],
-    "two-services-one-host": [
-        (
-            ISOLATION,
-            "if held != service {",
-            f"if held != service && !{on('two-services-one-host')} {{",
-        )
-    ],
-    "fine-clock": [
-        (
-            ISOLATION,
-            "let nanos = d.as_nanos() / step * step;",
-            f"let nanos = if {on('fine-clock')} {{ d.as_nanos() }} "
-            "else { d.as_nanos() / step * step };",
-        )
-    ],
     "nonce-reuse": [
         (
             TOOL + "used.rs",
@@ -727,12 +703,6 @@ CHECKS = {
     "sim::tests::deadlines::a_component_call_ends_by_the_deadline_the_component_gives",
     "waits-past-deadline": FAILS + "-p noxerve-runtime --lib machines::sim::"
     "tests::a_call_that_waits_for_news_that_never_comes_ends_at_its_deadline -- --exact",
-    "shared-cache-dir": FAILS + "-p noxerve-runtime --lib "
-    "host::isolation::tests::the_compiled_code_is_this_accounts_alone -- --exact",
-    "two-services-one-host": FAILS + "-p noxerve-runtime --lib "
-    "host::isolation::tests::a_host_runs_workers_of_one_service_only -- --exact",
-    "fine-clock": FAILS + "-p noxerve-runtime --lib "
-    "host::isolation::tests::a_guest_reads_time_in_steps -- --exact",
     "nonce-reuse": FAILS + "-p cargo-noxerve --test nonces "
     "nonces_that_come_back_are_refused_after_a_restart -- --exact",
     "floor-ignored": FAILS + "-p noxerve-credential --test floors "
@@ -855,6 +825,8 @@ CHECKS |= plants_register.CHECKS
 TESTS |= plants_register.TESTS
 PLANTS |= plants_ends.PLANTS
 CHECKS |= plants_ends.CHECKS
+PLANTS |= plants_host.PLANTS
+CHECKS |= plants_host.CHECKS
 TESTS |= plants_ends.TESTS
 
 SEEDED = [

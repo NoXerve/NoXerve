@@ -8,7 +8,6 @@ mod levels;
 mod renew;
 use noxerve_net::PeerKey;
 use noxerve_pkg::Law;
-use wasmtime::StoreLimitsBuilder;
 use wasmtime::component::Val;
 
 /// The hello component's manifest; the component itself is built from
@@ -26,7 +25,7 @@ fn state_on(mesh: &Arc<Mesh>) -> WorkerState {
         wasi,
         spaces,
         table: ResourceTable::new(),
-        limits: StoreLimitsBuilder::new().build(),
+        limits: crate::host::isolation::Budget::new(usize::MAX),
         me: mesh.me(),
         service: "org.example.component".into(),
         mesh: mesh.clone(),
@@ -37,6 +36,9 @@ fn state_on(mesh: &Arc<Mesh>) -> WorkerState {
         sessions: BTreeMap::new(),
         next_session: 0,
         lends: Default::default(),
+        staging: Arc::new(std::sync::Mutex::new(
+            crate::host::isolation::Staging::of_megabytes(u32::MAX),
+        )),
         generation: 0,
         told: BTreeMap::new(),
     }

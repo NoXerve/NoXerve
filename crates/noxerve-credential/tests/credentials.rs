@@ -607,3 +607,119 @@ proptest! {
         }
     }
 }
+
+/// Alice's credential with `block` appended as its second block.
+fn with_block(block: BlockBuilder) -> Credential {
+    let token = UnverifiedBiscuit::from(alice().to_bytes()).unwrap();
+    Credential::from_bytes(&token.append(block).unwrap().to_vec().unwrap()).unwrap()
+}
+
+/// Alice's credential with a third-party block appended, signed by the key
+/// with secret `[9; 32]`.
+fn with_third_party_block(block: BlockBuilder) -> Credential {
+    let token = UnverifiedBiscuit::from(alice().to_bytes()).unwrap();
+    let external = PrivateKey::from_bytes(&[9; 32], Algorithm::Ed25519).unwrap();
+    let signed = token
+        .third_party_request()
+        .unwrap()
+        .create_block(&external, block)
+        .unwrap();
+    let bytes = token
+        .append_third_party(&signed.serialize().unwrap())
+        .unwrap()
+        .to_vec()
+        .unwrap();
+    Credential::from_bytes(&bytes).unwrap()
+}
+
+/// `ed25519/` and the hex of a public key, as Datalog names a key.
+fn datalog_key(seed: u8) -> String {
+    let key = SigningKey::from_seed(&[seed; 32]).public_key();
+    let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    format!("ed25519/{hex}")
+}
+
+const SCOPES: BlockFeatures = BlockFeatures {
+    trust_scopes: true,
+    public_keys: false,
+    external_signature: false,
+};
+
+#[test]
+fn issued_and_attenuated_blocks_are_plain() {
+    let c = alice()
+        .attenuate(&Restrictions::none().read_only().epoch(EPOCH))
+        .unwrap();
+    assert_eq!(c.block_features(0), Some(BlockFeatures::default()));
+    assert_eq!(c.block_features(1), Some(BlockFeatures::default()));
+    assert_eq!(c.block_features(2), None);
+    assert!(!BlockFeatures::default().any());
+
+    // Facts, rules and checks with no scope are plain too.
+    let block = BlockBuilder::new()
+        .code(r#"right("x"); allowed($x) <- right($x); check if right("x");"#)
+        .unwrap();
+    let c = with_block(block);
+    assert_eq!(c.block_features(1), Some(BlockFeatures::default()));
+}
+
+#[test]
+fn block_features_find_scopes_without_keys() {
+    for block in [
+        BlockBuilder::new()
+            .code(r#"check if right("x") trusting previous;"#)
+            .unwrap(),
+        BlockBuilder::new()
+            .code(r#"allowed($x) <- right($x) trusting authority;"#)
+            .unwrap(),
+        BlockBuilder::new()
+            .code(r#"check if right("x");"#)
+            .unwrap()
+            .scope(biscuit_auth::builder::Scope::Previous),
+    ] {
+        let c = with_block(block);
+        assert_eq!(c.block_features(0), Some(BlockFeatures::default()));
+        assert_eq!(c.block_features(1), Some(SCOPES));
+        assert!(SCOPES.any());
+    }
+}
+
+#[test]
+fn block_features_find_trusted_keys() {
+    let code = format!(r#"check if right("x") trusting {};"#, datalog_key(9));
+    let c = with_block(BlockBuilder::new().code(&code).unwrap());
+    let keys = BlockFeatures {
+        public_keys: true,
+        ..SCOPES
+    };
+    assert_eq!(c.block_features(0), Some(BlockFeatures::default()));
+    assert_eq!(c.block_features(1), Some(keys));
+}
+
+#[test]
+fn block_features_find_external_signatures() {
+    let signed = BlockFeatures {
+        external_signature: true,
+        ..BlockFeatures::default()
+    };
+    let c = with_third_party_block(BlockBuilder::new().code(r#"right("x");"#).unwrap());
+    assert_eq!(c.block_features(0), Some(BlockFeatures::default()));
+    assert_eq!(c.block_features(1), Some(signed));
+    assert!(signed.any());
+
+    // A third-party block can trust keys as well.
+    let code = format!(r#"check if right("y") trusting {};"#, datalog_key(10));
+    let c = with_third_party_block(BlockBuilder::new().code(&code).unwrap());
+    assert_eq!(
+        c.block_features(1),
+        Some(BlockFeatures {
+            trust_scopes: true,
+            public_keys: true,
+            external_signature: true,
+        })
+    );
+
+    // Later blocks are read on their own.
+    let c = c.attenuate(&Restrictions::none().read_only()).unwrap();
+    assert_eq!(c.block_features(2), Some(BlockFeatures::default()));
+}

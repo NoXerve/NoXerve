@@ -204,6 +204,8 @@ pub(crate) enum Job {
         local: Option<noxerve_net::LocalPeer>,
         /// Who made the call, as its credential says.
         caller: Option<std::sync::Arc<crate::credentials::Caller>>,
+        /// The peer its link proved, for a call that came on a link.
+        peer: Option<noxerve_net::PeerId>,
         /// Its request id, root and mark: the calls it makes are its
         /// children.
         pedigree: Option<crate::pedigree::Pedigree>,
@@ -224,6 +226,9 @@ pub(crate) enum Job {
         args: Value,
         /// The callables the argument refers to.
         handles: Vec<Handle>,
+        /// The peer that sent the invocation on its link, for one that
+        /// came on a link.
+        peer: Option<noxerve_net::PeerId>,
         /// Its request id, root and mark: the calls the callable makes are
         /// its children.
         pedigree: Pedigree,
