@@ -121,8 +121,12 @@ fn a_member_that_could_not_be_dialled_is_dialled_again_from_the_next_round() {
             let relayed = one.mesh().pooled_link(five).unwrap();
             assert!(relayed.via.is_some(), "seed {seed}");
             // The direct dial failed: the event, not the mark, which the
-            // next round may have cleared already.
-            assert!(one.mesh().was_unlinked(five), "seed {seed}");
+            // next round may have cleared already. A relayed link may carry
+            // the call before the dial ends, which then runs to its end.
+            let mesh = one.mesh().clone();
+            group
+                .until("the dial fails", || mesh.was_unlinked(five))
+                .await;
 
             group.world.heal(1, 5);
             group.rounds_of(1, 1).await;
