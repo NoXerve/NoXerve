@@ -159,6 +159,12 @@ async fn a_dial_that_hangs_holds_up_no_path_a_worker_holds() {
 /// that never starts fails the test rather than holding it up.
 async fn call_past_a_hung_dial(s: &Member, d: &Member) -> Vec<(u64, u64)> {
     let (mesh, to) = (s.worker.mesh(), d.worker.id());
+    // A relayed open under way, begun before what is counted, would give
+    // the call its link: it ends first, as rounds go by.
+    let mut rounds = mesh.rounds();
+    while mesh.opens_relayed(to) {
+        assert!(rounds.changed().await.is_ok(), "s left");
+    }
     let before = mesh.begun_beside(to).len();
     // Every link S holds to D closes, pooled or not, so that the call
     // finds none open.
@@ -167,7 +173,6 @@ async fn call_past_a_hung_dial(s: &Member, d: &Member) -> Vec<(u64, u64)> {
         early.gone().await;
     }
     assert!(mesh.dials(to), "S gave up dialling D before the call");
-    let mut rounds = mesh.rounds();
     let called = *rounds.borrow_and_update();
     let call = whoami(s, d);
     tokio::pin!(call);
@@ -188,7 +193,11 @@ async fn call_past_a_hung_dial(s: &Member, d: &Member) -> Vec<(u64, u64)> {
     let link = pooled(s, d).expect("a pooled link to d");
     assert!(link.relayed, "the hung dial opened a link");
     let begun = mesh.begun_beside(to).split_off(before);
-    assert!(!begun.is_empty(), "no relayed open began beside a dial");
+    assert!(
+        !begun.is_empty(),
+        "no relayed open began beside a dial since the count of {before}: {:?}",
+        mesh.begun_beside(to)
+    );
     begun
 }
 

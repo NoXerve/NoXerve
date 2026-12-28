@@ -298,6 +298,11 @@ impl Mesh {
             .collect()
     }
 
+    /// Whether a relayed open to member `id` is under way (tests only).
+    pub(crate) fn opens_relayed(&self, id: WorkerId) -> bool {
+        (self.relays.attempts.lock().expect("attempts lock")).contains_key(&id)
+    }
+
     /// Whether a call to member `id` would dial it now, beside a relayed
     /// open, rather than open a relayed link at once (tests only).
     pub(crate) fn dials(&self, id: WorkerId) -> bool {
