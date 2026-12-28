@@ -111,14 +111,12 @@ async fn a_read_only_call_cannot_write() {
         .unwrap();
     assert!(r.as_ref().is_err_and(refused), "{r:?}");
 
-    // A callable runs under the law of the call that minted it. One that
-    // no call that reads minted is refused, even the component's own, and
-    // one minted here, in a call that reads, is not, since the host hands it to
-    // the SDK, which runs it in place.
-    let own = types::HostCallable::new(s, 5).await.unwrap();
+    // A callable runs under the law of the call that minted it, which its
+    // id carries. One minted in a call that changes something is refused,
+    // even the component's own, and one minted here, in a call that reads,
+    // is not, since the host hands it to the SDK, which runs it in place.
     s.set_outside(tasks::Context::default());
-    let mint = types::HostCallable::new(s, 5).await.unwrap();
-    s.table.delete(mint).unwrap();
+    let own = types::HostCallable::new(s, 5).await.unwrap();
     s.set_outside(tasks::Context {
         path: vec!["greet.relay".into()],
         reads: true,
