@@ -187,8 +187,10 @@ jobs:
     if: ${{ !cancelled() && needs.pick.result != 'failure' && (!inputs.only || contains(fromJSON(needs.pick.outputs.jobs), 'check')) }}
     runs-on: ${{ matrix.os }}
     # Intel Mac runners are slower: their first run reached 30 minutes
-    # during the tests, after 7 minutes of clippy.
-    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 90 || 30 }}
+    # during the tests, after 7 minutes of clippy. On Linux, a run of a
+    # branch took 29 minutes, and one more ran out at 30 in the end-to-end
+    # tests, all passed so far, as the hold model's checks grew.
+    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 90 || 40 }}
     strategy:
       # One OS failing should not hide the others' results.
       fail-fast: false

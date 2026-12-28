@@ -116,6 +116,18 @@ fn a_free_voter_names_a_better_waiter_in_place_of_the_one_it_named() {
             ..
         }
     ));
+    let (told, reply) = v.due().expect("30 hears that 9 holds again");
+    assert_eq!(told, 30);
+    assert!(
+        matches!(
+            reply,
+            HoldReply::PreVote {
+                refusal: Some(Refusal::Held { holder: 9 }),
+                ..
+            }
+        ),
+        "{reply:?}"
+    );
     assert_eq!(v.due(), None, "9 holds");
     let release = HoldRequest::Release {
         round: r(2),
