@@ -102,7 +102,7 @@ CHECKS = {
     "no-reask-on-close": FAILS + "-p noxerve-runtime --lib -- --exact "
     "sim::tests::holds::an_attempt_reaches_voters_through_another_worker",
     "drops-a-reply-for-a-let-go-answer": FAILS + "-p noxerve-runtime --lib -- --exact "
-    "sim::tests::entries::a_worker_whose_member_is_gone_for_good_goes_on_once_it_is_replaced",
+    "machines::pins::tests::lists::a_reply_for_an_answer_let_go_counts",
     "leaves-owing-an-answer": FAILS + "-p noxerve-runtime --lib -- --exact "
     "sim::tests::leaves::a_worker_that_owes_a_catch_up_its_answer_leaves_with_no_goodbye",
     "forgets-a-failed-store": FAILS + "-p noxerve-runtime --lib -- --exact "

@@ -35,3 +35,29 @@ fn each_list_digest_is_that_of_its_workers() {
     let losses = loss_tree_of([(4, 3), (5, 1)]);
     assert_eq!(m.own_digest(List::Losses), losses.digest());
 }
+
+/// A reply of lists ends the question it answers, also once the answer
+/// that asked was let go, as when a worker that lost its state asks
+/// everyone again: the list it brings counts for the answer given again,
+/// and the workers in it are asked. Dropped, the question would stay open,
+/// and the answer given again would wait on it for ever.
+#[test]
+fn a_reply_for_an_answer_let_go_counts() {
+    let seen = [1, 2, 3, 4];
+    let mut m = Pins::new(1, 7);
+    m.restore([2, 3], true);
+    let mut out = Vec::new();
+    m.step(Input::View(vec![1, 2, 3]), &mut out);
+    m.step(Input::Complete, &mut out);
+    m.step(catch_up(vec![], true), &mut out);
+    out.clear();
+    m.step(answer(2, &seen, true), &mut out);
+    assert_eq!(names(&out), [2]);
+    // Worker 3 lost its state too: worker 1 asks everyone again, and lets
+    // worker 2's answer go.
+    m.step(lost_too(3, &[1, 2, 3]), &mut out);
+    assert!(asks(&out).contains(&2), "{out:?}");
+    out.clear();
+    m.step(workers(&m, 2, &seen), &mut out);
+    assert_eq!(asks(&out), [4]);
+}
