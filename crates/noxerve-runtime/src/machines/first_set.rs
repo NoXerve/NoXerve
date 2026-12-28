@@ -619,6 +619,12 @@ impl World {
                         complete: n.pins.answers_in_full(from),
                     },
                 };
+                // Its asker may fetch that view after this worker's
+                // changed, as the runtime keeps it.
+                if let Answer::Pins { knows, .. } = &answer {
+                    let (asker, view) = (from, knows.view);
+                    w.input(to, Input::Answered { asker, view });
+                }
                 w.net.insert((to, from, answer));
             }
             Step::AskWorkers { from, to } => {

@@ -300,6 +300,41 @@ impl<K: Key> Tree<K> {
         tree
     }
 
+    /// How many nodes `trees` hold that `base` does not, each counted once
+    /// however many of them hold it: what keeping them beside `base` costs.
+    /// A copy shares every node; a copy that `base` moved on from since
+    /// holds only the nodes that the changes rebuilt.
+    pub fn nodes_beside<'a>(trees: impl IntoIterator<Item = &'a Tree<K>>, base: &Tree<K>) -> usize
+    where
+        K: 'a,
+    {
+        fn walk<K>(node: &Arc<Node<K>>, skip: &BTreeSet<usize>, seen: &mut BTreeSet<usize>) {
+            let at = Arc::as_ptr(node) as usize;
+            if skip.contains(&at) || !seen.insert(at) {
+                return;
+            }
+            if let Node::Inner { halves, .. } = &**node {
+                halves.iter().for_each(|h| walk(h, skip, seen));
+            }
+        }
+        let mut shared = BTreeSet::new();
+        if let Some(root) = &base.root {
+            walk(root, &BTreeSet::new(), &mut shared);
+        }
+        let mut beside = BTreeSet::new();
+        for tree in trees {
+            if let Some(root) = &tree.root {
+                walk(root, &shared, &mut beside);
+            }
+        }
+        beside.len()
+    }
+
+    /// The bytes one node takes, with the counts of its `Arc`.
+    pub fn node_bytes() -> usize {
+        std::mem::size_of::<Node<K>>() + 2 * std::mem::size_of::<usize>()
+    }
+
     /// Removes `key`; whether it was there.
     pub fn remove(&mut self, key: &K) -> bool {
         let path = self.path(key);

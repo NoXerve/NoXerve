@@ -1,8 +1,8 @@
 """The bugs that plants.py plants in the lists that workers name to each
 other, each with the check that must find it: a catch-up that asks too
 few, or only those placement ranks first, an answer counted before its
-list is taken in, digest trees that keep what is no longer so, and a
-replica that takes the set an epoch request names as the key's own.
+list is taken in, digest trees that keep what is no longer so, a view
+served as it is now instead of as an answer named it, and a replica that takes the set an epoch request names as the key's own.
 Each check runs through fails.sh, so that a plant that does not build
 fails as itself and not as found.
 """
@@ -109,6 +109,22 @@ PLANTS = {
             "                    }\n",
         )
     ],
+    # A worker that answered serves its asker's fetch of the view from the
+    # view its answer named, kept until the asker's next answer or its
+    # link closes (docs/protocol.md, section 9.5). Here it serves the view
+    # as it is by then, so a view that grew meanwhile makes the asker let
+    # the answer go and ask for the pins again.
+    "serves-the-live-view": [
+        (
+            LISTS,
+            "                Some(by) if by.digest() == asked.of => ranges_of(by, asked),\n",
+            "                Some(by)\n"
+            f"                    if by.digest() == asked.of && !{on_runtime('serves-the-live-view')} =>\n"
+            "                {\n"
+            "                    ranges_of(by, asked)\n"
+            "                }\n",
+        )
+    ],
     # The set an epoch request names chooses which losses a replica that
     # does not know the key's set names, and nothing else (docs/protocol.md,
     # section 9.5). Taken as the key's set, a request that names a wrong
@@ -134,6 +150,9 @@ CHECKS = {
     "asks-only-placement": FOUR,
     "keeps-a-replaced-loss": FAILS + "-p noxerve-runtime --lib -- --exact "
     "machines::pins::tests::lists::each_list_digest_is_that_of_its_workers",
+    "serves-the-live-view": FAILS + "-p noxerve-runtime --lib -- --exact "
+    "machines::pins::tests::lists::"
+    "a_fetch_after_the_answerer_s_view_grew_takes_the_view_answered_by",
     "adopts-the-asked-set": FAILS + "-p noxerve-runtime --lib -- --exact "
     "replicas::epoch_set_tests::the_set_an_epoch_request_names_changes_no_replica",
 }

@@ -61,3 +61,53 @@ fn a_reply_for_an_answer_let_go_counts() {
     m.step(workers(&m, 2, &seen), &mut out);
     assert_eq!(asks(&out), [4]);
 }
+
+/// A worker that answered keeps the view its answer named for the asker's
+/// fetch, so a view that grew after the answer is not another one: the
+/// asker learns the view the pins were picked by, asks the workers in it,
+/// and does not ask again for the pins. Served from the view as it is by
+/// then, the fetch would find a view that changed, and the asker would
+/// let the answer go and ask for it again.
+#[test]
+fn a_fetch_after_the_answerer_s_view_grew_takes_the_view_answered_by() {
+    let mut a = Pins::new(2, 7);
+    let mut out = Vec::new();
+    a.step(Input::View(vec![2, 3, 4]), &mut out);
+    let knows = a.digests(1, loss_tree_of([]).digest());
+    let view = knows.view;
+    a.step(Input::Answered { asker: 1, view }, &mut out);
+    let mut m = Pins::new(1, 7);
+    m.restore([2], true);
+    m.step(Input::View(vec![1, 2]), &mut out);
+    m.step(Input::Complete, &mut out);
+    m.step(catch_up(vec![2], false), &mut out);
+    out.clear();
+    let answer = Input::Listed {
+        id: 7,
+        from: 2,
+        start: 1,
+        after: None,
+        pins: vec![],
+        more: false,
+        knows,
+        complete: true,
+        lost: false,
+    };
+    m.step(answer, &mut out);
+    assert_eq!(names(&out), [2]);
+    // Worker 5 joins worker 2's view before the fetch comes.
+    a.step(Input::View(vec![2, 3, 4, 5]), &mut out);
+    out.clear();
+    let (universe, view, _) = m.lists_asked(2);
+    let reply = Input::Workers {
+        id: 7,
+        from: 2,
+        universe: universe.map(|u| a.ranges(List::Universe, 1, &u)),
+        view: view.map(|v| a.ranges(List::View, 1, &v)),
+        losses: None,
+    };
+    m.step(reply, &mut out);
+    let asked = asks(&out);
+    assert!(!asked.contains(&2), "asked again: {out:?}");
+    assert!(asked.contains(&3) && asked.contains(&4), "{out:?}");
+}

@@ -639,8 +639,11 @@ impl Replicas {
                 true => this.kept.keep(asker, &link, next),
                 false => this.kept.forget(asker),
             }
+            let view = knows.view;
             let answer = part.answer(question.id, question.after, knows, lost, waits, nearby);
             let _ = link.post(&Frame::Pins(answer));
+            // Its asker may fetch that view after this worker's changed.
+            mesh.step_pins(pins::Input::Answered { asker, view });
             if incomplete {
                 // A question's id is the start of its asker.
                 let start = question.id;
@@ -660,15 +663,17 @@ impl Replicas {
     /// again, as for a store of the workers known that failed and is tried
     /// again. The asker asks again as a link opens or closes, as to this
     /// worker's next start.
-    fn cannot_answer(mesh: &Mesh, link: &Link, question: &Question) {
+    fn cannot_answer(mesh: &Arc<Mesh>, link: &Link, question: &Question) {
         let asker = link.worker;
         mesh.state.kept.forget(asker);
         let losses = mesh.state.losses_digest();
         let knows = mesh.pins(|p| p.digests(asker, losses));
         let lost = mesh.state.is_amnesic();
         let after = question.after.clone();
+        let view = knows.view;
         let answer = Part::default().answer(question.id, after, knows, lost, true, None);
         let _ = link.post(&Frame::Pins(answer));
+        mesh.step_pins(pins::Input::Answered { asker, view });
     }
 
     /// Answers again the question of `asker` whose answer was not

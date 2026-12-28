@@ -629,6 +629,7 @@ fn counted_in(members: u64, seed: u64, part: Part) -> Map<String, Json> {
             costs.insert(forms::FORMS.into(), forms);
             group.holds().await;
             costs.extend(group.means());
+            costs.insert(forms::JOINS.into(), group.joins().await);
             told();
             return costs;
         }

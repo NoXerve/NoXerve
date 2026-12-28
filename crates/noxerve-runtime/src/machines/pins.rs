@@ -145,6 +145,16 @@ pub(crate) enum Input {
     /// A worker asked for a listing. Given before the pins the answer names
     /// are read.
     Asked(WorkerId),
+    /// This worker answered `asker`, naming the view `view` (the digest of
+    /// its view with the asker) as the one its pins were picked by. While
+    /// that is its view still, it keeps that view for the asker's fetch
+    /// ([`Pins::ranges`]).
+    Answered {
+        /// Who asked.
+        asker: WorkerId,
+        /// The view the answer named.
+        view: Digest,
+    },
     /// The last link to this worker closed.
     Gone(WorkerId),
     /// This worker left on purpose, and its leave handed over what only
@@ -414,6 +424,12 @@ pub(crate) struct Pins {
     /// ([`Input::Incomplete`]), with the start that asked, and whether that
     /// waits for its catch-up.
     pushes: BTreeMap<WorkerId, (Incarnation, bool)>,
+    /// The view with the asker by which this worker's last answer to each
+    /// asker picked its pins, kept so that the asker can fetch it after
+    /// the view changed: one for each asker with a link, replaced by its
+    /// next answer and dropped as its last link closes. The tree shares
+    /// all but the nodes that the view's changes since rebuilt.
+    answered_by: BTreeMap<WorkerId, Tree<WorkerId>>,
 }
 
 impl Pins {
@@ -449,6 +465,7 @@ impl Pins {
             listing,
             unsent: BTreeSet::new(),
             pushes: BTreeMap::new(),
+            answered_by: BTreeMap::new(),
         }
     }
 
@@ -807,7 +824,15 @@ impl Machine for Pins {
                 }
                 self.step(Input::Seen(vec![worker]), out);
             }
+            Input::Answered { asker, view } => {
+                let now = self.view_with(asker);
+                match now.digest() == view {
+                    true => self.answered_by.insert(asker, now),
+                    false => self.answered_by.remove(&asker),
+                };
+            }
             Input::Gone(worker) => {
+                self.answered_by.remove(&worker);
                 self.newcomers.remove(&worker);
                 self.drop_answer(worker);
                 self.pushes.remove(&worker);

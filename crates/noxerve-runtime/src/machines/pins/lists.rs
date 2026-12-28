@@ -130,13 +130,34 @@ impl Pins {
     }
 
     /// What this worker names of its list `list` to `asker`, which asked
-    /// `asked`: the view with the asker, or the universe.
-    /// The universe for `List::Universe`, else the view.
+    /// `asked`: the universe, or the view with the asker. Of the view, the
+    /// one the last answer to the asker named, if the asker asks about
+    /// that one and it was kept; else the view now, and a view that
+    /// changed since the answer differs from the one asked about.
     pub(crate) fn ranges(&self, list: List, asker: WorkerId, asked: &Asked) -> Ranges {
         match list {
-            List::View => ranges_of(&self.view_with(asker), asked),
+            List::View => match self.answered_by.get(&asker) {
+                Some(by) if by.digest() == asked.of => ranges_of(by, asked),
+                _ => ranges_of(&self.view_with(asker), asked),
+            },
             List::Universe | List::Losses => ranges_of(&self.universe_tree, asked),
         }
+    }
+
+    /// How many workers it asked as it caught up (tests only).
+    #[cfg(test)]
+    pub(crate) fn asked_count(&self) -> usize {
+        self.asked.len()
+    }
+
+    /// The views kept for askers' fetches ([`Input::Answered`]).
+    pub(crate) fn answered_by(&self) -> impl Iterator<Item = &Tree<WorkerId>> {
+        self.answered_by.values()
+    }
+
+    /// The view, as a digest tree.
+    pub(crate) fn view_tree(&self) -> &Tree<WorkerId> {
+        &self.view_tree
     }
 
     /// This worker's own list of workers that an answer's list `list`

@@ -259,3 +259,24 @@ proptest! {
         }
     }
 }
+
+/// A copy of a tree shares every node with it, and once the tree changes,
+/// the copy holds only the nodes that each change rebuilt: about `log₂ n`
+/// for each, never a copy of the set.
+#[test]
+fn a_kept_copy_costs_the_nodes_that_changes_rebuilt() {
+    let mut tree = Tree::of(CONTEXT, 0..1_000u64);
+    let kept = tree.clone();
+    assert_eq!(Tree::nodes_beside([&kept], &tree), 0);
+    tree.insert(1_000);
+    let one = Tree::nodes_beside([&kept], &tree);
+    assert!((1..=30).contains(&one), "{one} nodes for one change");
+    for key in 1_001..1_010u64 {
+        tree.insert(key);
+    }
+    tree.remove(&3);
+    let ten = Tree::nodes_beside([&kept], &tree);
+    assert!(ten <= 10 * 30, "{ten} nodes for ten changes");
+    // Two copies kept at once count the nodes they share once.
+    assert_eq!(Tree::nodes_beside([&kept, &kept.clone()], &tree), ten);
+}

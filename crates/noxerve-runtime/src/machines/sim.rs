@@ -693,6 +693,9 @@ impl Bus {
                         w.kept.remove(&from);
                     }
                 }
+                // Its asker may fetch that view after this worker's changed.
+                let (asker, view) = (from, knows.view);
+                self.input(to, Input::Pins(pins::Input::Answered { asker, view }));
                 let delay = 1 + self.rng.below(30);
                 self.at(
                     delay,
