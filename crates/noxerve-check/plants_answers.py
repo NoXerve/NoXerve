@@ -62,9 +62,9 @@ PLANTS = {
     "drops-a-reply-for-a-let-go-answer": [
         (
             RUNTIME + "machines/pins.rs",
-            "                if id != self.listing {\n",
-            "                if id != self.listing\n"
-            f"                    || (!self.answers.contains_key(&from) && {on_runtime('drops-a-reply-for-a-let-go-answer')})\n"
+            "                if id == self.listing {\n",
+            "                if id == self.listing\n"
+            f"                    && (self.answers.contains_key(&from) || !{on_runtime('drops-a-reply-for-a-let-go-answer')})\n"
             "                {\n",
         )
     ],
