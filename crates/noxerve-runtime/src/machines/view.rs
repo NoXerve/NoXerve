@@ -484,7 +484,8 @@ mod tests {
     /// here was never in the group, as a buried one is to a membership that
     /// joins after the burial. This is the open shape of a first view that
     /// waits untold, which the growth sweep counts apart as held back by a
-    /// buried member; once an event ends the wait, this test changes.
+    /// buried member (docs/protocol.md, open question 40); once an event
+    /// ends the wait, this test changes.
     #[test]
     fn a_member_buried_before_a_join_holds_the_first_view_back() {
         for seed in 0..8 {

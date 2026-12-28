@@ -1,12 +1,60 @@
-//! What the machine knows, read without a step: the workers it has not
-//! heard, owes or awaits, and its universe.
+//! What the machine knows, read without a step: its view and whether it
+//! is complete, the workers it has not heard, owes or awaits, the sets it
+//! was named, and its universe.
 
 use std::collections::BTreeSet;
 
-use super::Pins;
+use super::{NamedSet, Pins};
 use noxerve_placement::WorkerId;
 
 impl Pins {
+    /// Whether `worker` is in the view.
+    #[cfg(test)]
+    pub(in crate::machines) fn sees(&self, worker: WorkerId) -> bool {
+        self.view.contains(&worker)
+    }
+
+    /// The current view, sorted.
+    pub(crate) fn view(&self) -> Vec<WorkerId> {
+        self.view.iter().copied().collect()
+    }
+
+    /// Whether an answer to `asker` is not complete yet: another worker
+    /// asked, and is neither in the view yet nor gone.
+    pub(crate) fn awaits_newcomer(&self, asker: WorkerId) -> bool {
+        self.newcomers.iter().any(|&w| w != asker)
+    }
+
+    /// Whether an answer to `asker` is complete: this worker's first view
+    /// is complete, and it awaits no newcomer. A worker started again knows
+    /// no newcomer of the start before, and before its first view is
+    /// complete it does not know whom the group holds: an answer then would
+    /// leave out a worker that settled meanwhile.
+    pub(crate) fn answers_in_full(&self, asker: WorkerId) -> bool {
+        self.complete && !self.awaits_newcomer(asker)
+    }
+
+    /// Whether this worker started without state and has not caught up.
+    pub(crate) fn is_catching_up(&self) -> bool {
+        self.catch_up.is_some()
+    }
+
+    /// Whether this worker's first view is complete.
+    pub(crate) fn is_view_complete(&self) -> bool {
+        self.complete
+    }
+
+    /// Whether a first set may be chosen: see rule 4.
+    pub(crate) fn is_settled(&self) -> bool {
+        self.settled
+    }
+
+    /// The voter sets of hold `name` that workers named as this worker
+    /// caught up.
+    pub(crate) fn named(&self, name: &str) -> &[NamedSet] {
+        self.named.get(name).map_or(&[], Vec::as_slice)
+    }
+
     /// The workers this one has not heard since it lost its state, sorted.
     pub(crate) fn unheard(&self) -> Vec<WorkerId> {
         self.unheard.iter().copied().collect()

@@ -107,6 +107,9 @@ impl Counted {
         // (machines/pins.rs): the questions of every join, in all.
         let kinds_sent = count.kinds();
         let asked = kinds_sent.get("pins.query").copied().unwrap_or_default();
+        // The lists that askers fetch, counted apart from the rest: in a
+        // mass join they grow faster than what membership sends.
+        let lists = kinds_sent.get("pins.workers").copied().unwrap_or_default();
         // And the questions that no link took, which go again later.
         let unsent: u64 = (workers.iter()).map(|(_, w)| w.mesh().unsent.count()).sum();
         let most = sent.iter().map(|s| s.bytes).max().unwrap_or(0) as f64;
@@ -125,7 +128,7 @@ impl Counted {
         json!({
             "rumors": rumors as f64 / n,
             "frames": total.frames as f64 / n,
-            "bytes": total.bytes as f64 / n,
+            "bytes": (total.bytes - lists.bytes) as f64 / n,
             "busiest": {"bytes": most},
             "rounds": rounds(quiet - begun),
             "rounds until whole": rounds(whole - begun),
@@ -133,6 +136,7 @@ impl Counted {
             "catch-up": {
                 "questions": asked.frames as f64,
                 "bytes": asked.bytes as f64,
+                "list bytes per worker": lists.bytes as f64 / n,
                 "not sent": unsent as f64,
                 "kept views": {
                     "nodes": kept as f64,

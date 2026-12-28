@@ -37,16 +37,19 @@ pub enum Growth {
     Linear,
     /// With n log n.
     LinearLog,
+    /// With n².
+    Square,
 }
 
 impl Growth {
-    const NAMES: [(Growth, &'static str); 6] = [
+    const NAMES: [(Growth, &'static str); 7] = [
         (Growth::Constant, "constant"),
         (Growth::Log, "log n"),
         (Growth::LogCopies, "log (n ÷ 3)"),
         (Growth::LogLeaves, "log (n ÷ 16)"),
         (Growth::Linear, "n"),
         (Growth::LinearLog, "n log n"),
+        (Growth::Square, "n²"),
     ];
 
     /// The growth of this name.
@@ -67,6 +70,7 @@ impl Growth {
             Growth::LogLeaves => (n / 16.0).ln(),
             Growth::Linear => n,
             Growth::LinearLog => n * n.ln(),
+            Growth::Square => n * n,
         }
     }
 }
