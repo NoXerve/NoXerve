@@ -284,14 +284,14 @@ impl Pins {
     ) {
         let mut known = Vec::new();
         if let Some(r) = universe {
-            let own = |p: &Pins| &p.universe_tree;
+            let own: fn(&Pins) -> &Tree<WorkerId> = |p| &p.universe_tree;
             let take = |p: &mut Pins, w: Vec<WorkerId>, out: &mut Vec<Output>| {
                 p.step(Input::Seen(w), out);
             };
             self.take_ranges(List::Universe, from, r, own, take, &mut known, out);
         }
         if let Some(r) = view {
-            let own = |p: &Pins| &p.asked_tree;
+            let own: fn(&Pins) -> &Tree<WorkerId> = |p| &p.asked_tree;
             let take = |p: &mut Pins, w: Vec<WorkerId>, out: &mut Vec<Output>| {
                 p.ask_also(&w, out);
             };
@@ -299,7 +299,7 @@ impl Pins {
         }
         if let Some(r) = losses {
             // The driver recorded them, and told this machine of each.
-            let own = |p: &Pins| &p.losses_tree;
+            let own: fn(&Pins) -> &Tree<Loss> = |p| &p.losses_tree;
             let take = |_: &mut Pins, _: Vec<Loss>, _: &mut Vec<Output>| {};
             self.take_ranges(List::Losses, from, r, own, take, &mut known, out);
         }
@@ -320,7 +320,7 @@ impl Pins {
         list: List,
         from: WorkerId,
         r: Ranges<K>,
-        own: impl Fn(&Pins) -> &Tree<K>,
+        own: fn(&Pins) -> &Tree<K>,
         take: impl Fn(&mut Pins, Vec<K>, &mut Vec<Output>),
         known: &mut Vec<(List, Digest)>,
         out: &mut Vec<Output>,

@@ -279,6 +279,16 @@ fn each<A, B>(x: Option<A>, f: impl FnOnce(A) -> Option<B>) -> Option<Option<B>>
     }
 }
 
+/// What a worker that catches up asks.
+#[derive(Clone, Debug)]
+pub(super) struct Question {
+    id: u64,
+    objects: Objects,
+    after: Option<PinPlace>,
+    all: bool,
+    lost: Option<Incarnation>,
+}
+
 fn place(p: PinPlace) -> Place {
     match p {
         PinPlace::Register { name, key } => (Object::Register(name), key),
