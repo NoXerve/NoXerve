@@ -428,7 +428,7 @@ A `Payload` is the WIT record for a NoxDataType value, made of CBOR bytes plus t
 
 ### State
 
-`self.state(name)` opens an object declared as `[state.<name>]`, which reads and writes `Value`s under byte keys. The payload encoding stays hidden:
+`self.state(name)` opens an object declared as `[state.<name>]`, which reads and writes `Value`s under byte keys. What it returns, like a callable, is a handle, that is, the typed form of a resource in the worker's own table ([handles.md](handles.md#in-one-worker)). The payload encoding stays hidden:
 
 ```rust
 pub fn visit(&mut self, name: String) -> noxerve::Result<()> {
