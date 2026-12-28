@@ -150,7 +150,7 @@ impl Pins {
     }
 
     /// The digest of this worker's own list `list`.
-    fn own_digest(&self, list: List) -> Digest {
+    pub(super) fn own_digest(&self, list: List) -> Digest {
         match list {
             List::Losses => self.losses_tree.digest(),
             _ => self.own(list).digest(),

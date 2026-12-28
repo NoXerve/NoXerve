@@ -3,6 +3,7 @@ use noxerve_replication::tree::Prefix;
 
 use super::*;
 
+mod lists;
 mod push;
 
 fn hold(name: &str) -> Object {
