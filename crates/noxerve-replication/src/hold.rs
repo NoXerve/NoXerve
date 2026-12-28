@@ -499,10 +499,13 @@ pub struct HoldVoter {
 struct Round {
     id: RoundId,
     yes: BTreeSet<WorkerId>,
-    /// The newest epoch that each voter's answers to this pre-vote carried.
-    /// What a voter keeps only grows, so an answer of an older epoch left
-    /// it before one heard already, and one of no newer epoch may have.
-    heard_at: BTreeMap<WorkerId, Stamp>,
+    /// The newest answer that each voter gave to this pre-vote, as the
+    /// voter's incarnation and the epoch the answer carried. What a voter
+    /// keeps only grows within one incarnation, and a voter that lost its
+    /// state answers from a newer one, so an answer older by that order
+    /// left the voter before one heard already, and one of the same may
+    /// have.
+    heard_at: BTreeMap<WorkerId, (Incarnation, Stamp)>,
     /// Voters at which a pre-vote of this round waits: they refused it
     /// because another member holds, and answer again once they can grant.
     waits: BTreeSet<WorkerId>,
@@ -1657,11 +1660,14 @@ impl HoldCandidate {
         out
     }
 
-    /// Whether `reply` answers the current pre-vote with an older epoch
+    /// Whether `reply` answers the current pre-vote from an older
+    /// incarnation of the voter, or from the same one with an older epoch,
     /// than an answer heard from that voter in the round. What a voter
-    /// keeps only grows, so such an answer left the voter before the one
-    /// heard, and came late: it counts for nothing, whatever it says, and
-    /// changes no record of the voter.
+    /// keeps only grows within one incarnation, and one that lost its state
+    /// answers from a newer incarnation, from an older epoch or none. So
+    /// such an answer left the voter before the one heard, and came late:
+    /// it counts for nothing, whatever it says, and changes no record of
+    /// the voter.
     fn stale(&self, from: WorkerId, reply: &HoldReply) -> bool {
         let HoldReply::PreVote {
             round: id, highest, ..
@@ -1679,7 +1685,8 @@ impl HoldCandidate {
             } => round,
             _ => return false,
         };
-        round.id == *id && round.heard_at.get(&from).is_some_and(|b| highest < b)
+        let at = (self.fencing.current(from), *highest);
+        round.id == *id && round.heard_at.get(&from).is_some_and(|b| at < *b)
     }
 
     fn take_reply(&mut self, from: WorkerId, signed: SignedReply) -> Vec<Output> {
@@ -1874,11 +1881,12 @@ impl HoldCandidate {
         let Some(round) = self.round_mut() else {
             return Vec::new();
         };
-        // The newest epoch heard from this voter in this round before.
+        // The newest answer heard from this voter in this round before.
         let before = round.heard_at.get(&from).copied();
+        let heard = |highest| (life, highest);
         if let HoldReply::PreVote { highest, .. } = reply {
-            let at = round.heard_at.entry(from).or_insert(highest);
-            *at = (*at).max(highest);
+            let at = round.heard_at.entry(from).or_insert(heard(highest));
+            *at = (*at).max(heard(highest));
         }
         // A voter that said yes to this pre-vote, and came to hold for
         // another member since, says so. Its yes counts no more, and the
@@ -1902,7 +1910,7 @@ impl HoldCandidate {
         // stale, and never comes this far.
         let ask_again = unnamed
             && matches!(reply, HoldReply::PreVote { highest, .. }
-                if before == Some(highest));
+                if before == Some(heard(highest)));
         if unnamed {
             round.yes.remove(&from);
         }
