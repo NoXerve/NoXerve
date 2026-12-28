@@ -13,8 +13,8 @@
 //! placed anywhere after its invocation or left out.
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use tokio::sync::Notify;
 
@@ -57,7 +57,7 @@ pub struct History {
     clock: AtomicU64,
     events: Mutex<Vec<Event>>,
     /// Wakes whoever waits on an operation recorded.
-    pub news: Notify,
+    pub news: Arc<Notify>,
 }
 
 impl History {

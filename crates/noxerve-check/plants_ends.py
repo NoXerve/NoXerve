@@ -4,15 +4,15 @@ whose task is dropped before it ends, and the functions of a worker's
 callables dropped under their own lock, a run of the simulated world that
 goes on past the bound of its trace, and two waits of a worker that leaves
 that would end on nothing, a link with no member that waits for a verdict
-and a goodbye that outlives its failed dials, three wakes of the
+and a goodbye that outlives its failed dials, four wakes of the
 challenges dropped, each the news that a test waits on, and the end of a
 run of an effect key that tells no worker whose copy of the call waits
 for it, so that the copy, whose deadline is past the guard of its test,
 hangs there. The wakes are a sink of the jobs challenge, a history of
-operations on the store, and a follower of the configuration that
-applies a version. Those tests look at no clock, so each one gives up.
-Each check runs through fails.sh, so that a plant that does not build
-fails as itself and not as found.
+operations on the store, a follower of the configuration that applies a
+version, and a merge counter that a count reached. Those tests look at
+no clock, so each one gives up. Each check runs through fails.sh, so
+that a plant that does not build fails as itself and not as found.
 """
 
 from plants_paths import FAILS
@@ -123,10 +123,19 @@ PLANTS = {
     "follower-wakes-nobody": [
         (
             CHALLENGES + "src/config.rs",
-            "            applying.notify_waiters();\n",
+            "            wake.notify_waiters();\n",
             "            if !noxerve_runtime::planted(\"follower-wakes-nobody\") {\n"
-            "                applying.notify_waiters();\n"
+            "                wake.notify_waiters();\n"
             "            }\n",
+        )
+    ],
+    "counter-wakes-nobody": [
+        (
+            CHALLENGES + "src/counter.rs",
+            "                wake.notify_waiters();\n",
+            "                if !noxerve_runtime::planted(\"counter-wakes-nobody\") {\n"
+            "                    wake.notify_waiters();\n"
+            "                }\n",
         )
     ],
 }
@@ -164,4 +173,7 @@ CHECKS = {
     "follower-wakes-nobody": FAILS
     + "-p noxerve-example-challenges --test config "
     "every_worker_applies_the_newest_configuration -- --exact",
+    "counter-wakes-nobody": FAILS
+    + "-p noxerve-example-challenges --test counter "
+    "the_merge_counter_counts_on_both_sides_of_a_partition -- --exact",
 }

@@ -23,7 +23,9 @@
 //!   releasing are idempotent too. Open orders are listed in a `map`, and
 //!   the worker that placement ranks first for an order drives it, when it
 //!   is placed and whenever the view changes: a crashed worker's orders
-//!   are finished by another.
+//!   are finished by another. An order that ends is listed with the step
+//!   it ended at in another `map`, [`ENDED`], whose watch tells a client
+//!   how its order ended.
 //! - **Between the services**, a shop worker is a client of the payment
 //!   service: it connects to the addresses it was given.
 
@@ -42,6 +44,8 @@ use crate::values::{field, int, record, text};
 pub const PAY: &str = "org.example.challenges.pay";
 /// The shop service.
 pub const SHOP: &str = "org.example.challenges.shop";
+/// The map of the orders that ended, each with the step it ended at.
+pub const ENDED: &str = "ended";
 
 /// A bank outside both groups: takes each order's charge once.
 #[derive(Debug, Default)]
@@ -105,6 +109,7 @@ pub fn declare_shop(b: WorkerBuilder, shop: Shop) -> WorkerBuilder {
     b.register("sagas")
         .register("stock")
         .map("open")
+        .map(ENDED)
         .functions(Functions::new().add("shop.order", move |req| {
             let shop = shop.clone();
             async move {
@@ -228,6 +233,10 @@ pub async fn drive(worker: &Worker, shop: &Shop, id: &str) -> Result<String, Fai
                 "compensated"
             }
             _ => {
+                worker
+                    .map(ENDED)?
+                    .put(id.as_bytes(), &Value::Text(now.clone()), vec![])
+                    .await?;
                 worker.map("open")?.remove(id.as_bytes()).await?;
                 return Ok(now);
             }
