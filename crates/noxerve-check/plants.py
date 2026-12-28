@@ -680,6 +680,8 @@ CHECKS = {
     "sim::tests::relayed::callers_to_one_member_share_one_open",
     "open-outlives-panic": FAILS + "-p noxerve-runtime --lib "
     "mesh::relay::tests::an_open_that_panics_leaves_no_open_behind -- --exact",
+    "relayed-displaces-direct": FAILS + "-p noxerve-runtime --lib "
+    "mesh::relay::tests::a_relayed_link_takes_no_open_direct_links_place -- --exact",
     "ask-unread-refusal": FAILS + "-p noxerve-runtime --lib "
     "joining::tests::a_refusal_that_closed_the_link_before_the_request_is_the_answer -- --exact",
     "hello-before-admission": FAILS + "-p noxerve-runtime --test proofs "

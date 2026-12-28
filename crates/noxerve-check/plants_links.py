@@ -216,6 +216,13 @@ PLANTS |= {
             "        let Shared {\n",
         )
     ],
+    "relayed-displaces-direct": [
+        (
+            RUNTIME + "mesh/relay.rs",
+            "open.filter(|d| !d.relayed && !d.drain.closing())",
+            f"open.filter(|d| !{on('relayed-displaces-direct')} && !d.relayed && !d.drain.closing())",
+        )
+    ],
     "open-outlives-panic": [
         (
             RUNTIME + "mesh/relay/attempt.rs",

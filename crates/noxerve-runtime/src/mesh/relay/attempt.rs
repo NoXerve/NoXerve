@@ -161,7 +161,20 @@ impl Mesh {
             return Err(direct);
         }
         let _ = number;
-        if let Some(link) = self.pool.lock().expect("pool lock").open(to) {
+        #[cfg(test)]
+        let begun = BEGUN_BEFORE_DIRECT
+            .lock()
+            .expect("begun lock")
+            .contains(&self.key.peer_id());
+        #[cfg(not(test))]
+        let begun = false;
+        if let Some(link) = self
+            .pool
+            .lock()
+            .expect("pool lock")
+            .open(to)
+            .filter(|_| !begun)
+        {
             return Ok(link);
         }
         let session = self.relay_session()?;
@@ -245,13 +258,27 @@ impl Mesh {
             let handshake = session.connect(Box::new(carrier), peer);
             match self.shake(handshake, &through).await {
                 Ok(conn) => {
+                    // A direct link that opened meanwhile carries the frame:
+                    // no hello goes on this one.
+                    if let Some(direct) = self.direct_to_yield_to(to) {
+                        conn.abort();
+                        return Ok(direct);
+                    }
                     let hop = Hop {
                         via: relay,
                         opened: true,
                     };
                     // Pooled at the peer's hello, which ends on events too.
                     let link = self.adopt_with(conn, hop.opened, Some(hop));
-                    match self.unless(&through, self.greeted(&link)).await {
+                    let greeted = self.unless(&through, self.greeted(&link)).await;
+                    // One that opened before its hello came carries it too.
+                    if greeted.is_some()
+                        && let Some(direct) = self.direct_to_yield_to(to)
+                    {
+                        link.conn.abort();
+                        return Ok(direct);
+                    }
+                    match greeted {
                         // The other opens are given up as they drop.
                         Some(Ok(())) => return Ok(link),
                         Some(Err(f)) => answered = Some(f),

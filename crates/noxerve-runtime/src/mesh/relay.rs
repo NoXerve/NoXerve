@@ -473,6 +473,11 @@ static FORBIDDEN: Mutex<Vec<(PeerId, PeerId)>> = Mutex::new(Vec::new());
 #[cfg(test)]
 static OPENS_NONE: Mutex<Vec<PeerId>> = Mutex::new(Vec::new());
 
+/// The workers whose relayed opens look for no pooled link as they begin,
+/// as an open that began before a direct link was pooled (tests only).
+#[cfg(test)]
+static BEGUN_BEFORE_DIRECT: Mutex<Vec<PeerId>> = Mutex::new(Vec::new());
+
 /// Makes `a` and `b` refuse direct links with each other (tests only).
 #[cfg(test)]
 pub(crate) fn forbid_direct(a: PeerId, b: PeerId) {
@@ -634,10 +639,15 @@ impl Mesh {
                 // The relayed open under way, if one is, or a new one.
                 Err(failure) => self.relayed_link(id, failure).await,
             },
-            // No relay took it: the dial decides.
+            // No relay took it: the dial decides, and a relayed open
+            // follows a failed dial as it always has.
             got = &mut relayed => match got {
                 Ok(link) => Ok(link),
-                Err(_) => dialled.await.unwrap_or_else(|_| Err(stopped())),
+                Err(_) => match dialled.await.unwrap_or_else(|_| Err(stopped())) {
+                    Ok(link) => Ok(link),
+                    Err(failure) if failure.kind == FailureKind::NotFound => Err(failure),
+                    Err(failure) => self.relayed_link(id, failure).await,
+                },
             },
         }
     }
@@ -958,6 +968,16 @@ impl Mesh {
         }
         self.step_links(links::Input::Linked(link.worker));
         let opener = |l: &Link| if l.opened { self.key.peer_id() } else { l.peer };
+        // A relayed link this worker opened takes no open direct link's
+        // place: it closes instead.
+        if link.relayed
+            && link.opened
+            && let Some(direct) = self.direct_to_yield_to(link.worker)
+            && direct.incarnation() == link.incarnation()
+        {
+            link.conn.abort();
+            return;
+        }
         let mut pool = self.pool.lock().expect("pool lock");
         let replace = match pool.get(&link.worker) {
             Some(old) if Arc::ptr_eq(old, link) => false,
@@ -994,6 +1014,15 @@ impl Mesh {
                 old.conn.abort();
             }
         }
+    }
+
+    /// The open direct link to member `to` that serves it, which a relayed
+    /// link this worker opens yields to: such a link carries no frame and
+    /// closes, before its hello if it can, so that its peer never pools it
+    /// either (docs/protocol.md, section 9.8).
+    pub(super) fn direct_to_yield_to(&self, to: WorkerId) -> Option<Arc<Link>> {
+        let open = self.pool.lock().expect("pool lock").open(to);
+        open.filter(|d| !d.relayed && !d.drain.closing())
     }
 
     /// Registers this worker as the end of stream `key` on `link`, with
@@ -1979,6 +2008,43 @@ mod tests {
                 "an answered open is left"
             );
         }
+
+        for m in [c, b, a] {
+            m.worker.shutdown().await;
+        }
+    }
+
+    /// A relayed link a worker opens never takes the place of an open
+    /// direct link to the same start: one whose stream opens while the
+    /// direct link is open closes before its hello, so that neither end
+    /// pools it, and the frame it was opened for goes on the direct link.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relayed_link_takes_no_open_direct_links_place() {
+        let [ka, kb, kc] = keys();
+        let a = start(ka, None).await;
+        let b = start(kb, Some(&a.worker)).await;
+        let c = start(kc, Some(&b.worker)).await;
+        all_see(&[&a, &b, &c]).await;
+        let expected = Value::Int(c.worker.id() as i64);
+        assert_eq!(whoami(&a, &c).await.ok(), Some(expected.clone()));
+        let direct = pooled(&a, &c).expect("a pooled link to c");
+        assert!(!direct.relayed, "the link from a to c is relayed");
+
+        // A relayed open to C that began before the direct link was
+        // pooled, as one beside a dial that won.
+        BEGUN_BEFORE_DIRECT
+            .lock()
+            .unwrap()
+            .push(a.worker.mesh().key.peer_id());
+        let why = Failure::new(FailureKind::Unavailable, "beside a dial");
+        let got = a.worker.mesh().relayed_link(c.worker.id(), why).await;
+        let got = got.expect("a link to c");
+        assert!(Arc::ptr_eq(&got, &direct), "the frame goes on another link");
+        for (from, to) in [(&a, &c), (&c, &a)] {
+            let serving = pooled(from, to).expect("a pooled link");
+            assert!(!serving.relayed, "a relayed link took a direct one's place");
+        }
+        assert_eq!(whoami(&a, &c).await.ok(), Some(expected));
 
         for m in [c, b, a] {
             m.worker.shutdown().await;
