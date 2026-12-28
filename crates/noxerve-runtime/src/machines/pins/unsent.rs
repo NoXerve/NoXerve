@@ -37,7 +37,7 @@ use super::*;
 impl Pins {
     /// The question to `worker`, or the question for lists, was not sent.
     pub(super) fn unsent(&mut self, worker: WorkerId) {
-        if self.waits_for(worker) || self.wanted.values().any(|&w| w == worker) {
+        if self.waits_for(worker) || self.fetches_from(worker) {
             self.unsent.insert(worker);
         }
     }
@@ -71,10 +71,8 @@ impl Pins {
     pub(super) fn ask_again(&mut self, workers: BTreeSet<WorkerId>, out: &mut Vec<Output>) {
         let waited = workers.iter().filter(|&&w| self.waits_for(w));
         self.ask_each(waited, out);
-        let before = self.wanted.len();
-        self.wanted.retain(|_, w| !workers.contains(w));
-        if self.wanted.len() < before {
-            self.count(out);
+        if self.lists_again(&workers) {
+            self.ask_lists(out);
         }
     }
 

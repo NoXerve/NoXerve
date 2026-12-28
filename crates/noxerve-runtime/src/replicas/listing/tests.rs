@@ -149,14 +149,25 @@ fn join(n: usize, objects: usize, keys: usize) -> Cost {
                     a => panic!("{a:?}"),
                 }
             }
-            pins::Output::AskWorkers { id, to, lists } => {
-                let names = |of| lists.contains(&of);
-                send(workers_query(id, &lists));
-                let view = other.view_with(me).into_iter().collect();
+            pins::Output::AskWorkers {
+                id,
+                to,
+                universe,
+                view,
+                losses,
+            } => {
+                let PinsMessage::WorkersQuery { universe, view, .. } =
+                    send(workers_query(id, universe, view, losses))
+                else {
+                    panic!("a workers-query");
+                };
+                let asked = |a: Option<RangesAsked>| a.map(|a| asked_of(a).unwrap());
+                let (universe, view) = (asked(universe), asked(view));
+                let named = |list, a: Option<Asked>| a.map(|a| named_wire(other.ranges(list, me, &a)));
                 match send(PinsMessage::Workers {
                     id,
-                    universe: names(List::Universe).then(|| other.universe()),
-                    view: names(List::View).then_some(view),
+                    universe: named(List::Universe, universe),
+                    view: named(List::View, view),
                     losses: None,
                 }) {
                     PinsMessage::Workers {
@@ -164,8 +175,8 @@ fn join(n: usize, objects: usize, keys: usize) -> Cost {
                     } => pins::Input::Workers {
                         id,
                         from: to,
-                        universe,
-                        view,
+                        universe: universe.map(|r| ranges_of(r).unwrap()),
+                        view: view.map(|r| ranges_of(r).unwrap()),
                         losses: None,
                     },
                     a => panic!("{a:?}"),

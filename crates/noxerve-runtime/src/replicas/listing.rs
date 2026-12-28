@@ -18,11 +18,15 @@
 use std::ops::Bound;
 
 use noxerve_replication::sets::{digest, digest_names};
+use noxerve_replication::tree::{Part as TreePart, Prefix, Tree};
 
 use super::*;
 use crate::hold::desk::Stored;
-use crate::machines::pins::{Digest, Digests, PinnedSet, Place, leaves_out};
-use crate::wire::{KeyPin, Knows, NodeWorkers, ObjectPins, PinPlace};
+use crate::machines::pins::{Asked, Digest, Digests, List, PinnedSet, Place, Ranges, leaves_out};
+use crate::wire::{
+    KeyPin, Knows, NodeWorkers, ObjectPins, PinPlace, RangePart, RangesAsked, RangesNamed,
+    WorkersRange,
+};
 
 /// How many bytes of pins an answer holds, about: a quarter of what a frame
 /// does.
@@ -38,8 +42,9 @@ struct Part {
     more: bool,
     /// The worker that answers.
     me: WorkerId,
-    /// The workers that name their pins to the asker as well.
-    named_by: BTreeSet<WorkerId>,
+    /// The workers that name their pins to the asker as well; `None` if
+    /// none is relied on.
+    named_by: Option<Tree<WorkerId>>,
 }
 
 impl Part {
@@ -55,7 +60,8 @@ impl Part {
 
     /// Whether enough others name the pin to `set`, which seals `sealed`.
     fn leaves_out(&self, set: &[WorkerId], sealed: &[WorkerId]) -> bool {
-        leaves_out(self.me, set, sealed, |w| self.named_by.contains(&w))
+        let named = |w: WorkerId| self.named_by.as_ref().is_some_and(|t| t.contains(&w));
+        leaves_out(self.me, set, sealed, named)
     }
 
     /// Adds the pin of a key of the register `name`, unless others name it.
@@ -164,14 +170,87 @@ impl Objects {
     }
 }
 
-/// The question whom a worker knows.
-pub(super) fn workers_query(id: u64, lists: &BTreeSet<List>) -> PinsMessage {
+/// The question whom a worker knows, in ranges of its universe and its
+/// view, and its losses.
+pub(super) fn workers_query(
+    id: u64,
+    universe: Option<Asked>,
+    view: Option<Asked>,
+    losses: bool,
+) -> PinsMessage {
+    let asked = |a: Asked| RangesAsked {
+        of: a.of.to_vec(),
+        ranges: a.ranges.iter().map(range_wire).collect(),
+    };
     PinsMessage::WorkersQuery {
         id,
-        universe: lists.contains(&List::Universe),
-        view: lists.contains(&List::View),
-        losses: lists.contains(&List::Losses),
+        universe: universe.map(asked),
+        view: view.map(asked),
+        losses,
     }
+}
+
+fn range_wire(p: &Prefix) -> WorkersRange {
+    WorkersRange {
+        bits: p.bits(),
+        path: p.bytes().to_vec(),
+    }
+}
+
+fn range_of(w: WorkersRange) -> Option<Prefix> {
+    Prefix::from_bytes(w.bits, &w.path)
+}
+
+/// The ranges asked about, if each is one.
+fn asked_of(a: RangesAsked) -> Option<Asked> {
+    Some(Asked {
+        of: a.of.try_into().ok()?,
+        ranges: a.ranges.into_iter().map(range_of).collect::<Option<_>>()?,
+    })
+}
+
+fn named_wire(r: Ranges) -> RangesNamed {
+    let part = |(range, part): (Prefix, TreePart<WorkerId>)| match part {
+        TreePart::Keys(workers) => RangePart::Workers {
+            range: range_wire(&range),
+            workers,
+        },
+        TreePart::Split { common, halves } => RangePart::Split {
+            range: range_wire(&range),
+            common: range_wire(&common),
+            low: halves[0].to_vec(),
+            high: halves[1].to_vec(),
+        },
+    };
+    RangesNamed {
+        of: r.of.to_vec(),
+        now: r.now.to_vec(),
+        parts: r.parts.into_iter().map(part).collect(),
+    }
+}
+
+/// The ranges named, if each is one.
+fn ranges_of(r: RangesNamed) -> Option<Ranges> {
+    let part = |p: RangePart| match p {
+        RangePart::Workers { range, workers } => Some((range_of(range)?, TreePart::Keys(workers))),
+        RangePart::Split {
+            range,
+            common,
+            low,
+            high,
+        } => Some((
+            range_of(range)?,
+            TreePart::Split {
+                common: range_of(common)?,
+                halves: [low.try_into().ok()?, high.try_into().ok()?],
+            },
+        )),
+    };
+    Some(Ranges {
+        of: r.of.try_into().ok()?,
+        now: r.now.try_into().ok()?,
+        parts: r.parts.into_iter().map(part).collect::<Option<_>>()?,
+    })
 }
 
 /// What a worker that catches up asks.
@@ -405,10 +484,16 @@ impl Replicas {
                 view,
                 losses,
             } => {
+                let (Some(universe), Some(view)) = (
+                    universe.map(asked_of).map_or(Some(None), |a| a.map(Some)),
+                    view.map(asked_of).map_or(Some(None), |a| a.map(Some)),
+                ) else {
+                    return;
+                };
                 let seen = mesh.pins(|p| PinsMessage::Workers {
                     id,
-                    universe: universe.then(|| p.universe()),
-                    view: view.then(|| p.view_with(from).into_iter().collect()),
+                    universe: universe.map(|a| named_wire(p.ranges(List::Universe, from, &a))),
+                    view: view.map(|a| named_wire(p.ranges(List::View, from, &a))),
                     losses: losses.then(|| mesh.state.losses()),
                 });
                 let _ = link.post(&Frame::Pins(seen));
@@ -419,10 +504,12 @@ impl Replicas {
                 view,
                 losses,
             } => {
-                let sorted = |l: &Option<Vec<WorkerId>>| l.as_ref().is_none_or(|l| ascending(l));
-                if !sorted(&universe) || !sorted(&view) {
+                let (Some(universe), Some(view)) = (
+                    universe.map(ranges_of).map_or(Some(None), |r| r.map(Some)),
+                    view.map(ranges_of).map_or(Some(None), |r| r.map(Some)),
+                ) else {
                     return;
-                }
+                };
                 // The losses are recorded before a pin of the answer
                 // counts: a replica made from it names them.
                 let mesh = mesh.clone();
@@ -480,8 +567,7 @@ impl Replicas {
             // list. One that joined without state held none.
             let lost = this.is_amnesic();
             let asker = link.worker;
-            let view = || mesh.pins(|p| p.view_with(asker));
-            let mut picked = view();
+            let mut picked = mesh.pins(|p| p.view_with(asker));
             let (part, knows, waits) = loop {
                 let part = match lost {
                     true => Ok(Part::default()),
@@ -501,7 +587,7 @@ impl Replicas {
                 });
                 // A worker that entered the view meanwhile is told of, and
                 // none that left it is relied on.
-                if now == picked {
+                if now.digest() == picked.digest() {
                     break (part, knows, waits);
                 }
                 picked = now;
@@ -565,12 +651,13 @@ impl Replicas {
         &self,
         mesh: &Mesh,
         question: &Question,
-        (asker, view): (WorkerId, &BTreeSet<WorkerId>),
+        (asker, view): (WorkerId, &Tree<WorkerId>),
     ) -> std::io::Result<Part> {
-        let named_by = match question.all {
-            true => BTreeSet::new(),
-            false => view.iter().copied().filter(|w| *w != asker).collect(),
-        };
+        let named_by = (!question.all).then(|| {
+            let mut others = view.clone();
+            others.remove(&asker);
+            others
+        });
         let mut part = Part {
             me: self.me,
             named_by,

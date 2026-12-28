@@ -1,4 +1,5 @@
 use noxerve_machine::run;
+use noxerve_replication::tree::Prefix;
 
 use super::*;
 
@@ -63,17 +64,38 @@ fn lost_too(from: WorkerId, seen: &[WorkerId]) -> Input {
     answer
 }
 
-/// Worker `from` names the workers that it knows, all in its view, to
-/// worker 1.
-fn workers(from: WorkerId, seen: &[WorkerId]) -> Input {
-    let view: BTreeSet<WorkerId> = seen.iter().copied().chain([1]).collect();
+/// Worker `from`, which knows `seen`, all of them in its view, names to
+/// worker 1 what `universe` and `view` ask of those lists.
+fn reply(from: WorkerId, seen: &[WorkerId], universe: Option<Asked>, view: Option<Asked>) -> Input {
+    let mut other = Pins::new(seen[0], 7);
+    other.step(Input::View(seen.to_vec()), &mut Vec::new());
     Input::Workers {
         id: 7,
         from,
-        universe: Some(seen.to_vec()),
-        view: Some(view.into_iter().collect()),
+        universe: universe.map(|a| other.ranges(List::Universe, 1, &a)),
+        view: view.map(|a| other.ranges(List::View, 1, &a)),
         losses: None,
     }
+}
+
+/// Worker `from`, which knows `seen`, all of them in its view, names to
+/// worker 1, `m`, the workers it was asked about.
+fn workers(m: &Pins, from: WorkerId, seen: &[WorkerId]) -> Input {
+    let (universe, view, _) = m.lists_asked(from);
+    reply(from, seen, universe, view)
+}
+
+/// The same, about the whole of the lists that `from`'s answer gave the
+/// digests of, asked or not.
+fn workers_whole(from: WorkerId, seen: &[WorkerId]) -> Input {
+    let k = knows(1, seen);
+    let all = |of| {
+        Some(Asked {
+            of,
+            ranges: vec![Prefix::ALL],
+        })
+    };
+    reply(from, seen, all(k.universe), all(k.view))
 }
 
 /// Where the pin of hold `h` is, and that of key `k` of register `r`.
@@ -265,7 +287,7 @@ fn a_worker_that_lost_its_state_withholds_the_sets_of_those_it_has_not_heard() {
     let mut alone = answer(2, &seen, true);
     if let Input::Listed { knows, .. } = &mut alone {
         // Its view holds no other worker: nobody else is asked.
-        knows.view = digest([1, 2]);
+        knows.view = tree_of([1, 2]).digest();
     }
     m.step(alone, &mut out);
     m.step(Input::Stored, &mut out);
@@ -303,7 +325,7 @@ fn a_worker_that_catches_up_asks_everyone_it_hears_of() {
     assert_eq!(out, []);
     m.step(answer(2, &[2, 3], true), &mut out);
     assert_eq!(names(&out), [2]);
-    m.step(workers(2, &[2, 3]), &mut out);
+    m.step(workers(&m, 2, &[2, 3]), &mut out);
     assert_eq!(asks(&out), [3]);
     assert_eq!(m.universe(), [1, 2, 3]);
     out.clear();
@@ -331,12 +353,12 @@ fn a_list_of_workers_is_asked_of_one_worker() {
     m.step(Input::Gone(2), &mut out);
     assert_eq!(names(&out), [3]);
     out.clear();
-    m.step(workers(3, &[2, 3, 4, 5, 6, 7]), &mut out);
+    m.step(workers(&m, 3, &[2, 3, 4, 5, 6, 7]), &mut out);
     assert_eq!(names(&out), [4]);
     // Worker 3 picked its pins by another view: it is asked again.
     assert_eq!(asks(&out), [3, 6, 7]);
     out.clear();
-    m.step(workers(4, &seen), &mut out);
+    m.step(workers(&m, 4, &seen), &mut out);
     for from in [3, 5, 6, 7] {
         m.step(answer(from, &seen, true), &mut out);
     }
@@ -374,12 +396,12 @@ fn an_answer_waits_for_every_list_it_names() {
     out.clear();
     let now = other.digests(1, digest([9]));
     m.step(part(Some(b"a"), b"b", false, now), &mut out);
-    let lists = [Output::AskWorkers {
-        id: 7,
-        to: 2,
-        lists: BTreeSet::from([List::Universe, List::View, List::Losses]),
-    }];
-    assert_eq!(out, lists);
+    let lists = out.clone();
+    let asks_all = |o: &Output| {
+        matches!(o, Output::AskWorkers { id: 7, to: 2, universe: Some(u), view: Some(v), losses: true }
+            if u.ranges == [Prefix::ALL] && v.ranges == [Prefix::ALL])
+    };
+    assert!(lists.len() == 1 && asks_all(&lists[0]), "{lists:?}");
     out.clear();
     m.step(Input::Closed(2), &mut out);
     assert_eq!(out, lists, "the question may be lost with the link");
@@ -410,7 +432,7 @@ fn an_answer_that_may_leave_a_pin_out_goes_once_all_are_asked_for() {
         )
     };
     assert!(out.iter().any(all), "{out:?}");
-    m.step(workers(2, &seen), &mut out);
+    m.step(workers(&m, 2, &seen), &mut out);
     assert!(m.asks(2), "its first answer counts");
 }
 
@@ -624,10 +646,7 @@ fn a_worker_with_state_settles_when_its_first_view_is_complete() {
     assert_eq!(trace, vec![vec![], vec![Output::Settled]]);
     // A worker seen after that grows the universe.
     let trace = run(&mut m, [Input::Seen(vec![4])]);
-    assert_eq!(
-        trace,
-        vec![vec![Output::Store(vec![1, 2, 3, 4]), Output::Grown]]
-    );
+    assert_eq!(trace, vec![vec![Output::Store(vec![4]), Output::Grown]]);
 }
 
 #[test]
@@ -756,7 +775,7 @@ fn inputs(seed: u64, n: usize) -> Vec<Input> {
                 let from = next(5) + 1;
                 let seen: Vec<_> = (1..=1 + next(4)).collect();
                 if next(4) == 0 {
-                    return workers(from, &seen);
+                    return workers_whole(from, &seen);
                 }
                 let set = PinnedSet {
                     set: (1..=next(4)).collect(),
@@ -828,7 +847,7 @@ fn a_worker_that_comes_back_is_asked_for_all_it_knows() {
     m.step(Input::View(vec![1, 3]), &mut out);
     m.step(Input::Complete, &mut out);
     m.step(answer(3, &seen, true), &mut out);
-    m.step(workers(3, &seen), &mut out);
+    m.step(workers(&m, 3, &seen), &mut out);
     assert!(
         out.iter().any(|o| matches!(o, Output::Learned(_))),
         "{out:?}"
@@ -909,7 +928,7 @@ fn a_catch_up_withholds_the_keys_of_a_worker_that_lost_its_state_too() {
     // Worker 4 is down, so the view holds three.
     let viewed = |mut input: Input| {
         if let Input::Listed { knows, .. } = &mut input {
-            knows.view = digest([1, 2, 3]);
+            knows.view = tree_of([1, 2, 3]).digest();
         }
         input
     };

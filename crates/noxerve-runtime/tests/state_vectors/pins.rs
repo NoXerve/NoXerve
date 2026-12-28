@@ -1,16 +1,25 @@
 //! The frames of a catch-up.
 
 use noxerve_runtime::replication::sets::{digest, digest_names};
+use noxerve_runtime::replication::tree::Tree;
 use noxerve_runtime::wire::{
-    Frame, KeyPin, Knows, NodeWorkers, ObjectPins, PinPlace, PinsMessage, Recovered,
+    Frame, KeyPin, Knows, NodeWorkers, ObjectPins, PinPlace, PinsMessage, RangePart, RangesAsked,
+    RangesNamed, Recovered, WorkersRange,
 };
+
+/// The digest of a list of workers (protocol.md, section 9.5, digests).
+fn workers(list: &[u64]) -> Vec<u8> {
+    Tree::of("noxerve 2026 worker tree", list.iter().copied())
+        .digest()
+        .to_vec()
+}
 
 /// A worker that knows 10, 20, 30 and 40, with 10, 20 and 30 in its view,
 /// and one loss of state, says so to worker 20.
 fn knows() -> Knows {
     Knows {
-        universe: digest([10, 20, 30, 40]).to_vec(),
-        view: digest([10, 20, 30]).to_vec(),
+        universe: workers(&[10, 20, 30, 40]),
+        view: workers(&[10, 20, 30]),
         losses: digest([20, 4]).to_vec(),
     }
 }
@@ -185,8 +194,20 @@ pub fn frames() -> Vec<(&'static str, Frame)> {
             "pins workers-query",
             PinsMessage::WorkersQuery {
                 id: 7,
-                universe: true,
-                view: false,
+                universe: Some(RangesAsked {
+                    of: vec![0x5a; 16],
+                    ranges: vec![
+                        WorkersRange {
+                            bits: 0,
+                            path: Vec::new(),
+                        },
+                        WorkersRange {
+                            bits: 3,
+                            path: vec![0xa0],
+                        },
+                    ],
+                }),
+                view: None,
                 losses: true,
             },
         ),
@@ -194,7 +215,31 @@ pub fn frames() -> Vec<(&'static str, Frame)> {
             "pins workers",
             PinsMessage::Workers {
                 id: 7,
-                universe: Some(vec![10, 20, 30, 40]),
+                universe: Some(RangesNamed {
+                    of: vec![0x5a; 16],
+                    now: vec![0x5b; 16],
+                    parts: vec![
+                        RangePart::Split {
+                            range: WorkersRange {
+                                bits: 0,
+                                path: Vec::new(),
+                            },
+                            common: WorkersRange {
+                                bits: 1,
+                                path: vec![0x00],
+                            },
+                            low: vec![0x11; 16],
+                            high: vec![0x22; 16],
+                        },
+                        RangePart::Workers {
+                            range: WorkersRange {
+                                bits: 3,
+                                path: vec![0xa0],
+                            },
+                            workers: vec![10, 20, 30, 40],
+                        },
+                    ],
+                }),
                 view: None,
                 losses: Some(vec![Recovered {
                     worker: 20,

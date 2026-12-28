@@ -65,7 +65,7 @@ impl Pins {
             if lost_too && !self.all {
                 self.ask_for_all(out);
             }
-            self.count(out);
+            self.recount([from], out);
         }
     }
 }

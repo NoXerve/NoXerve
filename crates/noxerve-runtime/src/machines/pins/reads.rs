@@ -34,6 +34,13 @@ impl Pins {
         pending.into_iter().flatten().copied().collect()
     }
 
+    /// The workers the catch-up began to wait for after it had begun
+    /// `before` times, in that order, and how many times it began in all.
+    pub(crate) fn awaited_since(&self, before: usize) -> (usize, &[WorkerId]) {
+        let grew = &self.awaited_grew.0;
+        (grew.len(), &grew[before.min(grew.len())..])
+    }
+
     /// The workers this worker's catch-up waits for that cannot answer it
     /// now: their last answer was not complete, or said they lost their
     /// state, so they wait for others themselves; or their last link
@@ -82,5 +89,12 @@ impl Pins {
     /// which one it is.
     pub(crate) fn seen(&self) -> usize {
         self.universe.len()
+    }
+
+    /// The workers the universe grew by since it held `seen` of them, in
+    /// the order it did.
+    pub(crate) fn seen_since(&self, seen: usize) -> &[WorkerId] {
+        let grew = &self.grew.0;
+        &grew[seen.min(grew.len())..]
     }
 }

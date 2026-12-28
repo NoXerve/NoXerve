@@ -76,16 +76,17 @@ pub enum PinsMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         nearby: Option<NodeWorkers>,
     },
-    /// "Which workers are these?", about digests that an answer named.
+    /// "Which workers are in these ranges?", about the lists whose
+    /// digests an answer named.
     WorkersQuery {
         /// Matches the answer.
         id: u64,
-        /// Asks for the universe.
-        #[serde(default, skip_serializing_if = "is_false")]
-        universe: bool,
-        /// Asks for the view.
-        #[serde(default, skip_serializing_if = "is_false")]
-        view: bool,
+        /// Ranges of the universe.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        universe: Option<RangesAsked>,
+        /// Ranges of the view.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view: Option<RangesAsked>,
         /// Asks for the losses.
         #[serde(default, skip_serializing_if = "is_false")]
         losses: bool,
@@ -94,12 +95,12 @@ pub enum PinsMessage {
     Workers {
         /// The query's id.
         id: u64,
-        /// Every worker it has seen, sorted.
+        /// The ranges of its universe asked about.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        universe: Option<Vec<WorkerId>>,
-        /// Its view and the asker, sorted.
+        universe: Option<RangesNamed>,
+        /// The ranges of its view and the asker asked about.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        view: Option<Vec<WorkerId>>,
+        view: Option<RangesNamed>,
         /// The last loss of state it recorded of each worker, sorted by
         /// worker.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -210,4 +211,69 @@ pub struct Knows {
     /// The losses it recorded.
     #[serde(with = "plain_bytes")]
     pub losses: Vec<u8>,
+}
+
+/// The first bits of a path in a digest tree of workers (protocol.md,
+/// section 9.5, digests): the range of every worker whose path begins with
+/// them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct WorkersRange {
+    /// How many bits.
+    pub bits: u16,
+    /// The bits, in as many bytes as they need, the bits past them clear.
+    #[serde(with = "plain_bytes")]
+    pub path: Vec<u8>,
+}
+
+/// Ranges of a list of workers asked about.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct RangesAsked {
+    /// The digest of the list that the answer gave.
+    #[serde(with = "plain_bytes")]
+    pub of: Vec<u8>,
+    /// The ranges.
+    pub ranges: Vec<WorkersRange>,
+}
+
+/// What a worker names of ranges of one of its lists.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct RangesNamed {
+    /// The digest the question named.
+    #[serde(with = "plain_bytes")]
+    pub of: Vec<u8>,
+    /// The digest of the list now.
+    #[serde(with = "plain_bytes")]
+    pub now: Vec<u8>,
+    /// What the list holds in each range asked about, in the order asked.
+    pub parts: Vec<RangePart>,
+}
+
+/// What a list holds in one range.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RangePart {
+    /// Every worker of the range, in the order of their paths.
+    Workers {
+        /// The range.
+        range: WorkersRange,
+        /// The workers.
+        workers: Vec<WorkerId>,
+    },
+    /// The workers of the range are many: the node of the tree that holds
+    /// them.
+    Split {
+        /// The range.
+        range: WorkersRange,
+        /// The bits every worker of the node shares.
+        common: WorkersRange,
+        /// The digest of the node's half whose next bit is clear.
+        #[serde(with = "plain_bytes")]
+        low: Vec<u8>,
+        /// The digest of the half whose next bit is set.
+        #[serde(with = "plain_bytes")]
+        high: Vec<u8>,
+    },
 }

@@ -287,8 +287,11 @@ impl Bus {
     /// driver and its hold do.
     pub(super) fn pins_output(&mut self, id: WorkerId, o: pins::Output) {
         match o {
-            pins::Output::Store(universe) => {
-                self.workers.get_mut(&id).expect("a worker").stored = universe;
+            pins::Output::Store(grown) => {
+                let stored = &mut self.workers.get_mut(&id).expect("a worker").stored;
+                stored.extend(grown);
+                stored.sort_unstable();
+                stored.dedup();
             }
             pins::Output::Ask {
                 id: listing,
@@ -320,7 +323,11 @@ impl Bus {
                 );
             }
             pins::Output::AskWorkers {
-                id: listing, to, ..
+                id: listing,
+                to,
+                universe,
+                view,
+                ..
             } => {
                 if !self.reaches(id, to) {
                     return self.unsent(id, to);
@@ -333,6 +340,8 @@ impl Bus {
                     from: id,
                     to,
                     id: listing,
+                    universe,
+                    view,
                 };
                 self.at(delay, asks);
             }

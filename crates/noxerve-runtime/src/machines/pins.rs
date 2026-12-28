@@ -122,13 +122,16 @@ use noxerve_machine::Machine;
 use noxerve_placement::WorkerId;
 use noxerve_replication::Incarnation;
 use noxerve_replication::sets::digest;
+use noxerve_replication::tree::Tree;
 
+pub(crate) use lists::{Asked, FEW, Ranges, WORKERS, tree_of};
 pub(crate) use named::{
     Digest, Digests, Key, Learned, List, NamedSet, Object, PinnedSet, Place, leaves_out,
 };
 
 mod choice;
 mod listed;
+mod lists;
 mod named;
 mod reads;
 mod unsent;
@@ -228,10 +231,10 @@ pub(crate) enum Input {
         id: u64,
         /// Who named them.
         from: WorkerId,
-        /// Its universe, if asked for.
-        universe: Option<Vec<WorkerId>>,
-        /// Its view, with this worker, if asked for.
-        view: Option<Vec<WorkerId>>,
+        /// Ranges of its universe, if asked for.
+        universe: Option<Ranges>,
+        /// Ranges of its view, with this worker, if asked for.
+        view: Option<Ranges>,
         /// The digest of the losses it recorded, if asked for: the driver
         /// recorded them before it gives this.
         losses: Option<Digest>,
@@ -243,7 +246,7 @@ pub(crate) enum Input {
 /// One output of the `pins` state machine, in the order it takes effect.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Output {
-    /// The universe grew to these workers: store it.
+    /// The universe grew by these workers: store them.
     Store(Vec<WorkerId>),
     /// Ask worker `to` for its pins, as listing `id`.
     Ask {
@@ -257,15 +260,19 @@ pub(crate) enum Output {
         /// everyone in its view.
         all: bool,
     },
-    /// Ask worker `to` for the lists of workers that its answer to listing
-    /// `id` gave the digests of.
+    /// Ask worker `to` about the lists of workers that its answer to
+    /// listing `id` gave the digests of.
     AskWorkers {
         /// The listing's id.
         id: u64,
         /// The worker asked.
         to: WorkerId,
-        /// Which of its lists.
-        lists: BTreeSet<List>,
+        /// Ranges of its universe.
+        universe: Option<Asked>,
+        /// Ranges of its view.
+        view: Option<Asked>,
+        /// Its losses, whole.
+        losses: bool,
     },
     /// Every worker answered: for each register key listed, the set it is
     /// pinned to. Store each key's replica, and each hold's voter set
@@ -326,19 +333,50 @@ struct CatchUp {
     learned: bool,
 }
 
+/// Workers in the order something grew by them, which the driver reads
+/// to store only what is new and no step reads. Two machines that differ
+/// only in such a log are the same machine to a search.
+#[derive(Clone, Debug, Default)]
+struct Log(Vec<WorkerId>);
+
+impl PartialEq for Log {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Log {}
+
+impl std::hash::Hash for Log {
+    fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
+}
+
 /// The `pins` state machine. See the module documentation.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Pins {
     me: WorkerId,
     universe: BTreeSet<WorkerId>,
+    /// The universe, as a digest tree.
+    universe_tree: Tree<WorkerId>,
+    /// The universe, in the order it grew, so that a growth is stored
+    /// without the rest.
+    grew: Log,
+    /// Each worker the catch-up began to wait for, in that order, so that
+    /// those it asks are stored without the rest.
+    awaited_grew: Log,
     /// The members of the current view.
     view: BTreeSet<WorkerId>,
+    /// The view, as a digest tree.
+    view_tree: Tree<WorkerId>,
     /// The workers that asked for a listing and have not entered the view.
     newcomers: BTreeSet<WorkerId>,
     /// While this worker catches up.
     catch_up: Option<CatchUp>,
     /// The workers it asked as it caught up.
     asked: BTreeSet<WorkerId>,
+    /// Those and itself, as a digest tree: an answer whose view has this
+    /// digest names no worker it did not ask.
+    asked_tree: Tree<WorkerId>,
     /// Of those, the ones that answered in full, and in which incarnation.
     heard: BTreeMap<WorkerId, Incarnation>,
     /// This worker lost the state it had before it caught up.
@@ -356,8 +394,11 @@ pub(crate) struct Pins {
     answers: BTreeMap<WorkerId, Answer>,
     /// The lists of workers it took in, by digest.
     taken: BTreeSet<(List, Digest)>,
-    /// The lists it asked for, and the one worker asked for each.
-    wanted: BTreeMap<(List, Digest), WorkerId>,
+    /// The lists it fetches, each from one worker that gave its digest.
+    wanted: BTreeMap<(List, Digest), lists::Wanted>,
+    /// The whole answers that wait for a list, by the list. A worker named
+    /// here may have answered again since.
+    waiting: BTreeMap<(List, Digest), BTreeSet<WorkerId>>,
     /// The first view is complete.
     complete: bool,
     settled: bool,
@@ -381,10 +422,15 @@ impl Pins {
         Self {
             me,
             universe: BTreeSet::from([me]),
+            universe_tree: tree_of([me]),
+            grew: Log(vec![me]),
+            awaited_grew: Log::default(),
             view: BTreeSet::from([me]),
+            view_tree: tree_of([me]),
             newcomers: BTreeSet::new(),
             catch_up: None,
             asked: BTreeSet::new(),
+            asked_tree: tree_of([me]),
             heard: BTreeMap::new(),
             lost: false,
             declares: false,
@@ -394,6 +440,7 @@ impl Pins {
             answers: BTreeMap::new(),
             taken: BTreeSet::new(),
             wanted: BTreeMap::new(),
+            waiting: BTreeMap::new(),
             complete: false,
             settled: false,
             named: BTreeMap::new(),
@@ -410,7 +457,9 @@ impl Pins {
         universe: impl IntoIterator<Item = WorkerId>,
         catching_up: bool,
     ) {
-        self.universe.extend(universe);
+        for worker in universe {
+            self.see(worker);
+        }
         if catching_up {
             self.catch_up.get_or_insert_with(CatchUp::default);
         }
@@ -440,7 +489,7 @@ impl Pins {
     /// The lists it waits for `worker` to name.
     #[cfg(test)]
     pub(super) fn wants(&self, worker: WorkerId) -> BTreeSet<List> {
-        let of = self.wanted.iter().filter(|(_, w)| **w == worker);
+        let of = self.wanted.iter().filter(|(_, w)| w.from == worker);
         of.map(|((list, _), _)| *list).collect()
     }
 
@@ -450,6 +499,7 @@ impl Pins {
         let none = self.named.is_empty() && self.asked.is_empty() && self.heard.is_empty();
         let none = none && self.losses.is_empty() && self.answers.is_empty();
         let none = none && self.taken.is_empty() && self.wanted.is_empty();
+        let none = none && self.waiting.is_empty();
         self.catch_up.is_none() && !none
     }
 
@@ -461,11 +511,13 @@ impl Pins {
         if self.catch_up.is_none() {
             self.named.clear();
             self.asked.clear();
+            self.asked_tree = tree_of([self.me]);
             self.heard.clear();
             self.losses.clear();
             self.answers.clear();
             self.taken.clear();
             self.wanted.clear();
+            self.waiting.clear();
         }
     }
 
@@ -563,6 +615,7 @@ impl Pins {
             for &worker in &self.asked {
                 if pending.insert(worker) {
                     c.again.insert(worker);
+                    self.awaited_grew.0.push(worker);
                 }
             }
         }
@@ -582,57 +635,10 @@ impl Pins {
     /// digest of the losses recorded.
     pub(crate) fn digests(&self, asker: WorkerId, losses: Digest) -> Digests {
         Digests {
-            universe: digest(self.universe.iter().copied()),
-            view: digest(self.view_with(asker)),
+            universe: self.universe_tree.digest(),
+            view: self.view_with(asker).digest(),
             losses,
         }
-    }
-
-    /// The current view and `asker`, sorted.
-    pub(crate) fn view_with(&self, asker: WorkerId) -> BTreeSet<WorkerId> {
-        self.view.iter().copied().chain([asker]).collect()
-    }
-
-    /// Counts the whole answers whose workers are all known here, and asks
-    /// for the lists that are missing, each of one worker.
-    fn count(&mut self, out: &mut Vec<Output>) {
-        // Only a worker that catches up asks those in others' views.
-        let catching_up = self.catch_up.is_some();
-        let asked = self.asked.iter().copied().chain([self.me]);
-        let mine = [
-            (List::Universe, digest(self.universe.iter().copied())),
-            (List::View, digest(asked.collect::<BTreeSet<_>>())),
-            (List::Losses, digest([])),
-        ];
-        let mut ready = Vec::new();
-        let mut asks: BTreeMap<WorkerId, BTreeSet<List>> = BTreeMap::new();
-        for (&worker, answer) in &self.answers {
-            if !answer.whole {
-                continue;
-            }
-            let known = |n: &(List, Digest)| mine.contains(n) || self.taken.contains(n);
-            let mut missing = (answer.needs.iter().copied())
-                .filter(|n| !known(n) && (catching_up || n.0 != List::View))
-                .peekable();
-            if missing.peek().is_none() {
-                ready.push(worker);
-            }
-            for wanted in missing {
-                if let Entry::Vacant(of) = self.wanted.entry(wanted) {
-                    of.insert(worker);
-                    asks.entry(worker).or_default().insert(wanted.0);
-                }
-            }
-        }
-        let id = self.listing;
-        out.extend(
-            asks.into_iter()
-                .map(|(to, lists)| Output::AskWorkers { id, to, lists }),
-        );
-        for worker in ready {
-            self.heard_of(worker, out);
-        }
-        self.learned(out);
     }
 
     /// Takes the answer of `from`, which is whole.
@@ -740,11 +746,10 @@ impl Machine for Pins {
     fn step(&mut self, input: Input, out: &mut Vec<Output>) {
         match input {
             Input::View(members) => {
-                let now = members.iter().copied().collect();
-                let before = std::mem::replace(&mut self.view, now);
+                let now: BTreeSet<WorkerId> = members.iter().copied().collect();
+                let entered = &now - &self.view;
+                self.set_view(now);
                 self.newcomers.retain(|w| !self.view.contains(w));
-                let entered: BTreeSet<_> = members.iter().copied().collect();
-                let entered = &entered - &before;
                 self.step(Input::Seen(members.clone()), out);
                 self.ask_also(&members, out);
                 self.ask_unheard(&entered, out);
@@ -776,7 +781,7 @@ impl Machine for Pins {
                 self.newcomers.remove(&worker);
                 self.answers.remove(&worker);
                 self.pushes.remove(&worker);
-                self.wanted.retain(|_, w| *w != worker);
+                self.lists_gone(worker);
                 if self.declares
                     && let Some(c) = self.catch_up.as_mut().filter(|c| !c.learned)
                     && self.asked.contains(&worker)
@@ -784,6 +789,7 @@ impl Machine for Pins {
                     && pending.insert(worker)
                 {
                     c.again.insert(worker);
+                    self.awaited_grew.0.push(worker);
                 }
                 if let Some(c) = self.catch_up.as_mut()
                     && c.pending.as_ref().is_some_and(|p| p.contains(&worker))
@@ -799,7 +805,8 @@ impl Machine for Pins {
                 } else if self.waits_for(worker) {
                     self.unsent.insert(worker);
                 }
-                self.count(out);
+                self.ask_lists(out);
+                self.learned(out);
                 self.push(out);
             }
             // It answered every catch-up question it held, or its leave
@@ -833,25 +840,31 @@ impl Machine for Pins {
                 {
                     self.heard.remove(&worker);
                     self.answers.remove(&worker);
-                    self.wanted.retain(|_, w| *w != worker);
                     if pending.insert(worker) {
                         c.again.insert(worker);
+                        self.awaited_grew.0.push(worker);
                     }
+                    self.lists_gone(worker);
                     self.ask_each([worker].iter(), out);
+                    self.ask_lists(out);
                 }
             }
             Input::Seen(workers) => {
-                let before = self.universe.len();
-                self.universe.extend(workers);
-                if self.universe.len() > before {
-                    out.push(Output::Store(self.universe()));
+                let new: Vec<WorkerId> = workers.into_iter().filter(|&w| self.see(w)).collect();
+                if !new.is_empty() {
+                    out.push(Output::Store(new));
                     if self.settled {
                         out.push(Output::Grown);
+                    }
+                    let waiting = self.own_grown();
+                    if !waiting.is_empty() {
+                        self.recount(waiting, out);
                     }
                 }
             }
             Input::Complete => {
                 self.complete = true;
+                self.want_waiting(out);
                 self.learned(out);
                 self.settle(out);
                 self.push(out);
@@ -891,43 +904,15 @@ impl Machine for Pins {
                 // A reply ends the ask it answers, also once the answer
                 // that asked was let go, and the lists it brings count for
                 // every answer whose digests they have.
-                if id != self.listing {
-                    return;
+                if id == self.listing {
+                    self.take_lists(from, universe, view, losses, out);
                 }
-                let of = |l: &Option<Vec<WorkerId>>| l.as_ref().map(|l| digest(l.iter().copied()));
-                for (list, now) in [
-                    (List::Universe, of(&universe)),
-                    (List::View, of(&view)),
-                    (List::Losses, losses),
-                ] {
-                    let Some(now) = now else {
-                        continue;
-                    };
-                    self.taken.insert((list, now));
-                    self.wanted.retain(|(l, _), w| *l != list || *w != from);
-                    // What was in the list its answer gave is in this one.
-                    if list != List::View
-                        && let Some(answer) = self.answers.get_mut(&from)
-                    {
-                        answer.needs.retain(|(l, _)| *l != list);
-                    }
-                }
-                // Its pins were picked by a view it no longer has.
-                let picked_by_another = |a: &Answer| {
-                    (a.needs.iter()).any(|n| !self.taken.contains(n) && n.0 == List::View)
-                };
-                if view.is_some() && self.answers.get(&from).is_some_and(picked_by_another) {
-                    self.answers.remove(&from);
-                    self.ask_each([from].iter(), out);
-                }
-                self.step(Input::Seen(universe.unwrap_or_default()), out);
-                self.ask_also(&view.unwrap_or_default(), out);
-                self.count(out);
             }
             Input::Stored => {
                 if self.catch_up.as_ref().is_some_and(|c| c.learned) {
                     self.catch_up = None;
                     self.answers.clear();
+                    self.waiting.clear();
                     // Those not heard are asked again from the start: a push
                     // names what follows a place that is forgotten now.
                     self.ask_unheard(&self.view, out);

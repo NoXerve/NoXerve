@@ -290,16 +290,21 @@ impl World {
         self.node(id).pins_mut().step(input, &mut out);
         for o in out {
             match o {
-                Output::AskWorkers { id: of, to, lists } => {
+                Output::AskWorkers {
+                    id: of,
+                    to,
+                    universe,
+                    view,
+                    losses: whole,
+                } => {
                     let from = &self.nodes[&to];
                     let pins = &from.pins;
                     let answer = Input::Workers {
                         id: of,
                         from: to,
-                        universe: (lists.contains(&List::Universe)).then(|| pins.universe()),
-                        view: (lists.contains(&List::View))
-                            .then(|| pins.view_with(id).into_iter().collect()),
-                        losses: (lists.contains(&List::Losses)).then(|| losses(from)),
+                        universe: universe.map(|a| pins.ranges(List::Universe, id, &a)),
+                        view: view.map(|a| pins.ranges(List::View, id, &a)),
+                        losses: whole.then(|| losses(from)),
                     };
                     let known = from.losses.clone();
                     self.record(id, &known, rules);

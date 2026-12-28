@@ -36,7 +36,9 @@ use noxerve_placement::WorkerId;
 
 use noxerve_replication::sets::digest;
 
-use super::pins::{Digests, Input, Object, Output, PinnedSet, Pins, Place, leaves_out};
+use super::pins::{
+    Digests, Input, List, Object, Output, PinnedSet, Pins, Place, Ranges, leaves_out,
+};
 
 mod search;
 mod tests;
@@ -140,10 +142,10 @@ enum Answer {
         knows: Digests,
         complete: bool,
     },
-    /// Whom it knows.
+    /// What it names of whom it knows, in the ranges asked.
     Workers {
-        universe: Vec<WorkerId>,
-        view: Vec<WorkerId>,
+        universe: Option<Ranges>,
+        view: Option<Ranges>,
     },
 }
 
@@ -609,9 +611,12 @@ impl World {
                     true => &alone,
                     false => &w.up[&to].pins,
                 };
+                // Every range still due is asked about: a question that
+                // asks for fewer is the prefix of a run.
+                let (universe, view, _) = w.up[&from].pins.lists_asked(to);
                 let answer = Answer::Workers {
-                    universe: pins.universe(),
-                    view: pins.view_with(from).into_iter().collect(),
+                    universe: universe.map(|a| pins.ranges(List::Universe, from, &a)),
+                    view: view.map(|a| pins.ranges(List::View, from, &a)),
                 };
                 w.net.insert((to, from, answer));
             }
@@ -640,8 +645,8 @@ impl World {
                     Answer::Workers { universe, view } => Input::Workers {
                         id: 1,
                         from,
-                        universe: Some(universe),
-                        view: Some(view),
+                        universe,
+                        view,
                         losses: None,
                     },
                 };

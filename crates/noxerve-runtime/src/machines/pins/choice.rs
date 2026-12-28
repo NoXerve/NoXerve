@@ -232,13 +232,23 @@ impl Pins {
         let Some(pending) = c.pending.as_mut() else {
             return;
         };
-        let asked = &mut self.asked;
-        let new: Vec<WorkerId> = (workers.iter().copied())
-            .filter(|&to| to != me && asked.insert(to))
+        let new: BTreeSet<WorkerId> = (workers.iter().copied())
+            .filter(|&to| to != me && !self.asked.contains(&to))
             .collect();
         if self.declares {
             pending.extend(&new);
+            self.awaited_grew.0.extend(&new);
+        }
+        for &to in &new {
+            self.mark_asked(to);
+        }
+        if self.declares {
             self.ask_each(new.iter(), out);
+        }
+        // An answer whose view is now that of the workers asked counts.
+        let waiting = self.own_grown();
+        if !waiting.is_empty() {
+            self.recount(waiting, out);
         }
     }
 

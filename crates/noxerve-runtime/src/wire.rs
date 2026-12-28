@@ -61,7 +61,10 @@ pub use invoke::{Invoke, Target};
 pub use join::{
     Admitted, Join, Joining, MAX_JOIN_ADDRESSES, MAX_REPORTS, Report, Start, StartGone, WatchStart,
 };
-pub use pins::{KeyPin, Knows, NodeWorkers, ObjectPins, PinPlace, PinsMessage};
+pub use pins::{
+    KeyPin, Knows, NodeWorkers, ObjectPins, PinPlace, PinsMessage, RangePart, RangesAsked,
+    RangesNamed, WorkersRange,
+};
 pub use record::{RegisterRecord, RegisterSeal};
 pub use relay::{
     RelayClose, RelayCredit, RelayData, RelayHeld, RelayOpen, RelayOpened, RelayRefusal,

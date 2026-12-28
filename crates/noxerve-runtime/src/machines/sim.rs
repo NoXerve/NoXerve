@@ -114,19 +114,21 @@ enum Event {
         of: WorkerId,
         opened: bool,
     },
-    /// Worker `from` asks `to` whom it knows, for listing `id`.
+    /// Worker `from` asks `to` about whom it knows, for listing `id`.
     WorkersQuery {
         from: WorkerId,
         to: WorkerId,
         id: u64,
+        universe: Option<pins::Asked>,
+        view: Option<pins::Asked>,
     },
     /// Worker `from` names whom it knows, for listing `id` of `to`.
     Workers {
         from: WorkerId,
         to: WorkerId,
         id: u64,
-        universe: Vec<WorkerId>,
-        view: Vec<WorkerId>,
+        universe: Option<pins::Ranges>,
+        view: Option<pins::Ranges>,
     },
     /// Worker `id` starts: it joins through a worker that is up, or starts
     /// the group if it is worker 1.
@@ -706,7 +708,13 @@ impl Bus {
                     },
                 );
             }
-            Event::WorkersQuery { from, to, id } => {
+            Event::WorkersQuery {
+                from,
+                to,
+                id,
+                universe,
+                view,
+            } => {
                 if !self.workers[&to].up {
                     return self.unsent(from, to);
                 }
@@ -722,8 +730,8 @@ impl Bus {
                     from: to,
                     to: from,
                     id,
-                    universe: p.universe(),
-                    view: p.view_with(from).into_iter().collect(),
+                    universe: universe.map(|a| p.ranges(pins::List::Universe, from, &a)),
+                    view: view.map(|a| p.ranges(pins::List::View, from, &a)),
                 };
                 let delay = 1 + self.rng.below(30);
                 self.at(delay, names);
@@ -739,8 +747,8 @@ impl Bus {
                     let names = pins::Input::Workers {
                         id,
                         from,
-                        universe: Some(universe),
-                        view: Some(view),
+                        universe,
+                        view,
                         losses: None,
                     };
                     self.input(to, Input::Pins(names));

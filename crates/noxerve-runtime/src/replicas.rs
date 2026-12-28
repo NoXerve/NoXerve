@@ -64,6 +64,7 @@ mod asking_tests;
 mod convert;
 #[cfg(test)]
 mod fence_tests;
+mod grows;
 mod growth;
 mod handover;
 mod listing;
@@ -179,10 +180,17 @@ type RegisterKey = (String, Vec<u8>);
 struct Kept {
     /// How many workers the universe had.
     seen: usize,
+    /// The universe, as stored.
+    universe: grows::Grows,
+    /// The workers this worker's catch-up asks, as stored.
+    asking_stored: grows::Grows,
     /// Those not heard since a loss of state changed since they were stored.
     unheard: bool,
     /// The workers this worker's catch-up asks, as stored.
     asking: BTreeSet<WorkerId>,
+    /// How many times the catch-up had begun to wait for a worker when
+    /// those it asks were last stored ([`Pins::awaited_since`]).
+    awaited: usize,
     /// The last try failed.
     failed: bool,
 }
@@ -430,24 +438,27 @@ impl Replicas {
     /// as one; whoever starts without state catches up first.
     pub(crate) fn open_dir(&self, dir: &StoragePath, member: bool) -> std::io::Result<bool> {
         let root = dir.join("registers");
-        root.open()?;
+        let names = root.open()?;
         let mut fresh = true;
+        let mut kept = self.storing.lock().expect("storing lock");
+        let (stored, universe) = grows::Grows::open(&root, UNIVERSE, &names)?;
+        kept.universe = stored;
+        let (stored, asking) = grows::Grows::open(&root, CATCHING_UP, &names)?;
+        kept.asking_stored = stored;
+        kept.asking = asking.clone().unwrap_or_default();
+        drop(kept);
         let lost = root.join(LOST).read()?.is_some();
         if lost {
             self.lost_state();
         }
         let invalid = |f: Failure| std::io::Error::new(std::io::ErrorKind::InvalidData, f.message);
-        let asking = match root.join(CATCHING_UP).read()? {
-            Some(bytes) if !bytes.is_empty() => Some(wire::from_cbor(&bytes).map_err(invalid)?),
-            Some(_) => Some(Vec::new()),
-            None => None,
-        };
         let catching_up = lost || asking.is_some();
-        self.restored.lock().expect("restored lock").asking = asking.unwrap_or_default();
+        self.restored.lock().expect("restored lock").asking =
+            asking.into_iter().flatten().collect();
         let mut known: Vec<WorkerId> = Vec::new();
-        if let Some(bytes) = root.join(UNIVERSE).read()? {
-            known = wire::from_cbor(&bytes)
-                .map_err(|f| std::io::Error::new(std::io::ErrorKind::InvalidData, f.message))?;
+        let universe_kept = universe.is_some();
+        if let Some(universe) = universe {
+            known = universe.into_iter().collect();
             fresh = false;
         }
         if let Some(bytes) = root.join(LOSSES).read()? {
@@ -544,20 +555,31 @@ impl Replicas {
                 root.join(LOST).write(&[])?;
             }
             self.begin_catch_up();
-            root.join(CATCHING_UP).write(&[])?;
+            let mut kept = self.storing.lock().expect("storing lock");
+            kept.asking_stored.write(&root, CATCHING_UP, Vec::new())?;
         }
         // The universe file marks the directory as used from now on, so a
         // later start tells a directory that lost its state from this one.
-        let mut known = self
+        let known = self
             .restored
             .lock()
             .expect("restored lock")
             .universe
             .clone();
-        known.push(self.me);
-        known.sort_unstable();
-        known.dedup();
-        root.join(UNIVERSE).write(&wire::to_cbor(&known))?;
+        let mut kept = self.storing.lock().expect("storing lock");
+        if !universe_kept {
+            let mut all = known.clone();
+            all.push(self.me);
+            all.sort_unstable();
+            all.dedup();
+            kept.universe.write(&root, UNIVERSE, all)?;
+        } else if !known.contains(&self.me) {
+            kept.universe.add(&root, UNIVERSE, &[self.me])?;
+        }
+        // The `pins` machine starts from these: what it sees after them is
+        // stored as it grows.
+        kept.seen = known.len() + usize::from(!known.contains(&self.me));
+        drop(kept);
         let _ = self.dir.set(root);
         Ok(fresh)
     }
@@ -678,7 +700,8 @@ impl Replicas {
         if let Some(root) = self.dir.get()
             && root.join(CATCHING_UP).read()?.is_none()
         {
-            root.join(CATCHING_UP).write(&[])?;
+            let mut kept = self.storing.lock().expect("storing lock");
+            kept.asking_stored.write(root, CATCHING_UP, Vec::new())?;
         }
         Ok(())
     }
@@ -699,21 +722,23 @@ impl Replicas {
             pins::Output::Ask { id, to, after, all } => {
                 // Whom a catch-up asks is stored first, with all it asks in
                 // the same step.
-                let catching_up = mesh.pins(|p| p.is_catching_up().then(|| p.awaited()));
-                if let Some(mut asked) = catching_up {
-                    asked.push(to);
-                    if let Err(e) = self.store_asking(&asked) {
-                        mesh.fault(format!("cannot store the workers this catch-up asks: {e}"));
-                        return;
-                    }
+                if let Err(e) = self.store_asked(mesh, to) {
+                    mesh.fault(format!("cannot store the workers this catch-up asks: {e}"));
+                    return;
                 }
                 // A catch-up asks every worker it hears of
                 // (`Mesh::question_link`).
                 let query = self.pins_query(mesh, id, after, all);
                 mesh.send_question(to, Frame::Pins(query), unsent(mesh, to));
             }
-            pins::Output::AskWorkers { id, to, lists } => {
-                let query = listing::workers_query(id, &lists);
+            pins::Output::AskWorkers {
+                id,
+                to,
+                universe,
+                view,
+                losses,
+            } => {
+                let query = listing::workers_query(id, universe, view, losses);
                 mesh.send_question(to, Frame::Pins(query), unsent(mesh, to));
             }
             pins::Output::Learned(listed) => {
@@ -789,9 +814,10 @@ impl Replicas {
         }
         let mut store = || {
             if grown {
-                let known = mesh.pins(Pins::universe);
-                root.join(UNIVERSE).write(&wire::to_cbor(&known))?;
-                kept.seen = known.len();
+                let since = kept.seen;
+                let (seen, new) = mesh.pins(|p| (p.seen(), p.seen_since(since).to_vec()));
+                kept.universe.add(root, UNIVERSE, &new)?;
+                kept.seen = seen;
             }
             if kept.unheard {
                 self.store_unheard(mesh)?;
@@ -966,12 +992,39 @@ impl Replicas {
             return false;
         }
         this.amnesia.store(false, Ordering::Relaxed);
+        let mut kept = this.storing.lock().expect("storing lock");
         if let Some(root) = this.dir.get() {
             let _ = root.join(LOST).remove();
-            let _ = root.join(CATCHING_UP).remove();
+            let _ = kept.asking_stored.remove(root, CATCHING_UP);
         }
-        this.storing.lock().expect("storing lock").asking.clear();
+        kept.asking.clear();
+        drop(kept);
         true
+    }
+
+    /// Stores, before the catch-up asks `to`, the workers it began to wait
+    /// for since the last such store, `to` among them.
+    fn store_asked(&self, mesh: &Mesh, to: WorkerId) -> std::io::Result<()> {
+        let mut kept = self.storing.lock().expect("storing lock");
+        let since = kept.awaited;
+        let Some((all, new)) = mesh.pins(|p| {
+            let (all, new) = p.awaited_since(since);
+            p.is_catching_up().then(|| (all, new.to_vec()))
+        }) else {
+            return Ok(());
+        };
+        let new: BTreeSet<WorkerId> = (new.into_iter().chain([to]))
+            .filter(|w| !kept.asking.contains(w))
+            .collect();
+        if !new.is_empty() {
+            if let Some(root) = self.dir.get() {
+                let new: Vec<WorkerId> = new.iter().copied().collect();
+                kept.asking_stored.add(root, CATCHING_UP, &new)?;
+            }
+            kept.asking.extend(new);
+        }
+        kept.awaited = all;
+        Ok(())
     }
 
     /// Stores, before the catch-up asks them, `workers` among those it asks:
@@ -983,13 +1036,15 @@ impl Replicas {
         if workers.iter().all(|w| kept.asking.contains(w)) {
             return Ok(());
         }
-        let mut asking = kept.asking.clone();
-        asking.extend(workers);
+        let new: Vec<WorkerId> = (workers.iter().copied())
+            .filter(|w| !kept.asking.contains(w))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         if let Some(root) = self.dir.get() {
-            let list: Vec<WorkerId> = asking.iter().copied().collect();
-            root.join(CATCHING_UP).write(&wire::to_cbor(&list))?;
+            kept.asking_stored.add(root, CATCHING_UP, &new)?;
         }
-        kept.asking = asking;
+        kept.asking.extend(new);
         Ok(())
     }
 
