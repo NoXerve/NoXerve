@@ -45,6 +45,45 @@ MIN_SECRET = 16
 CALL_DEADLINE = 10.0
 # The number a client gives the one caller credential it presents.
 _CREDENTIAL_NUMBER = 1
+#: The bytes of a request id (section 9.3).
+REQUEST_ID = 16
+# The fields of the requests a client sends, in the order of the tables of
+# sections 9.3 and 9.4, in which the reference implementation writes them.
+_FIELDS = {
+    "call": (
+        "id",
+        "function",
+        "args",
+        "callables",
+        "key",
+        "deadline-ms",
+        "idempotent",
+        "any",
+        "credential",
+        "credential-ref",
+        "request",
+    ),
+    "invoke": ("id", "target", "args", "callables", "deadline-ms", "request"),
+    "local-hold": ("id", "name", "op"),
+}
+
+
+def hello(credential: bytes = b"", proof: bytes | None = None, detail: dict | None = None) -> dict:
+    """The hello a client sends as its first frame (section 9.1), with the
+    fields of a client only. The detail's keys are in ascending order, as
+    the reference implementation writes them."""
+    body: dict[str, Any] = {"version": VERSION}
+    if credential:
+        body["credential"] = bytes(credential)
+    if proof:
+        body["proof"] = bytes(proof)
+    if detail:
+        body["detail"] = dict(sorted((str(k), str(v)) for k, v in detail.items()))
+    return {"hello": body}
+
+
+def _ordered(kind: str, body: dict) -> dict:
+    return {k: body[k] for k in _FIELDS[kind] if k in body}
 
 
 def proof(secret: bytes, exporter: bytes, side: bytes, prover: bytes) -> bytes:
@@ -228,16 +267,12 @@ class Client:
         self._error: Exception | None = None
         self._reader = threading.Thread(target=self._read, name="noxerve-reader", daemon=True)
         self._reader.start()
-        hello: dict[str, Any] = {"version": VERSION}
-        if credential:
-            hello["credential"] = bytes(credential)
+        shown = None
         if self._secret is not None:
             if key is None:
                 raise ValueError("proving a shared secret needs the client's peer key")
-            hello["proof"] = proof(self._secret, link.export(PROOF_LABEL), DIAL, key.peer_id)
-        if detail:
-            hello["detail"] = {str(k): str(v) for k, v in detail.items()}
-        self._send({"hello": hello})
+            shown = proof(self._secret, link.export(PROOF_LABEL), DIAL, key.peer_id)
+        self._send(hello(credential, shown, detail))
 
     # ----- connecting ---------------------------------------------------------
 
@@ -284,10 +319,8 @@ class Client:
             link.close()
             raise
         try:
-            if client._secret is not None:
-                client._proven(timeout)
-            # The worker answers only once it has admitted the hello.
-            client.functions(deadline=timeout)
+            # The worker says hello once it has admitted this client.
+            client._admitted(timeout)
         except BaseException:
             client.close()
             raise
@@ -311,8 +344,7 @@ class Client:
 
     @property
     def service(self) -> str | None:
-        """The service the worker said it runs."""
-        self._hello_seen.wait(1.0)
+        """The service the worker said it runs, once it has said hello."""
         return (self._hello or {}).get("service")
 
     def close(self) -> None:
@@ -354,13 +386,26 @@ class Client:
             self._next += 1
             return self._next
 
-    def _proven(self, timeout: float) -> None:
+    def _said_hello(self, wait: float | None) -> None:
+        """Waits for the worker's hello. The end that opened the link sends
+        nothing but its hello until the other end's has come (section 9.1),
+        and the hello names the worker's service. The hello, or the end of
+        the connection, ends the wait."""
+        if not self._hello_seen.wait(wait):
+            raise CallFailed("timeout", f"the worker did not say hello within {wait} s")
+        if self._hello is None:
+            raise self._error or ConnectionClosed("the worker closed the connection")
+
+    def _admitted(self, timeout: float) -> None:
         """Waits for the worker's hello, which comes once it has admitted
-        this client, and checks that the worker proved the shared secret."""
+        this client, and with a shared secret checks that the worker proved
+        it."""
         if not self._hello_seen.wait(timeout):
             raise ProtocolError("the worker did not say hello")
         if self._hello is None:
             raise self._error or ConnectionClosed("the worker closed the connection")
+        if self._secret is None:
+            return
         expected = proof(self._secret, self._link.export(PROOF_LABEL), ACCEPT, self._link.peer_id)
         if not hmac.compare_digest(expected, bytes(self._hello.get("proof", b""))):
             raise ProtocolError("the worker did not prove that it holds the shared secret")
@@ -429,6 +474,7 @@ class Client:
     def _request(self, kind: str, body: dict, wait: float | None) -> tuple[str, dict]:
         """Sends a request and waits for its reply, for `wait` seconds or,
         with None, until it comes or the connection closes."""
+        self._said_hello(wait)
         waiter = _Waiter()
         with self._lock:
             if self._error is not None:
@@ -443,7 +489,7 @@ class Client:
                         body["credential"] = self._call_credential
                         fresh = True
                 try:
-                    self._send({kind: body})
+                    self._send({kind: _ordered(kind, body)})
                 except BaseException:
                     if fresh:
                         self._call_credential_sent = False
@@ -526,6 +572,8 @@ class Client:
         *,
         key: bytes | None = None,
         idempotent: bool = False,
+        any: bool = False,
+        request: bytes | None = None,
         deadline: float = CALL_DEADLINE,
     ):
         """Calls `function` of the service `service` with `args`, and returns
@@ -533,13 +581,23 @@ class Client:
 
         `function` is the name the worker answers to (``interface.function``
         for a hosted component). The worker must run `service`. With `key`,
-        the call runs on the worker that placement picks for the key; with
-        `idempotent`, the caller declares it safe to repeat. Raises
+        the call runs on the worker that placement picks for the key. With
+        `any` and no `key`, any worker of the service will do, and the
+        worker this client is connected to may run the call on another one,
+        which it chooses by load. `idempotent` is a hint that the call is
+        safe to repeat, which never decides a retry: a worker tries another
+        worker only when the function's own law allows it. `request` is the
+        call's request id of 16 bytes. Give the same one when sending the same
+        call again, so that the worker's routing repeats its choices for it;
+        without one, the worker gives the call an id of its own. Raises
         :class:`~noxerve.errors.CallFailed` if the call fails.
         """
+        self._said_hello(deadline)
         if service != self.service:
             raise CallFailed("not-found", f"this worker runs {self.service}, not {service}")
-        return self._call(function, args, key=key, idempotent=idempotent, deadline=deadline)
+        return self._call(
+            function, args, key=key, idempotent=idempotent, any=any, request=request, deadline=deadline
+        )
 
     def _call(
         self,
@@ -548,8 +606,12 @@ class Client:
         *,
         key: bytes | None = None,
         idempotent: bool = False,
+        any: bool = False,
+        request: bytes | None = None,
         deadline: float = CALL_DEADLINE,
     ):
+        if request is not None and len(request) != REQUEST_ID:
+            raise ValueError(f"a request id has {REQUEST_ID} bytes, not {len(request)}")
         raws, callables = self._args(list(args))
         body: dict[str, Any] = {
             "id": self._new_id(),
@@ -563,6 +625,10 @@ class Client:
             body["key"] = bytes(key)
         if idempotent:
             body["idempotent"] = True
+        if any:
+            body["any"] = True
+        if request is not None:
+            body["request"] = bytes(request)
         _, reply = self._request("call", body, deadline + 2.0)
         return self._returned(self._result(reply))
 
@@ -590,6 +656,27 @@ class Client:
     def functions(self, *, deadline: float = CALL_DEADLINE) -> list[str]:
         """The worker's functions, as ``interface.function``."""
         return list(self._call("functions", deadline=deadline))
+
+    def members(self, *, deadline: float = CALL_DEADLINE) -> list[dict]:
+        """The workers of the worker's view, itself included, in the view's
+        order (section 9.3). Each is a dict of ``worker``, ``addrs`` (the
+        worker address first), ``node`` (None when its host did not name
+        it), ``health`` (``serving``, ``degraded`` or ``draining``) and
+        ``detail``. A client of a per-node service picks the worker on its
+        own node from it."""
+        return list(self._call("members", deadline=deadline))
+
+    def describe(self, *, deadline: float = CALL_DEADLINE):
+        """The service's description as a value, which says what the service
+        exports, with types and laws (section 9.9)."""
+        return self._call("describe", deadline=deadline)
+
+    def close_session(self, session: str, *, deadline: float = CALL_DEADLINE) -> None:
+        """Closes the session ``session:<n>`` that this connection opened.
+        The worker also closes every session of a connection when the
+        connection closes. Raises :class:`~noxerve.errors.CallFailed` with
+        ``not-found`` if the connection holds no such session."""
+        self._call("drop-session", [str(session)], deadline=deadline)
 
     # ----- holds -------------------------------------------------------------
 
@@ -711,11 +798,11 @@ class Watch:
 class Hold:
     """A hold this client holds through the worker, under :attr:`token`.
 
-    The worker has the hold for this client while the client keeps
-    asking: each question (:meth:`held`, :meth:`confirm`) is a sign of
-    life, and a client that asks nothing for a number of the worker's own
-    rounds loses the hold. No clock decides whether the client holds it:
-    the worker's answer does. Send :attr:`token` and :attr:`certificate`
+    The worker has the hold for this client while the client stays
+    connected, also when it asks nothing. No count of rounds ends a
+    lending, and a question (:meth:`held`, :meth:`confirm`) changes nothing
+    about it. No clock decides whether the client holds it: the worker's
+    answer does. Send :attr:`token` and :attr:`certificate`
     with every action, to a sink that fences by them
     (:class:`~noxerve.fence.Fence`, which checks the certificate against
     the voters it pinned, or :class:`~noxerve.fence.SinkFence`, which
