@@ -631,6 +631,9 @@ impl Mesh {
         let relayed = self.relayed_once_known(id);
         tokio::pin!(relayed);
         tokio::select! {
+            // The dial first, when both have ended, so a run is a function
+            // of its seed.
+            biased;
             got = &mut dialled => match got {
                 Ok(link) => Ok(link),
                 Err(failure) if failure.kind == FailureKind::NotFound => Err(failure),
