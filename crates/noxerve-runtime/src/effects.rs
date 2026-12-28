@@ -76,6 +76,18 @@ pub(crate) struct Effects {
     waiting: Mutex<BTreeMap<u64, Vec<Waiter>>>,
     /// A sweep is under way.
     sweeping: AtomicBool,
+    /// Told each time a worker's `effect-wait` is kept (tests only).
+    #[cfg(test)]
+    pub(crate) asked: Notify,
+}
+
+#[cfg(test)]
+impl Effects {
+    /// How many waits of other workers this worker keeps.
+    pub(crate) fn waiters(&self) -> usize {
+        let waiting = self.waiting.lock().expect("waiting lock");
+        waiting.values().map(Vec::len).sum()
+    }
 }
 
 /// An outcome as a record keeps it.
@@ -260,6 +272,8 @@ pub(crate) fn wait_for(mesh: &Arc<Mesh>, from: WorkerId, wait: EffectWait) {
         let mut waiting = mesh.effects.waiting.lock().expect("waiting lock");
         if mesh.roots.runs(claim) {
             waiting.entry(claim.run).or_default().push((from, wait.key));
+            #[cfg(test)]
+            mesh.effects.asked.notify_waiters();
             return;
         }
     }
@@ -497,3 +511,6 @@ pub(crate) fn sweep(mesh: &Arc<Mesh>) {
         mesh.effects.sweeping.store(false, Ordering::Release);
     });
 }
+
+#[cfg(test)]
+mod tests;
