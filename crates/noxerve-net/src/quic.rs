@@ -661,7 +661,9 @@ pub(crate) fn peer_of_certificate(cert: &CertificateDer<'_>) -> Result<PeerId, r
         .try_into()
         .map_err(|_| bad(CertificateError::BadEncoding))?;
     let tbs: &[u8] = x509.tbs_certificate.as_ref();
-    if !crate::peer::verify(&public_key, tbs, &x509.signature_value.data) {
+    let signature = <&[u8; 64]>::try_from(&x509.signature_value.data[..])
+        .map_err(|_| bad(CertificateError::BadSignature))?;
+    if !noxerve_credential::verify_signature(&public_key, tbs, signature) {
         return Err(bad(CertificateError::BadSignature));
     }
     Ok(PeerId::from_public_key(&public_key))
