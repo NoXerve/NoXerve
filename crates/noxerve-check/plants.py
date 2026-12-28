@@ -70,6 +70,7 @@ from plants_paths import (
     on,
     on_runtime,
 )
+import plants_credential
 import plants_ends
 import plants_host
 import plants_register
@@ -515,71 +516,6 @@ PLANTS |= {
     ],
 }
 
-# A credential whose subject epoch is below its subject's floor is
-# revoked, also one without a subject epoch, whose issued block
-# holds no check that a floor fails (docs/protocol.md, section 14.7).
-PLANTS |= {
-    "floor-ignored": [
-        (
-            CREDENTIAL + "check.rs",
-            "if self.trust.floor(&verified.subject) > verified.subject_epoch() {",
-            f"if self.trust.floor(&verified.subject) > verified.subject_epoch() && !{on('floor-ignored')} {{",
-        )
-    ],
-}
-
-# A worker checks again, at its next use, a credential it checked before
-# once a raised floor or a revoked id touches it (docs/protocol.md, section
-# 14.10).
-PLANTS |= {
-    "stale-results": [
-        (
-            RUNTIME + "credentials/change.rs",
-            "        after(self.floors.get(verified.subject()))\n            || verified",
-            f"        !{on('stale-results')} && after(self.floors.get(verified.subject()))\n            || !{on('stale-results')} && verified",
-        )
-    ],
-}
-
-# A revoked issuer key never leaves the trust set, since a key may come
-# back among the issuers (docs/protocol.md, section 14.5).
-PLANTS |= {
-    "unrevoke-allowed": [
-        (
-            RUNTIME + "credentials/change.rs",
-            "if let Some(key) = held.revoked_issuers.difference(revoked_issuers).next() {",
-            "if let Some(key) = held.revoked_issuers.difference(revoked_issuers).next() "
-            f"&& !{on('unrevoke-allowed')} {{",
-        )
-    ],
-}
-
-# A revoked id leaves the trust set only once the set refuses, by its epoch
-# or a floor, every credential its scope covers (docs/protocol.md, section
-# 14.5).
-PLANTS |= {
-    "uncovered-lift": [
-        (
-            RUNTIME + "credentials/change.rs",
-            "if scope == Some(held) || offered.refuses_all(held) {",
-            f"if scope == Some(held) || offered.refuses_all(held) || {on('uncovered-lift')} {{",
-        )
-    ],
-}
-
-# A revoked id refuses only the credentials its scope covers, so that a
-# scope naming another subject can lift nothing (docs/protocol.md, section
-# 14.7).
-PLANTS |= {
-    "scope-unchecked": [
-        (
-            CREDENTIAL + "check.rs",
-            ".is_some_and(|entry| entry.covers(verified))",
-            f".is_some_and(|entry| entry.covers(verified) || {on('scope-unchecked')})",
-        )
-    ],
-}
-
 # The build of the sim before its run, so that a check whose planted build
 # does not compile ends with 3, as fails.sh does, and not as blind.
 BUILDS_SIM = "cargo build --release --locked -p noxerve-sim || exit 3; "
@@ -746,16 +682,6 @@ CHECKS = {
     "tests::a_call_that_waits_for_news_that_never_comes_ends_at_its_deadline -- --exact",
     "nonce-reuse": FAILS + "-p cargo-noxerve --test nonces "
     "nonces_that_come_back_are_refused_after_a_restart -- --exact",
-    "floor-ignored": FAILS + "-p noxerve-credential --test floors "
-    "a_credential_below_its_subjects_floor_is_revoked -- --exact",
-    "stale-results": FAILS + "-p noxerve-runtime --lib "
-    "credentials::tests::a_raised_floor_revokes_its_subject_at_the_next_use -- --exact",
-    "unrevoke-allowed": FAILS + "-p noxerve-runtime --lib "
-    "credentials::tests::a_revoked_issuer_key_never_leaves -- --exact",
-    "uncovered-lift": FAILS + "-p noxerve-runtime --lib "
-    "credentials::tests::a_revoked_id_leaves_once_its_scope_is_refused -- --exact",
-    "scope-unchecked": FAILS + "-p noxerve-credential --test revoked "
-    "a_scope_of_another_subject_lifts_nothing -- --exact",
 }
 
 # By name: the test that finds the bug, a library test of
@@ -882,6 +808,8 @@ PLANTS |= plants_ends.PLANTS
 CHECKS |= plants_ends.CHECKS
 PLANTS |= plants_host.PLANTS
 CHECKS |= plants_host.CHECKS
+PLANTS |= plants_credential.PLANTS
+CHECKS |= plants_credential.CHECKS
 TESTS |= plants_ends.TESTS
 
 SEEDED = [

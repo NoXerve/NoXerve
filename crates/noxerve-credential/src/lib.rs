@@ -107,6 +107,7 @@
 
 #![forbid(unsafe_code)]
 
+mod blocks;
 mod check;
 mod credential;
 mod issuance;
@@ -117,7 +118,7 @@ pub mod threshold;
 #[doc(hidden)]
 pub use check::checker_limits;
 pub use check::{
-    Allowed, Checker, MAX_BLOCKS, MAX_CREDENTIAL_SIZE, Refusal, Revoked, TrustSet, Verified,
+    Allowed, Checker, Lifted, MAX_BLOCKS, MAX_CREDENTIAL_SIZE, Refusal, Revoked, TrustSet, Verified,
 };
 pub use credential::{
     BlockFeatures, Claims, Credential, CredentialId, IssuerKey, MAX_SUBJECT_EPOCH, Restrictions,
@@ -136,8 +137,8 @@ pub enum Error {
     /// Not a valid target pattern.
     #[error("invalid target pattern {0:?}")]
     InvalidTarget(String),
-    /// Not a valid name: an empty subject or group, or an unknown action or
-    /// call hint.
+    /// Not a valid name: an empty subject or group, one with a control
+    /// character or a `"`, or an unknown action or call hint.
     #[error("invalid name {0:?}")]
     InvalidName(String),
     /// A subject epoch above [`MAX_SUBJECT_EPOCH`].

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::Arc;
 
-use noxerve_credential::{CredentialId, MAX_SUBJECT_EPOCH, Revoked, TrustSet, Verified};
+use noxerve_credential::{CredentialId, Lifted, MAX_SUBJECT_EPOCH, TrustSet, Verified};
 
 /// What a change of the trust set touches, by subject or by revoked id,
 /// and what a worker finds the links it decides about again by.
@@ -114,15 +114,12 @@ pub enum RefusedTrust {
         offered: u64,
     },
     /// It drops a revocation, or changes its scope, while nothing else in
-    /// it refuses what the revocation refused. A revoked id may leave once
-    /// the set refuses, by its epoch or its subject's floor, every
-    /// credential its scope covers. Nothing refuses for good what a revoked
-    /// issuer key signed, since a key may come back among the issuers, so a
-    /// revoked key never leaves.
+    /// it refuses what the revocation refused
+    /// ([`TrustSet::lifted_by`](noxerve_credential::TrustSet::lifted_by)).
     #[error("the trust set lifts the revocation of {revoked}, which nothing else in it refuses")]
     Unrevokes {
-        /// The revoked id, or the revoked issuer key, in hex.
-        revoked: String,
+        /// The revocation it lifts.
+        revoked: Lifted,
     },
     /// It gives a subject a floor above the largest subject epoch a
     /// credential states.
@@ -155,24 +152,6 @@ pub(super) fn may_raise(subject: &str, held: u64, offered: u64) -> Result<(), Re
         });
     }
     Ok(())
-}
-
-/// Whether the revoked id `id` may go from the scope `held` to `scope`,
-/// none if it leaves, in the trust set `offered`. Keeping it is always
-/// allowed, and anything else only once `offered` refuses, by its epoch or
-/// a floor, every credential the scope held covers.
-pub(super) fn may_lift(
-    id: &CredentialId,
-    held: &Revoked,
-    scope: Option<&Revoked>,
-    offered: &TrustSet,
-) -> Result<(), RefusedTrust> {
-    if scope == Some(held) || offered.refuses_all(held) {
-        return Ok(());
-    }
-    Err(RefusedTrust::Unrevokes {
-        revoked: id.to_string(),
-    })
 }
 
 /// What a whole new trust set changes, against the one held.
@@ -225,13 +204,10 @@ impl Change {
         // A revocation leaves only once the set refuses by another rule
         // what it refused, so that neither a set given again after a newer
         // one replaced it, nor any other, makes a revoked credential valid.
-        if let Some(key) = held.revoked_issuers.difference(revoked_issuers).next() {
-            return Err(RefusedTrust::Unrevokes {
-                revoked: key.iter().map(|b| format!("{b:02x}")).collect(),
-            });
+        if let Some(revoked) = held.lifted_by(offered) {
+            return Err(RefusedTrust::Unrevokes { revoked });
         }
         for (id, scope) in &held.revoked {
-            may_lift(id, scope, revoked.get(id), offered)?;
             if revoked.get(id) != Some(scope) {
                 change.forgotten.push(Key::Id(id.clone()));
             }

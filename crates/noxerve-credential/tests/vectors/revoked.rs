@@ -126,83 +126,145 @@ pub(super) fn checks(policy: &Policy, credentials: &Json) -> Vec<Json> {
     out
 }
 
-/// A trust set of a lift, of its epoch and floors only.
+/// A trust set of a lift: its epoch, floors, revoked ids and revoked
+/// issuer keys.
 pub(super) fn trust_of(j: &Json) -> TrustSet {
     let mut trust = TrustSet::default().at_epoch(j["epoch"].as_u64().unwrap());
     for (subject, floor) in j["floors"].as_object().unwrap() {
         trust = trust.with_floor(subject, floor.as_u64().unwrap());
     }
+    trust.revoked = j["revoked"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(entry_from)
+        .collect();
+    trust.revoked_issuers = j["revoked_issuers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| key32(k.as_str().unwrap()))
+        .collect();
     trust
 }
 
-/// (name, the set's epoch, its floors, the scope, whether it may leave)
-type Lift<'a> = (&'a str, u64, Vec<(&'a str, u64)>, Revoked, bool);
+/// What a trust set lifts, as the file states it.
+pub(super) fn lifted_json(lifted: Option<Lifted>) -> Json {
+    match lifted {
+        None => Json::Null,
+        Some(Lifted::Id(id)) => json!({ "id": hex(&id.0) }),
+        Some(Lifted::IssuerKey(key)) => json!({ "issuer_key": hex(&key) }),
+    }
+}
 
-/// Whether a revoked id may leave a trust set, by hand, as (name, the set's
-/// epoch, its floors, the scope, whether it may leave).
+/// A trust set of a lift, as the file states it.
+fn trust_json(trust: &TrustSet) -> Json {
+    let floors: serde_json::Map<String, Json> = trust
+        .floors
+        .iter()
+        .map(|(s, f)| (s.clone(), json!(f)))
+        .collect();
+    json!({
+        "epoch": trust.epoch,
+        "floors": floors,
+        "revoked": trust.revoked.iter().map(|(id, scope)| entry_json(id, scope)).collect::<Vec<_>>(),
+        "revoked_issuers": trust.revoked_issuers.iter().map(|k| hex(k.as_slice())).collect::<Vec<_>>(),
+    })
+}
+
+/// (name, the trust set held, the one offered, what it lifts)
+type Lift<'a> = (&'a str, TrustSet, TrustSet, Option<Lifted>);
+
+/// Whether a trust set may replace another so far as revocations go, by
+/// hand: what it lifts while nothing else in it refuses what that refused.
 pub(super) fn lifts() -> Json {
     const LARGEST: u64 = i64::MAX as u64;
+    let id = CredentialId(vec![0xc0; 64]);
+    let key = [0x4b; 32];
+    let at = |epoch: u64| TrustSet::default().at_epoch(epoch);
+    let revoking = |mut trust: TrustSet, scope: Revoked| {
+        trust.revoked.insert(id.clone(), scope);
+        trust
+    };
     let carol = || scope("carol", 3, 7);
+    let held = || revoking(at(7), carol());
+    let lifted = || Some(Lifted::Id(id.clone()));
+    let mut key_held = at(7);
+    key_held.revoked_issuers.insert(key);
     let cases: Vec<Lift> = vec![
-        ("nothing refuses it", 7, vec![], carol(), false),
+        ("the same trust set", held(), held(), None),
+        ("nothing refuses it", held(), at(7), lifted()),
         (
             "its subject's floor at its subject epoch",
-            7,
-            vec![("carol", 3)],
-            carol(),
-            false,
+            held(),
+            at(7).with_floor("carol", 3),
+            lifted(),
         ),
         (
             "its subject's floor above its subject epoch",
-            7,
-            vec![("carol", 4)],
-            carol(),
-            true,
+            held(),
+            at(7).with_floor("carol", 4),
+            None,
         ),
         (
             "another subject's floor above it",
-            7,
-            vec![("alice", 9)],
-            carol(),
-            false,
+            held(),
+            at(7).with_floor("alice", 9),
+            lifted(),
         ),
-        ("the epoch at its own", 7, vec![], carol(), false),
-        ("the epoch above its own", 8, vec![], carol(), true),
+        ("the epoch above its own", held(), at(8), None),
         (
-            "an epoch beyond the largest Datalog integer, for a scope at it",
-            u64::MAX,
-            vec![],
-            scope("carol", 3, LARGEST),
-            false,
+            "another subject named for it, with that subject's floor raised",
+            held(),
+            revoking(at(7).with_floor("alice", 9), scope("alice", 3, 7)),
+            lifted(),
         ),
         (
-            "the largest epoch, for a scope that bounds no epoch",
-            u64::MAX,
-            vec![],
-            scope("carol", 3, u64::MAX),
-            false,
+            "a wider scope, which nothing refuses",
+            held(),
+            revoking(at(7), scope("carol", 4, 8)),
+            lifted(),
         ),
         (
-            "its subject's floor above it, for a scope that bounds no epoch",
-            7,
-            vec![("carol", 4)],
-            scope("carol", 3, u64::MAX),
-            true,
+            "a scope at the largest Datalog integer, under an epoch beyond it",
+            revoking(at(7), scope("carol", 3, LARGEST)),
+            at(u64::MAX),
+            lifted(),
+        ),
+        (
+            "a scope that bounds no epoch, under the largest epoch",
+            revoking(at(7), scope("carol", 3, u64::MAX)),
+            at(u64::MAX),
+            lifted(),
+        ),
+        (
+            "a scope that bounds no epoch, under its subject's floor above it",
+            revoking(at(7), scope("carol", 3, u64::MAX)),
+            at(7).with_floor("carol", 4),
+            None,
+        ),
+        (
+            "a revoked issuer key kept",
+            key_held.clone(),
+            key_held.clone().at_epoch(8),
+            None,
+        ),
+        (
+            "a revoked issuer key dropped under a higher epoch",
+            key_held.clone(),
+            at(u64::MAX),
+            Some(Lifted::IssuerKey(key)),
         ),
     ];
     Json::Array(
         cases
             .into_iter()
-            .map(|(name, epoch, floors, scope, leaves)| {
-                let floors: serde_json::Map<String, Json> = floors
-                    .into_iter()
-                    .map(|(s, f)| (s.to_owned(), json!(f)))
-                    .collect();
+            .map(|(name, held, offered, lifted)| {
                 json!({
                     "name": name,
-                    "trust": { "epoch": epoch, "floors": floors },
-                    "scope": { "subject": scope.subject, "subject_epoch": scope.subject_epoch, "epoch": scope.epoch },
-                    "leaves": leaves,
+                    "held": trust_json(&held),
+                    "offered": trust_json(&offered),
+                    "lifted": lifted_json(lifted),
                 })
             })
             .collect(),

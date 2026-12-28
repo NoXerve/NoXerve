@@ -5,6 +5,7 @@
 //! makes a revoked credential valid again, whatever the scope names.
 
 use biscuit_auth::builder::Algorithm;
+use biscuit_auth::builder::{fact, string};
 use biscuit_auth::{Biscuit, PrivateKey};
 use noxerve_credential::*;
 use proptest::prelude::*;
@@ -63,19 +64,70 @@ fn a_scope_is_read_from_what_the_issuer_signed() {
         .unwrap();
     assert_eq!(scope_of(&copy), scope("alice", 3, 9));
     // An issued block that states no epoch bounds none.
+    let lasting = crafted(r#"subject("alice"); group("ops");"#, None);
+    let verified = checker().verify(&lasting).unwrap();
+    assert_eq!(verified.epoch(), u64::MAX);
+    assert_eq!(Revoked::of(&verified), scope("alice", 0, u64::MAX));
+}
+
+/// A credential that issuer signed, of `code`, and of the subject
+/// `subject` if one is given.
+fn crafted(code: &str, subject: Option<&str>) -> Vec<u8> {
     let key = PrivateKey::from_bytes(&SECRET, Algorithm::Ed25519).unwrap();
     let next = PrivateKey::from_bytes(&[12; 32], Algorithm::Ed25519).unwrap();
-    let lasting = Biscuit::builder()
-        .code(r#"subject("alice"); group("ops");"#)
+    let mut builder = Biscuit::builder();
+    if let Some(subject) = subject {
+        builder = builder.fact(fact("subject", &[string(subject)])).unwrap();
+    }
+    builder
+        .code(code)
         .unwrap()
         .root_key_id(key_id(&issuer().public_key()))
         .build_with_key_pair(&key, Default::default(), &next)
         .unwrap()
         .to_vec()
+        .unwrap()
+}
+
+#[test]
+fn an_epoch_is_read_from_the_encoding_not_the_print() {
+    // A subject that the token library prints as a check of an earlier
+    // epoch, since it prints strings as they are.
+    let injected = "x\ncheck if epoch($e), $e <= 0;\n";
+    for name in [injected, "a\"b", "a\tb", "a\u{7f}"] {
+        assert_eq!(
+            Credential::issue(&issuer(), &Claims::new(name, 9)).unwrap_err(),
+            Error::InvalidName(name.into())
+        );
+        let group = Claims::new("alice", 9).groups([name]);
+        assert!(Credential::issue(&issuer(), &group).is_err());
+    }
+    // An issuer that writes one anyway: the checker refuses it.
+    let bytes = crafted(
+        r#"group("ops"); check if epoch($e), $e <= 9;"#,
+        Some(injected),
+    );
+    let printed = Credential::from_bytes(&bytes)
+        .unwrap()
+        .block_source(0)
         .unwrap();
-    let verified = checker().verify(&lasting).unwrap();
-    assert_eq!(verified.epoch(), u64::MAX);
-    assert_eq!(Revoked::of(&verified), scope("alice", 0, u64::MAX));
+    assert!(
+        printed.contains("check if epoch($e), $e <= 0;"),
+        "{printed}"
+    );
+    assert_eq!(checker().verify(&bytes).unwrap_err(), Refusal::Malformed);
+    // The epoch is that of the checks as encoded, whatever their
+    // variables are named, which a reading of the print misses.
+    let renamed = crafted(
+        r#"subject("alice"); group("ops"); check if epoch($x), $x <= 3;"#,
+        None,
+    );
+    assert_eq!(checker().verify(&renamed).unwrap().epoch(), 3);
+    let plain = crafted(
+        r#"subject("alice"); group("ops"); check if epoch($e), $e <= 9; check if epoch($e), $e <= 4;"#,
+        None,
+    );
+    assert_eq!(checker().verify(&plain).unwrap().epoch(), 4);
 }
 
 #[test]

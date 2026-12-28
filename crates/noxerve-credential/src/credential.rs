@@ -463,8 +463,13 @@ impl Credential {
         claims: &Claims,
         next: &PrivateKey,
     ) -> Result<Vec<u8>, Error> {
-        if claims.subject.is_empty() || claims.groups.iter().any(String::is_empty) {
-            return Err(Error::InvalidName(String::new()));
+        // A name is not empty, and holds no control character and no `"`,
+        // so that the text the token library prints of it, which signers
+        // read, reads as what it is. A checker refuses an issued block with
+        // such a string as malformed.
+        let mut names = std::iter::once(&claims.subject).chain(&claims.groups);
+        if let Some(bad) = names.find(|n| n.is_empty() || !crate::blocks::plain(n)) {
+            return Err(Error::InvalidName(bad.clone()));
         }
         if let Some(epoch) = claims.subject_epoch.filter(|e| *e > MAX_SUBJECT_EPOCH) {
             return Err(Error::SubjectEpoch(epoch));

@@ -197,6 +197,11 @@ impl UnsignedCredential {
             message,
         };
         unsigned.source()?;
+        let plain = crate::blocks::read(&unsigned.token)
+            .is_some_and(|b| b[0].strings.iter().all(|s| crate::blocks::plain(s)));
+        if !plain {
+            return Err(malformed("a string with a control character or a quote"));
+        }
         Ok(unsigned)
     }
 
@@ -227,6 +232,13 @@ impl UnsignedCredential {
             (0, block, &tail[..4], &tail[4..])
         };
         if algorithm != [0; 4] || version > 1 || block.len() > MAX_CREDENTIAL_SIZE {
+            return Err(not());
+        }
+        // The Datalog printed for a signer writes strings as they are, so a
+        // string with a control character or a quote could read as more of
+        // the block than it is.
+        let strings = crate::blocks::strings_of(block).ok_or_else(not)?;
+        if !strings.iter().all(|s| crate::blocks::plain(s)) {
             return Err(not());
         }
         // A token around the block, with no signature and a zero next

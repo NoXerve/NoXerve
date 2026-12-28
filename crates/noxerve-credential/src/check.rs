@@ -12,7 +12,8 @@ use biscuit_auth::builder::Term;
 use biscuit_auth::error::{Format, Logic, Token};
 use biscuit_auth::{AuthorizerBuilder, AuthorizerLimits, Biscuit, PublicKey};
 
-use crate::credential::{Code, FLOOR_CHECK};
+use crate::blocks;
+use crate::credential::Code;
 use crate::{Credential, CredentialId, Policy, Request, Threshold, TrustRoot, key_id};
 
 /// The largest credential a checker reads, in bytes.
@@ -118,6 +119,60 @@ impl TrustSet {
         let epoch = crate::credential::epoch_term(self.epoch).unsigned_abs();
         self.floor(&revoked.subject) > revoked.subject_epoch || epoch > revoked.epoch
     }
+
+    /// Revokes `verified`, and every credential derived from it, in the
+    /// scope the checker reads from it.
+    pub fn revoke(&mut self, verified: &Verified) {
+        self.revoked
+            .insert(verified.id().clone(), Revoked::of(verified));
+    }
+
+    /// The first revocation of this trust set that `offered` lifts while
+    /// nothing else in `offered` refuses what it refused, or `None` if
+    /// `offered` lifts none so. A revocation leaves only once the trust set
+    /// refuses by another rule all it refused. A revoked id may leave, or
+    /// change its scope, once `offered` refuses, by its epoch or a floor,
+    /// every credential its scope held covers. No rule refuses for good
+    /// what a revoked issuer key signs, since whoever holds the key signs
+    /// any epoch and subject epoch, and the key may come back among the
+    /// issuers, so a revoked key never leaves.
+    pub fn lifted_by(&self, offered: &TrustSet) -> Option<Lifted> {
+        if let Some(key) = self
+            .revoked_issuers
+            .difference(&offered.revoked_issuers)
+            .next()
+        {
+            return Some(Lifted::IssuerKey(*key));
+        }
+        self.revoked
+            .iter()
+            .find(|(id, scope)| {
+                offered.revoked.get(*id) != Some(*scope) && !offered.refuses_all(scope)
+            })
+            .map(|(id, _)| Lifted::Id(id.clone()))
+    }
+}
+
+/// A revocation that a trust set would lift, while nothing else in it
+/// refuses what the revocation refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Lifted {
+    /// A revoked credential id.
+    Id(CredentialId),
+    /// A revoked issuer key.
+    IssuerKey([u8; 32]),
+}
+
+impl std::fmt::Display for Lifted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Lifted::Id(id) => write!(f, "credential {id}"),
+            Lifted::IssuerKey(key) => {
+                f.write_str("issuer key ")?;
+                key.iter().try_for_each(|b| write!(f, "{b:02x}"))
+            }
+        }
+    }
 }
 
 /// The scope of a revoked id, the subject, the subject epoch and the epoch
@@ -169,6 +224,9 @@ pub struct Verified {
     subject: String,
     subject_epoch: i64,
     epoch: u64,
+    /// The names of the predicates each check of each block reads, so that
+    /// a failed check is named from the encoding.
+    predicates: Vec<Vec<BTreeSet<String>>>,
 }
 
 impl Verified {
@@ -199,8 +257,9 @@ impl Verified {
     }
 
     /// The epoch its issued block states, by the check of section 14.2 of
-    /// the protocol, the smallest if it states several, and the largest
-    /// epoch if it states none. Attenuation can only lower it.
+    /// the protocol, read from the block's encoding, the smallest if it
+    /// states several, and the largest epoch if it states none.
+    /// Attenuation can only lower it.
     pub fn epoch(&self) -> u64 {
         self.epoch
     }
@@ -382,6 +441,7 @@ impl Checker {
             }
         }
         let (issuer, token) = verified.ok_or(Refusal::BadSignature)?;
+        let read = blocks::read(credential).ok_or(Refusal::Malformed)?;
         let mut verified = Verified {
             token,
             issuer,
@@ -389,9 +449,14 @@ impl Checker {
             subject: String::new(),
             subject_epoch: 0,
             epoch: u64::MAX,
+            predicates: read
+                .iter()
+                .map(|b| b.checks.iter().map(blocks::predicates).collect())
+                .collect(),
         };
         self.keys(&verified)?;
-        (verified.subject, verified.subject_epoch, verified.epoch) = holder(&verified.token)?;
+        (verified.subject, verified.subject_epoch, verified.epoch) =
+            holder(&verified.token, &read[0])?;
         self.ids(&verified)?;
         self.floor(&verified)?;
         Ok(verified)
@@ -468,7 +533,7 @@ impl Checker {
             | Err(Token::FailedLogic(Logic::NoMatchingPolicy { checks })) => {
                 let refusal = checks
                     .iter()
-                    .map(|c| classify(&failed_rule(c)))
+                    .map(|c| classify(failed_predicates(verified, c)))
                     .min_by_key(rank)
                     .unwrap_or(Refusal::Restricted);
                 return Err(refusal);
@@ -526,13 +591,19 @@ fn query_refusal(e: Token) -> Refusal {
 
 /// Who the issuer of `token` says the holder is, by its subject, exactly
 /// one string, and its subject epoch, at most one integer that is not
-/// negative, 0 if none. Only the issued block and its rules count, since
-/// facts that a holder writes in a later block are not trusted. An issued
-/// block that states a subject epoch holds the check that compares it with
-/// the floor exactly once, so that checkers that predate floors refuse it,
-/// and one that states none holds no such check. Any other issued block is
-/// malformed.
-fn holder(token: &Biscuit) -> Result<(String, i64, u64), Refusal> {
+/// negative, 0 if none, and the epoch its issued block `issued` states.
+/// Only the issued block and its rules count, since facts that a holder
+/// writes in a later block are not trusted. An issued block that states a
+/// subject epoch holds the check that compares it with the floor exactly
+/// once, so that checkers that predate floors refuse it, and one that
+/// states none holds no such check. An issued block with a string that
+/// holds a control character or a `"` is malformed too, since the text the
+/// token library prints of it, which signers read, would not read as what
+/// it is. Any other issued block is malformed.
+fn holder(token: &Biscuit, issued: &blocks::Block) -> Result<(String, i64, u64), Refusal> {
+    if !issued.strings.iter().all(|s| blocks::plain(s)) {
+        return Err(Refusal::Malformed);
+    }
     let mut authorizer = AuthorizerBuilder::new()
         .set_limits(checker_limits())
         .build(token)
@@ -549,30 +620,27 @@ fn holder(token: &Biscuit) -> Result<(String, i64, u64), Refusal> {
         [(e,)] if e >= 0 => (e, 1),
         _ => return Err(Refusal::Malformed),
     };
-    // The issued block's checks, as the token library writes them, one to
-    // a line after its facts and rules.
-    let issued = token
-        .print_block_source(0)
-        .map_err(|_| Refusal::Malformed)?;
-    let check = format!("{FLOOR_CHECK};");
-    if issued.lines().filter(|line| line.trim() == check).count() != checks {
+    let floor_checks = issued
+        .checks
+        .iter()
+        .filter(|c| blocks::is_floor_check(c))
+        .count();
+    if floor_checks != checks {
         return Err(Refusal::Malformed);
     }
-    Ok((subject, epoch, issued_epoch(&issued)))
+    Ok((subject, epoch, issued_epoch(issued)))
 }
 
-/// The epoch the issued block `issued` states, by the check that an issuer
-/// writes, as the token library prints it, the smallest if it states
-/// several, and the largest epoch if none. It bounds the epoch the
-/// credential is valid until from above, so a revocation that covers it
-/// covers the credential.
-fn issued_epoch(issued: &str) -> u64 {
+/// The epoch the issued block `issued` states, by the checks of the form
+/// `check if epoch($e), $e <= N` among its checks, read from its encoding,
+/// the smallest if it states several, and the largest epoch if none. It
+/// bounds the epoch the credential is valid until from above, so a
+/// revocation that covers it covers the credential.
+fn issued_epoch(issued: &blocks::Block) -> u64 {
     issued
-        .lines()
-        .filter_map(|line| {
-            let n = line.trim().strip_prefix("check if epoch($e), $e <= ")?;
-            u64::try_from(n.strip_suffix(';')?.parse::<i64>().ok()?).ok()
-        })
+        .checks
+        .iter()
+        .filter_map(blocks::epoch_bound)
         .min()
         .unwrap_or(u64::MAX)
 }
@@ -605,17 +673,27 @@ fn request_facts(request: &Request, epoch: u64, floor: i64) -> Code {
     code
 }
 
-fn failed_rule(check: &biscuit_auth::error::FailedCheck) -> String {
+/// The names of the predicates that the failed check `check` reads, from
+/// the encoding of its block. The checker's own checks read none.
+fn failed_predicates<'a>(
+    verified: &'a Verified,
+    check: &biscuit_auth::error::FailedCheck,
+) -> Option<&'a BTreeSet<String>> {
     match check {
-        biscuit_auth::error::FailedCheck::Block(b) => b.rule.clone(),
-        biscuit_auth::error::FailedCheck::Authorizer(a) => a.rule.clone(),
+        biscuit_auth::error::FailedCheck::Block(b) => verified
+            .predicates
+            .get(b.block_id as usize)?
+            .get(b.check_id as usize),
+        biscuit_auth::error::FailedCheck::Authorizer(_) => None,
     }
 }
 
 /// Names a failed check by the request predicates it reads.
-pub(crate) fn classify(rule: &str) -> Refusal {
-    let request: BTreeSet<&str> = predicates(rule)
+pub(crate) fn classify(predicates: Option<&BTreeSet<String>>) -> Refusal {
+    let request: BTreeSet<&str> = predicates
         .into_iter()
+        .flatten()
+        .map(String::as_str)
         .filter(|p| {
             matches!(
                 *p,
@@ -650,47 +728,24 @@ fn rank(r: &Refusal) -> usize {
     }
 }
 
-/// The names of the predicates in printed Datalog: identifiers followed by
-/// `(`, outside string literals and not after a `.` (method calls).
-fn predicates(rule: &str) -> Vec<&str> {
-    let bytes = rule.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if c == b'"' {
-            i += 1;
-            while i < bytes.len() && bytes[i] != b'"' {
-                i += if bytes[i] == b'\\' { 2 } else { 1 };
-            }
-            i += 1;
-        } else if c.is_ascii_alphabetic() || c == b'_' {
-            let start = i;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b':'))
-            {
-                i += 1;
-            }
-            let method = start > 0 && bytes[start - 1] == b'.';
-            if !method && bytes.get(i) == Some(&b'(') {
-                out.push(&rule[start..i]);
-            }
-        } else {
-            i += 1;
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use biscuit_auth::builder::Check;
+
+    /// The refusal a failed check of this Datalog gives.
+    fn classify(code: &str) -> Refusal {
+        let check = Check::try_from(code).unwrap();
+        super::classify(Some(&blocks::predicates(&check)))
+    }
 
     #[test]
-    fn finds_predicates() {
+    fn names_a_failed_check_by_its_predicates() {
+        let check = Check::try_from(r#"check if name($n), $n.starts_with("a(b") or service("x(")"#)
+            .unwrap();
         assert_eq!(
-            predicates(r#"check if name($n), $n.starts_with("a(b") or service("x\"y(")"#),
-            ["name", "service"]
+            blocks::predicates(&check),
+            BTreeSet::from(["name".to_owned(), "service".to_owned()])
         );
         assert_eq!(classify("check if epoch($e), $e <= 7"), Refusal::Epoch);
         // No checker states a time: a check that reads one is foreign.
@@ -710,5 +765,42 @@ mod tests {
             Refusal::Restricted
         );
         assert_eq!(classify("check if false"), Refusal::Restricted);
+        assert_eq!(super::classify(None), Refusal::Restricted);
+    }
+
+    #[test]
+    fn reads_the_epoch_and_floor_checks_by_their_form() {
+        let check = |code: &str| Check::try_from(code).unwrap();
+        assert_eq!(
+            blocks::epoch_bound(&check("check if epoch($e), $e <= 9")),
+            Some(9)
+        );
+        assert_eq!(
+            blocks::epoch_bound(&check("check if epoch($x), $x <= 3")),
+            Some(3)
+        );
+        for other in [
+            "check if epoch($e), $e < 9",
+            "check if epoch($e), $e <= 9 or false",
+            "check if epoch($e), time($t), $e <= 9",
+            "check all epoch($e), $e <= 9",
+            "check if epoch($e), $e <= 9 trusting previous",
+        ] {
+            assert_eq!(blocks::epoch_bound(&check(other)), None, "{other}");
+        }
+        assert!(blocks::is_floor_check(&check(
+            "check if floor($f), subject_epoch($e), $f <= $e"
+        )));
+        assert!(blocks::is_floor_check(&check(
+            "check if floor($a), subject_epoch($b), $a <= $b"
+        )));
+        for other in [
+            "check if floor($f), subject_epoch($e), $e <= $f",
+            "check if floor($f), subject_epoch($f), $f <= $f",
+            "check if floor($f), $f <= 5",
+            "check if subject_epoch($e), floor($f), $f <= $e",
+        ] {
+            assert!(!blocks::is_floor_check(&check(other)), "{other}");
+        }
     }
 }

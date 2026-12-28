@@ -28,10 +28,15 @@ fn issue(subject: &str, groups: &[&str]) -> Vec<u8> {
         .to_bytes()
 }
 
+/// `credential`, verified.
+fn verify(credential: &Credential) -> Verified {
+    let checker = Checker::new(credentials().trust(), Policy::default());
+    checker.verify(&credential.to_bytes()).unwrap()
+}
+
 /// The scope a revocation of `credential`'s id covers.
 fn scope(credential: &Credential) -> Revoked {
-    let checker = Checker::new(credentials().trust(), Policy::default());
-    Revoked::of(&checker.verify(&credential.to_bytes()).unwrap())
+    Revoked::of(&verify(credential))
 }
 
 fn ask<'a>(function: &'a str, held: Option<Arc<Held>>, from_group: bool) -> Asked<'a> {
@@ -301,7 +306,7 @@ fn a_change_rechecks_only_the_credentials_it_touches() {
 
     // Revoking bob's id touches bob's credential, and what derives
     // from it.
-    creds.revoke(bob.id(), scope(&bob)).unwrap();
+    creds.revoke(&verify(&bob)).unwrap();
     assert!(checks(&b) && !checks(&a));
     assert!(call(&b).is_err());
     let (touched, then) = creds.touched_since(now);
@@ -329,7 +334,7 @@ fn a_change_rechecks_only_the_credentials_it_touches() {
     // A change that changes nothing tells no one.
     let (same, _) = creds.changes();
     creds.raise_floor("dave", 1).unwrap();
-    creds.revoke(bob.id(), scope(&bob)).unwrap();
+    creds.revoke(&verify(&bob)).unwrap();
     assert_eq!(creds.version(), same);
     assert!(matches!(
         creds.raise_floor("dave", 0),
@@ -404,12 +409,12 @@ fn a_revoked_id_leaves_once_its_scope_is_refused() {
     let held = |c: &Credential| Some(Arc::new(Held::new(c.to_bytes())));
     let call = |c: &Credential| admit_call(Some(&creds), &access, ask("store.get", held(c), false));
     let stale = creds.trust();
-    creds.revoke(alice.id(), scope(&alice)).unwrap();
-    creds.revoke(carol.id(), scope(&carol)).unwrap();
+    creds.revoke(&verify(&alice)).unwrap();
+    creds.revoke(&verify(&carol)).unwrap();
     assert!(call(&alice).is_err() && call(&carol).is_err());
     let unrevokes = |c: &Credential| -> Result<(), RefusedTrust> {
         Err(RefusedTrust::Unrevokes {
-            revoked: c.id().to_string(),
+            revoked: Lifted::Id(c.id()),
         })
     };
     // A trust set given again after a newer one replaced it would lift
@@ -453,12 +458,12 @@ fn a_forged_scope_unrevokes_nothing() {
     let alice = Credential::issue(&issuer(), &Claims::new("alice", 9).groups(["ops"])).unwrap();
     let held = Some(Arc::new(Held::new(alice.to_bytes())));
     let call = || admit_call(Some(&creds), &access, ask("store.get", held.clone(), false));
-    creds.revoke(alice.id(), scope(&alice)).unwrap();
+    creds.revoke(&verify(&alice)).unwrap();
     assert!(call().is_err());
     // Naming bob as the subject of alice's id, then raising bob's floor,
     // would lift it. The scope held is alice's, which bob's floor does
-    // not refuse, so both are refused, by a whole trust set and by one
-    // revocation.
+    // not refuse, so the trust set is refused. One revocation names no
+    // scope of its own, only the credential's.
     let bob = Revoked {
         subject: "bob".into(),
         ..scope(&alice)
@@ -466,10 +471,9 @@ fn a_forged_scope_unrevokes_nothing() {
     let mut forged = creds.trust().with_floor("bob", 1);
     forged.revoked.insert(alice.id(), bob.clone());
     let unrevokes: Result<(), RefusedTrust> = Err(RefusedTrust::Unrevokes {
-        revoked: alice.id().to_string(),
+        revoked: Lifted::Id(alice.id()),
     });
     assert_eq!(creds.set_trust(forged), unrevokes);
-    assert_eq!(creds.revoke(alice.id(), bob.clone()), unrevokes);
     assert_eq!(creds.trust().revoked.get(&alice.id()), Some(&scope(&alice)));
     assert!(call().is_err());
     // An id first listed under bob's name never revoked alice's
@@ -505,11 +509,7 @@ fn a_revoked_issuer_key_never_leaves() {
     // since it may come back among the issuers, so no epoch, nor leaving
     // the issuers, lets it leave.
     let unrevokes: Result<(), RefusedTrust> = Err(RefusedTrust::Unrevokes {
-        revoked: issuer()
-            .public_key()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect(),
+        revoked: Lifted::IssuerKey(issuer().public_key()),
     });
     assert_eq!(creds.set_trust(stale.clone()), unrevokes);
     assert_eq!(creds.set_trust(stale.clone().at_epoch(5)), unrevokes);

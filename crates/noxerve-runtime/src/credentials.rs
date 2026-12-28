@@ -41,7 +41,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock};
 
 use noxerve_credential::{Allowed, CallHint, Checker, CredentialId, Policy, Refusal, Request};
-use noxerve_credential::{Revoked, TrustSet, Verified};
+use noxerve_credential::{Lifted, Revoked, TrustSet, Verified};
 use noxerve_net::PeerId;
 use noxerve_pkg::{Law, Who};
 use tokio::sync::watch;
@@ -51,7 +51,7 @@ use crate::wire::{Failure, FailureKind};
 mod change;
 pub(crate) use change::Key;
 pub use change::RefusedTrust;
-use change::{Change, Stamps, may_lift, may_raise};
+use change::{Change, Stamps, may_raise};
 
 /// The most credentials one side numbers on a connection. A sender that
 /// presents more reuses its numbers, the oldest first.
@@ -233,22 +233,28 @@ impl Credentials {
         Ok(())
     }
 
-    /// Revokes the credential `id`, and every credential derived from it,
-    /// in the scope `revoked`, as a trust set that differs from the one
-    /// held by that entry only would. An id held in another scope keeps
-    /// it, and the change is refused, unless the trust set already refuses
-    /// every credential of the scope held.
-    pub fn revoke(&self, id: CredentialId, revoked: Revoked) -> Result<(), RefusedTrust> {
+    /// Revokes `verified`, and every credential derived from it, in the
+    /// scope the checker reads from it, as a trust set that differs from
+    /// the one held by that entry only would. Its id held in another scope
+    /// keeps that one, and the change is refused, unless the trust set
+    /// already refuses every credential of the scope held.
+    pub fn revoke(&self, verified: &Verified) -> Result<(), RefusedTrust> {
         let _one_at_a_time = self.writer.lock().expect("credentials writer lock");
         let mut state = self.write();
         let trust = &mut state.checker.trust;
+        let id = verified.id().clone();
+        let revoked = Revoked::of(verified);
         if let Some(held) = trust.revoked.get(&id) {
             if *held == revoked {
                 return Ok(());
             }
             // The trust set with the new scope has the same epoch and
             // floors as the one held.
-            may_lift(&id, held, Some(&revoked), trust)?;
+            if !trust.refuses_all(held) {
+                return Err(RefusedTrust::Unrevokes {
+                    revoked: Lifted::Id(id),
+                });
+            }
         }
         trust.revoked.insert(id.clone(), revoked);
         let now = state.next();
