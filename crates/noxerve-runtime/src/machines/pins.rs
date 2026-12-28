@@ -178,6 +178,9 @@ pub(crate) enum Input {
     Freed,
     /// A link to `worker` opened.
     Linked(WorkerId),
+    /// Membership brought news of `worker`, as of the relays it lists: a
+    /// way to it may be there now.
+    News(WorkerId),
     /// A link to `worker` closed, and another is open still.
     Closed(WorkerId),
     /// This worker's answer to `asker` was not complete: it sends the
@@ -752,7 +755,7 @@ impl Machine for Pins {
             }
             Input::Unsent(worker) => self.unsent(worker),
             Input::Freed => self.ask_unsent(out),
-            Input::Linked(worker) => self.linked(worker, out),
+            Input::Linked(worker) | Input::News(worker) => self.linked(worker, out),
             Input::Closed(worker) => self.closed(worker, out),
             Input::Incomplete { asker, start, lost } => {
                 self.pushes.insert(asker, (start, lost));
@@ -787,8 +790,13 @@ impl Machine for Pins {
                 {
                     c.cannot.insert(worker);
                 }
-                // Asked again once a link to it opens.
-                if self.waits_for(worker) {
+                // Asked again at once, as a relay may carry the question
+                // while the member stays in the view; if no way takes it,
+                // once a link to it opens, the view or reach changes, or news
+                // of it comes.
+                if self.waits_for(worker) && self.view.contains(&worker) {
+                    self.ask_again([worker].into(), out);
+                } else if self.waits_for(worker) {
                     self.unsent.insert(worker);
                 }
                 self.count(out);

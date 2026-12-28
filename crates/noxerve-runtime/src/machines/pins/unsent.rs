@@ -3,12 +3,17 @@
 //! Nothing is asked again on a timer: links carry each frame or close, so
 //! each question that may be lost has an event that asks it again.
 //!
-//! A question that no link took (no link to the worker was held, and no
-//! relay passed it on, [`Input::Unsent`]), or whose worker's last link
-//! closed ([`Input::Gone`]), stays asked and unanswered: the worker is
-//! asked again once a link to it opens ([`Input::Linked`]) or the view
-//! changes, as either may give a way to it, or once a relay that had no
-//! place for it has one ([`Input::Freed`]). So is a question for lists of
+//! A question whose worker's last link closed ([`Input::Gone`]) is asked
+//! again at once while the worker stays in the view, over any way a frame
+//! takes, a relay too. A question that no link took (no link to the worker
+//! was held, and no relay passed it on, [`Input::Unsent`]), or whose
+//! worker's last link closed while it is out of the view, stays asked and
+//! unanswered: the worker is asked again once a link to it opens
+//! ([`Input::Linked`]), membership brings news of it ([`Input::News`]) or
+//! the view or the reach changes, as each may give a way to it, or once a
+//! relay that had no place for it has one ([`Input::Freed`]). Each of
+//! these asks once: a question that no link took again waits for the
+//! next. So is a question for lists of
 //! workers ([`Output::AskWorkers`]). One whose link closed while
 //! another is open is asked again over that one ([`Input::Closed`]), also
 //! if it waits for a push: the kept question was the one that went over
@@ -37,8 +42,8 @@ impl Pins {
         }
     }
 
-    /// A link to `worker` opened: it is asked again if its question was
-    /// not sent.
+    /// A link to `worker` opened, or news of it came: it is asked again if
+    /// its question was not sent.
     pub(super) fn linked(&mut self, worker: WorkerId, out: &mut Vec<Output>) {
         if self.unsent.remove(&worker) {
             self.ask_again([worker].into(), out);

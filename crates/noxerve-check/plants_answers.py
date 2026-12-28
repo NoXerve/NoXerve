@@ -1,8 +1,9 @@
 """The bugs that plants.py plants in how a worker answers what it hears,
 each with the check that must find it. They are a catch-up that drops a
 dead or lost worker it waits for, a voter that cannot vote and drops or
-keeps silent a request it kept, a durable store that failed, and a
-worker that leaves while it owes a catch-up its answer.
+keeps silent a request it kept, a question left waiting once its
+worker's last link closed, a durable store that failed, and a worker that
+leaves while it owes a catch-up its answer.
 Each check runs through fails.sh, so that a plant that does not build
 fails as itself and not as found.
 """
@@ -44,6 +45,16 @@ PLANTS = {
             f"        if answer.lost && !{on_runtime('drops-lost-lists')} {{\n            return;\n        }}\n",
         )
     ],
+    # A catch-up question whose worker's last link closed waits for a link
+    # to open while the worker stays in the view, and nothing may open one
+    # (docs/protocol.md, section 9.5).
+    "no-reask-on-close": [
+        (
+            RUNTIME + "machines/pins.rs",
+            "                if self.waits_for(worker) && self.view.contains(&worker) {\n",
+            f"                if self.waits_for(worker) && self.view.contains(&worker) && !{on_runtime('no-reask-on-close')} {{\n",
+        )
+    ],
     # A durable store that failed is not tried again on the rounds of
     # membership, and what it held back waits for good.
     "forgets-a-failed-store": [
@@ -75,6 +86,8 @@ CHECKS = {
     "sim::tests::catch_up::a_voter_that_cannot_come_to_vote_with_the_workers_in_reach_refuses",
     "drops-lost-lists": FAILS + "-p noxerve-runtime --lib -- --exact "
     "machines::pins::tests::a_catch_up_withholds_the_keys_of_a_worker_that_lost_its_state_too",
+    "no-reask-on-close": FAILS + "-p noxerve-runtime --lib -- --exact "
+    "sim::tests::holds::an_attempt_reaches_voters_through_another_worker",
     "leaves-owing-an-answer": FAILS + "-p noxerve-runtime --lib -- --exact "
     "sim::tests::leaves::a_worker_that_owes_a_catch_up_its_answer_leaves_with_no_goodbye",
     "forgets-a-failed-store": FAILS + "-p noxerve-runtime --lib -- --exact "

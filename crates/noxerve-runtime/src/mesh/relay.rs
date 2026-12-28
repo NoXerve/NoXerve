@@ -878,8 +878,12 @@ impl Mesh {
         let via = self.member_via(id);
         self.relays.list(id, via.clone());
         self.step_links(links::Input::Via(id, via));
-        // News of the member: a direct link to it is worth a try again.
+        // News of the member: a direct link to it is worth a try again, and
+        // a catch-up question that no way took is asked again.
         self.step_links(links::Input::News(id));
+        if let Some(mesh) = self.this.upgrade() {
+            mesh.step_pins(crate::machines::pins::Input::News(id));
+        }
     }
 
     /// Whether member `id` says its `via` names all its direct links.
