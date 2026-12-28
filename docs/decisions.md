@@ -31,17 +31,28 @@ CI runs clippy with `-D warnings` on Linux, macOS and Windows, so a change that 
 
 ### Round counts being removed
 
-These waits still end on a count of the pacer's ticks or of the worker's own rounds, or on a fixed duration, which question 3 rules out. Each is known debt and is being removed, as its wait moves to the event that should end it; the list only gets shorter, and review refuses a new entry.
+These waits and rhythms still end on a count of the pacer's ticks or of the worker's own rounds, or on a fixed duration, which question 3 rules out. Each is known debt and is being removed, as its wait moves to the event that should end it; the list only gets shorter, and review refuses a new entry. Membership's own counts of its rounds, which keep its heartbeat (its probes, suspicions, full-list exchanges and retries of lost workers), are the one rhythm and are not listed, except the two below that wait for an answer or a change. A count of sends that each end on an answer or on the call's deadline, such as `SENDS` in `crates/noxerve-runtime/src/host/kernel.rs`, counts no rounds and is not listed either.
 
-| Constant | Where | What it counts |
+| Constant or setting | Where | What it counts |
 |---|---|---|
 | `PATIENCE` | `crates/noxerve-replication/src/contention.rs:29` | polls a `register` or epoch counter operation makes while a higher-ranked proposer's round is unresolved, before it bids anyway |
+| `BlobConfig` `backoff_ticks`, `max_backoff_ticks`, `recheck_ticks`, `grace_ticks` | `crates/noxerve-replication/src/blob.rs:117`, `:119`, `:125`, `:132` | ticks a blob store backs off from a failing source, waits before asking a lacking source again, and keeps a blob nobody pins before it may be collected |
+| `RelayConfig` `gap_ticks`, `check_ticks`, `pull_ticks`, `pull_attempts`, `digest_ticks`, `digest_rounds` | `crates/noxerve-placement/src/fanout/relay.rs:72` to `:85` | ticks the fan-out relay waits before it pulls a missing message, checks its children, gives up on a pull or sends a digest, and how many pulls and digests it makes |
+| `join_rounds` | `crates/noxerve-membership/src/config.rs:78` | rounds a newcomer waits for an answer before it tries the next address |
+| `repair_rounds`, and the member list's `patience` | `crates/noxerve-membership/src/config.rs:75`; `PATIENCE` in `crates/noxerve-membership/src/list/machine/tests.rs:14` and `crates/noxerve-membership/tests/list_costs.rs:19` | rounds in which a peer's member list differs before a full exchange, or before the list asks for a copy |
+| `DIAL_TICKS` | `crates/noxerve-runtime/src/driver.rs:40` | ticks opening a link may take before the attempt fails |
+| `SETTLE_ROUNDS` | `crates/noxerve-runtime/src/hold.rs:774` | rounds a worker that joined waits for its view to hold the members its join answer listed, before it may pin a voter set anyway |
 | `PROBE_ROUNDS` | `crates/noxerve-runtime/src/hold.rs:777` | rounds between two asks for the voters' keys a worker does not know |
+| `ATTEMPTS` | `crates/noxerve-runtime/src/machines/join.rs:45` | attempts at one address without an answer, each ended by `ASK_TICKS`, that settle the address |
 | `ASK_TICKS` | `crates/noxerve-runtime/src/machines/join.rs:53` | ticks a join attempt waits for its first answer |
 | `PAUSE_TICKS` | `crates/noxerve-runtime/src/machines/join.rs:57` | ticks before an address that did not admit the worker is asked again |
+| `REPAIR_TICKS` | `crates/noxerve-runtime/src/machines/blobs.rs:50` | ticks between two resends of the pins and unpins not yet confirmed |
+| `RETRY_TICKS` | `crates/noxerve-runtime/src/machines/effects.rs:21` | ticks an effect attempt pauses after a read or a write of its slot failed |
+| `SWEEP_ROUNDS` | `crates/noxerve-runtime/src/machines/view.rs:41` | rounds between two collections of the effect records a worker wrote |
+| `CALL_DEADLINE` | `crates/noxerve-runtime/src/mesh.rs:96` | a fixed duration a call waits when its caller gives no deadline |
 | `RESEND_TICKS` | `crates/noxerve-runtime/src/replicas.rs:93` | ticks a quorum operation waits for replies before it sends its phase again |
 | `STATE_DEADLINE` | `crates/noxerve-runtime/src/replicas.rs:103` | a fixed duration after which a state operation fails |
-| `PATIENCE` | `crates/noxerve-membership/src/list/machine/tests.rs:14`, `crates/noxerve-membership/tests/list_costs.rs:19` | rounds in which the member list's digests differ before it asks for a copy, the `patience` the tests give the list |
+| `SERVED_ROUNDS` | `crates/noxerve-runtime/src/watch.rs:48` | rounds a replica keeps a watch its watcher has not refreshed |
 
 ### Writing a decision down
 

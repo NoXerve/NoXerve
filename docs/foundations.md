@@ -766,7 +766,7 @@ Why this layout:
 
 #### Repair
 
-Each worker runs a `Relay`, a state machine that sends the messages it returns and reads no clock. The caller calls its `tick` at a pace of its choosing, a tick carrying no value, and every wait is a count of those ticks; the defaults suit a tick every 25 ms. The tree is the fast path; gossip is the safety net.
+Each worker runs a `Relay`, a state machine that sends the messages it returns and reads no clock. The caller calls its `tick` at a pace of its choosing, a tick carrying no value, and its waits are still counts of those ticks, timeouts that are known debt ([decisions.md](decisions.md#round-counts-being-removed)); the defaults suit a tick every 25 ms. The tree is the fast path; gossip is the safety net.
 
 - **Push.** A worker that receives a message for the first time delivers it and forwards it to its children, however the message reached it, so a worker that was repaired repairs its subtree too.
 - **Gaps.** Sequence numbers are per sender. A worker that receives message 9 before message 8 waits 3 ticks for the tree, then pulls 8 from its parent in 8's tree.
