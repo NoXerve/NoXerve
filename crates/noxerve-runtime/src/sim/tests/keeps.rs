@@ -8,6 +8,7 @@ use noxerve_replication::hold::succession;
 use super::*;
 use crate::hold::{Hold, HoldError, HoldEvent, LostReason};
 use crate::sim::meter::Of;
+use crate::wire::{Frame, PinsMessage};
 
 impl Group {
     /// `size` workers that all see each other and have caught up, and their
@@ -147,11 +148,11 @@ fn a_successors_questions_are_all_answered() {
 }
 
 /// The holder is cut off from all others before the worker ranked next has
-/// caught up, as when it crashes in its first stable round: seed 6, of five
-/// workers, cuts it while the next worker's catch-up still waits for its
-/// answer (two of the first 81 seeds do, 6 and 16, searched when pinned,
-/// December 2026; in three more the catch-up ends on an answer sent before
-/// the cut). The seed is rare and breaks easily. That catch-up waits for it while it is down, as it may be the
+/// caught up, as when it crashes in its first stable round. A first run of
+/// the seed finds which workers rank first and second; in a second run the
+/// holder's answers to the next worker's catch-up wait on their way, so
+/// that catch-up still waits for the holder when the cut comes, whatever
+/// the seed. That catch-up waits for it while it is down, as it may be the
 /// only one that knows the hold's voters (docs/protocol.md, section 9.5,
 /// catching up), so the next worker cannot get the hold and says so,
 /// naming the holder. Once the holder is back, the next worker catches up,
@@ -159,19 +160,30 @@ fn a_successors_questions_are_all_answered() {
 #[test]
 fn a_holder_cut_off_before_the_next_caught_up_holds_succession_up_until_it_is_back() {
     let (seed, size) = (6, 5);
+    let ranks = {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            let holds = group.ranked_early(size).await;
+            (holds[0].0, holds[1].0)
+        })
+    };
     let world = World::new(seed);
     let group = Group::new(seed, &world);
     world.run(async move {
+        let (first, second) = ranks;
+        group.world.hold(move |from, to, frame| {
+            let answer = matches!(frame, Frame::Pins(PinsMessage::Answer { .. }));
+            from == first && to == second && answer
+        });
         let holds = group.ranked_early(size).await;
         let (holder, hold) = holds[0].clone();
         let (next_machine, next) = holds[1].clone();
+        assert_eq!((holder, next_machine), ranks, "seed {seed} ranks otherwise");
         let token = hold.acquire().await.unwrap();
         let holder_id = group.worker(holder).unwrap().id();
         let next_worker = group.worker(next_machine).unwrap();
-        assert!(
-            next_worker.is_catching_up(),
-            "seed {seed} no longer cuts the holder before the next worker caught up"
-        );
+        assert!(next_worker.is_catching_up(), "seed {seed}");
         for machine in (1..=size).filter(|&m| m != holder) {
             group.world.cut(holder, machine);
         }
@@ -181,18 +193,15 @@ fn a_holder_cut_off_before_the_next_caught_up_holds_succession_up_until_it_is_ba
             .collect();
         let dead = || others.iter().all(|w| !w.view().contains(holder_id));
         group.until("the holder is out of every view", dead).await;
-        // An answer of the holder that was on its way when the links broke
-        // may still end the catch-up: then the seed tests nothing here.
-        assert!(
-            next_worker.is_catching_up(),
-            "seed {seed}: the next worker caught up after the cut, on an answer sent before it"
-        );
+        assert!(next_worker.is_catching_up(), "seed {seed}");
         let tried = next.try_acquire().await;
         assert!(
             matches!(tried, Err(HoldError::CatchingUp)),
             "seed {seed}: {tried:?}"
         );
         assert_eq!(next.waits_for(), vec![holder_id], "seed {seed}");
+        group.world.hold(|_, _, _| false);
+        group.world.pass(holder, next_machine);
         for machine in (1..=size).filter(|&m| m != holder) {
             group.world.heal(holder, machine);
         }
