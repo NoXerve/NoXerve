@@ -94,11 +94,12 @@ impl Counts {
         let mut costs: BTreeMap<String, BTreeMap<u64, Metrics>> = BTreeMap::new();
         for ((cost, n), metrics) in found {
             // A kind of message that only some seeds have counts as none in
-            // the others. Any other number that is missing is not known.
+            // the others, wherever the kinds are, so that each median is of
+            // every seed. Any other number that is missing is not known.
             let runs = metrics.values().map(Vec::len).max().unwrap_or(0);
             let mut medians = Metrics::new();
             for (metric, mut values) in metrics {
-                if metric.starts_with("kinds/") {
+                if of_a_kind(&metric) {
                     values.resize(runs, 0.0);
                 }
                 let value = match metric.starts_with("share/") {
@@ -231,14 +232,21 @@ pub fn seeds_at(found: &BySeed, cost: &str, metric: &str, n: u64) -> Option<Stri
 /// `n`, beside its median, above [`SPREAD_ABOVE`] workers and if there are
 /// several. Kinds of message and shares are for people, and keep none.
 pub(crate) fn spread(metrics: &mut Metrics, metric: &str, n: u64, values: &[f64]) {
-    let told = ["kinds/", "before/", "share/"];
-    if n <= SPREAD_ABOVE || values.len() < 2 || told.iter().any(|p| metric.starts_with(p)) {
+    let told = ["before/", "share/"];
+    let told = of_a_kind(metric) || told.iter().any(|p| metric.starts_with(p));
+    if n <= SPREAD_ABOVE || values.len() < 2 || told {
         return;
     }
     let least = values.iter().copied().fold(f64::INFINITY, f64::min);
     let most = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     metrics.insert(format!("{LEAST}{metric}"), rounded(least));
     metrics.insert(format!("{MOST}{metric}"), rounded(most));
+}
+
+/// Whether `metric` counts one kind of message, as `kinds/hold.ask/frames`
+/// or `undelivered/kinds/hold.ask/frames` do.
+pub fn of_a_kind(metric: &str) -> bool {
+    metric.starts_with("kinds/") || metric.contains("/kinds/")
 }
 
 /// Whether the counts name `metric` themselves, for the number of seeds or
@@ -325,6 +333,7 @@ mod tests {
 
     fn run(members: u64, seed: u64, frames: f64, extra: Value) -> Value {
         let mut cost = json!({"frames": frames, "busiest": {"frames": 2.0 * frames}});
+        cost["undelivered"] = json!({"frames": 0, "kinds": extra.clone()});
         cost["kinds"] = extra;
         cost["share"] = json!({"wrong": u64::from(seed == 2)});
         json!({"members": members, "seed": seed, "costs": {"a call": cost}})
@@ -356,6 +365,9 @@ mod tests {
         assert_eq!(counts.series("a call", "share/wrong")[&3], 0.33333);
         // Only one seed of three sent any.
         assert_eq!(counts.series("a call", "kinds/x/frames"), [(3, 0.0)].into());
+        // Wherever the kinds are.
+        let undelivered = counts.series("a call", "undelivered/kinds/x/frames");
+        assert_eq!(undelivered, [(3, 0.0)].into());
         assert_eq!(counts.declared[0].bound, Bound::Grows(Growth::Log));
         assert_eq!(counts.declared[1].known.as_deref(), Some("t"));
         assert_eq!(counts.declared[2].bound, Bound::AtMostFrom(0.0, 30));

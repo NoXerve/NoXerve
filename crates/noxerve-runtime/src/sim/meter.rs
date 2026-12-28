@@ -231,7 +231,7 @@ impl World {
 }
 
 /// The name of a kind of message: its mechanism, then what it says.
-fn kind_of(frame: &Frame) -> String {
+pub(crate) fn kind_of(frame: &Frame) -> String {
     let (of, says) = match frame {
         Frame::Hello(_) => ("link", "hello"),
         Frame::Join(_) => ("link", "join"),
