@@ -781,7 +781,8 @@ fn growth_counts() {
 /// pin. Counting no such voter, the candidates in seed 244 of five wait
 /// for ever on a set their voters will not pin, and their programs are not
 /// told; without the bug the run ends right. The seed breaks easily: about
-/// one in 700 caught the bug, 14 in 10,000 searched at 809cff2e.
+/// one in 700 caught the bug, 14 of 10,000 seeds searched when pinned,
+/// December 2026.
 #[test]
 fn a_first_set_every_voter_refused_for_good_is_told() {
     let end = ended(244, 5, true, Plant::None).end();
@@ -826,8 +827,8 @@ fn a_start_takes_its_stored_pins_before_it_is_admitted() {
 /// and that its voters now refuse for good: it places again, and is told
 /// once that gives the dead set too. In seed 7909 of four every worker's
 /// program is told so; asking the named set for ever, some never are. The
-/// seed is rare and breaks easily: one in 10,000 caught the bug, searched
-/// at 809cff2e.
+/// seed is rare and breaks easily: one of 10,000 seeds caught the bug,
+/// searched when pinned, December 2026.
 #[test]
 fn a_candidate_places_again_once_a_set_named_to_it_is_dead() {
     let end = ended(7_909, 4, true, Plant::None).end();
@@ -897,12 +898,12 @@ fn plants_are_found_as_the_nightly_sweep_counts() {
 /// Plants that only `growth_counts` ran, which asserts nothing: a worker
 /// that advertises its voter's pin before a majority granted it leaves a
 /// worker of seed 9025 of five asking that set untold, where without the
-/// bug it is told (one seed in 10,000, searched at 809cff2e, since a
-/// refusal for an epoch names the set; the scripted tests of `votes` show it directly, and a
-/// move into the set of another lineage, which the sweep no longer
-/// reaches). A voter that keeps a first pin a majority of its
+/// bug it is told (one of 10,000 seeds searched when pinned, December
+/// 2026, since a refusal for an epoch names the set; the scripted tests
+/// of `votes` show it directly, and a move into the set of another
+/// lineage, which the sweep no longer reaches). A voter that keeps a first pin a majority of its
 /// set refused leaves seed 836's worker 1 of four waiting untold (nine
-/// seeds in 10,000, searched at 809cff2e), where
+/// of 10,000 seeds searched when pinned, December 2026), where
 /// without the bug it uses the one set, and only worker 2, gone for good,
 /// does not.
 /// A start that has not caught up and asks only whom its own admission
