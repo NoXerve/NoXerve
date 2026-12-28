@@ -526,6 +526,7 @@ fn invoke(id: u64, worker: WorkerId) -> Frame {
             number: 0,
         }),
         mark: Some(0),
+        reads: false,
     })
 }
 

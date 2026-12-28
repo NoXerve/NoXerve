@@ -20,9 +20,10 @@ fn reading(functions: &[&str]) -> Manifest {
     Manifest::parse(&text).unwrap()
 }
 
-/// Whether `e` is the host's refusal of a change in a read-only call.
+/// Whether `e` is the host's refusal of a change in a read-only call,
+/// which is definite at level 1: `invalid`, never sent again.
 fn refused(e: &WitError) -> bool {
-    matches!(e, WitError::Unavailable(m) if m.starts_with("refused: ") && m.contains("is read-only"))
+    matches!(e, WitError::Invalid(m) if m.starts_with(crate::wire::READ_ONLY))
 }
 
 /// A value as text, to look for the host's words in a guest's answer.
@@ -47,7 +48,7 @@ async fn a_read_only_call_cannot_write() {
         .call_as("greet.[constructor]session", &[Value::Text("ada".into())])
         .await
         .unwrap();
-    assert!(words(&opened.value).contains("is read-only"), "{opened:?}");
+    assert!(words(&opened.value).contains("read-only: "), "{opened:?}");
     let mesh = w.mesh().clone();
     let visitor = mesh.state.get(&mesh, "visitors", b"ada").await.unwrap();
     assert!(visitor.is_none(), "nothing was written");
@@ -59,10 +60,7 @@ async fn a_read_only_call_cannot_write() {
         .call_as("greet.relay", &[Value::Text("ada".into())])
         .await
         .unwrap();
-    assert!(
-        words(&relayed.value).contains("is read-only"),
-        "{relayed:?}"
-    );
+    assert!(words(&relayed.value).contains("read-only: "), "{relayed:?}");
 
     // A read-only function still reads.
     let seen = w
@@ -75,6 +73,7 @@ async fn a_read_only_call_cannot_write() {
     let s = w.store.data_mut();
     s.set_outside(tasks::Context {
         path: vec!["greet.relay".into()],
+        reads: true,
         ..Default::default()
     });
     let payload = |s: &mut WorkerState| s.give(&Value::List(Vec::new()), Vec::new()).unwrap();
@@ -112,11 +111,29 @@ async fn a_read_only_call_cannot_write() {
         .unwrap();
     assert!(r.as_ref().is_err_and(refused), "{r:?}");
 
-    // A callable, even the component's own.
+    // A callable runs under the law of the call that minted it. One that
+    // no call that reads minted is refused, even the component's own, and
+    // one minted here, in a call that reads, is not: the host hands it to
+    // the SDK, which runs it in place.
     let own = types::HostCallable::new(s, 5).await.unwrap();
+    s.set_outside(tasks::Context::default());
+    let mint = types::HostCallable::new(s, 5).await.unwrap();
+    s.table.delete(mint).unwrap();
+    s.set_outside(tasks::Context {
+        path: vec!["greet.relay".into()],
+        reads: true,
+        ..Default::default()
+    });
     let args = payload(s);
     let r = types::HostCallable::call(s, own, args).await.unwrap();
     assert!(r.as_ref().is_err_and(refused), "{r:?}");
+    let reader = types::HostCallable::new(s, 6).await.unwrap();
+    let args = payload(s);
+    let r = types::HostCallable::call(s, reader, args).await.unwrap();
+    assert!(
+        matches!(&r, Err(WitError::Invalid(m)) if m.starts_with(OWN_CALLABLE)),
+        "{r:?}"
+    );
 
     // Calls by `peer`. One of a function that is not read-only is refused,
     // and one of a function that reads is not refused for this reason.
@@ -152,7 +169,7 @@ async fn a_read_only_call_cannot_write() {
     .await
     .unwrap();
     assert!(
-        matches!(&added, Err(CallFailure::Refused(why)) if why.contains("is read-only")),
+        matches!(&added, Err(CallFailure::Refused(why)) if why.starts_with(crate::wire::READ_ONLY)),
         "{added:?}"
     );
 
@@ -211,4 +228,140 @@ async fn a_read_only_call_cannot_write_to_its_spaces() {
         assert!(words(&size.value).contains("NotFound"), "{size:?}");
     }
     w.stop().await.unwrap();
+}
+
+/// What each platform import is to the host rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Class {
+    /// It changes something, so a call that reads is refused it.
+    Changes,
+    /// It calls a function or a callable, so a call that reads is refused
+    /// it unless what it calls reads too.
+    Calls,
+    /// It reads, so every call may make it.
+    Reads,
+    /// It is logging, which repeats harmlessly.
+    Neither,
+}
+
+/// Every function of the platform's imports, at every API level, has a
+/// class, and the host refuses those that change something in a call
+/// that reads. A function added to the interfaces without a class fails
+/// this test, and so does a class for a function that no longer exists.
+/// The storage spaces are the host's own `wasi:filesystem`, whose every
+/// change is refused in `SpacesView`, and the rest of WASI only reads.
+#[test]
+fn every_import_has_a_class() {
+    use std::collections::BTreeMap;
+    use wit_parser::{Resolve, WorldItem};
+
+    const CLASSES: &[(&str, Class)] = &[
+        ("call.[constructor]gather", Class::Reads),
+        ("call.[method]gather.add", Class::Calls),
+        ("call.[method]gather.add-all", Class::Calls),
+        ("call.[method]gather.next", Class::Reads),
+        ("call.call", Class::Calls),
+        ("dynamic.[method]session.call", Class::Calls),
+        ("dynamic.[static]session.open", Class::Calls),
+        ("dynamic.call", Class::Calls),
+        ("dynamic.describe", Class::Reads),
+        ("dynamic.services", Class::Reads),
+        ("group.my-id", Class::Reads),
+        ("group.peers", Class::Reads),
+        ("hold.[method]holding.acquire", Class::Changes),
+        ("hold.[method]holding.confirm", Class::Reads),
+        ("hold.[method]holding.handover", Class::Changes),
+        ("hold.[method]holding.held", Class::Reads),
+        ("hold.[method]holding.release", Class::Changes),
+        ("hold.[method]holding.try-acquire", Class::Changes),
+        ("hold.[method]holding.voters", Class::Reads),
+        ("hold.[method]token.certificate", Class::Reads),
+        ("hold.[method]token.holder", Class::Reads),
+        ("hold.[method]token.stamp", Class::Reads),
+        ("hold.[static]holding.open", Class::Reads),
+        ("log.write", Class::Neither),
+        ("manage.apply", Class::Changes),
+        ("manage.logs", Class::Reads),
+        ("manage.rollback", Class::Changes),
+        ("manage.start", Class::Changes),
+        ("manage.status", Class::Reads),
+        ("manage.stop", Class::Changes),
+        ("peer.broadcast", Class::Calls),
+        ("peer.broadcast-within", Class::Calls),
+        ("peer.call-any", Class::Calls),
+        ("peer.call-any-within", Class::Calls),
+        ("peer.call-key", Class::Calls),
+        ("peer.call-key-within", Class::Calls),
+        ("peer.caller", Class::Reads),
+        ("state.[method]store.get", Class::Reads),
+        ("state.[method]store.put", Class::Changes),
+        ("state.[method]store.remove", Class::Changes),
+        ("state.[static]store.open", Class::Reads),
+        ("types.[constructor]callable", Class::Reads),
+        ("types.[method]callable.call", Class::Calls),
+    ];
+
+    let wit = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wit");
+    let mut resolve = Resolve::default();
+    let (first, _) = resolve.push_dir(&wit).unwrap();
+    let (second, _) = resolve.push_dir(wit.join("level-2")).unwrap();
+    let mut imported = BTreeMap::new();
+    for pkg in [first, second] {
+        let world = resolve.select_world(&[pkg], Some("kernel-worker")).unwrap();
+        for item in resolve.worlds[world].imports.values() {
+            match item {
+                WorldItem::Interface { id, .. } => {
+                    let interface = &resolve.interfaces[*id];
+                    let name = interface.name.clone().unwrap_or_default();
+                    for f in interface.functions.values() {
+                        imported.insert(format!("{name}.{}", f.name), ());
+                    }
+                }
+                WorldItem::Function(f) => {
+                    imported.insert(f.name.clone(), ());
+                }
+                WorldItem::Type { .. } => {}
+            }
+        }
+    }
+    assert!(imported.len() > 30, "{} imports", imported.len());
+    let classed: Vec<&str> = CLASSES.iter().map(|(f, _)| *f).collect();
+    let imported: Vec<&str> = imported.keys().map(String::as_str).collect();
+    assert_eq!(
+        imported, classed,
+        "the platform's imports, each with a class"
+    );
+    for (f, class) in CLASSES {
+        assert!(
+            *class != Class::Neither || f.starts_with("log."),
+            "only logging is neither a read nor a change: {f}"
+        );
+    }
+}
+
+/// The host's refusal of a change in a call that reads is definite: every
+/// run of the call would be refused alike. It is `refused` at level 2 and
+/// `invalid` at level 1, and a function that passes it up answers
+/// `invalid` on the wire, so no caller sends the call again. A settled
+/// outcome, which an effect record keeps, is not sent again either.
+#[test]
+fn a_read_only_refusal_is_not_sent_again() {
+    use crate::wire::READ_ONLY;
+    let f = Failure::read_only("`p.f` reads, and a write to declared state changes something");
+    assert!(!f.is_retryable());
+    assert!(
+        matches!(CallError::from(f.clone()), CallError::Invalid(m) if m.starts_with(READ_ONLY))
+    );
+    assert!(matches!(
+        CallFailure::from(f.clone()),
+        CallFailure::Refused(_)
+    ));
+    let passed = Failure::from(CallFailure::from(f));
+    assert_eq!(passed.kind, FailureKind::Invalid);
+    assert!(!passed.is_retryable());
+    // A worker at its limit refuses a call that another worker may run.
+    let limit = Failure::from(CallFailure::Refused("worker at its limit".into()));
+    assert!(limit.is_retryable());
+    let settled = Failure::new(FailureKind::Unavailable, "unknown").settled();
+    assert!(!settled.is_retryable());
 }

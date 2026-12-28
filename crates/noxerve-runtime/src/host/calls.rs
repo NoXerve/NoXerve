@@ -258,6 +258,7 @@ impl Hosted {
         let args = args.to_vec();
         let context = Context {
             path: vec![function.to_string()],
+            reads: self.mesh.law(function) == Law::ReadOnly,
             ..Context::default()
         };
         self.store

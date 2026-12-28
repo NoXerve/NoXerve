@@ -1505,11 +1505,21 @@ pub struct Failure {
     pub kind: FailureKind,
     /// A message for people.
     pub message: String,
+    /// Whether the outcome is settled: an effect record keeps it, so every
+    /// copy of the call, sent anywhere, answers the same, and NoXerve sends
+    /// none again whatever its kind.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub settled: bool,
     /// What this process knows of the failure beyond its kind, which no
     /// frame carries yet: a call it refused, or the chain of a cycle.
     #[serde(skip)]
     pub(crate) local: Option<Local>,
 }
+
+/// The start of the message of a refusal of a change in a call whose law
+/// is `read-only`. Until the wire has a kind for refusals, such a refusal
+/// travels as `invalid`, which is never sent again, with this message.
+pub(crate) const READ_ONLY: &str = "read-only: ";
 
 /// What a [`Failure`] says beyond its kind, inside the process it arose
 /// in. On the wire a refusal is `unavailable` and a cycle is `invalid`,
@@ -1562,6 +1572,7 @@ impl Failure {
         Failure {
             kind,
             message: message.into(),
+            settled: false,
             local: None,
         }
     }
@@ -1573,8 +1584,34 @@ impl Failure {
         Failure {
             kind: FailureKind::Unavailable,
             message: format!("refused: {why}"),
+            settled: false,
             local: Some(Local::Refused(why)),
         }
+    }
+
+    /// The host's refusal of a change in a call whose law is `read-only`,
+    /// for the reason `why`. Every run of the call would be refused alike,
+    /// so it is definite and never sent again: `refused` at level 2, and
+    /// `invalid` with a message that starts with [`READ_ONLY`] at level 1
+    /// and on the wire.
+    pub(crate) fn read_only(why: impl std::fmt::Display) -> Self {
+        Failure::read_only_message(format!("{READ_ONLY}{why}"))
+    }
+
+    /// [`Failure::read_only`], from its whole `message`.
+    pub(crate) fn read_only_message(message: String) -> Self {
+        Failure {
+            kind: FailureKind::Invalid,
+            message: message.clone(),
+            settled: false,
+            local: Some(Local::Refused(message)),
+        }
+    }
+
+    /// This failure, settled: an effect record keeps it.
+    pub(crate) fn settled(mut self) -> Self {
+        self.settled = true;
+        self
     }
 
     /// The refusal of a call that would come back along `path`.
@@ -1582,13 +1619,15 @@ impl Failure {
         Failure {
             kind: FailureKind::Invalid,
             message: format!("cycle: {}", path.join(" -> ")),
+            settled: false,
             local: Some(Local::Cycle(path)),
         }
     }
 
-    /// Whether another worker may succeed where this one failed.
+    /// Whether another worker may succeed where this one failed. A settled
+    /// outcome answers the same anywhere, so it is never sent again.
     pub fn is_retryable(&self) -> bool {
-        matches!(self.kind, FailureKind::Unavailable | FailureKind::Timeout)
+        !self.settled && matches!(self.kind, FailureKind::Unavailable | FailureKind::Timeout)
     }
 }
 

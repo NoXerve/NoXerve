@@ -232,7 +232,8 @@ impl Attempt {
                 Failure::new(
                     FailureKind::Unavailable,
                     "the call this copy belongs to has ended",
-                ),
+                )
+                .settled(),
                 out,
             ),
             Step::Conflict => self.fail(

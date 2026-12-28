@@ -514,6 +514,7 @@ async fn a_call_whose_root_does_not_fit_its_sender_is_refused() {
             request: request.then(|| vec![1; 16]),
             root,
             mark,
+            reads: false,
         })
     };
     let refused = |fed: &Arc<Fed>, id| {
@@ -761,6 +762,7 @@ async fn two_workers_route_calls_lend_callables_and_replicate_state() {
             None,
             deadline,
             pedigree,
+            false,
         )
         .await;
     assert!(

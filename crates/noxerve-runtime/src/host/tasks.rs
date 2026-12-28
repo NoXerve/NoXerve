@@ -790,12 +790,15 @@ impl Exports<'_> {
                 let account = super::isolation::account_of(caller.as_deref(), peer);
                 let mut path = path;
                 path.push(function.clone());
+                let reads =
+                    acc.with(|mut a| a.get().mesh.law(&function) == noxerve_pkg::Law::ReadOnly);
                 let context = Context {
                     caller,
                     pedigree,
                     deadline: Some(deadline),
                     path,
                     cancel,
+                    reads,
                 };
                 let called = self
                     .call(acc, &function, args, handles, sessions, context, account)
@@ -813,15 +816,27 @@ impl Exports<'_> {
                 peer,
                 pedigree,
                 deadline,
+                reads,
                 reply,
             } => {
                 let invoker = super::isolation::account_of(None, peer);
+                // The closure runs under the law of the call that minted
+                // it, and a call that reads invokes only one minted so.
+                let minted = acc.with(|mut a| a.get().minted_reads(local_id));
+                if reads && !minted {
+                    let _ = reply.send(Err(Failure::read_only(
+                        "the invoking call reads, and this callable was minted in a call that \
+                         changes something",
+                    )));
+                    return Ok(());
+                }
                 let context = Context {
                     caller: None,
                     pedigree: Some(pedigree),
                     deadline: Some(deadline),
                     path: Vec::new(),
                     cancel,
+                    reads: minted,
                 };
                 let invoked = self.invoke(acc, local_id, &args, handles, context, invoker);
                 let answer = match invoked.await {
@@ -936,16 +951,18 @@ impl Exports<'_> {
         // A reference to a callable of an instance that ended counts for
         // nothing here.
         let generation = acc.with(|mut a| a.get().generation);
+        let named = local_id;
         let Some(local_id) = super::renew::local_of(generation, local_id) else {
             return Ok(());
         };
         let gone = acc.with(|mut a| {
-            let counts = &mut a.get().counts;
-            let count = counts.entry(local_id).or_default();
+            let state = a.get();
+            let count = state.counts.entry(local_id).or_default();
             *count += i64::from(delta);
             let gone = *count <= 0;
             if gone {
-                counts.remove(&local_id);
+                state.counts.remove(&local_id);
+                state.minted.remove(&named);
             }
             gone
         });

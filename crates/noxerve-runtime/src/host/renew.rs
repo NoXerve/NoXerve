@@ -111,6 +111,7 @@ pub(super) async fn instantiate(
         kernel: place.kernel.clone().map(kernel::KernelState::new),
         groups: groups.clone(),
         counts: BTreeMap::new(),
+        minted: BTreeMap::new(),
         sessions: BTreeMap::new(),
         next_session,
         lends: Arc::default(),

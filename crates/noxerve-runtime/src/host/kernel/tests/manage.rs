@@ -178,10 +178,11 @@ async fn manage_calls_the_service_manager() {
     // function that is not read-only. Reads still go through.
     s.set_outside(crate::host::tasks::Context {
         path: vec!["greet.echo".into()],
+        reads: true,
         ..Default::default()
     });
     let refused =
-        |e: &WitError| matches!(e, WitError::Unavailable(m) if m.contains("is read-only"));
+        |e: &WitError| matches!(e, WitError::Invalid(m) if m.starts_with(crate::wire::READ_ONLY));
     let sent = calls.lock().unwrap().len();
     let r = manage::Host::stop(s, HELLO.into()).await.unwrap();
     assert!(r.as_ref().is_err_and(refused), "{r:?}");

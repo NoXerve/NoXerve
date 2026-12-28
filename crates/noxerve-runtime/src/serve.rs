@@ -234,6 +234,9 @@ pub(crate) enum Job {
         pedigree: Pedigree,
         /// When its caller stops waiting: the calls it makes end by it.
         deadline: crate::driver::Deadline,
+        /// Whether the call that invokes it reads, so that it may invoke
+        /// only a callable minted in a call that reads.
+        reads: bool,
         /// Where the answer goes.
         reply: oneshot::Sender<Answer>,
     },

@@ -2,6 +2,7 @@
 //! calls that run now.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use noxerve_replication::effect::RequestId;
@@ -32,6 +33,10 @@ pub(crate) struct Context {
     pub(crate) path: Vec<String>,
     /// Set when the call is cancelled.
     pub(crate) cancel: Option<Cancel>,
+    /// Whether its law is `read-only`: that of the function it calls, or
+    /// for an invocation that of the call that minted the callable. Such
+    /// a call changes nothing, so the host refuses every import that would.
+    pub(crate) reads: bool,
 }
 
 /// A running call's context, and how many times it sent each of its
@@ -58,6 +63,10 @@ pub(crate) struct Groups {
     /// deadline of the call they run for, and whose tasks the CPU bound
     /// ends. Level 1 keeps its own rules.
     level_two: bool,
+    /// Whether what runs now reads, kept up to date as the running group
+    /// changes, for what outlives a call and is used in another, such as a
+    /// file stream.
+    reading: Arc<AtomicBool>,
 }
 
 impl Default for Groups {
@@ -76,6 +85,7 @@ impl Groups {
             outside: Running::default(),
             stopping: Arc::new(watch::channel(false).0),
             level_two,
+            reading: Arc::default(),
         }
     }
 
@@ -145,6 +155,17 @@ impl Groups {
         }
     }
 
+    /// Makes [`Groups::reading`] say whether what runs now reads.
+    fn refresh(&mut self) {
+        let reads = self.running().context.reads;
+        self.reading.store(reads, Ordering::Relaxed);
+    }
+
+    /// Whether what runs now reads, shared, for what outlives a call.
+    pub(crate) fn reading(&self) -> Arc<AtomicBool> {
+        self.reading.clone()
+    }
+
     /// How many sends the context of what runs outside a job counts.
     #[cfg(test)]
     pub(crate) fn outside_attempts(&self) -> usize {
@@ -161,12 +182,16 @@ impl TaskGroupHook for Hook {
     }
 
     fn handle_enter(&mut self, id: TaskGroupId) -> wasmtime::Result<()> {
-        self.0.lock().expect("groups lock").current = Some(id);
+        let mut groups = self.0.lock().expect("groups lock");
+        groups.current = Some(id);
+        groups.refresh();
         Ok(())
     }
 
     fn handle_exit(&mut self, _: TaskGroupId) -> wasmtime::Result<()> {
-        self.0.lock().expect("groups lock").current = None;
+        let mut groups = self.0.lock().expect("groups lock");
+        groups.current = None;
+        groups.refresh();
         Ok(())
     }
 
@@ -188,19 +213,20 @@ impl WorkerState {
     /// would change something, whatever language or form the component
     /// was written in.
     pub(in crate::host) fn reads(&self) -> Option<String> {
-        let function = {
-            let mut groups = self.groups.lock().expect("groups lock");
-            groups.running().context.path.last().cloned()
-        }?;
-        (self.mesh.law(&function) == noxerve_pkg::Law::ReadOnly).then_some(function)
+        let mut groups = self.groups.lock().expect("groups lock");
+        let context = &groups.running().context;
+        let function = context.path.last().map(|f| format!("`{f}`"));
+        context
+            .reads
+            .then(|| function.unwrap_or_else(|| "the callable".into()))
     }
 
     /// Refuses `what`, an import that changes something, with `refused`
     /// in a call whose law is `read-only`.
     pub(in crate::host) fn may_change(&self, what: &str) -> Result<(), crate::wire::Failure> {
         match self.reads() {
-            Some(function) => Err(crate::wire::Failure::refused(format!(
-                "`{function}` is read-only, and {what} changes something"
+            Some(function) => Err(crate::wire::Failure::read_only(format!(
+                "{function} reads, and {what} changes something"
             ))),
             None => Ok(()),
         }
@@ -338,6 +364,7 @@ impl WorkerState {
         };
         let mut groups = self.groups.lock().expect("groups lock");
         groups.of.insert(group, running);
+        groups.refresh();
     }
 
     /// Sets the context of what runs outside a job, and forgets the sends
@@ -348,6 +375,7 @@ impl WorkerState {
             context,
             ..Running::default()
         };
+        groups.refresh();
     }
 }
 

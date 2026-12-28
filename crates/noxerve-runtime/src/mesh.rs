@@ -1737,8 +1737,20 @@ impl Mesh {
             ));
         };
         let all = args.clone();
+        let caller = from.caller.clone();
+        let account = caller.as_deref().map(|c| (&c.issuer, c.subject.as_str()));
         let body = self.send_job(function, args, handles, from, deadline);
-        effects::run(self, &key.function, &value, &all, pedigree, deadline, body).await
+        effects::run(
+            self,
+            account,
+            &key.function,
+            &value,
+            &all,
+            pedigree,
+            deadline,
+            body,
+        )
+        .await
     }
 
     /// `Worker::call`: calls `function` on worker `target` of this service,

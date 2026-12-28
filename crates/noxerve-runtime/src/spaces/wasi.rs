@@ -8,6 +8,7 @@
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use wasmtime::component::{HasData, Linker, Resource, ResourceTable, ResourceTableError};
@@ -74,9 +75,10 @@ pub(crate) struct SpacesView<'a> {
     pub ctx: &'a SpacesCtx,
     /// The store's resources.
     pub table: &'a mut ResourceTable,
-    /// Whether the call the component runs now is `read-only`, so that
-    /// every change to a space is refused with `read-only`.
-    pub frozen: bool,
+    /// Whether what the component runs now reads, so that every change to
+    /// a space is refused with `read-only`. A write stream keeps it, and
+    /// checks it at each write, whichever call it was opened in.
+    pub reading: Arc<AtomicBool>,
 }
 
 struct HasSpaces;
@@ -296,7 +298,7 @@ impl SpacesView<'_> {
     /// Refuses a change in a call whose law is `read-only`, which changes
     /// nothing, whatever space it names.
     fn changes(&self) -> FsResult<()> {
-        if self.frozen {
+        if self.reading.load(Ordering::Relaxed) {
             return Err(ErrorCode::ReadOnly.into());
         }
         Ok(())
@@ -377,6 +379,7 @@ impl types::HostDescriptor for SpacesView<'_> {
         let writer: DynOutputStream = Box::new(Writer {
             opened: d.0.clone(),
             position: Some(offset),
+            reading: self.reading.clone(),
         });
         Ok(self.table.push(writer)?)
     }
@@ -391,6 +394,7 @@ impl types::HostDescriptor for SpacesView<'_> {
         let writer: DynOutputStream = Box::new(Writer {
             opened: d.0.clone(),
             position: None,
+            reading: self.reading.clone(),
         });
         Ok(self.table.push(writer)?)
     }
@@ -742,6 +746,9 @@ struct Writer {
     opened: Arc<Opened>,
     /// Where the next write goes; none to append.
     position: Option<u64>,
+    /// Whether what the component runs now reads: a stream kept from a
+    /// call that changed something writes nothing in a call that reads.
+    reading: Arc<AtomicBool>,
 }
 
 #[wasmtime_wasi_io::async_trait]
@@ -753,6 +760,9 @@ impl Pollable for Writer {
 #[wasmtime_wasi_io::async_trait]
 impl OutputStream for Writer {
     fn write(&mut self, bytes: Bytes) -> StreamResult<()> {
+        if self.reading.load(Ordering::Relaxed) {
+            return Err(failed(Error::ReadOnly));
+        }
         let spaces = &self.opened.spaces;
         let handle = self.opened.handle;
         match &mut self.position {
@@ -773,5 +783,47 @@ impl OutputStream for Writer {
 
     fn check_write(&mut self) -> StreamResult<usize> {
         Ok(MAX_IO)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Mode;
+    use super::super::memory::Memory;
+    use super::*;
+
+    /// A write stream outlives the call that opened it, so it checks at
+    /// each write whether what runs now reads: one kept from a call that
+    /// changed something writes nothing in a call that reads.
+    #[test]
+    fn a_stream_kept_from_a_change_writes_nothing_in_a_call_that_reads() {
+        let memory = Arc::new(Memory::new(1));
+        let spaces = Arc::new(Spaces::new(Box::new(memory), &[Mode::Sized(1024)]).unwrap());
+        let root = spaces.root(0).unwrap();
+        let open = Open {
+            write: true,
+            create: true,
+            ..Open::default()
+        };
+        let handle = spaces.open_at(root, "kept", false, open).unwrap();
+        let reading = Arc::new(AtomicBool::new(false));
+        let mut writer = Writer {
+            opened: Arc::new(Opened {
+                spaces: spaces.clone(),
+                handle,
+            }),
+            position: Some(0),
+            reading: reading.clone(),
+        };
+        assert!(writer.write(Bytes::from_static(b"ab")).is_ok());
+        reading.store(true, Ordering::Relaxed);
+        assert!(writer.write(Bytes::from_static(b"cd")).is_err());
+        reading.store(false, Ordering::Relaxed);
+        assert!(writer.write(Bytes::from_static(b"ef")).is_ok());
+        let mut read = Reader {
+            opened: writer.opened.clone(),
+            position: 0,
+        };
+        assert_eq!(&read.read(16).unwrap()[..], b"abef");
     }
 }

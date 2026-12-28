@@ -30,13 +30,20 @@ impl WasiView for WorkerState {
 }
 
 impl WorkerState {
+    /// Whether this worker's callable `local_id`, as its handles name it,
+    /// was minted only in calls that read. One it never minted counts as
+    /// minted in a call that changes something.
+    pub(super) fn minted_reads(&self, local_id: u64) -> bool {
+        self.minted.get(&local_id).copied().unwrap_or(false)
+    }
+
     /// The worker's `wasi:filesystem`.
     pub(super) fn spaces(&mut self) -> SpacesView<'_> {
-        let frozen = self.reads().is_some();
+        let reading = self.groups.lock().expect("groups lock").reading();
         SpacesView {
             ctx: &self.spaces,
             table: &mut self.table,
-            frozen,
+            reading,
         }
     }
 
@@ -113,6 +120,11 @@ impl types::HostCallable for WorkerState {
                 "the callable id {local_id} is past the ids a component may choose"
             )));
         };
+        // A callable minted in a call that reads stays a reader only while
+        // no call that changes something mints it again.
+        let reads = self.reads().is_some();
+        let minted = self.minted.entry(local_id).or_insert(reads);
+        *minted &= reads;
         Ok(self.table.push(Handle::own_uncounted(CallableRef {
             owner: self.me,
             local_id,
@@ -132,12 +144,19 @@ impl types::HostCallable for WorkerState {
             Ok(taken) => taken,
             Err(e) => return Ok(Err(e)),
         };
-        // A callable's law is not known here, so a read-only call invokes
-        // none, its own included.
-        if let Err(f) = self.may_change("invoking a callable") {
-            return Ok(Err(f.into()));
-        }
+        // A callable runs under the law of the call that minted it, so a
+        // call that reads invokes only one minted in a call that reads. Its
+        // owner checks that, here for this worker's own.
+        let reading = self.reads();
+        let reads = reading.is_some();
         if own {
+            if let Some(function) = reading.filter(|_| !self.minted_reads(name.local_id)) {
+                let refusal = Failure::read_only(format!(
+                    "{function} reads, and this callable was minted in a call that changes \
+                     something"
+                ));
+                return Ok(Err(refusal.into()));
+            }
             // A callable of an instance that ended is gone.
             let Some(local_id) = super::renew::local_of(self.generation, name.local_id) else {
                 return Ok(Err(WitError::NotFound(super::renew::GONE.into())));
@@ -158,8 +177,8 @@ impl types::HostCallable for WorkerState {
             Err(e) => return Ok(Err(e)),
         };
         let cancelled = self.cancelled_at_level_two();
-        let invoked =
-            (self.mesh).invoke(&target, value, handles, self.context().pedigree, deadline);
+        let pedigree = self.context().pedigree;
+        let invoked = (self.mesh).invoke(&target, value, handles, pedigree, deadline, reads);
         let answer = tokio::select! {
             answer = invoked => answer,
             () = cancelled => Err(cancelled_call()),

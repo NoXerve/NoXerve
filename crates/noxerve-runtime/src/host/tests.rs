@@ -34,6 +34,7 @@ fn state_on(mesh: &Arc<Mesh>) -> WorkerState {
         kernel: None,
         groups: Default::default(),
         counts: BTreeMap::new(),
+        minted: BTreeMap::new(),
         sessions: BTreeMap::new(),
         next_session: 0,
         lends: Default::default(),

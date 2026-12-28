@@ -41,6 +41,8 @@ impl Mesh {
     /// Invokes a callable held by this worker, wherever it lives, for the
     /// call `parent` if there is one, or the call this task runs: what the
     /// callable does belongs to that call's tree. It ends by `deadline`.
+    /// `reads` says whether the invoking call reads, so that its owner
+    /// runs it only if it was minted in a call that reads.
     pub(crate) async fn invoke(
         self: &Arc<Self>,
         handle: &Handle,
@@ -48,6 +50,7 @@ impl Mesh {
         handles: Vec<Handle>,
         parent: Option<Pedigree>,
         deadline: Deadline,
+        reads: bool,
     ) -> Answer {
         let name = handle.name();
         // Worker ids fit a signed integer, and callables are counted from 1.
@@ -59,7 +62,15 @@ impl Mesh {
         let (link, target) = match &handle.route {
             Route::Own(_) => {
                 return self
-                    .invoke_local(name.local_id, args, handles, None, deadline, pedigree)
+                    .invoke_local(
+                        name.local_id,
+                        args,
+                        handles,
+                        None,
+                        deadline,
+                        pedigree,
+                        reads,
+                    )
                     .await;
             }
             Route::Import(import) => (import.link.clone(), Target::Export(import.export)),
@@ -73,12 +84,14 @@ impl Mesh {
                 (link, Target::Named(name.local_id))
             }
         };
-        link.invoke(target, args, handles, deadline, &pedigree)
+        link.invoke(target, args, handles, deadline, &pedigree, reads)
             .await
     }
 
     /// Runs one of this worker's own callables, as the invocation that
-    /// `pedigree` names, for `peer` if it came on a link.
+    /// `pedigree` names, for `peer` if it came on a link, and for a call
+    /// that reads if `reads`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn invoke_local(
         &self,
         local_id: u64,
@@ -87,6 +100,7 @@ impl Mesh {
         peer: Option<PeerId>,
         deadline: Deadline,
         pedigree: Pedigree,
+        reads: bool,
     ) -> Answer {
         let _running = self.in_flight.enter();
         let (reply, answer) = oneshot::channel();
@@ -98,6 +112,7 @@ impl Mesh {
                 peer,
                 pedigree,
                 deadline,
+                reads,
                 reply,
             })
             .map_err(|_| Failure::new(FailureKind::Unavailable, "the worker stopped"))?;
@@ -113,6 +128,7 @@ impl Mesh {
             Err(f) => return link.reply(invoke.id, Err(f)),
         };
         let fields = (invoke.request, invoke.root, invoke.mark);
+        let reads = invoke.reads;
         let (pedigree, root) = match self.pedigree_of(link, fields) {
             Ok(p) => p,
             Err(f) => return link.reply(invoke.id, Err(f)),
@@ -134,13 +150,21 @@ impl Mesh {
             let answer = match target {
                 Err(f) => Err(f),
                 Ok(ExportTarget::Own(local)) => {
-                    mesh.invoke_local(local, invoke.args, handles, Some(peer), deadline, pedigree)
-                        .await
+                    mesh.invoke_local(
+                        local,
+                        invoke.args,
+                        handles,
+                        Some(peer),
+                        deadline,
+                        pedigree,
+                        reads,
+                    )
+                    .await
                 }
                 Ok(ExportTarget::Proxy(import)) => {
                     let target = Target::Export(import.export);
                     (import.link)
-                        .invoke(target, invoke.args, handles, deadline, &pedigree)
+                        .invoke(target, invoke.args, handles, deadline, &pedigree, reads)
                         .await
                 }
             };
@@ -160,6 +184,7 @@ impl Link {
         handles: Vec<Handle>,
         deadline: Deadline,
         pedigree: &Pedigree,
+        reads: bool,
     ) -> Answer {
         let callables = self.export_all(handles);
         let deadline_ms = remaining_ms(&self.driver, deadline);
@@ -175,6 +200,7 @@ impl Link {
                     request,
                     root,
                     mark,
+                    reads,
                 })
             },
             None,

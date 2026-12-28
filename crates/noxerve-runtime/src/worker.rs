@@ -2073,9 +2073,19 @@ async fn run_native(
                 args,
                 handles,
                 pedigree,
+                reads,
                 reply,
                 ..
             } => {
+                // A callable of Rust code has no law of its own, so a call
+                // that reads invokes none.
+                if reads {
+                    let _ = reply.send(Err(Failure::read_only(
+                        "the invoking call reads, and a callable of Rust code may change \
+                         something",
+                    )));
+                    continue;
+                }
                 let f = worker
                     .inner
                     .native

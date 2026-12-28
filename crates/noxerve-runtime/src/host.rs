@@ -312,6 +312,10 @@ impl From<CallFailure> for Failure {
             CallFailure::Invalid(m) => Failure::new(FailureKind::Invalid, m),
             CallFailure::Remote(m) => Failure::new(FailureKind::Failed, m),
             CallFailure::Cancelled => Failure::new(FailureKind::Timeout, "cancelled"),
+            // A refusal of a change in a call that reads is definite.
+            CallFailure::Refused(m) if m.starts_with(crate::wire::READ_ONLY) => {
+                Failure::read_only_message(m)
+            }
             CallFailure::Refused(m) => Failure::refused(m),
             CallFailure::Cycle(path) => Failure::cycle(path),
             CallFailure::Fenced(token) => Failure::new(
@@ -533,6 +537,10 @@ pub(crate) struct WorkerState {
     /// How many references the runtime library holds to each of this
     /// worker's callables, by local id.
     counts: BTreeMap<u64, i64>,
+    /// Whether each of this worker's callables, by the id its handles name,
+    /// was minted only in calls that read. It runs under that law, and a
+    /// call that reads invokes it only if so.
+    minted: BTreeMap<u64, bool>,
     /// Sessions that clients hold, by connection, then by number.
     sessions: BTreeMap<u64, BTreeMap<u64, ResourceAny>>,
     /// The number of the last session, which a new instance goes on from.
