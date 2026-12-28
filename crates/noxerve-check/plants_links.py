@@ -229,8 +229,8 @@ PLANTS |= {
     "never-relays-beside-a-dial-in-reach": [
         (
             RUNTIME + "mesh/relay.rs",
-            "let due = out.unwrap_or(true) || now > called;",
-            f"let due = out.unwrap_or(true) || (now > called && !{on('never-relays-beside-a-dial-in-reach')});",
+            "let round_over = now > called;",
+            f"let round_over = now > called && !{on('never-relays-beside-a-dial-in-reach')};",
         )
     ],
     # A dial to a member in reach races a relay at once, also one that
@@ -238,8 +238,8 @@ PLANTS |= {
     "relays-at-once-beside-a-dial-in-reach": [
         (
             RUNTIME + "mesh/relay.rs",
-            "let due = out.unwrap_or(true) || now > called;",
-            f"let due = out.unwrap_or(true) || now > called || {on('relays-at-once-beside-a-dial-in-reach')};",
+            "let due = out.unwrap_or(true) || round_over;",
+            f"let due = out.unwrap_or(true) || round_over || {on('relays-at-once-beside-a-dial-in-reach')};",
         )
     ],
     "open-outlives-panic": [

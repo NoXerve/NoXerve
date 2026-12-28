@@ -709,7 +709,8 @@ impl Mesh {
             stepped.as_mut().enable();
             let now = *self.leaving.rounds.borrow();
             let out = self.with_membership(|m| m.is_out_of_reach(id));
-            let due = out.unwrap_or(true) || now > called;
+            let round_over = now > called;
+            let due = out.unwrap_or(true) || round_over;
             let candidates = self.relay_candidates(id, &[], self.hop_limit());
             if due && candidates.iter().any(|c| !c.dial) {
                 #[cfg(test)]
