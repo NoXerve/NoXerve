@@ -1,5 +1,5 @@
 {
-  "about": "Frames between workers, and hold and `invoke` frames between a worker and a local client (docs/protocol.md, sections 2.5, 7.5, 9.1, 9.4, 9.5, 9.5.1, 9.7 and 9.11). `frames`: frames and their encoding, as sent on a link. `unknown`: frames of a later version, which a worker reads and refuses: a `hello` whose `asks` this version does not know, read as an unknown question. `proof`: the proof of a shared secret in a hello, HMAC-SHA256(secret, exporter || side || prover's peer ID), by the side that opened a link that exports `exporter` under `label`; `side_accepted` is the label of the other side. `map`: the entries of the `map-delta` frame and the digest of a map that holds them, as the non-zero buckets [index, 128-bit value in hex]. Entry tags are (counter, writer, incarnation); worker ids and incarnations use the full 64-bit range.",
+  "about": "Frames between workers, and hold, `invoke`, `call` and `refused` frames between a worker and a local client (docs/protocol.md, sections 2.5, 7.5, 9.1, 9.3, 9.4, 9.5, 9.5.1, 9.7 and 9.11). `frames`: frames and their encoding, as sent on a link. `unknown`: frames of a later version, which a worker reads and refuses: a `hello` whose `asks` this version does not know, read as an unknown question. `proof`: the proof of a shared secret in a hello, HMAC-SHA256(secret, exporter || side || prover's peer ID), by the side that opened a link that exports `exporter` under `label`; `side_accepted` is the label of the other side. `map`: the entries of the `map-delta` frame and the digest of a map that holds them, as the non-zero buckets [index, 128-bit value in hex]. Entry tags are (counter, writer, incarnation); worker ids and incarnations use the full 64-bit range.",
   "frames": [
     {
       "cbor": "a16568656c6c6fa56776657273696f6e0b677365727669636578196f72672e6e6f78657276652e6578616d706c652e68656c6c6f66646967657374784061626162616261626162616261626162616261626162616261626162616261626162616261626162616261626162616261626162616261626162616261626162666c697374656e75717569633a2f2f3132372e302e302e313a343030306b696e6361726e6174696f6e182a",
@@ -186,6 +186,18 @@
       "name": "local-hold-reply voters"
     },
     {
+      "cbor": "a1706c6f63616c2d686f6c642d6576656e74a362696406646e616d65666c6561646572656576656e74a16468656c64a265746f6b656ea26565706f6368056873657175656e6365006b6365727469666963617465a365746f6b656ea26565706f6368056873657175656e63650066686f6c646572a266776f726b65720a6b696e6361726e6174696f6e0765766f74657382a3636b657958208a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c65747275737400697369676e617475726558403cbe78e0bfd6c508a2786d88525291f67b47fd90d05c5948697dc26f5f6bb04fcd872bd2123479dd1a58c1acae3077fc288fe67f47f822ec60357d5299058903a3636b657958208139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b39465747275737400697369676e61747572655840aaba3916cb492c8f1eba55070fe81789c8fa149af7edadfd889fa6eb134326f720223ee1df3ec0e05bd67e9f1920a4e8bbe8b9b9c2848f0ab6c02d6bdca9460e",
+      "name": "local-hold-event held, for the client that watches"
+    },
+    {
+      "cbor": "a1706c6f63616c2d686f6c642d6576656e74a362696406646e616d65666c6561646572656576656e74a1646c6f7374a26565706f6368056873657175656e636500",
+      "name": "local-hold-event lost"
+    },
+    {
+      "cbor": "a1706c6f63616c2d686f6c642d6576656e74a362696406646e616d65666c6561646572656576656e74a166686f6c646572a266776f726b65721465746f6b656ea26565706f6368066873657175656e636500",
+      "name": "local-hold-event holder, another worker under a later epoch"
+    },
+    {
       "cbor": "a16b77617463682d7374617274a262696401657374617274a266776f726b65721bfedcba98765432106b696e6361726e6174696f6e1b8000000000000001",
       "name": "watch-start of a worker in limbo on the start that admitted it"
     },
@@ -228,6 +240,18 @@
     {
       "cbor": "a166696e766f6b65a46269640766746172676574a1666578706f7274036461726773a164546578746568656c6c6f6b646561646c696e652d6d73191388",
       "name": "invoke from a client, by the export id"
+    },
+    {
+      "cbor": "a16463616c6caa626964086866756e6374696f6e6d67726565742e67726565746572646172677382a1645465787463616461a16843616c6c61626c65006963616c6c61626c657381a16872657475726e6564a1666578706f727403636b6579436164616b646561646c696e652d6d731913886a6964656d706f74656e74f56a63726564656e7469616c48c5c5c5c5c5c5c5c56e63726564656e7469616c2d72656601677265717565737450101112131415161718191a1b1c1d1e1f",
+      "name": "call from a client by key, presenting a credential under its number, with a request id and a callable given back"
+    },
+    {
+      "cbor": "a16463616c6ca6626964096866756e6374696f6e6b67726565742e68656c6c6f6461726773806b646561646c696e652d6d7319138863616e79f56e63726564656e7469616c2d72656601",
+      "name": "call from a client to any worker, naming the credential presented before"
+    },
+    {
+      "cbor": "a16772656675736564a36269640066726561736f6e6664656e696564676d6573736167656c6e6f742061646d6974746564",
+      "name": "refused, the answer to a hello that the worker does not admit"
     }
   ],
   "map": {

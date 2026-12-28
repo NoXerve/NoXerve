@@ -101,6 +101,18 @@ class AsyncClient:
     async def functions(self) -> list[str]:
         return await asyncio.to_thread(self.client.functions)
 
+    async def members(self) -> list[dict]:
+        """As :meth:`noxerve.Client.members`."""
+        return await asyncio.to_thread(self.client.members)
+
+    async def describe(self):
+        """As :meth:`noxerve.Client.describe`."""
+        return await asyncio.to_thread(self.client.describe)
+
+    async def close_session(self, session: str) -> None:
+        """As :meth:`noxerve.Client.close_session`."""
+        await asyncio.to_thread(self.client.close_session, session)
+
     async def hold(self, name: str, wait: float | None = None) -> AsyncHold:
         return AsyncHold(await asyncio.to_thread(self.client.hold, name, wait))
 
