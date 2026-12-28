@@ -1,7 +1,8 @@
 """The bugs that plants.py plants in links and relays: refusals read from
-a closed link, the order and marks of relays, and the gates that end on
-events. Each entry names the file, the text there, and the text that
-plants the bug."""
+a closed link, the order and marks of relays, the gates that end on
+events, and the closes of relayed streams that must not be lost. Each
+entry names the file, the text there, and the text that plants the
+bug."""
 
 from plants_paths import PLACEMENT, RUNTIME, on
 
@@ -229,6 +230,60 @@ PLANTS |= {
             "        // Ended otherwise, the entry goes before `tell`, a field, which\n",
             f"        if {on('open-outlives-panic')} {{ return; }}\n"
             "        // Ended otherwise, the entry goes before `tell`, a field, which\n",
+        )
+    ],
+}
+
+# Relayed streams that end early. A relay or an opener takes a stream
+# whose next hop answered it and then closed it as one still open, and
+# data for a stream the receiver does not hold goes unanswered, so a hop
+# bridged onto a stream whose close was lost waits for good
+# (docs/protocol.md, section 9.8).
+PLANTS |= {
+    "keeps-no-early-close": [
+        (
+            RUNTIME + "mesh/relay.rs",
+            "        matches!(self.answered.remove(&key), Some(false))\n",
+            f"        matches!(self.answered.remove(&key), Some(false)) || {on('keeps-no-early-close')}\n",
+        )
+    ],
+    "drops-stray-data": [
+        (
+            RUNTIME + "mesh/relay.rs",
+            "                let answer = streams.stray(key, link.is_member());\n",
+            f"                let answer = streams.stray(key, link.is_member()) && !{on('drops-stray-data')};\n",
+        )
+    ],
+}
+
+# A link whose writer ended stays open until its reader ends, so a caller
+# takes it to post again and its frames go nowhere (docs/protocol.md,
+# section 9.2).
+PLANTS |= {
+    "keeps-a-link-whose-writer-ended": [
+        (
+            RUNTIME + "mesh.rs",
+            "        if !self.closed.swap(true, Ordering::Relaxed) {\n",
+            f"        if !{on('keeps-a-link-whose-writer-ended')} && !self.closed.swap(true, Ordering::Relaxed) {{\n",
+        )
+    ],
+}
+
+# A start that has left keeps a link, or a pooled link, whose reader has
+# not ended, though it shut every link (docs/protocol.md, section 2.5).
+PLANTS |= {
+    "keeps-links-past-the-end": [
+        (
+            RUNTIME + "mesh/leave.rs",
+            '        self.links.lock().expect("links lock").clear();\n',
+            f'        if !{on("keeps-links-past-the-end")} {{ self.links.lock().expect("links lock").clear(); }}\n',
+        )
+    ],
+    "keeps-pooled-links-past-the-end": [
+        (
+            RUNTIME + "mesh/leave.rs",
+            '        self.pool.lock().expect("pool lock").clear();\n',
+            f'        if !{on("keeps-pooled-links-past-the-end")} {{ self.pool.lock().expect("pool lock").clear(); }}\n',
         )
     ],
 }

@@ -306,8 +306,8 @@ impl Mesh {
         for link in links {
             link.shut();
         }
-        // A link whose reader has not ended by then is shut as well: this
-        // start keeps none of them.
+        // A link whose reader has not ended by then is shut as well, and
+        // this start keeps none of them.
         self.links.lock().expect("links lock").clear();
         self.pool.lock().expect("pool lock").clear();
         // Nor does it write to its data directory, once the writes under

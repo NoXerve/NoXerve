@@ -485,7 +485,7 @@ async fn the_end_cuts_a_link_that_writes_nothing_for_a_round() {
     take_all(&theirs).await;
 }
 
-/// A connection whose reader never ends: no frame comes, and closing it
+/// A connection whose reader never ends. No frame comes, and closing it
 /// does not end the wait for one.
 struct Unending(PeerId);
 
@@ -507,11 +507,37 @@ impl Connection for Unending {
     }
 }
 
-/// A start keeps no link once its shutdown has returned, also one whose
-/// reader has not ended.
+/// A connection that greets as a member of the group once, and whose
+/// reader then never ends, as [`Unending`]'s.
+struct Greeting(PeerId, Mutex<Option<Bytes>>);
+
+#[async_trait::async_trait]
+impl Connection for Greeting {
+    fn peer_id(&self) -> PeerId {
+        self.0
+    }
+    async fn send(&self, _: Bytes) -> Result<(), LinkError> {
+        Ok(())
+    }
+    async fn recv(&self) -> Result<Option<Bytes>, LinkError> {
+        let hello = self.1.lock().expect("hello lock").take();
+        match hello {
+            Some(hello) => Ok(Some(hello)),
+            None => std::future::pending().await,
+        }
+    }
+    async fn close(&self) {}
+    fn abort(&self) {}
+    fn export(&self, _: &[u8]) -> Result<[u8; 32], LinkError> {
+        Ok([0; 32])
+    }
+}
+
+/// A start keeps no link and no pooled link once its shutdown has
+/// returned, also one whose reader has not ended.
 #[tokio::test(flavor = "current_thread")]
 async fn a_start_that_has_left_keeps_no_link_whose_reader_goes_on() {
-    let worker = crate::Worker::builder("org.example.end")
+    let worker = crate::Worker::builder("org.example.starts")
         .admit_any()
         .start()
         .await
@@ -519,7 +545,17 @@ async fn a_start_that_has_left_keeps_no_link_whose_reader_goes_on() {
     let mesh = worker.mesh().clone();
     let peer = PeerKey::generate().unwrap().peer_id();
     mesh.adopt(Box::new(Unending(peer)));
-    assert_eq!(mesh.table_sizes().0, 1, "links before the shutdown");
+    // A member's link, pooled once its hello is taken.
+    let member = PeerKey::generate().unwrap().peer_id();
+    let hello = wire::encode(&Frame::Hello(super::super::tests::hello_of(7 << 32))).unwrap();
+    let pooled = mesh.adopt(Box::new(Greeting(member, Mutex::new(Some(hello)))));
+    let mut greeted = pooled.greeted.subscribe();
+    let decided = *greeted.wait_for(Option::is_some).await.unwrap();
+    assert_eq!(decided, Some(true), "the member's hello was refused");
+    let pool = || mesh.pool.lock().expect("pool lock").len();
+    assert_eq!(mesh.table_sizes().0, 2, "links before the shutdown");
+    assert_eq!(pool(), 1, "pooled links before the shutdown");
     worker.shutdown().await;
     assert_eq!(mesh.table_sizes().0, 0, "links after the shutdown");
+    assert_eq!(pool(), 0, "pooled links after the shutdown");
 }

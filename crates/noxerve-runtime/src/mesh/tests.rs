@@ -831,3 +831,55 @@ async fn two_workers_route_calls_lend_callables_and_replicate_state() {
     worker_b.shutdown().await;
     worker_a.shutdown().await;
 }
+
+/// A connection that takes no frame, as one whose peer closed it. Each
+/// send finds it closed, and its reader never ends.
+struct Refusing(PeerId);
+
+#[async_trait::async_trait]
+impl Connection for Refusing {
+    fn peer_id(&self) -> PeerId {
+        self.0
+    }
+    async fn send(&self, _: Bytes) -> Result<(), LinkError> {
+        Err(LinkError::Closed)
+    }
+    async fn recv(&self) -> Result<Option<Bytes>, LinkError> {
+        std::future::pending().await
+    }
+    async fn close(&self) {}
+    fn abort(&self) {}
+    fn export(&self, _: &[u8]) -> Result<[u8; 32], LinkError> {
+        Ok([0; 32])
+    }
+}
+
+/// A frame that finds the link's writer ended closes the link for good,
+/// though its reader goes on. No caller takes it to post again, and
+/// whoever waits for it to close hears so.
+#[tokio::test(flavor = "current_thread")]
+async fn a_link_whose_writer_ended_closes_at_the_next_frame() {
+    let worker = Worker::builder("org.example.ended")
+        .admit_any()
+        .start()
+        .await
+        .unwrap();
+    let mesh = worker.mesh().clone();
+    let peer = PeerKey::generate().unwrap().peer_id();
+    let link = mesh.adopt(Box::new(Refusing(peer)));
+    let frame = Frame::Join(wire::Join { id: 5 });
+    // The writer ends on the first frame it cannot send, the hello or
+    // this one, and then the wait for what was queued ends too.
+    let _ = link.post(&frame);
+    link.written().await;
+    assert!(
+        link.post(&frame).is_err(),
+        "a frame went on an ended writer"
+    );
+    assert!(
+        link.is_closed(),
+        "the link stays open once its writer ended"
+    );
+    link.gone().await;
+    worker.shutdown().await;
+}

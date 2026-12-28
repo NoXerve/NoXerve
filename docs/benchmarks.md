@@ -321,16 +321,16 @@ What opens a link or keeps the group together is not in these numbers but in the
 
 | From the loss until the next worker holds | after a crash | after a cut | after a power loss | by plan |
 |---|---|---|---|---|
-| rounds until it is known to be lost | 8.43, 9.89, 14.4 | 8.14, 9.59, 13.4 | 8.23, 9.36, 13.8 | – |
-| rounds from then until the next one holds | 0.02 | 0.01 | 0.01, 0.01, 0.02 | 0.02, 0.02, 0.03 |
-| frames of the hold until it is known | 2, 10.2, 8 | 2, 6.25, 9.5 | 2, 6.12, 5.75 | – |
-| frames of the hold after that | 1, 5, 4.25 | 0.75, 3.5, 5.75 | 1.12, 4.5, 5.5 | 23.4, 41.8, 41.5 |
-| bytes of the hold until it is known | 388, 2,039, 1,674 | 418, 1,342, 1,898 | 421, 1,270, 1,157 | – |
-| bytes of the hold after that | 278, 1,079, 858 | 194, 811, 1,143 | 282, 894, 1,106 | 4,830, 9,161, 9,151 |
+| rounds until it is known to be lost | 8.43, 9.89, 14.4 | 8.14, 9.7, 13.4 | 8.23, 9.36, 13.8 | – |
+| rounds from then until the next one holds | 0.02 | 0.01, 0.01, 0.02 | 0.01, 0.01, 0.02 | 0.02, 0.03, 0.02 |
+| frames of the hold until it is known | 2, 10.2, 8 | 2, 6.62, 6 | 2, 6.12, 5.75 | – |
+| frames of the hold after that | 1, 5, 4.25 | 0.75, 3, 6 | 1.12, 4.5, 5.5 | 23.4, 42.6, 43.2 |
+| bytes of the hold until it is known | 388, 2,039, 1,674 | 418, 1,414, 1,246 | 421, 1,270, 1,157 | – |
+| bytes of the hold after that | 278, 1,079, 858 | 194, 618, 1,210 | 282, 894, 1,106 | 4,830, 9,329, 9,501 |
 | frames to announce the new holder | 1, 28, 298 | 1, 28, 298 | 1, 28.1, 298 | 4, 58, 598 |
 | bytes to announce the new holder | 400, 14.6 k, 156 k | 401, 14.7 k, 156 k | 400, 14.7 k, 156 k | 940, 17.2 k, 177 k |
 | syncs of all workers | 4, 6, 6 | 6, 8, 8.5 | 4, 6, 6 | 6, 10, 10 |
-| rounds from the loss until the lost holder stops | – | 4.69, 4.64, 4.98 | – | – |
+| rounds from the loss until the lost holder stops | – | 4.69, 4.64, 4.85 | – | – |
 | rounds in which both believed that they held | – | 0 | – | – |
 | runs where the next one is the next in order, % | 100 | 100 | 100 | 100 |
 
@@ -519,7 +519,7 @@ A promise that is known to be broken is listed with [what has to change](#what-b
 | hold, replaced after a crash: frames but for the announcement | constant | only the hold's voters are asked | 3; 15.4; 14.2; 10 at 3; 30; 300; 1,000 | −0.29 | yes |
 | hold, replaced after a power loss: rounds until the loss is known | log n | a probe, the wait for others' progress, then gossip | 8.23; 9.36; 13.8; 15.9 at 3; 30; 300; 1,000 | 0.12 | yes |
 | hold, replaced after a power loss: frames but for the announcement | constant | only the hold's voters are asked | 3.25; 9.88; 10.5; 10 at 3; 30; 300; 1,000 | −0.04 | yes |
-| hold, replaced by plan: frames but for the announcement | constant | only the hold's voters are asked | 23.4; 41.8; 41.5; 42 at 3; 30; 300; 1,000 | 0.01 | yes |
+| hold, replaced by plan: frames but for the announcement | constant | only the hold's voters are asked | 23.4; 42.6; 43.2; 42 at 3; 30; 300; 1,000 | −0.02 | yes |
 | blob, put of 4 KiB: frames | constant | a blob has three replicas | 9.98; 17.2; 18; 17.2 at 3; 30; 300; 1,000 | −0.04 | yes |
 | blob, put of 1 MiB: bytes | constant | the same | 2.1 M; 3.15 M; 3.15 M; 3.15 M at 3; 30; 300; 1,000 | −0.00 | yes |
 | a group forms: rumors | constant | a worker announces its own record when it joins, and again only when what it says changes | 2.67; 7.48; 15.3; 20.5 at 3; 30; 300; 1,000 | 0.24 | **no** |
@@ -569,7 +569,7 @@ Both axes are logarithmic, so a power of n is a straight line, and its slope is 
 
 <p align="center"><img width="440" src="../imgs/growth/hold-replaced-after-a-crash-frames-but-for-the-announcement.svg" alt="hold, replaced after a crash: frames but for the announcement: 3 at 3, 15.4 at 30, 14.2 at 300, 10 at 1,000 workers. Declared growth: constant."/> <img width="440" src="../imgs/growth/hold-replaced-after-a-power-loss-rounds-until-the-loss-is-known.svg" alt="hold, replaced after a power loss: rounds until the loss is known: 8.23 at 3, 9.36 at 30, 13.8 at 300, 15.9 at 1,000 workers. Declared growth: log n."/></p>
 
-<p align="center"><img width="440" src="../imgs/growth/hold-replaced-after-a-power-loss-frames-but-for-the-announcement.svg" alt="hold, replaced after a power loss: frames but for the announcement: 3.25 at 3, 9.88 at 30, 10.5 at 300, 10 at 1,000 workers. Declared growth: constant."/> <img width="440" src="../imgs/growth/hold-replaced-by-plan-frames-but-for-the-announcement.svg" alt="hold, replaced by plan: frames but for the announcement: 23.4 at 3, 41.8 at 30, 41.5 at 300, 42 at 1,000 workers. Declared growth: constant."/></p>
+<p align="center"><img width="440" src="../imgs/growth/hold-replaced-after-a-power-loss-frames-but-for-the-announcement.svg" alt="hold, replaced after a power loss: frames but for the announcement: 3.25 at 3, 9.88 at 30, 10.5 at 300, 10 at 1,000 workers. Declared growth: constant."/> <img width="440" src="../imgs/growth/hold-replaced-by-plan-frames-but-for-the-announcement.svg" alt="hold, replaced by plan: frames but for the announcement: 23.4 at 3, 42.6 at 30, 43.2 at 300, 42 at 1,000 workers. Declared growth: constant."/></p>
 
 <p align="center"><img width="440" src="../imgs/growth/blob-put-of-4-kib-frames.svg" alt="blob, put of 4 KiB: frames: 9.98 at 3, 17.2 at 30, 18 at 300, 17.2 at 1,000 workers. Declared growth: constant."/> <img width="440" src="../imgs/growth/blob-put-of-1-mib-bytes.svg" alt="blob, put of 1 MiB: bytes: 2.1 M at 3, 3.15 M at 30, 3.15 M at 300, 3.15 M at 1,000 workers. Declared growth: constant."/></p>
 
@@ -612,10 +612,10 @@ Both axes are logarithmic, so a power of n is a straight line, and its slope is 
 | hold, replaced after a power loss: asked until known by one other/frames | at most 9 up to 4 workers | a candidate that ranks after the next makes way at most once as the loss reaches the views: it withdraws from the v voters, releases there the epoch they keep for it, and asks them again, 3v frames; one whose rank changes tells it its new rank only if the last back it took ranked after it | 0; 0; 0; 0 at 3; 30; 300; 1,000 | yes |
 | hold, replaced after a power loss: asked until known by one other/frames | at most 15 from 5 workers | a candidate that ranks after the next makes way at most once as the loss reaches the views: it withdraws from the v voters, releases there the epoch they keep for it, and asks them again, 3v frames; one whose rank changes tells it its new rank only if the last back it took ranked after it | 0; 0; 0; 0 at 3; 30; 300; 1,000 | yes |
 | hold, replaced after a power loss: share of runs where another than the next in order got it | at most 0 | every worker computes the same order | 0; 0; 0; 0 at 3; 30; 300; 1,000 | yes |
-| hold, replaced after a cut: asked until known/frames | at most 15 up to 4 workers | until the voters know that the holder is lost, the next worker's pre-vote waits at the v voters; as the loss reaches them one at a time, they answer it, a grant round of it may fail at those not yet told, and it withdraws and asks again: at most 5v frames, the next's announcement apart | 2; 6.25; 9.5 at 3; 30; 300 | yes |
-| hold, replaced after a cut: asked until known/frames | at most 25 from 5 workers | until the voters know that the holder is lost, the next worker's pre-vote waits at the v voters; as the loss reaches them one at a time, they answer it, a grant round of it may fail at those not yet told, and it withdraws and asks again: at most 5v frames, the next's announcement apart | 2; 6.25; 9.5 at 3; 30; 300 | yes |
-| hold, replaced after a cut: links to voters once back | at most 3 up to 4 workers | back from a cut, a contender links directly to each of its v voters once, so that each sees a path from it; it waits for none of these links: v | 2; 3.88; 4 at 3; 30; 300 | yes |
-| hold, replaced after a cut: links to voters once back | at most 5 from 5 workers | back from a cut, a contender links directly to each of its v voters once, so that each sees a path from it; it waits for none of these links: v | 2; 3.88; 4 at 3; 30; 300 | yes |
+| hold, replaced after a cut: asked until known/frames | at most 15 up to 4 workers | until the voters know that the holder is lost, the next worker's pre-vote waits at the v voters; as the loss reaches them one at a time, they answer it, a grant round of it may fail at those not yet told, and it withdraws and asks again: at most 5v frames, the next's announcement apart | 2; 6.62; 6 at 3; 30; 300 | yes |
+| hold, replaced after a cut: asked until known/frames | at most 25 from 5 workers | until the voters know that the holder is lost, the next worker's pre-vote waits at the v voters; as the loss reaches them one at a time, they answer it, a grant round of it may fail at those not yet told, and it withdraws and asks again: at most 5v frames, the next's announcement apart | 2; 6.62; 6 at 3; 30; 300 | yes |
+| hold, replaced after a cut: links to voters once back | at most 3 up to 4 workers | back from a cut, a contender links directly to each of its v voters once, so that each sees a path from it; it waits for none of these links: v | 2; 3.88; 3.75 at 3; 30; 300 | yes |
+| hold, replaced after a cut: links to voters once back | at most 5 from 5 workers | back from a cut, a contender links directly to each of its v voters once, so that each sees a path from it; it waits for none of these links: v | 2; 3.88; 3.75 at 3; 30; 300 | yes |
 | hold, replaced after a cut: rounds in which both believed that they held | at most 0 from 30 workers | the holder stops on membership's word that it reaches too few voters, before the voters can give its hold to another; in a group of three it learns it later than the two others convict it. 1,000: not counted | 0; 0; 0 at 3; 30; 300 | yes |
 | hold, replaced by plan: share of runs where another than the next in order got it | at most 0 | every worker computes the same order | 0; 0; 0; 0 at 3; 30; 300; 1,000 | yes |
 | blob, put of 4 KiB: frames | at most 12 | each of three replicas is pinned, says so, asks once for the item and gets it | 9.98; 17.2; 18; 17.2 at 3; 30; 300; 1,000 | **not at 30, 300, 1,000** |

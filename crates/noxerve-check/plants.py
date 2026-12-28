@@ -682,6 +682,16 @@ CHECKS = {
     "mesh::relay::tests::an_open_that_panics_leaves_no_open_behind -- --exact",
     "relayed-displaces-direct": FAILS + "-p noxerve-runtime --lib "
     "mesh::relay::tests::a_relayed_link_takes_no_open_direct_links_place -- --exact",
+    "keeps-no-early-close": FAILS + "-p noxerve-runtime --lib -- --exact "
+    "mesh::relay::tests::closes::a_close_that_comes_before_the_bridge_ends_the_stream",
+    "drops-stray-data": FAILS + "-p noxerve-runtime --lib -- --exact "
+    "mesh::relay::tests::closes::data_for_a_stream_nobody_holds_is_answered_with_one_close",
+    "keeps-a-link-whose-writer-ended": FAILS + "-p noxerve-runtime --lib -- --exact "
+    "mesh::tests::a_link_whose_writer_ended_closes_at_the_next_frame",
+    "keeps-links-past-the-end": FAILS + "-p noxerve-runtime --lib -- --exact "
+    "mesh::leave::tests::a_start_that_has_left_keeps_no_link_whose_reader_goes_on",
+    "keeps-pooled-links-past-the-end": FAILS + "-p noxerve-runtime --lib -- --exact "
+    "mesh::leave::tests::a_start_that_has_left_keeps_no_link_whose_reader_goes_on",
     "ask-unread-refusal": FAILS + "-p noxerve-runtime --lib "
     "joining::tests::a_refusal_that_closed_the_link_before_the_request_is_the_answer -- --exact",
     "hello-before-admission": FAILS + "-p noxerve-runtime --test proofs "

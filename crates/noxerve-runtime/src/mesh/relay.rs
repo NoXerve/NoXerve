@@ -240,9 +240,10 @@ struct Streams {
     /// meanwhile. The next hop may close a stream as soon as it opened it,
     /// and that close ends the stream when it is taken.
     answered: BTreeMap<Key, bool>,
-    /// The streams that `relay-data` came for that this worker does not
-    /// hold, answered with `relay-close` once each, until their link
-    /// closes; and the frames that came so, ever.
+    /// The streams that `relay-data` came for on a member's link that this
+    /// worker does not hold, answered with `relay-close` once each, at most
+    /// [`MAX_STREAMS_PER_LINK`] of each link, until their link closes; and
+    /// the frames that came so on any link, ever.
     strays: (BTreeSet<Key>, u64),
     /// Streams passed on, and reserved for opens in progress.
     bridges: usize,
@@ -295,25 +296,41 @@ impl Streams {
     }
 
     /// Takes stream `key`, whose next hop answered its open, and tells
-    /// whether it is still open, as no `relay-close` came for it meanwhile.
+    /// whether it is still open. It is if its answer waits here and no
+    /// `relay-close` came for it meanwhile. One that is not here any more,
+    /// as its link closed, is not.
     fn take_answered(&mut self, key: Key) -> bool {
-        self.answered.remove(&key) != Some(true)
+        matches!(self.answered.remove(&key), Some(false))
     }
 
-    /// `relay-data` came for stream `key`, which this worker does not hold:
-    /// counts it, and whether to answer it with `relay-close`. The hop
-    /// that sent it may pass the stream on still, as onto one whose close
-    /// was lost, and hears that it ended; one that this worker opened and
-    /// nobody took yet is not answered. The first frame of each stream is
-    /// answered, and past [`MAX_STREAMS`] remembered every frame is. That
-    /// cannot storm either, as nothing answers a `relay-close` and a hop
-    /// sends no more than the credit it was granted before it hears.
-    fn stray(&mut self, key: Key) -> bool {
+    /// `relay-data` came for stream `key`, which this worker does not
+    /// hold, on a link that is a `member`'s or not. Counts it, and tells
+    /// whether to answer it with `relay-close`. The hop that sent it may
+    /// pass the stream on still, as onto one whose close was lost, and
+    /// hears that it ended. Only a member's link is answered, as an echo
+    /// is, and not for a stream that this worker opened and nobody took
+    /// yet. The first frame of each stream is answered. A link remembers
+    /// at most [`MAX_STREAMS_PER_LINK`] streams answered, and forgets one
+    /// to remember the next, so a stream it forgot may be answered again,
+    /// at most once for each frame. Nothing answers a `relay-close`, and an
+    /// honest hop sends no more than the credit it was granted before it
+    /// hears.
+    fn stray(&mut self, key: Key, member: bool) -> bool {
         self.strays.1 += 1;
-        if self.answered.contains_key(&key) || self.opening.contains_key(&key) {
+        if !member || self.answered.contains_key(&key) || self.opening.contains_key(&key) {
             return false;
         }
-        self.strays.0.len() >= MAX_STREAMS || self.strays.0.insert(key)
+        if self.strays.0.contains(&key) {
+            return false;
+        }
+        let link = (key.0, 0, false)..=(key.0, u64::MAX, true);
+        if self.strays.0.range(link.clone()).count() >= MAX_STREAMS_PER_LINK {
+            let forgotten = self.strays.0.range(link).next().copied();
+            if let Some(forgotten) = forgotten {
+                self.strays.0.remove(&forgotten);
+            }
+        }
+        self.strays.0.insert(key)
     }
 
     /// Removes the stream `key`, and its other half if this worker passes
@@ -1254,7 +1271,7 @@ impl Mesh {
             None => {
                 // No frame goes in silence, and the sender hears that the
                 // stream ended.
-                let answer = streams.stray(key);
+                let answer = streams.stray(key, link.is_member());
                 drop(streams);
                 if answer {
                     let _ = link.post(&Frame::RelayClose(RelayClose {

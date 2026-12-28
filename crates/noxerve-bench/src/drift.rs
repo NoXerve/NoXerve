@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::counts::{BySeed, Counts, Declared, SEEDS, seeds_at, spread_of};
+use crate::counts::{BySeed, Counts, Declared, SEEDS, of_a_kind, seeds_at, spread_of};
 use crate::graph::short;
 use crate::growth::Tolerance;
 use crate::instructions::METRIC;
@@ -119,7 +119,7 @@ pub fn seed_counts(old: &Counts, new: &Counts) -> Vec<String> {
 }
 
 fn is_held(metric: &str) -> bool {
-    metric != SEEDS && !["kinds/", "before/"].iter().any(|p| metric.starts_with(p))
+    metric != SEEDS && !of_a_kind(metric) && !metric.starts_with("before/")
 }
 
 #[cfg(test)]
@@ -129,7 +129,11 @@ mod tests {
     use super::*;
 
     fn counts(frames: f64, kind: f64) -> Counts {
-        let metrics = [("frames", frames), ("kinds/a/frames", kind)];
+        let metrics = [
+            ("frames", frames),
+            ("kinds/a/frames", kind),
+            ("undelivered/kinds/a/frames", kind),
+        ];
         let metrics: BTreeMap<String, f64> = metrics.map(|(m, v)| (m.into(), v)).into();
         Counts {
             costs: [("a call".into(), [(30, metrics)].into())].into(),

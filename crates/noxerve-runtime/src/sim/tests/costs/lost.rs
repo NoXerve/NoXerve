@@ -94,6 +94,31 @@ impl Counted {
         succession(w.mesh().salt(), &w.view(), b"lead")
     }
 
+    /// How many frames each worker sent that no link took, so far.
+    fn undelivered(&self) -> BTreeMap<WorkerId, usize> {
+        (self.workers().into_iter())
+            .map(|(_, w)| (w.id(), w.mesh().undelivered.lock().unwrap().len()))
+            .collect()
+    }
+
+    /// The frames that no link took since `before`, of all workers, in all
+    /// and by kind. A count of frames sent that falls cannot hide them.
+    fn undelivered_since(&self, before: &BTreeMap<WorkerId, usize>) -> Json {
+        let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
+        for (_, w) in self.workers() {
+            let from = before.get(&w.id()).copied().unwrap_or(0);
+            let undelivered = w.mesh().undelivered.lock().unwrap();
+            for frame in undelivered.iter().skip(from) {
+                *kinds.entry(crate::sim::meter::kind_of(frame)).or_default() += 1;
+            }
+        }
+        let kinds: Map<String, Json> = (kinds.iter())
+            .map(|(kind, &frames)| (kind.clone(), json!({ "frames": frames })))
+            .collect();
+        let frames: u64 = kinds.values().filter_map(|k| k["frames"].as_u64()).sum();
+        json!({"frames": frames, "kinds": kinds})
+    }
+
     fn worker_of(&self, id: WorkerId) -> (Home, Worker) {
         let mut workers = self.workers().into_iter();
         workers.find(|(_, w)| w.id() == id).expect("a worker")
@@ -131,6 +156,7 @@ impl Counted {
             .map(|(_, w)| w)
             .filter(|w| w.id() != order[0])
             .collect();
+        let undelivered_before = self.undelivered();
         self.world.count(HOLD);
         match loss {
             Loss::Crash => self.world.crash(&home),
@@ -205,6 +231,7 @@ impl Counted {
         // Until the announcement is sent.
         self.world.sleep(millis(100)).await;
         let count = self.world.counted();
+        let undelivered = self.undelivered_since(&undelivered_before);
         let opened = || holder.mesh().voter_links.load(Ordering::Relaxed);
         let before = opened();
         self.restore(loss, &home, &holder).await;
@@ -296,6 +323,7 @@ impl Counted {
             "rounds": {"held": held},
             "share": {"out of order": u64::from(next != order[1])},
             "kinds": kinds(&count, 1.0),
+            "undelivered": undelivered,
         });
         if let Some(relinked) = relinked {
             cost["links to voters once back"] = json!(relinked);
