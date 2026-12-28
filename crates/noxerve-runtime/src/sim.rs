@@ -145,6 +145,12 @@ struct State {
     pipes: BTreeMap<u64, Pipe>,
     /// The pairs of machines cut off from each other, the smaller first.
     cuts: BTreeSet<(u64, u64)>,
+    /// The ways, from a machine to another, whose frames wait to be sent
+    /// ([`World::hold_sends`]).
+    held_ways: BTreeSet<(u64, u64)>,
+    /// How many sends wait on each of those, and news of a send that
+    /// begins to.
+    waiting: (BTreeMap<(u64, u64), usize>, Arc<Notify>),
     /// The machine each home runs on.
     machines: BTreeMap<u64, u64>,
     /// The files on each machine.
@@ -244,6 +250,8 @@ impl World {
                 ended: BTreeSet::new(),
                 pipes: BTreeMap::new(),
                 cuts: BTreeSet::new(),
+                held_ways: BTreeSet::new(),
+                waiting: (BTreeMap::new(), Arc::new(Notify::new())),
                 machines: BTreeMap::from([(TEST, TEST)]),
                 files: BTreeMap::new(),
                 disk: Duration::from_millis(5),
@@ -722,6 +730,47 @@ impl End {
     }
 }
 
+impl End {
+    /// Waits while the way this end sends on is held
+    /// ([`World::hold_sends`]), as a send waits for a peer that takes
+    /// nothing, until the link closes or breaks. It draws nothing from the
+    /// seed, so a world that holds no way runs as it did before, and a
+    /// send on a link that has closed fails where it did.
+    async fn unheld(&self) {
+        let mut counted = None;
+        loop {
+            let moved = self.world.lock().pipes[&self.out].moved.clone();
+            let changed = moved.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let news = {
+                let mut s = self.world.lock();
+                let pipe = &s.pipes[&self.out];
+                let (over, ends) = (pipe.ended || pipe.broken, pipe.ends);
+                if over || !s.held_ways.contains(&ends) {
+                    break;
+                }
+                if counted.is_some() {
+                    None
+                } else {
+                    counted = Some(ends);
+                    *s.waiting.0.entry(ends).or_default() += 1;
+                    Some(s.waiting.1.clone())
+                }
+            };
+            if let Some(news) = news {
+                news.notify_waiters();
+            }
+            changed.await;
+        }
+        if let Some(ends) = counted
+            && let Some(n) = self.world.lock().waiting.0.get_mut(&ends)
+        {
+            *n -= 1;
+        }
+    }
+}
+
 /// How the frame in `bytes` begins, for a message.
 fn head_of(bytes: &[u8]) -> String {
     match wire::decode(bytes) {
@@ -765,6 +814,7 @@ impl Connection for End {
                 max: DEFAULT_MAX_FRAME_SIZE,
             });
         }
+        self.unheld().await;
         let moved = {
             let mut s = self.world.lock();
             let now = s.now;
