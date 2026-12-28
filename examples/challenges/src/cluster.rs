@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use noxerve_runtime::{Event, Worker, WorkerBuilder, WorkerId};
+use tokio::sync::Notify;
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::net::{Net, Slot};
@@ -293,6 +294,27 @@ pub async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
             "gave up waiting for {what}"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    say(format_args!("saw {what}"));
+}
+
+/// Waits until `done` holds, looking again each time `news` wakes its
+/// waiters, and at no other time; panics after [`PATIENCE`], which only
+/// keeps a broken test from hanging.
+pub async fn on_news(what: &str, news: &Notify, mut done: impl FnMut() -> bool) {
+    let give_up = tokio::time::Instant::now() + PATIENCE;
+    say(format_args!("waits for {what}"));
+    loop {
+        let woken = news.notified();
+        tokio::pin!(woken);
+        woken.as_mut().enable();
+        if done() {
+            break;
+        }
+        tokio::select! {
+            () = woken => {}
+            () = tokio::time::sleep_until(give_up) => panic!("gave up waiting for {what}"),
+        }
     }
     say(format_args!("saw {what}"));
 }
