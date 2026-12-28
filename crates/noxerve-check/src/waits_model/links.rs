@@ -18,10 +18,17 @@
 //! ([`WaitsModel::via_chooses`]).
 
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
 
 use noxerve_placement::WorkerId;
 
 use super::{CANDIDATES, DEAD_VOTERS, VOTERS, WaitsModel};
+
+/// Who reaches whom over a model's links, worked out on first use. It holds
+/// the links as the bits of [`WaitsModel::graph`], and a bit for each pair
+/// of members. A model whose links change after works it out anew.
+#[derive(Clone, Debug, Default)]
+pub struct Reach(OnceLock<(u16, u64)>, OnceLock<(usize, usize)>);
 
 /// The most members that one lists in its `via` record.
 pub const VIA_COUNT: usize = 3;
@@ -64,7 +71,8 @@ impl WaitsModel {
             lets_go: 0,
             seen: Default::default(),
             prune: true,
-            counts: true,
+            counts: false,
+            reach: Default::default(),
             cut: 0,
             dead_voters: false,
         }
@@ -137,8 +145,50 @@ impl WaitsModel {
 
     /// Whether a hold message from `from` comes to `to`: over a direct
     /// link, or through one or two relays along links that `via` records
-    /// list, a path of at most three links (see the module's doc).
+    /// list, a path of at most three links (see the module's doc). It is
+    /// asked at every step, so the answers for the links of the model are
+    /// worked out once, and again for other links only if they change.
     pub fn reaches(&self, from: WorkerId, to: WorkerId) -> bool {
+        let at = |m: WorkerId| MEMBERS.iter().position(|&x| x == m);
+        let (Some(f), Some(t), Some(key)) = (at(from), at(to), self.graph_bits()) else {
+            return self.reaches_by_paths(from, to);
+        };
+        let table = || -> u64 {
+            let mut table = 0;
+            for (i, &a) in MEMBERS.iter().enumerate() {
+                for (j, &b) in MEMBERS.iter().enumerate() {
+                    if self.reaches_by_paths(a, b) {
+                        table |= 1 << (i * MEMBERS.len() + j);
+                    }
+                }
+            }
+            table
+        };
+        let &(held, reach) = self.reach.0.get_or_init(|| (key, table()));
+        let reach = if held == key { reach } else { table() };
+        reach & (1 << (f * MEMBERS.len() + t)) != 0
+    }
+
+    /// The links of the model as the bits of [`graph`](Self::graph), if
+    /// each is between two of its members.
+    fn graph_bits(&self) -> Option<u16> {
+        let at = |m: WorkerId| MEMBERS.iter().position(|&x| x == m);
+        let mut bits = 0u16;
+        for &(a, b) in &self.links {
+            let (i, j) = (at(a)?, at(b)?);
+            let (i, j) = (i.min(j), i.max(j));
+            if i == j {
+                return None;
+            }
+            // The pairs from member i start after those of the members
+            // before it: 5 + 4 + ... of them.
+            let row: usize = (0..i).map(|k| MEMBERS.len() - 1 - k).sum();
+            bits |= 1 << (row + j - i - 1);
+        }
+        Some(bits)
+    }
+
+    fn reaches_by_paths(&self, from: WorkerId, to: WorkerId) -> bool {
         let relays = || MEMBERS.into_iter().filter(move |&m| m != from && m != to);
         self.linked(from, to)
             || relays().any(|b| {
@@ -178,9 +228,15 @@ impl WaitsModel {
 
     /// Whether `candidate` reaches a quorum of voters.
     pub(super) fn reaches_quorum(&self, candidate: WorkerId) -> bool {
-        let config = self.config();
-        let spare = config.voters().len() - config.quorum();
-        self.gone(candidate).len() <= spare
+        let voters = self.voter_count();
+        let quorum = || self.config().quorum();
+        let &(held, quorum) = self.reach.1.get_or_init(|| (voters, quorum()));
+        let quorum = if held == voters {
+            quorum
+        } else {
+            self.config().quorum()
+        };
+        self.gone(candidate).len() <= voters - quorum
     }
 
     /// Who reaches whom: bit `3c + v` set when candidate `c` reaches voter

@@ -7,10 +7,12 @@
 //! it, a smoke test; `NOXERVE_MODEL_FAULTS` changes it (the protocol
 //! checks use 4).
 
-use std::time::Instant;
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use noxerve_check::Mutant;
 use noxerve_check::hold_model::{HoldModel, World};
+use stateright::report::{ReportData, ReportDiscovery, Reporter};
 use stateright::{Checker, HasDiscoveries, Model, Path};
 
 const CALM_BY: u64 = 3;
@@ -271,7 +273,10 @@ fn an_answer_before_the_store_is_found() {
 /// A planted bug: a voter that missed a grant refuses the holder's
 /// confirms, and any refused confirm stops the holder, so the hold is lost
 /// with nothing failed. Planted back in the voter's adapter, it
-/// must be found; without it, `the_hold_is_safe_and_live` passes.
+/// must be found; without it, `the_hold_is_safe_and_live` passes. It takes
+/// two faults. The grant that the voter misses is late or lost, and in the
+/// order of sending, the confirm that finds the voter without it comes
+/// after a fault of its own.
 #[test]
 fn the_missed_grant_bug_is_found() {
     // Two faults: the grant that the voter misses is late or lost, and
@@ -312,6 +317,45 @@ const SAFETY: &[&str] = &[
     "no round handles more than the allowance of the run's events",
 ];
 
+/// Prints how far a search got every half minute, with the peak memory,
+/// so that a check that runs out of time shows how far it went.
+struct Progress(Duration);
+
+impl<M: Model> Reporter<M> for Progress {
+    fn report_checking(&mut self, data: ReportData) {
+        if data.duration >= self.0 {
+            self.0 += Duration::from_secs(30);
+            eprintln!(
+                "{:?}: {} states ({} unique), depth {}, {}",
+                data.duration,
+                data.total_states,
+                data.unique_states,
+                data.max_depth,
+                peak_memory()
+            );
+        }
+    }
+
+    fn report_discoveries(&mut self, _: &M, _: BTreeMap<&'static str, ReportDiscovery<M>>) {}
+
+    fn delay(&self) -> Duration {
+        Duration::from_millis(100)
+    }
+}
+
+/// The most memory the test process has held so far, as Linux reports it
+/// (`VmHWM`), or that it cannot say.
+fn peak_memory() -> String {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    match status.lines().find_map(|l| l.strip_prefix("VmHWM:")) {
+        Some(kb) => {
+            let kb: u64 = kb.trim().trim_end_matches("kB").trim().parse().unwrap_or(0);
+            format!("peak memory {} MB", kb / 1024)
+        }
+        None => "peak memory unknown".into(),
+    }
+}
+
 /// Checks `m` to the end: no safety counterexample, and `sometimes`
 /// reached. It searches depth first, which visits the same states as
 /// breadth first without a frontier of whole states, as the count of the
@@ -319,15 +363,17 @@ const SAFETY: &[&str] = &[
 /// frontier outgrow a runner's memory with four faults.
 fn safe(m: &HoldModel, sometimes: &'static str) {
     let start = Instant::now();
-    let c = m.clone().checker().threads(threads()).spawn_dfs().join();
+    let c = (m.clone().checker().threads(threads()).spawn_dfs())
+        .report(&mut Progress(Duration::from_secs(30)));
     eprintln!(
-        "hold model, liar {:?}, forger {}, {} faults: {} states ({} unique), {:.1?}",
+        "hold model, liar {:?}, forger {}, {} faults: {} states ({} unique), {:.1?}, {}",
         m.liar,
         m.forge,
         m.faults,
         c.state_count(),
         c.unique_state_count(),
-        start.elapsed()
+        start.elapsed(),
+        peak_memory()
     );
     let failed: Vec<_> = SAFETY
         .iter()
@@ -342,15 +388,25 @@ fn safe(m: &HoldModel, sometimes: &'static str) {
 }
 
 /// Finds a counterexample to `name` in `m`, and prints it. It searches
-/// depth first, which keeps no frontier of whole states.
+/// depth first, which keeps no frontier of whole states. A search for a
+/// planted bug with two faults and every option on would outgrow a
+/// runner's memory breadth first before it reaches the bug.
 fn found(m: &HoldModel, name: &'static str, what: &str) {
+    let start = Instant::now();
     let c = m
         .clone()
         .checker()
         .threads(threads())
         .finish_when(HasDiscoveries::AnyOf([name].into()))
         .spawn_dfs()
-        .join();
+        .report(&mut Progress(Duration::from_secs(30)));
+    eprintln!(
+        "{what}: {} states ({} unique), {:.1?}, {}",
+        c.state_count(),
+        c.unique_state_count(),
+        start.elapsed(),
+        peak_memory()
+    );
     let path = c
         .discovery(name)
         .unwrap_or_else(|| panic!("{what}: not found"));
@@ -359,14 +415,17 @@ fn found(m: &HoldModel, name: &'static str, what: &str) {
 
 /// Voter 3 signs a grant for whoever asks. Two candidates then hold one
 /// epoch under two valid certificates, each with an honest voter and the
-/// liar: the certificates hold a proof against the liar alone, and once
-/// both holders' effects reach the sink, the sink convicts it.
+/// liar. The certificates hold a proof against the liar alone, and once
+/// both holders' effects reach the sink, the sink convicts it. That takes
+/// two faults at least, as in the order of sending the second candidate's
+/// request reaches an honest voter before the first's only by overtaking
+/// it.
 #[test]
 fn an_equivocating_voter_is_convicted() {
     let m = HoldModel {
         liar: Some(3),
         liveness: false,
-        ..HoldModel::new(CALM_BY, faults())
+        ..HoldModel::new(CALM_BY, faults().max(2))
     };
     safe(&m, "the sink convicts the liar");
 }
@@ -738,7 +797,10 @@ fn a_voter_that_votes_after_losing_its_state_is_found() {
 /// handles more messages than its allowance; with
 /// `names-on-a-release-older-than-an-answer`, a voter names a member as of
 /// a release that came after the member's newer pre-vote, and the member
-/// gives the hold up: the voter names it for good, and nobody holds.
+/// gives the hold up, so the voter names it for good and nobody holds; with
+/// `asks-again-on-no-handover`, a member asks anew each time another tells
+/// it that no handover comes, of the epoch its voters keep for that other,
+/// and a round with four faults never ends.
 #[test]
 #[ignore = "for a planted bug: NOXERVE_PLANTED=<name>"]
 fn a_planted_bug_is_found() {
@@ -752,12 +814,26 @@ fn a_planted_bug_is_found() {
         found(&m, "each round's messages stay within the allowance", &bug);
         return;
     }
+    if bug == "asks-again-on-no-handover" {
+        // The round without end of a_word_that_no_handover_comes_ends_its_round,
+        // which a search of four faults reaches.
+        let m = HoldModel {
+            liveness: false,
+            ..HoldModel::new(CALM_BY, 4)
+        };
+        let flood = "no round handles more than the allowance of the run's events";
+        found(&m, flood, &bug);
+        return;
+    }
     if bug == "names-on-a-release-older-than-an-answer" {
+        // Two faults, as the release comes after the member's newer
+        // pre-vote, which in the order of sending is one message overtaking
+        // another.
         let m = HoldModel {
             handovers: true,
             wishes: 1,
             split: true,
-            ..HoldModel::new(CALM_BY, 1)
+            ..HoldModel::new(CALM_BY, 2)
         };
         found(&m, "once calm, some candidate holds", &bug);
         return;
@@ -777,4 +853,65 @@ fn a_planted_bug_is_found() {
             &bug,
         );
     }
+}
+
+/// A schedule of four faults that once made a round without end (protocol
+/// section 7.5, attempts per event). A member out of reach releases, then
+/// crashes; in its new lifetime it claims the hold from the other member,
+/// which hands it over, and two of the release's requests are put off to
+/// the next round. Voters 1 and 2 still keep the old epoch for the other
+/// member, which answers the new lifetime's `back` that no handover comes,
+/// of that very epoch. The new lifetime then asked anew, heard the voters
+/// name the other member again, told it again, and heard the same answer,
+/// for as long as the release was put off. Now the schedule stops one step
+/// sooner. The other member sends no word that no handover comes in answer
+/// to the new lifetime's second `back`, nothing of the round is left in
+/// flight, and the round ends.
+///
+/// Each line of the schedule is an action as the model describes it, and
+/// the order of sending makes the schedule the same whatever the encoding
+/// of the messages.
+#[test]
+fn a_word_that_no_handover_comes_ends_its_round() {
+    let m = HoldModel {
+        liveness: false,
+        ..HoldModel::new(CALM_BY, 4)
+    };
+    let mut w = m.init_states().remove(0);
+    let mut actions = Vec::new();
+    for line in include_str!("schedules/no-handover-storm.txt").lines() {
+        actions.clear();
+        m.actions(&w, &mut actions);
+        let a = (actions.iter())
+            .find(|a| m.describe_action(a) == line)
+            .unwrap_or_else(|| {
+                let enabled: Vec<String> = actions.iter().map(|a| m.describe_action(a)).collect();
+                panic!(
+                    "the schedule goes on with {line}, and the model offers only\n{}",
+                    enabled.join("\n")
+                )
+            })
+            .clone();
+        w = m.next_state(&w, a).expect("a step");
+    }
+    // The round goes on with no more faults. Every message in flight is
+    // handled, until none is left for this round.
+    let mut steps = 0;
+    loop {
+        actions.clear();
+        m.actions(&w, &mut actions);
+        let Some(a) = actions
+            .iter()
+            .find(|a| m.describe_action(a).starts_with("deliver "))
+        else {
+            break;
+        };
+        w = m.next_state(&w, a.clone()).expect("a step");
+        steps += 1;
+        assert!(
+            !w.flood,
+            "the round goes on past every allowance, {steps} messages on"
+        );
+    }
+    eprintln!("the round ends {steps} messages after the schedule");
 }
