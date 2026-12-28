@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::counts::{Counts, Declared};
+use crate::counts::{BySeed, Counts, Declared, SEEDS, seeds_at, spread_of};
 use crate::graph::short;
 use crate::growth::Tolerance;
 use crate::instructions::METRIC;
@@ -65,10 +65,11 @@ pub fn missing(old: &Counts, new: &Counts, sizes: &BTreeSet<u64>) -> Vec<String>
 }
 
 /// What `new` counts otherwise than `old`, at the sizes of `new`. The kinds
-/// of message are for people, and may move: their sums may not. Nor is it
-/// told of a frame that is sent as its operation returns, and falls on the
-/// other side of it.
-pub fn drift(old: &Counts, new: &Counts) -> Vec<String> {
+/// of message are for people, and may move, but their sums may not. Nor is
+/// it told of a frame that is sent as its operation returns, and falls on
+/// the other side of it. The least and the most seed of a median are held
+/// like the median, so that the tables that show them stay true.
+pub fn drift(old: &Counts, new: &Counts, seeds: &BySeed) -> Vec<String> {
     let mut found = Vec::new();
     for (cost, sizes) in &new.costs {
         for (n, metrics) in sizes {
@@ -81,8 +82,10 @@ pub fn drift(old: &Counts, new: &Counts) -> Vec<String> {
                 let then = then.get(metric).copied().unwrap_or(0.0);
                 if (now - then).abs() > LEAST.max(SEEDED * then.abs()) {
                     let (then, now) = (short(then), short(now));
+                    let of = seeds_at(seeds, cost, spread_of(metric), *n);
+                    let of = of.map_or_else(String::new, |s| format!("; by seed {s}"));
                     found.push(format!(
-                        "{cost} at {n} workers: {metric} was {then}, and is {now}"
+                        "{cost} at {n} workers: {metric} was {then}, and is {now}{of}"
                     ));
                 }
             }
@@ -91,8 +94,32 @@ pub fn drift(old: &Counts, new: &Counts) -> Vec<String> {
     found
 }
 
+/// Each cost at a size that the runs counted over another number of seeds
+/// than the committed counts. A median of fewer seeds is not the median
+/// that was committed, as when an edit of CI's matrix drops the jobs of
+/// some seeds. Counts committed without a number of seeds are not judged.
+pub fn seed_counts(old: &Counts, new: &Counts) -> Vec<String> {
+    let mut found = Vec::new();
+    for (cost, sizes) in &new.costs {
+        for (n, metrics) in sizes {
+            let then = old.costs.get(cost).and_then(|sizes| sizes.get(n));
+            let then = then.and_then(|metrics| metrics.get(SEEDS));
+            if let (Some(&then), Some(&now)) = (then, metrics.get(SEEDS))
+                && then != now
+            {
+                let of = |k: f64| format!("{k} seed{}", if k == 1.0 { "" } else { "s" });
+                let (now, then) = (of(now), of(then));
+                found.push(format!(
+                    "{cost} at {n} workers: counted over {now}, and its committed counts are the medians of {then}"
+                ));
+            }
+        }
+    }
+    found
+}
+
 fn is_held(metric: &str) -> bool {
-    !["kinds/", "before/"].iter().any(|p| metric.starts_with(p))
+    metric != SEEDS && !["kinds/", "before/"].iter().any(|p| metric.starts_with(p))
 }
 
 #[cfg(test)]
@@ -115,13 +142,69 @@ mod tests {
         let old = counts(100.0, 1.0);
         for (frames, changes) in [(100.0, 0), (109.0, 0), (91.0, 0), (111.0, 1), (89.0, 1)] {
             assert_eq!(
-                drift(&old, &counts(frames, 50.0)).len(),
+                drift(&old, &counts(frames, 50.0), &BySeed::new()).len(),
                 changes,
                 "{frames}"
             );
         }
-        assert_eq!(drift(&Counts::default(), &old).len(), 1);
-        assert_eq!(drift(&counts(0.02, 0.0), &counts(0.05, 0.0)).len(), 0);
+        assert_eq!(drift(&Counts::default(), &old, &BySeed::new()).len(), 1);
+        assert_eq!(
+            drift(&counts(0.02, 0.0), &counts(0.05, 0.0), &BySeed::new()).len(),
+            0
+        );
+    }
+
+    #[test]
+    fn names_the_seeds_of_a_median_that_moved() {
+        let old = counts(100.0, 1.0);
+        let one = BySeed::from([(("a call".into(), "frames".into(), 30), vec![(1, 120.0)])]);
+        let found = drift(&old, &counts(120.0, 1.0), &one);
+        assert_eq!(found, ["a call at 30 workers: frames was 100, and is 120"]);
+        let values = vec![(1, 90.0), (2, 120.0), (3, 130.0)];
+        let three = BySeed::from([(("a call".into(), "frames".into(), 30), values)]);
+        let found = drift(&old, &counts(120.0, 1.0), &three);
+        let told = "a call at 30 workers: frames was 100, and is 120; by seed 90, 120, 130 (seeds 1, 2, 3)";
+        assert_eq!(found, [told]);
+        // Thousands without separators, so that the commas part the seeds.
+        let values = vec![(1, 1873.0), (2, 2288.0)];
+        let two = BySeed::from([(("a call".into(), "frames".into(), 30), values)]);
+        let found = drift(&old, &counts(2000.0, 1.0), &two);
+        assert!(
+            found[0].ends_with("by seed 1873, 2288 (seeds 1, 2)"),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn tells_of_fewer_seeds_than_committed() {
+        let with = |seeds: f64| {
+            let mut c = counts(100.0, 1.0);
+            let metrics = c.costs.get_mut("a call").unwrap().get_mut(&30).unwrap();
+            metrics.insert(SEEDS.into(), seeds);
+            c
+        };
+        assert!(seed_counts(&with(5.0), &with(5.0)).is_empty());
+        let told = "a call at 30 workers: counted over 1 seed, and its committed counts are the medians of 5 seeds";
+        assert_eq!(seed_counts(&with(5.0), &with(1.0)), [told]);
+        // The number of seeds is not a count that drifts.
+        assert!(drift(&with(5.0), &with(1.0), &BySeed::new()).is_empty());
+        // Counts committed before they named their seeds.
+        assert!(seed_counts(&counts(100.0, 1.0), &with(1.0)).is_empty());
+    }
+
+    #[test]
+    fn holds_the_least_and_the_most_seed() {
+        let with = |most: f64| {
+            let mut c = counts(100.0, 1.0);
+            let metrics = c.costs.get_mut("a call").unwrap().get_mut(&30).unwrap();
+            metrics.insert("most seed/frames".into(), most);
+            c
+        };
+        assert!(drift(&with(150.0), &with(160.0), &BySeed::new()).is_empty());
+        let values = vec![(1, 90.0), (2, 100.0), (3, 200.0)];
+        let three = BySeed::from([(("a call".into(), "frames".into(), 30), values)]);
+        let told = "a call at 30 workers: most seed/frames was 150, and is 200; by seed 90, 100, 200 (seeds 1, 2, 3)";
+        assert_eq!(drift(&with(150.0), &with(200.0), &three), [told]);
     }
 
     #[test]

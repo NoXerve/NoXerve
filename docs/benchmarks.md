@@ -315,7 +315,7 @@ What opens a link or keeps the group together is not in these numbers but in the
 
 ### Replacing a lost holder
 
-[One worker may do a job, but nothing depends on that worker](zero-center.md): if it is lost, the next one is deterministic, cheap to find, and correct. Here every worker of the group waits for one hold, and the worker that has it is lost: its process crashes, so that its links close; its machine loses power, so that they say nothing; or every link between it and the others breaks, and it goes on running. A holder that is cut off stops once membership tells it that too few voters are in reach, and the last row says how long it still believed that it held after the next one did. For comparison, the holder hands the hold over by plan.
+[One worker may do a job, but nothing depends on that worker](zero-center.md): if it is lost, the next one is deterministic, cheap to find, and correct. Here every worker of the group waits for one hold, and the worker that has it is lost: its process crashes, so that its links close; its machine loses power, so that they say nothing; or every link between it and the others breaks, and it goes on running. A holder that is cut off stops once membership tells it that too few voters are in reach, and the last row says how long it still believed that it held after the next one did. For comparison, the holder hands the hold over by plan. Each number is the median of its seeds, 10 at 3 and 30 workers, 3 at 300 and 5 at 1,000. Up to 300 workers a seed's value is the mean of four draws of each loss; at 1,000 workers it is one draw, so a seed there can stand far from the others.
 
 <!-- counted: replaced -->
 
@@ -335,6 +335,27 @@ What opens a link or keeps the group together is not in these numbers but in the
 | runs where the next one is the next in order, % | 100 | 100 | 100 | 100 |
 
 <!-- end -->
+
+At 1,000 workers each seed is one draw, so the table above stops at 300 workers, and the median of seeds 1 to 5 stands here with the least and the most of them. A cut-off holder is not counted at 1,000 workers.
+
+<!-- counted: replaced-1000 -->
+
+| At 1,000 workers, the median of the seeds (the least to the most) | after a crash | after a power loss | by plan |
+|---|---|---|---|
+| rounds until it is known to be lost | 17 (14.9 to 26.5) | 15.9 (15.4 to 17.2) | – |
+| rounds from then until the next one holds | 0.02 (0.01 to 0.03) | 0.02 (0.01 to 0.02) | 0.02 (0.02 to 0.03) |
+| frames of the hold until it is known | 5 (2 to 14) | 7 (3 to 8) | – |
+| frames of the hold after that | 4 (3 to 8) | 3 (2 to 7) | 42 (40 to 71) |
+| bytes of the hold until it is known | 982 (472 to 2,884) | 1,428 (640 to 1,694) | – |
+| bytes of the hold after that | 891 (834 to 1,637) | 613 (347 to 1,401) | 9,111 (8,973 to 14.8 k) |
+| frames to announce the new holder | 998 on every seed | 998 on every seed | 1,998 on every seed |
+| bytes to announce the new holder | 521 k on every seed | 521 k on every seed | 588 k on every seed |
+| syncs of all workers | 6 on every seed | 6 on every seed | 10 on every seed |
+| runs where the next one is the next in order, % | 100 | 100 | 100 |
+
+<!-- end -->
+
+Three seeds stand far from the others. Seed 4 asks 14 frames of the hold before a crash is known, against a median of 5, and 17 in all, against 10, as the asked frames of each seed in the log of the costs check show. Seed 3 knows a crash only after 26.5 rounds, against a median of 17. Seed 2 asks 71 frames in the planned handover, against a median of 42. The costs check prints the value of each seed at 1,000 workers in its log.
 
 How many frames the hold costs once the loss is known depends on the draws of the seed, after a crash and after a power loss alike: in some runs the hold passes through several holders before it settles, while the waiting workers ask the voters again and again. After a power loss, each run asks:
 
@@ -463,7 +484,7 @@ CI measures each cost at several sizes and checks two things:
 1. **Step.** Between neighbouring sizes a < b, the cost c(b) is at most c(a) × f(b) / f(a) for the declared growth f. A constant part of the cost only makes this generous.
 2. **Difference.** Over three sizes a < b < d, c(d) is at most c(b) + (c(b) − c(a)) × (f(d) − f(b)) / (f(b) − f(a)), which is what the first two sizes predict. The constant part cancels, so it cannot hide a growth either.
 
-Both allow 5% for instructions and 10% for seeded counts, and counts of rounds one round more, since rounds pass in whole protocol periods and one draw moves a median by about a round, where each value is the median of the seeds: 10 seeds at 3 and 30 workers, so that no one seed's draws decide whether a promise holds, 3 at 300 and 1 at 1,000. A promise that breaks is reported with the value of each seed. Growth is judged from 30 workers up: below that some mechanisms are not needed, so 3 workers say nothing about growth, and their cost is a number of its own. Limits hold at every size, without a tolerance.
+Both allow 5% for instructions and 10% for seeded counts, and counts of rounds one round more, since rounds pass in whole protocol periods and one draw moves a median by about a round, where each value is the median of the seeds. That is 10 seeds at 3 and 30 workers, so that no one seed's draws decide whether a promise holds, 3 at 300, and at 1,000 workers 5 for the losses of a holder, whose draws vary most, and 1 for every other part. The rounds until a group drops crashed workers, which the membership simulation counts, are the median of 5 seeds at every size. A seed of the losses is the mean of four draws up to 300 workers and a single draw at 1,000, so the median of five there is of five draws, against forty at 3 and 30 workers. Every count names how many seeds it is the median of, and the check fails when a size is counted over another number. Above 300 workers a median of several seeds also keeps the least and the most of them, and the check holds those to the same tolerance. A promise that breaks is reported with the value of each seed. Growth is judged from 30 workers up. Below that some mechanisms are not needed, so 3 workers say nothing about growth, and their cost is a number of its own. Limits hold at every size, without a tolerance.
 
 CI does not choose the curve by fitting: several curves fit a few points about equally well, and the question is only whether the cost stays below the declared one. The local exponent in the table is for readers.
 
@@ -495,7 +516,7 @@ A promise that is known to be broken is listed with [what has to change](#what-b
 | hold, confirm: frames | constant | only the five voters are asked | 4; 9.67; 10; 10 at 3; 30; 300; 1,000 | 0.00 | yes |
 | hold, handover: frames | n | five voters, and every worker hears once who holds it | 9; 68.7; 609; 2,009 at 3; 30; 300; 1,000 | 0.99 | yes |
 | hold, replaced after a crash: rounds until the loss is known | log n | a probe, the wait for others' progress, then gossip | 8.43; 9.89; 14.4; 17 at 3; 30; 300; 1,000 | 0.14 | yes |
-| hold, replaced after a crash: frames but for the announcement | constant | only the hold's voters are asked | 3; 15.4; 14.2; 9 at 3; 30; 300; 1,000 | −0.38 | yes |
+| hold, replaced after a crash: frames but for the announcement | constant | only the hold's voters are asked | 3; 15.4; 14.2; 10 at 3; 30; 300; 1,000 | −0.29 | yes |
 | hold, replaced after a power loss: rounds until the loss is known | log n | a probe, the wait for others' progress, then gossip | 8.23; 9.36; 13.8; 15.9 at 3; 30; 300; 1,000 | 0.12 | yes |
 | hold, replaced after a power loss: frames but for the announcement | constant | only the hold's voters are asked | 3.25; 9.88; 10.5; 10 at 3; 30; 300; 1,000 | −0.04 | yes |
 | hold, replaced by plan: frames but for the announcement | constant | only the hold's voters are asked | 23.4; 41.8; 41.5; 42 at 3; 30; 300; 1,000 | 0.01 | yes |
@@ -546,7 +567,7 @@ Both axes are logarithmic, so a power of n is a straight line, and its slope is 
 
 <p align="center"><img width="440" src="../imgs/growth/hold-handover-frames.svg" alt="hold, handover: frames: 9 at 3, 68.7 at 30, 609 at 300, 2,009 at 1,000 workers. Declared growth: n."/> <img width="440" src="../imgs/growth/hold-replaced-after-a-crash-rounds-until-the-loss-is-known.svg" alt="hold, replaced after a crash: rounds until the loss is known: 8.43 at 3, 9.89 at 30, 14.4 at 300, 17 at 1,000 workers. Declared growth: log n."/></p>
 
-<p align="center"><img width="440" src="../imgs/growth/hold-replaced-after-a-crash-frames-but-for-the-announcement.svg" alt="hold, replaced after a crash: frames but for the announcement: 3 at 3, 15.4 at 30, 14.2 at 300, 9 at 1,000 workers. Declared growth: constant."/> <img width="440" src="../imgs/growth/hold-replaced-after-a-power-loss-rounds-until-the-loss-is-known.svg" alt="hold, replaced after a power loss: rounds until the loss is known: 8.23 at 3, 9.36 at 30, 13.8 at 300, 15.9 at 1,000 workers. Declared growth: log n."/></p>
+<p align="center"><img width="440" src="../imgs/growth/hold-replaced-after-a-crash-frames-but-for-the-announcement.svg" alt="hold, replaced after a crash: frames but for the announcement: 3 at 3, 15.4 at 30, 14.2 at 300, 10 at 1,000 workers. Declared growth: constant."/> <img width="440" src="../imgs/growth/hold-replaced-after-a-power-loss-rounds-until-the-loss-is-known.svg" alt="hold, replaced after a power loss: rounds until the loss is known: 8.23 at 3, 9.36 at 30, 13.8 at 300, 15.9 at 1,000 workers. Declared growth: log n."/></p>
 
 <p align="center"><img width="440" src="../imgs/growth/hold-replaced-after-a-power-loss-frames-but-for-the-announcement.svg" alt="hold, replaced after a power loss: frames but for the announcement: 3.25 at 3, 9.88 at 30, 10.5 at 300, 10 at 1,000 workers. Declared growth: constant."/> <img width="440" src="../imgs/growth/hold-replaced-by-plan-frames-but-for-the-announcement.svg" alt="hold, replaced by plan: frames but for the announcement: 23.4 at 3, 41.8 at 30, 41.5 at 300, 42 at 1,000 workers. Declared growth: constant."/></p>
 
@@ -584,10 +605,10 @@ Both axes are logarithmic, so a power of n is a straight line, and its slope is 
 | hold, replaced after a crash: asked until known by one other/frames | at most 9 up to 4 workers | a candidate that ranks after the next makes way at most once as the loss reaches the views: it withdraws from the v voters, releases there the epoch they keep for it, and asks them again, 3v frames; one whose rank changes tells it its new rank only if the last back it took ranked after it | 0; 0; 3; 0 at 3; 30; 300; 1,000 | yes |
 | hold, replaced after a crash: asked until known by one other/frames | at most 15 from 5 workers | a candidate that ranks after the next makes way at most once as the loss reaches the views: it withdraws from the v voters, releases there the epoch they keep for it, and asks them again, 3v frames; one whose rank changes tells it its new rank only if the last back it took ranked after it | 0; 0; 3; 0 at 3; 30; 300; 1,000 | yes |
 | hold, replaced after a crash: share of runs where another than the next in order got it | at most 0 | every worker computes the same order | 0; 0; 0; 0 at 3; 30; 300; 1,000 | yes |
-| hold, replaced after a power loss: asked until known/frames | at most 15 up to 4 workers | until the voters know that the holder is lost, the next worker's pre-vote waits at the v voters; as the loss reaches them one at a time, they answer it, a grant round of it may fail at those not yet told, and it withdraws and asks again: at most 5v frames, the next's announcement apart | 2; 6.12; 5.75; 8 at 3; 30; 300; 1,000 | yes |
-| hold, replaced after a power loss: asked until known/frames | at most 25 from 5 workers | until the voters know that the holder is lost, the next worker's pre-vote waits at the v voters; as the loss reaches them one at a time, they answer it, a grant round of it may fail at those not yet told, and it withdraws and asks again: at most 5v frames, the next's announcement apart | 2; 6.12; 5.75; 8 at 3; 30; 300; 1,000 | yes |
-| hold, replaced after a power loss: frames once the loss is known | at most 10 up to 4 workers | once the voters know that the holder is lost, each of the v voters answers the next worker's waiting pre-vote, takes its grant and votes, 3v frames, and it withdraws from those that did not vote, at most ⌊v/2⌋: 3v + ⌊v/2⌋, with v = 3 in a group of three and 5 from five workers | 1.12; 4.5; 5.5; 2 at 3; 30; 300; 1,000 | yes |
-| hold, replaced after a power loss: frames once the loss is known | at most 17 from 5 workers | once the voters know that the holder is lost, each of the v voters answers the next worker's waiting pre-vote, takes its grant and votes, 3v frames, and it withdraws from those that did not vote, at most ⌊v/2⌋: 3v + ⌊v/2⌋, with v = 3 in a group of three and 5 from five workers | 1.12; 4.5; 5.5; 2 at 3; 30; 300; 1,000 | yes |
+| hold, replaced after a power loss: asked until known/frames | at most 15 up to 4 workers | until the voters know that the holder is lost, the next worker's pre-vote waits at the v voters; as the loss reaches them one at a time, they answer it, a grant round of it may fail at those not yet told, and it withdraws and asks again: at most 5v frames, the next's announcement apart | 2; 6.12; 5.75; 7 at 3; 30; 300; 1,000 | yes |
+| hold, replaced after a power loss: asked until known/frames | at most 25 from 5 workers | until the voters know that the holder is lost, the next worker's pre-vote waits at the v voters; as the loss reaches them one at a time, they answer it, a grant round of it may fail at those not yet told, and it withdraws and asks again: at most 5v frames, the next's announcement apart | 2; 6.12; 5.75; 7 at 3; 30; 300; 1,000 | yes |
+| hold, replaced after a power loss: frames once the loss is known | at most 10 up to 4 workers | once the voters know that the holder is lost, each of the v voters answers the next worker's waiting pre-vote, takes its grant and votes, 3v frames, and it withdraws from those that did not vote, at most ⌊v/2⌋: 3v + ⌊v/2⌋, with v = 3 in a group of three and 5 from five workers | 1.12; 4.5; 5.5; 3 at 3; 30; 300; 1,000 | yes |
+| hold, replaced after a power loss: frames once the loss is known | at most 17 from 5 workers | once the voters know that the holder is lost, each of the v voters answers the next worker's waiting pre-vote, takes its grant and votes, 3v frames, and it withdraws from those that did not vote, at most ⌊v/2⌋: 3v + ⌊v/2⌋, with v = 3 in a group of three and 5 from five workers | 1.12; 4.5; 5.5; 3 at 3; 30; 300; 1,000 | yes |
 | hold, replaced after a power loss: asked until known by one other/frames | at most 9 up to 4 workers | a candidate that ranks after the next makes way at most once as the loss reaches the views: it withdraws from the v voters, releases there the epoch they keep for it, and asks them again, 3v frames; one whose rank changes tells it its new rank only if the last back it took ranked after it | 0; 0; 0; 0 at 3; 30; 300; 1,000 | yes |
 | hold, replaced after a power loss: asked until known by one other/frames | at most 15 from 5 workers | a candidate that ranks after the next makes way at most once as the loss reaches the views: it withdraws from the v voters, releases there the epoch they keep for it, and asks them again, 3v frames; one whose rank changes tells it its new rank only if the last back it took ranked after it | 0; 0; 0; 0 at 3; 30; 300; 1,000 | yes |
 | hold, replaced after a power loss: share of runs where another than the next in order got it | at most 0 | every worker computes the same order | 0; 0; 0; 0 at 3; 30; 300; 1,000 | yes |

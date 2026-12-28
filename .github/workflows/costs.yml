@@ -58,22 +58,28 @@ env:
 
 jobs:
   count:
-    name: Count ${{ matrix.size.members }} workers, ${{ matrix.part }}
+    name: Count ${{ matrix.size.members }} workers, ${{ matrix.part }}${{ matrix.size.members == '1000' && format(', seed {0}', matrix.size.seeds) || '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:
       fail-fast: false
       # Each part of the count runs in a world of its own
       # (crates/noxerve-runtime/src/sim/tests/costs.rs), so each counts in a
-      # job of its own, and the check merges their runs. Ten seeds at 3 and
-      # 30 workers, so that no one seed's draws decide a median; 1,000
-      # workers need most of a runner's 16 GB, so one seed counts them.
+      # job of its own, and the check merges their runs, taking the median
+      # of the seeds. Ten seeds at 3 and 30 workers, so that no one seed's
+      # draws decide a median; 1,000 workers need most of a runner's 16 GB,
+      # so a job counts one seed of them, seed 1 of each part and seeds 2
+      # to 5 of the losses, whose draws vary most, in jobs of their own.
       matrix:
         part: [forms, idle, contested, operations, maps, losses]
         size: >-
           ${{ fromJSON((github.event_name == 'schedule' || inputs.nightly)
           && '[{"members":"3,30","seeds":"1,2,3,4,5,6,7,8,9,10"},{"members":"300","seeds":"1,2,3"},{"members":"1000","seeds":"1"}]'
           || '[{"members":"3,30","seeds":"1,2,3,4,5,6,7,8,9,10"},{"members":"300","seeds":"1,2,3"}]') }}
+        include: >-
+          ${{ fromJSON((github.event_name == 'schedule' || inputs.nightly)
+          && '[{"part":"losses","size":{"members":"1000","seeds":"2"}},{"part":"losses","size":{"members":"1000","seeds":"3"}},{"part":"losses","size":{"members":"1000","seeds":"4"}},{"part":"losses","size":{"members":"1000","seeds":"5"}}]'
+          || '[]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -167,6 +173,58 @@ jobs:
           git diff --cached --full-index | sed 's/^/|/'
           echo "::endgroup::"
           exit "$status"
+      # The value of each seed of the counts at 1,000 workers that take the
+      # median of several, those of the runs and the crash costs of the
+      # membership simulation, so that their spread can be read beside it.
+      - name: Each seed at 1,000 workers
+        if: ${{ !cancelled() }}
+        run: |
+          python3 -I - counted/*/runs.json counted/crashes-*.json <<'PY'
+          import json, os, re, sys
+          def flat(tree, path=""):
+              if isinstance(tree, (int, float)) and not isinstance(tree, bool):
+                  yield path, tree
+              elif isinstance(tree, dict):
+                  for name, below in tree.items():
+                      yield from flat(below, f"{path}/{name}" if path else name)
+          # As crates/noxerve-bench/src/crashes.rs names them.
+          def crash(n, crashed):
+              if crashed == 1:
+                  return "one worker crashes, all others drop it"
+              if crashed == n // 10:
+                  return "a tenth of the group crashes, all others drop it"
+              if crashed == (n - 1) // 2:
+                  return "almost half of the group crashes, all others drop it"
+          calm = re.compile(r"(\d+) members, (\d+) crash, calm: dropped by all, median")
+          found = {}
+          for name in sys.argv[1:]:
+              # A glob that matched nothing, as when the crashes did not run,
+              # leaves the others to print.
+              if not os.path.exists(name):
+                  print(f"{name}: no such file, left out")
+                  continue
+              report = json.load(open(name))
+              for check in report.get("checks", []):
+                  told = calm.fullmatch(str(check.get("metric")))
+                  if check.get("scenario") == "crashes at once" and told:
+                      n, crashed = map(int, told.groups())
+                      cost = crash(n, crashed)
+                      if n == 1000 and cost:
+                          found.setdefault((cost, "rounds"), []).append((report["seed"], check["value"]))
+              for run in report.get("runs", []):
+                  if run["members"] != 1000:
+                      continue
+                  for cost, tree in run["costs"].items():
+                      for metric, value in flat(tree):
+                          if not metric.startswith("kinds/"):
+                              found.setdefault((cost, metric), []).append((run["seed"], value))
+          for (cost, metric), values in sorted(found.items()):
+              if len(values) > 1:
+                  values.sort()
+                  numbers = ", ".join(repr(v) for _, v in values)
+                  seeds = ", ".join(str(s) for s, _ in values)
+                  print(f"{cost}: {metric}: {numbers} (seeds {seeds})")
+          PY
       # Reported without a limit: a count of real processes, by thread.
       - name: Wake-ups of an idle worker
         if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}

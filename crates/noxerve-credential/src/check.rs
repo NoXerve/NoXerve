@@ -390,7 +390,7 @@ impl Checker {
         let mut authorizer = AuthorizerBuilder::new()
             .code_with_params(&facts.source, facts.params, HashMap::new())
             .and_then(|b| b.policy("allow if true"))
-            .map(|b| b.set_limits(limits()))
+            .map(|b| b.set_limits(checker_limits()))
             .and_then(|b| b.build(&verified.token))
             .map_err(|_| Refusal::Malformed)?;
         match authorizer.authorize() {
@@ -431,11 +431,15 @@ impl Checker {
     }
 }
 
-/// The checker's bounds on Datalog evaluation: facts and iterations only,
-/// so that every runtime reaches the same answer. The token library also
-/// takes a time bound; it is set far beyond what any credential within
-/// these bounds and [`MAX_CREDENTIAL_SIZE`] needs, so that it never decides.
-fn limits() -> AuthorizerLimits {
+/// The checker's bounds on Datalog evaluation. They count facts, iterations
+/// and steps, the last at the token library's default, so that every
+/// runtime reaches the same answer. These counts take the place of the
+/// library's wall-clock bound, which is set far beyond what any credential
+/// within them and [`MAX_CREDENTIAL_SIZE`] needs, so that it never decides.
+/// Hidden, and public only so that a test can authorize as another checker
+/// would, within the same bounds, and no slow build runs out of time.
+#[doc(hidden)]
+pub fn checker_limits() -> AuthorizerLimits {
     AuthorizerLimits {
         max_facts: 1000,
         max_iterations: 100,
@@ -461,7 +465,7 @@ fn query_refusal(e: Token) -> Refusal {
 /// malformed.
 fn holder(token: &Biscuit) -> Result<(String, i64), Refusal> {
     let mut authorizer = AuthorizerBuilder::new()
-        .set_limits(limits())
+        .set_limits(checker_limits())
         .build(token)
         .map_err(|_| Refusal::Malformed)?;
     let subjects: Vec<(String,)> = authorizer

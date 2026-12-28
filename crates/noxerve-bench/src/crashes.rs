@@ -4,7 +4,7 @@
 
 use serde_json::Value;
 
-use crate::counts::{BySeed, Counts, Declared, median};
+use crate::counts::{BySeed, Counts, Declared, SEEDS, median, spread};
 use crate::growth::{Bound, Growth};
 
 /// The scenario, as its report names it.
@@ -74,7 +74,8 @@ pub fn counts(cost: &str) -> bool {
 }
 
 /// The medians of reports of several seeds, and the value of each seed,
-/// so that no one seed's draws decide whether a promise holds.
+/// so that no one seed's draws decide whether a promise holds. Each size
+/// names how many seeds its medians are of, as the counts of the runs do.
 pub fn of_reports(texts: &[String]) -> Result<(Counts, BySeed), String> {
     let mut found = BySeed::new();
     let mut counts = Counts::default();
@@ -94,9 +95,12 @@ pub fn of_reports(texts: &[String]) -> Result<(Counts, BySeed), String> {
     }
     for ((cost, metric, n), values) in &mut found {
         values.sort_by_key(|&(seed, _)| seed);
-        let value = median(values.iter().map(|&(_, v)| v).collect());
+        let all: Vec<f64> = values.iter().map(|&(_, v)| v).collect();
         let sizes = counts.costs.entry(cost.clone()).or_default();
-        sizes.entry(*n).or_default().insert(metric.clone(), value);
+        let metrics = sizes.entry(*n).or_default();
+        spread(metrics, metric, *n, &all);
+        metrics.insert(metric.clone(), median(all));
+        metrics.insert(SEEDS.into(), values.len() as f64);
     }
     Ok((counts, found))
 }
@@ -144,8 +148,28 @@ mod tests {
         let reports = [report(2, 20), report(1, 16), report(3, 17)];
         let (counts, seeds) = of_reports(&reports).unwrap();
         assert_eq!(counts.series(CRASHES[0].0, METRIC), [(300, 17.0)].into());
+        assert_eq!(counts.series(CRASHES[0].0, SEEDS), [(300, 3.0)].into());
         let key = (CRASHES[0].0.to_string(), METRIC.to_string(), 300);
         assert_eq!(seeds[&key], [(1, 16.0), (2, 20.0), (3, 17.0)]);
         assert_eq!(counts.declared.len(), CRASHES.len());
+        // Up to 300 workers a median keeps no least and most seed.
+        assert!(counts.series(CRASHES[0].0, "least seed/rounds").is_empty());
+    }
+
+    #[test]
+    fn keeps_the_least_and_the_most_seed_above_300_workers() {
+        let report = |seed: u64, value: u32| {
+            let metric = "1000 members, 1 crash, calm: dropped by all, median";
+            format!(
+                "{{\"seed\":{seed},\"checks\":[{{\"scenario\":\"{SCENARIO}\",\"metric\":\"{metric}\",\"value\":{value}}}]}}"
+            )
+        };
+        let reports = [report(1, 19), report(2, 17), report(3, 22)];
+        let (counts, _) = of_reports(&reports).unwrap();
+        let of = |metric: &str| counts.series(CRASHES[0].0, metric);
+        assert_eq!(of(METRIC), [(1_000, 19.0)].into());
+        assert_eq!(of("least seed/rounds"), [(1_000, 17.0)].into());
+        assert_eq!(of("most seed/rounds"), [(1_000, 22.0)].into());
+        assert_eq!(of(SEEDS), [(1_000, 3.0)].into());
     }
 }
