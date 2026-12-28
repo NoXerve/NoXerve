@@ -801,6 +801,7 @@ mod tests {
         let spaces = Arc::new(Spaces::new(Box::new(memory), &[Mode::Sized(64 * ENTRY)]).unwrap());
         let root = spaces.root(0).unwrap();
         let open = Open {
+            read: true,
             write: true,
             create: true,
             ..Open::default()
