@@ -398,13 +398,14 @@ jobs:
         run: |
           NOXERVE_SIM_FIRST=$(( ${DAY:-$(( $(date -u +%s) / 86400 ))} )) NOXERVE_WALK_STATES=10000000 \
             cargo test --release --locked -p noxerve-runtime --lib first_set:: -- \
-            --nocapture --include-ignored --skip no_worker_down --skip four_use --test-threads 1
-      - name: First sets, every order of four workers
+            --nocapture --include-ignored --skip no_worker_down --skip four_ --test-threads 1
+      - name: First sets, every order of four workers that join in turn, and walks of four that join at once
         if: ${{ matrix.check == 'first set four' }}
         timeout-minutes: 120
-        # One search at a time: each keeps every state it saw.
+        # One search or walk at a time: a search keeps every state it saw.
         run: |
-          cargo test --release --locked -p noxerve-runtime --lib four_use -- \
+          NOXERVE_SIM_FIRST=$(( ${DAY:-$(( $(date -u +%s) / 86400 ))} )) NOXERVE_WALK_STATES=10000000 \
+            cargo test --release --locked -p noxerve-runtime --lib first_set::tests::four_ -- \
             --nocapture --ignored --test-threads 1
       - name: First sets, every order with workers that go down
         if: ${{ matrix.check == 'first set downs' }}

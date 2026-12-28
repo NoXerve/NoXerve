@@ -130,10 +130,35 @@ fn four_workers_walk_to_one_set() {
     }
 }
 
-/// Every order in which four workers join and first use the object, with
-/// worker 1 ranked `rank`: one set, and every worker uses it in some world.
+/// The same walks, as far as the nightly run takes them, from a seed of
+/// that night.
+#[test]
+#[ignore = "millions of states"]
+fn four_workers_walk_far_to_one_set() {
+    let (first, states) = long_walks();
+    for (rank, seed) in RANKS_ALL_OF_FOUR.into_iter().zip(first..) {
+        let found = walks(&World::of(4), rank, ANY, seed, states);
+        eprintln!("{rank:?}, seed {seed}: {} states", found.states);
+        assert!(found.split.is_none(), "{rank:?}: {:#?}", found.split);
+        assert!(found.stuck.is_none(), "{rank:?}: {:#?}", found.stuck);
+    }
+}
+
+/// Four workers that join one after another, each once every other one
+/// caught up and has every other in view, through any member, in any
+/// order, and first use the object at any step: a search of every state.
+/// Joins at once as well take more states than a runner holds, so the
+/// walks above take those.
+const FOUR_IN_TURN: Rules = Rules {
+    all_in_view: true,
+    ..ANY
+};
+
+/// Every order in which four workers join one after another and first use
+/// the object, with worker 1 ranked `rank`: one set, and every worker uses
+/// it in some world.
 fn four_use_one_set_in_every_order(rank: &'static [WorkerId]) {
-    let found = search_from(&World::of(4), rank, ANY, |_| false);
+    let found = search_from(&World::of(4), rank, FOUR_IN_TURN, |_| false);
     eprintln!("four workers, {rank:?}: {} states", found.states);
     assert!(found.split.is_none(), "two sets: {:#?}", found.split);
     assert!(found.stuck.is_none(), "stuck: {:#?}", found.stuck);
