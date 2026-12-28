@@ -3,10 +3,12 @@
 //! them:
 //!
 //! - [`hold_model`]: a Stateright model of the hold. It explores every
-//!   interleaving of a small configuration (three voters, two candidates, a
-//!   few rounds) over a network that loses, duplicates and reorders
-//!   messages, with stalled rounds, crashes and wrong membership verdicts,
-//!   and checks safety and liveness properties.
+//!   schedule that a budget of faults makes of a small configuration (three
+//!   voters, two candidates, a few rounds), over a network that hands
+//!   messages over in the order they were sent ([`flight`]) and loses,
+//!   duplicates and reorders them as faults, with stalled rounds, crashes
+//!   and wrong membership verdicts, and checks safety and liveness
+//!   properties.
 //! - [`votes_model`]: a Stateright model of how one attempt for a hold ends:
 //!   by its votes, or because too few voters can be reached. Messages take
 //!   any number of rounds, and no round count bounds a run.
@@ -49,6 +51,7 @@
 pub mod bus;
 pub mod calls;
 pub mod epoch_model;
+pub mod flight;
 pub mod hold_model;
 pub mod linearizable;
 pub mod reconcile_model;

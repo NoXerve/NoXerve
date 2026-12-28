@@ -46,7 +46,8 @@ use noxerve_replication::hold::{
 };
 use stateright::{Fairness, Model, Property};
 
-use crate::hold_model::{Envelope, Msg, Net};
+use crate::flight::Pool;
+use crate::hold_model::{Envelope, Msg};
 use crate::{MODEL, ModelKey, Mutant, answer};
 
 /// The candidate's worker id.
@@ -67,7 +68,7 @@ pub struct World {
     pub candidate: HoldCandidate,
     /// The candidate is cut off from every voter.
     pub cut: bool,
-    net: Net,
+    net: Pool<Envelope>,
     losses: u8,
     cuts: u8,
     /// The newest round the candidate asked in.
@@ -226,7 +227,7 @@ impl Model for VotesModel {
             dead: BTreeSet::new(),
             candidate: HoldCandidate::new(ASKS, 1, Self::config(), 0),
             cut: false,
-            net: Net::default(),
+            net: Pool::default(),
             losses: self.losses,
             cuts: self.cuts,
             round: 0,

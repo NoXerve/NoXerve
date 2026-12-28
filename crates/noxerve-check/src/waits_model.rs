@@ -22,7 +22,9 @@
 //!   ([`HoldCandidate::members_apart`]); the dead holder is in nobody's
 //!   view, so apart from nobody.
 //! - **Time.** There is none. Each link carries its messages in order, and
-//!   the next message of any link may arrive next. A voter answers a waiting pre-vote ([`HoldVoter::due`]) after anything
+//!   the next message of any link may arrive next. A search tries each, so
+//!   the orders it covers do not depend on how a message is encoded. A
+//!   voter answers a waiting pre-vote ([`HoldVoter::due`]) after anything
 //!   that changed it. Membership's heartbeat comes to each candidate
 //!   [`WaitsModel::beats`] times, at any moment.
 //! - **Ranks.** A candidate's rank is its place in its own view. Views
@@ -410,9 +412,10 @@ pub struct WaitsModel {
     /// changes no answer.
     pub prune: bool,
     /// Each state keeps what each candidate sent, by kind ([`World::by`],
-    /// [`World::second`]). `false` keeps none, so that runs that differ
-    /// only in those counts end in the same state: the check then shows
-    /// the most messages a run sent, and not their kinds.
+    /// [`World::second`]), to measure which messages make a run long. No
+    /// property reads them, so `false`, the default, keeps none. Runs that
+    /// differ only in those counts then end in the same state, and the
+    /// check shows the most messages a run sent, and not their kinds.
     pub counts: bool,
     /// A run stops once the members sent more than their allowance
     /// ([`WaitsModel::allowance`]), or, if not 0, more than this many
@@ -421,9 +424,18 @@ pub struct WaitsModel {
     /// The group has two voters more, dead from the start and known so
     /// ([`DEAD_VOTERS`]): no member links to them.
     pub dead_voters: bool,
+    /// Who reaches whom over [`links`](Self::links), worked out once. Leave
+    /// it as it is.
+    pub reach: links::Reach,
 }
 
 impl WaitsModel {
+    /// The voters of the group, those that live and those dead from the
+    /// start with [`dead_voters`](Self::dead_voters).
+    fn voter_count(&self) -> usize {
+        VOTERS.len() + DEAD_VOTERS.iter().filter(|_| self.dead_voters).count()
+    }
+
     fn config(&self) -> HoldConfig {
         let dead = DEAD_VOTERS.iter().filter(|_| self.dead_voters);
         HoldConfig::new(VOTERS.iter().chain(dead).copied())
@@ -461,9 +473,8 @@ impl WaitsModel {
     /// proves (protocol section 7.5, attempts per event). 3 × 27 = 81 with
     /// 3 voters, all live; 3 × 35 = 105 with 2 more, dead.
     pub fn per_event(&self) -> u32 {
-        let n = self.config().voters().len() as u32;
-        let dead = DEAD_VOTERS.iter().filter(|_| self.dead_voters).count() as u32;
-        let live = n - dead;
+        let n = self.voter_count() as u32;
+        let live = VOTERS.len() as u32;
         let candidates = CANDIDATES.len() as u32;
         candidates * per_attempt(n, live, candidates)
     }
