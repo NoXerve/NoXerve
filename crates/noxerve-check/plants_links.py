@@ -4,7 +4,7 @@ events, and the closes of relayed streams that must not be lost. Each
 entry names the file, the text there, and the text that plants the
 bug."""
 
-from plants_paths import PLACEMENT, RUNTIME, on
+from plants_paths import NET, PLACEMENT, RUNTIME, on
 
 # Links: a peer whose send finds the link closed reads what is left, and a
 # refusal there is its answer (docs/protocol.md, section 9.7).
@@ -246,6 +246,19 @@ PLANTS |= {
             RUNTIME + "mesh/leave.rs",
             '        self.pool.lock().expect("pool lock").clear();\n',
             f'        if !{on("keeps-pooled-links-past-the-end")} {{ self.pool.lock().expect("pool lock").clear(); }}\n',
+        )
+    ],
+}
+
+# A QUIC connection whose abort closes nothing, so a send that waits for room
+# waits on, and the peer is never told (crates/noxerve-net/src/lib.rs,
+# `Connection::abort`).
+PLANTS |= {
+    "quic-abort-closes-nothing": [
+        (
+            NET + "quic.rs",
+            "    fn abort(&self) {\n        self.conn.close(",
+            f"    fn abort(&self) {{\n        if {on('quic-abort-closes-nothing')} {{ return; }}\n        self.conn.close(",
         )
     ],
 }

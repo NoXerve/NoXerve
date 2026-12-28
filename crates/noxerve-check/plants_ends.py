@@ -4,10 +4,13 @@ whose task is dropped before it ends, and the functions of a worker's
 callables dropped under their own lock, a run of the simulated world that
 goes on past the bound of its trace, and two waits of a worker that leaves
 that would end on nothing, a link with no member that waits for a verdict
-and a goodbye that outlives its failed dials, and a sink of the jobs
+and a goodbye that outlives its failed dials, a sink of the jobs
 challenge that wakes nobody, so that its test, which waits on that news
-and looks at no clock, gives up. Each check runs through fails.sh, so
-that a plant that does not build fails as itself and not as found.
+and looks at no clock, gives up, and the end of a run of an effect key
+that tells no worker whose copy of the call waits for it, so that the
+copy, whose deadline is past the guard of its test, hangs there. Each check runs
+through fails.sh, so that a plant that does not build fails as itself and
+not as found.
 """
 
 from plants_paths import FAILS
@@ -99,6 +102,13 @@ PLANTS = {
             "        }\n",
         )
     ],
+    "effect-done-unsent": [
+        (
+            RUNTIME + "effects.rs",
+            "        for (to, key) in waiting {\n",
+            f"        for (to, key) in waiting.into_iter().filter(|_| !{on('effect-done-unsent')}) {{\n",
+        )
+    ],
 }
 
 TESTS = {}
@@ -125,4 +135,7 @@ CHECKS = {
     "sim::trace::tests::a_run_whose_test_goes_on_fails_at_the_bound_of_its_trace -- --exact",
     "sink-wakes-nobody": FAILS
     + "-p noxerve-example-challenges --test jobs every_job_is_done_once_in_effect -- --exact",
+    "effect-done-unsent": FAILS
+    + "-p noxerve-runtime --lib "
+    "effects::tests::a_copy_on_another_worker_is_woken_by_the_end_of_the_run -- --exact",
 }
