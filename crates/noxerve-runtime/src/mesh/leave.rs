@@ -184,7 +184,12 @@ impl Mesh {
 
     /// Waits until each link has taken the frames queued on it, or closed,
     /// or membership declared its peer dead or gone: then it cuts the link,
-    /// whose send may wait for a peer that takes nothing. Meanwhile
+    /// whose send may wait for a peer that takes nothing. A link with no
+    /// member, such as a client's or one whose hello has not come, has no
+    /// verdict to wait for, so the wait for it ends once its hello has
+    /// ended, either way, and [`Mesh::end`] closes or cuts it with the
+    /// others.
+    /// Meanwhile
     /// membership, which left, watches the members whose links
     /// still hold frames for them, and only those: a peer that stopped, and
     /// takes no frame, ends the wait with its verdict. However slow a peer
@@ -210,8 +215,10 @@ impl Mesh {
             self.driver.spawn(async move {
                 tokio::select! {
                     () = link.written() => {}
+                    () = link.gone() => {}
                     // Its send may wait for a peer that takes nothing.
                     () = mesh.verdict_on(member) => link.conn.abort(),
+                    () = link.hello_ended(), if member.is_none() => {}
                 }
                 let _ = ended.send(member);
             });
@@ -361,6 +368,13 @@ impl Link {
         if self.out.send(mark).is_ok() {
             let _ = taken.await;
         }
+    }
+
+    /// Ends once this side has decided on the peer's hello, admitted or
+    /// refused, or at once if it has.
+    pub(super) async fn hello_ended(&self) {
+        let mut greeted = self.greeted.subscribe();
+        let _ = greeted.wait_for(Option::is_some).await;
     }
 
     /// Closes the link once the peer has every frame queued on it, or

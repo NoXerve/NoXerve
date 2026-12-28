@@ -168,6 +168,28 @@ impl World {
         });
     }
 
+    /// From now on a frame that machine `a` sends to machine `b` waits to
+    /// be sent, as on a link whose peer takes nothing, until its link
+    /// closes or breaks. Nothing undoes it.
+    pub(crate) fn hold_sends(&self, a: u64, b: u64) {
+        self.lock().held_ways.insert((a, b));
+    }
+
+    /// Waits until a frame from machine `a` to machine `b` waits to be
+    /// sent ([`World::hold_sends`]).
+    pub(crate) async fn until_held(&self, a: u64, b: u64) {
+        loop {
+            let news = self.lock().waiting.1.clone();
+            let changed = news.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.lock().waiting.0.get(&(a, b)).is_some_and(|&n| n > 0) {
+                return;
+            }
+            changed.await;
+        }
+    }
+
     /// From now on a link opened across a cut is refused at once, as a
     /// proxy in front of each worker refuses it, rather than left
     /// unanswered until the driver gives up.

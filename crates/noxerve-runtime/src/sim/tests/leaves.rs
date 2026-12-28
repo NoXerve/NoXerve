@@ -326,3 +326,61 @@ async fn wait_for(
         }
     }
 }
+
+/// A worker leaves while a link with no member holds a frame that its peer
+/// does not take: a client that says hello and then reads nothing, so that
+/// the worker's own hello waits to be sent. Nothing will ever pass a
+/// verdict on that link, and the worker still ends.
+#[test]
+fn a_link_with_no_member_that_takes_nothing_holds_no_leave_up() {
+    let world = World::new(1);
+    let group = Group::new(1, &world);
+    world.run(async move {
+        let world = group.world.clone();
+        group.start(1).await;
+        group.start(2).await;
+        group.whole().await;
+        let client = world.home(4, &World::key(4));
+        world.hold_sends(1, 4);
+        let addr: LinkAddr = "quic://127.0.0.1:1".parse().unwrap();
+        let conn = client.driver().dial(&addr).await.ok().unwrap();
+        let hello = crate::wire::Hello {
+            version: crate::wire::VERSION,
+            service: None,
+            digest: None,
+            listen: None,
+            incarnation: None,
+            credential: Vec::new(),
+            proof: Vec::new(),
+            detail: BTreeMap::new(),
+            asks: None,
+        };
+        let hello = crate::wire::encode(&crate::wire::Frame::Hello(hello)).unwrap();
+        conn.send(hello).await.unwrap();
+        // The worker answers with its own hello, which waits.
+        world.until_held(1, 4).await;
+        assert!(group.stop(1).await.is_some());
+        drop(conn);
+    });
+}
+
+/// A worker cut off from every other leaves once its links have broken: its
+/// goodbye has no link and no relay to go by, and ends with the dials that
+/// fail, so the worker ends.
+#[test]
+fn a_worker_cut_off_from_every_other_leaves() {
+    let world = World::new(1);
+    let group = Group::new(1, &world);
+    world.run(async move {
+        let world = group.world.clone();
+        for machine in 1..=3 {
+            group.start(machine).await;
+        }
+        group.whole().await;
+        for machine in 2..=3 {
+            world.cut(1, machine);
+        }
+        world.sleep(BREAK + millis(100)).await;
+        assert!(group.stop(1).await.is_some());
+    });
+}

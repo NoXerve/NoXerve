@@ -64,6 +64,47 @@ impl End {
     }
 }
 
+impl End {
+    /// Waits while the way this end sends on is held
+    /// ([`World::hold_sends`]), as a send waits for a peer that takes
+    /// nothing, until the link closes or breaks. It draws nothing from the
+    /// seed, so a world that holds no way runs as it did before, and a
+    /// send on a link that has closed fails where it did.
+    async fn unheld(&self) {
+        let mut counted = None;
+        loop {
+            let moved = self.world.lock().pipes[&self.out].moved.clone();
+            let changed = moved.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let news = {
+                let mut s = self.world.lock();
+                let pipe = &s.pipes[&self.out];
+                let (over, ends) = (pipe.ended || pipe.broken, pipe.ends);
+                if over || !s.held_ways.contains(&ends) {
+                    break;
+                }
+                if counted.is_some() {
+                    None
+                } else {
+                    counted = Some(ends);
+                    *s.waiting.0.entry(ends).or_default() += 1;
+                    Some(s.waiting.1.clone())
+                }
+            };
+            if let Some(news) = news {
+                news.notify_waiters();
+            }
+            changed.await;
+        }
+        if let Some(ends) = counted
+            && let Some(n) = self.world.lock().waiting.0.get_mut(&ends)
+        {
+            *n -= 1;
+        }
+    }
+}
+
 /// How the frame in `bytes` begins, for a message.
 pub(super) fn head_of(bytes: &[u8]) -> String {
     match wire::decode(bytes) {
@@ -107,6 +148,7 @@ impl Connection for End {
                 max: DEFAULT_MAX_FRAME_SIZE,
             });
         }
+        self.unheld().await;
         // A hold is asked of a frame that goes, with the world free: it
         // may wake a task, and a task's waker takes the world.
         let asked = {

@@ -171,6 +171,12 @@ struct State {
     holds: Option<Holds>,
     /// Someone who looks on, and changes nothing.
     looks: Option<Looks>,
+    /// The ways, from a machine to another, whose frames wait to be sent
+    /// ([`World::hold_sends`]).
+    held_ways: BTreeSet<(u64, u64)>,
+    /// How many sends wait on each of those, and news of a send that
+    /// begins to.
+    waiting: (BTreeMap<(u64, u64), usize>, Arc<Notify>),
     /// The machine each home runs on.
     machines: BTreeMap<u64, u64>,
     /// The files on each machine.
@@ -316,6 +322,8 @@ impl World {
                 stalls: BTreeSet::new(),
                 holds: None,
                 looks: None,
+                held_ways: BTreeSet::new(),
+                waiting: (BTreeMap::new(), Arc::new(Notify::new())),
                 machines: BTreeMap::from([(TEST, TEST)]),
                 files: BTreeMap::new(),
                 disk: Duration::from_millis(5),
