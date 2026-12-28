@@ -733,15 +733,17 @@ fn relayed(mesh: &Arc<Mesh>, peer: PeerId, opened: bool) -> (Arc<Fed>, Sender) {
     link_via(mesh, peer, hello_of(1), (opened, Some(hop)))
 }
 
-/// A relayed link of a start that an open direct link serves takes the
-/// place, as the newest; the direct one is asked to echo at once, and once
+/// A relayed link the peer opened, of a start that an open direct link
+/// serves, takes the place, as the newest (a worker's own relayed link
+/// never does: docs/protocol.md, section 9.8); the direct one is asked to
+/// echo at once, and once
 /// it answers, which shows it carries frames both ways, it takes the place
 /// back. The relayed link is then the replaced one.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_direct_link_that_echoes_takes_its_place_back_from_a_relayed_one() {
     let (mesh, _jobs, peer, worker) = member();
     let (direct, fed, tx) = served(&mesh, peer).await;
-    let (relayed_fed, relayed_tx) = relayed(&mesh, peer, true);
+    let (relayed_fed, relayed_tx) = relayed(&mesh, peer, false);
     round_trip(&relayed_fed, &relayed_tx, 5).await;
     let relayed = serving(&mesh, worker).filter(|&id| id != direct);
     assert!(relayed.is_some(), "the relayed link took no place");
@@ -764,21 +766,23 @@ async fn a_direct_link_that_echoes_takes_its_place_back_from_a_relayed_one() {
 /// replaced drains, and the direct one serves once it echoes.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_direct_link_keeps_its_way_back_when_relayed_links_replace_each_other() {
-    // The peer has the smaller ID: its relayed link wins over this one's.
+    // This worker has the smaller ID: its relayed link wins over the
+    // peer's, which came first, as a worker's own relayed link takes no
+    // open direct link's place.
     let (mesh, _jobs, peer, worker) = loop {
         let m = member();
-        if m.2 < m.0.key.peer_id() {
+        if m.0.key.peer_id() < m.2 {
             break m;
         }
     };
     let (direct, fed, tx) = served(&mesh, peer).await;
-    let (first_fed, first_tx) = relayed(&mesh, peer, true);
+    let (first_fed, first_tx) = relayed(&mesh, peer, false);
     round_trip(&first_fed, &first_tx, 5).await;
     let first = serving(&mesh, worker).filter(|&id| id != direct);
     round_trip(&fed, &tx, 6).await;
     let asked = asked(&fed);
     assert_eq!(asked.len(), 1, "the direct link was not asked to echo");
-    let (second_fed, second_tx) = relayed(&mesh, peer, false);
+    let (second_fed, second_tx) = relayed(&mesh, peer, true);
     round_trip(&second_fed, &second_tx, 7).await;
     let second = serving(&mesh, worker);
     assert!(

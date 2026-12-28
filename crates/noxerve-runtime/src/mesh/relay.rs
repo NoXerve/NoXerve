@@ -623,27 +623,30 @@ impl Mesh {
             );
             return self.relayed_link(id, direct).await;
         }
-        let (tell, dialled) = tokio::sync::oneshot::channel();
+        // The dial ends with the caller's wait, as any dial does, unless a
+        // relayed link carried the frame first: then it runs to its own end
+        // apart.
         let mesh = self.clone();
-        self.driver.spawn(async move {
-            let _ = tell.send(mesh.dial_member(id).await);
-        });
-        tokio::pin!(dialled);
+        let mut dialled = Box::pin(async move { mesh.dial_member(id).await });
         let relayed = self.relayed_once_known(id);
         tokio::pin!(relayed);
-        let stopped = || Failure::new(FailureKind::Unavailable, "stopped");
         tokio::select! {
-            got = &mut dialled => match got.unwrap_or_else(|_| Err(stopped())) {
+            got = &mut dialled => match got {
                 Ok(link) => Ok(link),
                 Err(failure) if failure.kind == FailureKind::NotFound => Err(failure),
                 // The relayed open under way, if one is, or a new one.
                 Err(failure) => self.relayed_link(id, failure).await,
             },
-            // No relay took it: the dial decides, and a relayed open
-            // follows a failed dial as it always has.
             got = &mut relayed => match got {
-                Ok(link) => Ok(link),
-                Err(_) => match dialled.await.unwrap_or_else(|_| Err(stopped())) {
+                Ok(link) => {
+                    self.driver.spawn(async move {
+                        let _ = dialled.await;
+                    });
+                    Ok(link)
+                }
+                // No relay took it: the dial decides, and a relayed open
+                // follows a failed dial as it always has.
+                Err(_) => match dialled.await {
                     Ok(link) => Ok(link),
                     Err(failure) if failure.kind == FailureKind::NotFound => Err(failure),
                     Err(failure) => self.relayed_link(id, failure).await,
@@ -669,14 +672,16 @@ impl Mesh {
     }
 
     /// A relayed open to member `id` beside a direct dial under way: it
-    /// starts once a relay path to `id` is known, looking again on each
-    /// step of this worker, as membership's news and links come.
+    /// starts once a relay path to `id` is known through a link this worker
+    /// holds, so that it dials nobody to begin, looking again on each step
+    /// of this worker, as membership's news and links come.
     async fn relayed_once_known(self: &Arc<Self>, id: WorkerId) -> Result<Arc<Link>, Failure> {
         loop {
             let stepped = self.stepped.notified();
             tokio::pin!(stepped);
             stepped.as_mut().enable();
-            if !self.relay_candidates(id, &[], self.hop_limit()).is_empty() {
+            let candidates = self.relay_candidates(id, &[], self.hop_limit());
+            if candidates.iter().any(|c| !c.dial) {
                 let dialling = Failure::new(
                     FailureKind::Unavailable,
                     format!("a direct link to worker {id} is being dialled"),
@@ -1022,7 +1027,11 @@ impl Mesh {
     /// either (docs/protocol.md, section 9.8).
     pub(super) fn direct_to_yield_to(&self, to: WorkerId) -> Option<Arc<Link>> {
         let open = self.pool.lock().expect("pool lock").open(to);
+        // One to a start that a newer one passes leads nowhere.
+        let current =
+            |d: &Arc<Link>| (d.incarnation()).is_none_or(|i| self.starts.passing(to, i).is_none());
         open.filter(|d| !d.relayed && !d.drain.closing())
+            .filter(current)
     }
 
     /// Registers this worker as the end of stream `key` on `link`, with
