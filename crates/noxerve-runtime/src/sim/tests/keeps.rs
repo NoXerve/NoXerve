@@ -180,6 +180,12 @@ fn a_holder_cut_off_before_the_next_caught_up_holds_succession_up_until_it_is_ba
             .collect();
         let dead = || others.iter().all(|w| !w.view().contains(holder_id));
         group.until("the holder is out of every view", dead).await;
+        // An answer of the holder that was on its way when the links broke
+        // may still end the catch-up: then the seed tests nothing here.
+        assert!(
+            next_worker.is_catching_up(),
+            "seed {seed}: the next worker caught up after the cut, on an answer sent before it"
+        );
         let tried = next.try_acquire().await;
         assert!(
             matches!(tried, Err(HoldError::CatchingUp)),
