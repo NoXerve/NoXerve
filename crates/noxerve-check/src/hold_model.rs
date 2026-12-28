@@ -67,6 +67,14 @@
 //!   candidate's round, a fault, a change of wish or view, a handover, a
 //!   write; calm is one more for each candidate and voter that it brings
 //!   back in reach.
+//! - **Rounds without end.** In every world, a round that handles more
+//!   messages than the allowance of every event of the run so far,
+//!   `(1 + E) × c × a`, ends the run as a flood. The bound held in every
+//!   run explored. A round that never ends breaks it, and shows as a
+//!   counterexample where a search would otherwise follow it for ever.
+//!   It cannot see a livelock that spans rounds, which the `leads_to`
+//!   properties cover after calm. The allowance above is stricter, round
+//!   by round, and holds only in the worlds it is checked in.
 //! - **Crashes.** Between rounds, a voter can crash, keeping only its
 //!   [`VoterDurable`], and come back through [`HoldVoter::from_durable`]; a
 //!   candidate can crash and start again at once in a new incarnation.
@@ -392,10 +400,15 @@ pub struct World {
     pub unwanted: u8,
     /// Changes of wish left.
     wishes: u8,
-    /// With the allowance, the messages handled in this round so far, and
-    /// the events of this round.
+    /// The messages handled in this round so far, and, with the
+    /// allowance, the events of this round.
     steps: u16,
     events: u16,
+    /// The events of the run so far.
+    spent: u16,
+    /// A round handled more messages than the allowance of every event
+    /// of the run so far.
+    pub flood: bool,
     /// A round handled more messages than its allowance.
     pub storm: bool,
 }
@@ -591,19 +604,32 @@ impl HoldModel {
     /// message, anything else an event (see the module's allowance).
     fn count(&self, w: &mut World, action: &Action) {
         let c = self.candidates.len() as u32;
-        match action {
-            Action::Deliver(_) => w.steps = w.steps.saturating_add(1),
+        let event = match action {
+            Action::Deliver(_) => {
+                w.steps = w.steps.saturating_add(1);
+                false
+            }
             // A copy is a message more, and its fault an event.
             Action::Duplicate(_) => {
                 w.steps = w.steps.saturating_add(1);
-                w.events = w.events.saturating_add(1);
+                true
             }
             // A new round starts its count afresh (see `new_round`).
             Action::Round | Action::Calm => return,
-            _ => w.events = w.events.saturating_add(1),
+            _ => true,
+        };
+        if event {
+            w.spent = w.spent.saturating_add(1);
+            if self.allowance {
+                w.events = w.events.saturating_add(1);
+            }
         }
-        let allowed = (1 + u32::from(w.events)) * c * self.per_attempt();
-        w.storm |= u32::from(w.steps) > allowed;
+        let run = (1 + u32::from(w.spent)) * c * self.per_attempt();
+        w.flood |= u32::from(w.steps) > run;
+        if self.allowance {
+            let allowed = (1 + u32::from(w.events)) * c * self.per_attempt();
+            w.storm |= u32::from(w.steps) > allowed;
+        }
     }
 
     fn voter_index(&self, id: WorkerId) -> Option<usize> {
@@ -846,6 +872,7 @@ impl HoldModel {
                             token,
                             certificate,
                             back,
+                            failed,
                             ..
                         },
                     ) => PeerMessage::TakeOver {
@@ -853,6 +880,7 @@ impl HoldModel {
                         certificate,
                         version: 0,
                         back,
+                        failed,
                     },
                     (_, m) => m,
                 };
@@ -997,6 +1025,8 @@ impl Model for HoldModel {
             wishes: self.wishes,
             steps: 0,
             events: 0,
+            spent: 0,
+            flood: false,
             storm: false,
         }]
         .into_iter()
@@ -1014,7 +1044,7 @@ impl Model for HoldModel {
     }
 
     fn actions(&self, w: &World, actions: &mut Vec<Action>) {
-        if w.storm {
+        if w.storm || w.flood {
             return;
         }
         let faulty = !w.calm && w.faults > 0;
@@ -1119,9 +1149,7 @@ impl Model for HoldModel {
 
     fn next_state(&self, w: &World, action: Action) -> Option<World> {
         let mut w = w.clone();
-        if self.allowance {
-            self.count(&mut w, &action);
-        }
+        self.count(&mut w, &action);
         match action {
             Action::Round => self.new_round(&mut w),
             Action::Calm => {
@@ -1130,7 +1158,11 @@ impl Model for HoldModel {
                 // Calm, and each candidate's news of every voter back.
                 let c = self.candidates.len();
                 let back = 1 + c * (self.voters().len() + 1);
-                w.events = u16::try_from(back).unwrap_or(u16::MAX);
+                let back = u16::try_from(back).unwrap_or(u16::MAX);
+                w.spent = w.spent.saturating_add(back);
+                if self.allowance {
+                    w.events = back;
+                }
                 w.calm_from = w.voters.iter().map(|v| v.durable().highest).max();
                 // Membership is right from now on: every voter is up and
                 // knows every candidate alive, in its current lifetime.
@@ -1383,6 +1415,10 @@ impl Model for HoldModel {
             Property::always(
                 "each round's messages stay within the allowance",
                 |_, w: &World| !w.storm,
+            ),
+            Property::always(
+                "no round handles more than the allowance of the run's events",
+                |_, w: &World| !w.flood,
             ),
             Property::always(
                 "two certificates for one epoch convict the liar alone",

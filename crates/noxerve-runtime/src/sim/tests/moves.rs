@@ -213,6 +213,7 @@ fn a_late_word_to_ask_for_the_hold_changes_nothing() {
             certificate: None,
             version: 0,
             back: false,
+            failed: true,
         };
         let message = HoldMessage::Peer {
             voters: Vec::new(),

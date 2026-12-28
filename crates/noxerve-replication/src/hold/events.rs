@@ -29,8 +29,9 @@ pub enum PeerMessage {
         claims: bool,
     },
     /// To a successor, from the former holder: with a certificate, "you
-    /// hold this epoch"; without one, the handover did not gather a
-    /// quorum: "ask now".
+    /// hold this epoch"; without one and with `failed`, the handover did
+    /// not gather a quorum, "ask now"; without either, to a member whose
+    /// claim the sender does not take, no handover comes.
     TakeOver {
         /// The epoch after the one the sender held: the successor's, if a
         /// quorum voted for it.
@@ -43,6 +44,11 @@ pub enum PeerMessage {
         /// It answers the receiver's [`Back`](Self::Back): a receiver that
         /// no longer wants the hold lets it go.
         back: bool,
+        /// The handover to the receiver did not gather a quorum, the sender
+        /// releases the epoch it held instead, and the receiver asks.
+        /// Without it, a take-over without a certificate says only that no
+        /// handover comes, and starts nothing.
+        failed: bool,
     },
     /// To a member that claimed the sender's hold, from a member that does
     /// not hold: "my release of `token` found no way to `voter`, which

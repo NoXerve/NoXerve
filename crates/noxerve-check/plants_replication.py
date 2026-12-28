@@ -682,6 +682,109 @@ PLANTS = {
             f"        self.stalled = stalled && !{on('retries-a-refused-attempt-at-once')};\n",
         )
     ],
+    # A word that no handover comes starts the attempt under way anew. The
+    # voters name its sender again, the member tells it again, and it
+    # answers the same, for as long as its release is late.
+    "asks-again-on-no-handover": [
+        (
+            HOLD,
+            "                if !failed {\n",
+            f"                if !failed && !{on('asks-again-on-no-handover')} {{\n",
+        )
+    ],
+    # A waiting member tells a member again of an epoch that member said
+    # no handover comes of, which only brings the same word back.
+    "tells-again-after-no-handover": [
+        (
+            HOLD,
+            "        self.backs(held_by, heard)\n",
+            f"        self.backs(held_by, heard.filter(|_| !{on('tells-again-after-no-handover')}))\n",
+        )
+    ],
+    # A holder that hands the hold over tells the successor that claims it
+    # meanwhile that no handover comes, though the handover is under way.
+    "tells-its-successor-no-handover": [
+        (
+            HOLD,
+            "                            } if s == successor => Vec::new(),\n",
+            f"                            }} if s == successor && !{on('tells-its-successor-no-handover')} => Vec::new(),\n",
+        )
+    ],
+    # A voter that said yes to a member, and comes to hold for another,
+    # tells the member nothing unless it ranks before the holder, which
+    # counts the yes and asks for a grant that cannot win.
+    "tells-no-member-its-yes-is-void": [
+        (
+            WAIT,
+            "(self.ranks_before(w, holder) || unnamed(&w))",
+            f"(self.ranks_before(w, holder) || (unnamed(&w) && !{on('tells-no-member-its-yes-is-void')}))",
+        )
+    ],
+    # A candidate that a voter which said yes tells another holds keeps
+    # counting the yes.
+    "keeps-a-yes-taken-back": [
+        (
+            HOLD,
+            "        if unnamed {\n",
+            f"        if unnamed && !{on('keeps-a-yes-taken-back')} {{\n",
+        )
+    ],
+    # A voter that a member's word counted out stays out while it names
+    # that member, even at a newer epoch than the word. Every attempt of a
+    # member that waits on such voters then stalls at once and asks anew at
+    # each heartbeat.
+    "counts-out-a-voter-the-member-holds-again": [
+        (
+            UNRELEASED,
+            "kept.is_none_or(|t| highest <= t)",
+            f"(kept.is_none_or(|t| highest <= t) || {on('counts-out-a-voter-the-member-holds-again')})",
+        )
+    ],
+    # A candidate that a voter which said yes tells another holds records
+    # nothing more of that answer. The holder, named by no other voter,
+    # never hears that the candidate is back, and holds on while the
+    # candidate waits at that voter.
+    "takes-in-nothing-of-a-yes-taken-back": [
+        (
+            HOLD,
+            "            round.yes.remove(&from);\n        }\n",
+            "            round.yes.remove(&from);\n"
+            f"            if {on('takes-in-nothing-of-a-yes-taken-back')} {{\n"
+            "                round.waits.insert(from);\n                return Vec::new();\n            }\n"
+            "        }\n",
+        )
+    ],
+    # A candidate that voids a yes on a `held` answer of no newer epoch
+    # asks that voter nothing more. If the answer came after the yes sent
+    # after it, the voter names the candidate and grants nobody else, and
+    # the candidate waits for an answer that never comes.
+    # A candidate that takes in an answer to its pre-vote older than one
+    # heard from that voter in the round counts a yes the voter took back,
+    # and moves the voter's naming back to a holder it named before.
+    "counts-a-stale-answer": [
+        (
+            HOLD,
+            "        if self.stale(from, &signed.reply) {\n",
+            f"        if self.stale(from, &signed.reply) && !{on('counts-a-stale-answer')} {{\n",
+        )
+    ],
+    # A candidate that voids a yes on a `held` answer naming itself takes
+    # a voter that holds for it for one that took its yes back, and asks
+    # it again for nothing.
+    "voids-a-yes-on-a-held-of-itself": [
+        (
+            HOLD,
+            "                } if holder != me\n",
+            f"                }} if holder != me || {on('voids-a-yes-on-a-held-of-itself')}\n",
+        )
+    ],
+    "asks-no-voter-again-on-a-late-held": [
+        (
+            HOLD,
+            "        if ask_again\n",
+            f"        if ask_again && !{on('asks-no-voter-again-on-a-late-held')}\n",
+        )
+    ],
     # A release with `waits` older than a pre-vote the voter answered and
     # kept nowhere names its member all the same: one that then gave up is
     # named for good, and the waiters behind it never hold.
@@ -699,8 +802,8 @@ PLANTS = {
     "forgets-a-waiter-told-behind": [
         (
             WAIT,
-            "                self.waiting.open.remove(&w);\n                self.waiting.send_away(w, round);\n                let reply = HoldReply::PreVote {\n                    round,\n                    refusal: Some(Refusal::Behind {\n",
-            "                self.waiting.open.remove(&w);\n"
+            "                self.waiting.close(&w);\n                self.waiting.send_away(w, round);\n                let reply = HoldReply::PreVote {\n                    round,\n                    refusal: Some(Refusal::Behind {\n",
+            "                self.waiting.close(&w);\n"
             f"                if !{on('forgets-a-waiter-told-behind')} {{\n"
             "                    self.waiting.send_away(w, round);\n                }\n                let reply = HoldReply::PreVote {\n                    round,\n                    refusal: Some(Refusal::Behind {\n",
         )
@@ -808,7 +911,7 @@ PLANTS = {
             "                    Some((n, r, v)) => {\n"
             "                        self.waiting.reopen(n, r, v);\n"
             f"                        if {on('lets-a-replaced-naming-go')} {{\n"
-            "                            self.waiting.open.remove(&n);\n"
+            "                            self.waiting.close(&n);\n"
             "                            self.waiting.let_go(n, r);\n"
             "                        }\n"
             "                    }",

@@ -1172,7 +1172,7 @@ pub enum HoldPeer {
         claims: bool,
     },
     /// "The hold is yours under `token`, by this certificate"; without one,
-    /// "ask now".
+    /// "ask now" with `failed`, and "no handover comes" without it.
     TakeOver {
         /// The epoch after the one the sender held.
         token: HoldToken,
@@ -1185,6 +1185,11 @@ pub enum HoldPeer {
         /// It answers the receiver's `back`.
         #[serde(default, skip_serializing_if = "is_false")]
         back: bool,
+        /// Without a certificate, the handover did not gather a quorum and
+        /// the receiver asks. Left out when false, as in a take-over that
+        /// only tells that no handover comes.
+        #[serde(default, skip_serializing_if = "is_false")]
+        failed: bool,
     },
     /// "My release of `token` found no way to `voter`, which keeps it for
     /// me": to a member that claimed the sender's hold.

@@ -105,13 +105,19 @@ const ONCE: &[(&str, &str, &str, &[u64], u64)] = &[
     ),
 ];
 
-/// Seeds on which the planted missed-grant bug fails liveness mode (a
-/// tenure that starts after healing is lost on a voter's refusal), and the
-/// protocol as it is passes. A voter refuses the confirm of a lifetime it
-/// takes for dead with `dead`, as it refuses its grant. On seeds where the
-/// candidate's lifetime was taken for dead, the confirm no longer reaches
-/// the missed grant, and those seeds do not find the bug.
-const MISSED_GRANT: &[u64] = &[36, 120, 129, 202];
+/// The seeds among which the planted missed-grant bug must fail liveness
+/// mode (a tenure that starts after healing is lost on a voter's refusal)
+/// on at least [`MISSED_GRANT_FOUND`] of them, while the protocol as it is
+/// passes on every one. The bug shows on a few seeds in a hundred, and
+/// which ones moves with any change of the hold's messages: a voter
+/// refuses the confirm of a lifetime it takes for dead with `dead`, as it
+/// refuses its grant, and on seeds where the candidate's lifetime was
+/// taken for dead the confirm no longer reaches the missed grant. So the
+/// test counts over a range, and pins no seed.
+const MISSED_GRANT: std::ops::Range<u64> = 0..200;
+
+/// How many seeds of [`MISSED_GRANT`] at least find the missed grant.
+const MISSED_GRANT_FOUND: usize = 2;
 
 /// Seeds on which nobody held after a heal: a voter, free again, kept
 /// naming the holder's own pre-vote while a better-ranked member that it
@@ -133,6 +139,12 @@ const ASKED_AGAIN_AFTER_AN_ANSWER: &[u64] = &[20811063437];
 /// step; it now refuses such a pre-vote with `dead`.
 const A_VERDICT_ON_AN_OLDER_LIFETIME: &[u64] = &[20808155509];
 
+/// A seed on which nobody held after a heal. A voter refused a candidate
+/// as another member held, and said yes once that member released; the
+/// link brought the refusal after the yes, and the candidate took it for
+/// that yes taken back, while the voter named it and granted nobody else.
+const A_LATE_HELD: &[u64] = &[20815014540];
+
 #[test]
 fn seeds_pass() {
     let seeds: Vec<u64> = (ONCE.iter())
@@ -140,6 +152,7 @@ fn seeds_pass() {
         .chain(NAMED_PAST_A_WAITER.iter().copied())
         .chain(ASKED_AGAIN_AFTER_AN_ANSWER.iter().copied())
         .chain(A_VERDICT_ON_AN_OLDER_LIFETIME.iter().copied())
+        .chain(A_LATE_HELD.iter().copied())
         .chain(bus::seeds(0..64))
         .collect();
     let (mut held, mut settled, mut ops, mut tenures, mut crashes) = (0.0, 0.0, 0, 0, 0);
@@ -295,27 +308,28 @@ fn passes_unplanted(seed: u64) -> bool {
     text.contains(&format!("seed {seed}: passes"))
 }
 
-/// Each seed of [`MISSED_GRANT`] passes, and finds the planted bug. If one
-/// does not any more, the test looks for others, names them, and fails.
+/// Every seed of [`MISSED_GRANT`] passes, and at least
+/// [`MISSED_GRANT_FOUND`] of them find the planted bug.
 #[test]
 fn the_missed_grant_bug_is_found() {
-    let finds = |seed| {
+    let mut found = Vec::new();
+    for seed in MISSED_GRANT {
         let p = Params::for_seed(seed);
+        if let Err(e) = bus::run(p, seed) {
+            panic!("seed {seed}: {e}");
+        }
         let planted = Params {
             mutant: Mutant::MissedGrant,
             ..p
         };
-        bus::run(p, seed).is_ok()
-            && bus::run(planted, seed).is_err_and(|e| e.starts_with("liveness"))
-    };
-    let blind: Vec<u64> = (MISSED_GRANT.iter().copied())
-        .filter(|&s| !finds(s))
-        .collect();
-    if blind.is_empty() {
-        return;
+        if bus::run(planted, seed).is_err_and(|e| e.starts_with("liveness")) {
+            found.push(seed);
+        }
     }
-    let found: Vec<u64> = (0..2_000).filter(|&s| finds(s)).take(4).collect();
-    panic!("seeds {blind:?} do not find the missed grant; these do: {found:?}");
+    assert!(
+        found.len() >= MISSED_GRANT_FOUND,
+        "only seeds {found:?} of {MISSED_GRANT:?} find the missed grant"
+    );
 }
 
 /// A holder that has not learned of a newer epoch may act once the next

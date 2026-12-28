@@ -100,6 +100,7 @@ fn safe_and_live(m: &HoldModel, c: &impl Checker<HoldModel>, what: &str, start: 
         "the sink takes one holder per epoch",
         "the sink takes only certified epochs",
         "no pre-vote goes out of a round withdrawn at its voter",
+        "no round handles more than the allowance of the run's events",
         "once calm, some candidate holds",
         "once calm, no holder is superseded unless declared dead",
     ]
@@ -228,13 +229,17 @@ const SAFETY: &[&str] = &[
     "the sink takes one holder per epoch",
     "the sink takes only certified epochs",
     "each round's messages stay within the allowance",
+    "no round handles more than the allowance of the run's events",
 ];
 
 /// Checks `m` to the end: no safety counterexample, and `sometimes`
-/// reached.
+/// reached. It searches depth first, which visits the same states as
+/// breadth first without a frontier of whole states, as the count of the
+/// messages of each round, which every world keeps, would make that
+/// frontier outgrow a runner's memory with four faults.
 fn safe(m: &HoldModel, sometimes: &'static str) {
     let start = Instant::now();
-    let c = m.clone().checker().threads(threads()).spawn_bfs().join();
+    let c = m.clone().checker().threads(threads()).spawn_dfs().join();
     eprintln!(
         "hold model, liar {:?}, forger {}, {} faults: {} states ({} unique), {:.1?}",
         m.liar,
@@ -256,14 +261,15 @@ fn safe(m: &HoldModel, sometimes: &'static str) {
     assert!(c.discovery(sometimes).is_some(), "never: {sometimes}");
 }
 
-/// Finds a counterexample to `name` in `m`, and prints it.
+/// Finds a counterexample to `name` in `m`, and prints it. It searches
+/// depth first, which keeps no frontier of whole states.
 fn found(m: &HoldModel, name: &'static str, what: &str) {
     let c = m
         .clone()
         .checker()
         .threads(threads())
         .finish_when(HasDiscoveries::AnyOf([name].into()))
-        .spawn_bfs()
+        .spawn_dfs()
         .join();
     let path = c
         .discovery(name)
@@ -336,9 +342,8 @@ fn a_sink_without_certificates_is_found() {
 /// other candidate's, and hand the hold over once, at any moment and to a
 /// successor behind it or not. The hold stays safe and live: a successor
 /// behind the state never acts on a handover, and the hold moves on.
-/// Two faults, also in the nightly run: about 1.5 million states and
-/// 2.2 GB. Three faults reach 16 million states, more memory than a
-/// runner has.
+/// Two faults, also in the nightly run, reach about 5.8 million states
+/// in about two minutes. Three faults need more memory than a runner has.
 #[test]
 fn handovers_are_safe_and_live() {
     let m = HoldModel {

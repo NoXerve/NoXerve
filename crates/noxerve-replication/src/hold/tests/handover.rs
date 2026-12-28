@@ -268,11 +268,6 @@ fn a_contender_keeps_its_epoch_for_a_handover_after_a_back_of_an_older_one() {
         sign(3, 10, pre_vote(r(1), Some(Refusal::Held { holder: 9 }), 1)),
     );
     c.handle(2, sign(2, 10, pre_vote(r(1), None, 1)));
-    // 30 takes epoch 2 at voter 2, which tells 10 so again.
-    c.handle(
-        2,
-        sign(2, 10, pre_vote(r(1), Some(Refusal::Held { holder: 30 }), 2)),
-    );
     let back = PeerMessage::Back {
         rank: 2,
         version: 0,
@@ -281,7 +276,8 @@ fn a_contender_keeps_its_epoch_for_a_handover_after_a_back_of_an_older_one() {
         claims: true,
     };
     c.handle_peer(20, back);
-    let out = c.handle(3, sign(3, 10, pre_vote(r(1), None, 1)));
+    // Voter 3 knows of epoch 2 by now, which 30 took at voter 2 since.
+    let out = c.handle(3, sign(3, 10, pre_vote(r(1), None, 2)));
     assert!(
         out.iter()
             .any(|o| matches!(o, Output::Request(_, HoldRequest::Grant { token: t, .. }) if *t == token(3))),
@@ -362,6 +358,7 @@ fn a_successor_told_of_its_handover_before_the_take_over_claims_it() {
             certificate: Some(certificate),
             version: 0,
             back: false,
+            failed: false,
         },
     );
     assert_eq!(c.holding(), None);
@@ -410,6 +407,7 @@ fn a_late_handover_is_taken_once_enough_voters_answered() {
             certificate: Some(certificate),
             version: 0,
             back: false,
+            failed: false,
         },
     );
     w.run(30, out);
@@ -453,6 +451,7 @@ fn an_attempt_takes_a_late_handover_only_if_no_newer_epoch_exists() {
             certificate: Some(certificate),
             version: 0,
             back: false,
+            failed: false,
         },
     );
     w.cands.insert(30, c);
@@ -506,6 +505,7 @@ fn a_candidate_releasing_an_older_epoch_takes_a_newer_handover() {
             certificate: Some(certificate),
             version: 0,
             back: false,
+            failed: false,
         },
     );
     assert_eq!(c.holding(), Some(next));
@@ -553,6 +553,7 @@ fn a_successor_away_from_its_handover_clears_it_on_back() {
             certificate: Some(late),
             version: 0,
             back: false,
+            failed: false,
         },
     );
     assert_eq!(c30.holding(), None);
@@ -669,6 +670,7 @@ fn a_take_over_needs_a_valid_certificate_for_this_lifetime() {
                 certificate: Some(certificate),
                 version: 0,
                 back: false,
+                failed: false,
             },
         )
     };
@@ -715,4 +717,131 @@ fn a_take_over_needs_a_valid_certificate_for_this_lifetime() {
     assert!(!c.certified(&good));
     take(&mut c, good);
     assert_eq!(c.holding(), None);
+}
+
+/// Member 10, in its second lifetime and first in rank, asks on a `back`
+/// of member 11. Voters 1 and 2 keep epoch 2 for 11, and voter 3 voted
+/// epoch 3 to 10 in a handover from 11 whose take-over has not come. The
+/// attempt waits, and its round is returned.
+fn waiting_on_member_11() -> (HoldCandidate, RoundId) {
+    let mut c = HoldCandidate::new(10, 2, config(), 0);
+    let told = PeerMessage::Back {
+        rank: 1,
+        version: 0,
+        incarnation: 1,
+        token: token(1),
+        claims: true,
+    };
+    let out = c.handle_peer(11, told);
+    let round = match requests(out).get(&1) {
+        Some(HoldRequest::PreVote { round, .. }) => *round,
+        other => panic!("the member asks, not {other:?}"),
+    };
+    let held = |holder, epoch| HoldReply::PreVote {
+        round,
+        refusal: Some(Refusal::Held { holder }),
+        highest: token(epoch),
+    };
+    for v in [1, 2, 3] {
+        c.handle(v, sign(v, 10, held(11, 2)));
+    }
+    c.handle(3, sign(3, 10, held(10, 3)));
+    assert!(c.is_attempting());
+    assert_eq!(c.waits_at().map(|(r, _)| r), Some(round));
+    (c, round)
+}
+
+/// The `back`s that `out` sends to member 11.
+fn backs_to_11(out: &[Output]) -> usize {
+    (out.iter())
+        .filter(|o| matches!(o, Output::Peer(11, PeerMessage::Back { .. })))
+        .count()
+}
+
+/// A member whose attempt waits at voters that keep an epoch for another
+/// member hears from that member that no handover comes, of the very
+/// epoch the voters keep. Its pre-vote waits there for that member's
+/// release, the event the refusals named, and it asks nobody anew. Asked
+/// anew, the voters would name the other member again, this one would
+/// tell it again, and it would answer the same, without end, as a round
+/// of the hold model once did for as long as the release was late. Nor
+/// does the waiting member tell the other of that epoch again in the
+/// round, which would only bring the same word back.
+#[test]
+fn a_word_that_no_handover_comes_starts_nothing() {
+    let (mut c, round) = waiting_on_member_11();
+    assert_eq!(
+        backs_to_11(&c.holder_heard(11)),
+        1,
+        "told again before the word"
+    );
+    let no_handover = PeerMessage::TakeOver {
+        token: token(2),
+        certificate: None,
+        version: 0,
+        back: true,
+        failed: false,
+    };
+    let out = c.handle_peer(11, no_handover);
+    assert!(
+        out.iter()
+            .all(|o| !matches!(o, Output::Request(..) | Output::Withdraw(..))),
+        "the attempt waits, and sends nothing of {out:?}"
+    );
+    assert_eq!(c.waits_at().map(|(r, _)| r), Some(round));
+    assert_eq!(
+        backs_to_11(&c.holder_heard(11)),
+        0,
+        "not told again after the word"
+    );
+}
+
+/// The same member hears instead that 11's handover to it failed, by a
+/// take-over without a certificate of the epoch after 11's, with `failed`.
+/// Voter 3 voted for that handover and answered the pre-vote that waited
+/// there, so the member asks anew in a round of its own.
+#[test]
+fn a_handover_that_failed_starts_a_new_round() {
+    let (mut c, round) = waiting_on_member_11();
+    let failed = PeerMessage::TakeOver {
+        token: token(3),
+        certificate: None,
+        version: 0,
+        back: true,
+        failed: true,
+    };
+    let out = c.handle_peer(11, failed);
+    assert!(
+        (out.iter()).any(|o| matches!(o, Output::Withdraw(..))),
+        "the old round is withdrawn in {out:?}"
+    );
+    match requests(out).get(&1) {
+        Some(HoldRequest::PreVote { round: asked, .. }) => assert_ne!(*asked, round),
+        other => panic!("the member asks anew, not {other:?}"),
+    }
+}
+
+/// A holder that hands the hold to a member, and hears that member claim
+/// it while the handover round is under way, tells it nothing. The
+/// handover's own take-over, with or without a certificate, follows, and
+/// a word that no handover comes would say otherwise.
+#[test]
+fn a_successor_hears_nothing_while_the_handover_to_it_is_under_way() {
+    let mut w = World::new(&[(10, 0), (20, 1)]);
+    w.rounds(3);
+    let (_, held) = w.holders()[0];
+    let c10 = w.cands.get_mut(&10).unwrap();
+    c10.hand_over(lifetime(20));
+    let claim = PeerMessage::Back {
+        rank: 1,
+        version: 0,
+        incarnation: lifetime(20).incarnation,
+        token: held,
+        claims: true,
+    };
+    let out = c10.handle_peer(20, claim);
+    assert!(
+        !(out.iter()).any(|o| matches!(o, Output::Peer(20, PeerMessage::TakeOver { .. }))),
+        "no word to the successor in {out:?}"
+    );
 }

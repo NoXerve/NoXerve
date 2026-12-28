@@ -415,6 +415,7 @@ fn frames_round_trip() {
                 certificate: Some(certificate()),
                 version: 6,
                 back: true,
+                failed: false,
             },
         },
     }));

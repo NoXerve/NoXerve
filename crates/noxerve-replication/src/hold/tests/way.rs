@@ -95,6 +95,40 @@ fn a_candidate_makes_way_while_a_voter_keeps_an_unreleased_epoch() {
     );
 }
 
+/// As above, 20 says its release of epoch 3 found no way to voter 3, and
+/// 10 makes way. Voter 3 then names 20 at epoch 4, so it keeps epoch 3 no
+/// more, and the word was of that epoch alone. It counts in reach again,
+/// and 10 asks anew.
+#[test]
+fn a_voter_that_names_the_member_at_a_newer_epoch_counts_in_again() {
+    let mut c = HoldCandidate::new(10, 1, config(), 1);
+    let pre_vote = |round, refusal, e| HoldReply::PreVote {
+        round,
+        refusal,
+        highest: token(e),
+    };
+    let held = || Some(Refusal::Held { holder: 20 });
+    c.voters_out_of_reach([1].into());
+    c.resume();
+    c.unreachable(1, r(1));
+    c.handle(2, sign(2, 10, pre_vote(r(1), None, 3)));
+    c.handle(3, sign(3, 10, pre_vote(r(1), held(), 3)));
+    let unreleased = PeerMessage::Unreleased {
+        token: token(3),
+        voter: 3,
+    };
+    c.handle_peer(20, unreleased);
+    assert!(c.is_stalled());
+    let out = c.handle(3, sign(3, 10, pre_vote(r(1), held(), 4)));
+    assert!(c.unreleased().is_empty());
+    assert!(!c.is_stalled());
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, Output::Request(2, HoldRequest::PreVote { .. }))),
+        "{out:?}"
+    );
+}
+
 /// 10 waits for voters 1 and 2, as voter 3 is out of its reach; voter 1
 /// names 20 as holder, and no way takes 10's claim to 20. A closed link
 /// alone changes nothing: 20 may have crashed, and voter 1 frees itself

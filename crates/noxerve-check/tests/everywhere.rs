@@ -14,7 +14,7 @@ use stateright::{Checker, Model};
 
 /// The hash of the event log of seed 7 of the bus over the hold and the
 /// register.
-const BUS: &str = "b0c24a1c96847b577c30cffdade41ce235b88d27c76c22677cedd9ef222a5db6";
+const BUS: &str = "861364fe9eee28380e2c4b28a7ea797b05cf8cceb0cf472e58f64a7aae5b0cfb";
 
 /// The hash of the event log of seed 7 of the bus of calls.
 const CALLS: &str = "4e0e3520498f39255daadd1315ea09866f411da119920c1457582df89a20ca1e";
