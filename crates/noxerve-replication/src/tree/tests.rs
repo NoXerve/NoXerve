@@ -111,7 +111,7 @@ fn a_copy_that_holds_the_set_fetches_nothing() {
 #[test]
 fn a_few_keys_come_in_one_answer() {
     let other = Tree::of(CONTEXT, 0..6u64);
-    let mut own = Tree::new(CONTEXT);
+    let mut own = Tree::<u64>::new(CONTEXT);
     assert_eq!(fetch(&other, &mut own, 8), (1, 1));
     assert_eq!(own, other);
 }
@@ -161,7 +161,7 @@ fn keys_outside_the_range_asked_do_not_check() {
 #[test]
 fn an_answer_about_a_range_not_due_changes_nothing() {
     let other = Tree::of(CONTEXT, 0..30u64);
-    let own = Tree::new(CONTEXT);
+    let own = Tree::<u64>::new(CONTEXT);
     let mut f = Fetch::new(other.digest(), &own).expect("the sets differ");
     let elsewhere = Prefix::ALL.half(1).expect("a bit left");
     assert_eq!(f.take(&own, elsewhere, Part::Keys(vec![1])), Ok(Vec::new()));
@@ -171,7 +171,7 @@ fn an_answer_about_a_range_not_due_changes_nothing() {
 #[test]
 fn asked_again_a_fetch_names_every_range_it_still_needs() {
     let other = Tree::of(CONTEXT, 0..300u64);
-    let own = Tree::new(CONTEXT);
+    let own = Tree::<u64>::new(CONTEXT);
     let mut f = Fetch::new(other.digest(), &own).expect("the sets differ");
     assert_eq!(f.asks().len(), 1);
     assert!(f.asks().is_empty(), "each range is asked about once");
@@ -201,7 +201,7 @@ proptest! {
     /// does, and equals the tree built of that set.
     #[test]
     fn the_tree_is_a_set(changes in prop::collection::vec((any::<bool>(), 0u64..300), 0..600)) {
-        let mut tree = Tree::new(CONTEXT);
+        let mut tree = Tree::<u64>::new(CONTEXT);
         let mut plain = BTreeSet::new();
         for (add, key) in changes {
             if add {
