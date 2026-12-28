@@ -36,6 +36,8 @@ use std::fmt;
 pub use noxerve_credential::SigningKey;
 pub use noxerve_credential::threshold::{KeyRecord, Threshold, TrustRoot};
 use noxerve_credential::verify_signature;
+pub use noxerve_machine::hex;
+use noxerve_machine::unhex;
 
 /// What a signature file starts with.
 pub const SIGNATURE_MAGIC: &[u8; 4] = b"NXS1";
@@ -629,24 +631,12 @@ impl Signable {
     }
 }
 
-/// Lowercase hex.
-pub fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 /// Reads 64 hex digits, with or without a `blake3:` prefix, as a digest
 /// or a public key.
 pub fn from_hex(text: &str) -> Option<[u8; 32]> {
     let text = text.trim();
     let text = text.strip_prefix("blake3:").unwrap_or(text);
-    if text.len() != 64 || !text.is_ascii() {
-        return None;
-    }
-    let mut out = [0; 32];
-    for (i, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).ok()?;
-    }
-    Some(out)
+    unhex(text)?.try_into().ok()
 }
 
 #[cfg(test)]

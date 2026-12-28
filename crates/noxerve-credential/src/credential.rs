@@ -7,6 +7,7 @@ use biscuit_auth::builder::{Algorithm, BlockBuilder, Term};
 use biscuit_auth::datalog::SymbolTable;
 use biscuit_auth::public_keys::PublicKeys;
 use biscuit_auth::{Biscuit, PrivateKey, UnverifiedBiscuit};
+use noxerve_machine::Hex;
 
 use crate::issuance::{Field, fields_in};
 use crate::target::Form;
@@ -145,20 +146,6 @@ impl fmt::Display for CredentialId {
 impl fmt::Debug for CredentialId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "CredentialId({self})")
-    }
-}
-
-struct Hex<'a>(&'a [u8]);
-
-impl fmt::Display for Hex<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
-    }
-}
-
-impl fmt::Debug for Hex<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self, f)
     }
 }
 

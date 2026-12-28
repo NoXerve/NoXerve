@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use biscuit_auth::builder::Algorithm;
 use biscuit_auth::{Biscuit, BlockBuilder, PrivateKey, UnverifiedBiscuit};
 use noxerve_credential::*;
+use noxerve_machine::hex;
 use serde_json::{Value as Json, json};
 
 #[path = "vectors/floors.rs"]
@@ -36,16 +37,8 @@ fn load() -> Json {
     serde_json::from_str(&text).expect("valid JSON")
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 fn unhex(text: &str) -> Vec<u8> {
-    let pairs = text.as_bytes().as_chunks::<2>().0;
-    pairs
-        .iter()
-        .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap())
-        .collect()
+    noxerve_machine::unhex(text).expect("hex")
 }
 
 fn key32(text: &str) -> [u8; 32] {

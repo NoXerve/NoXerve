@@ -7,6 +7,8 @@ use std::str::FromStr;
 use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair};
 
+use noxerve_machine::{Hex, unhex};
+
 /// A worker's peer ID: the BLAKE3 hash of its Ed25519 public key (the 32
 /// raw key bytes).
 ///
@@ -29,10 +31,7 @@ impl PeerId {
 
 impl fmt::Display for PeerId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for byte in self.0 {
-            write!(f, "{byte:02x}")?;
-        }
-        Ok(())
+        fmt::Display::fmt(&Hex(&self.0), f)
     }
 }
 
@@ -47,14 +46,11 @@ impl FromStr for PeerId {
 
     fn from_str(s: &str) -> Result<Self, KeyError> {
         let bad = || KeyError::Invalid("a peer ID is 64 lowercase hexadecimal digits");
-        if s.len() != 64 || !s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
+        if !s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
             return Err(bad());
         }
-        let mut id = [0u8; 32];
-        for (i, byte) in id.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).map_err(|_| bad())?;
-        }
-        Ok(PeerId(id))
+        let id = unhex(s).and_then(|id| id.try_into().ok());
+        id.map(PeerId).ok_or_else(bad)
     }
 }
 

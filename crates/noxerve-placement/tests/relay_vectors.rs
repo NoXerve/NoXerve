@@ -16,6 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+use noxerve_machine::hex;
 use noxerve_placement::relays::{Candidate, Links, order};
 use noxerve_placement::{GroupSalt, View, WorkerId};
 use serde_json::{Value as Json, json};
@@ -154,15 +155,8 @@ fn reference_order(c: &Case) -> Vec<(u64, bool)> {
         .collect()
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 fn unhex(s: &str) -> Vec<u8> {
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-        .collect()
+    noxerve_machine::unhex(s).expect("hex")
 }
 
 fn ids(json: &Json) -> Vec<u64> {

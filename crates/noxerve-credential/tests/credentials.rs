@@ -635,8 +635,7 @@ fn with_third_party_block(block: BlockBuilder) -> Credential {
 /// `ed25519/` and the hex of a public key, as Datalog names a key.
 fn datalog_key(seed: u8) -> String {
     let key = SigningKey::from_seed(&[seed; 32]).public_key();
-    let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
-    format!("ed25519/{hex}")
+    format!("ed25519/{}", noxerve_machine::Hex(&key))
 }
 
 const SCOPES: BlockFeatures = BlockFeatures {

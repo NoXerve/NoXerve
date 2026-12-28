@@ -1,6 +1,6 @@
 [package]
 name = "noxerve-machine"
-description = "The state machine of the NoXerve runtime library: one trait, a step from a state and an input to the next state and its outputs, the determinism law that every state machine obeys, and the seeded generator that every crate shares"
+description = "The state machine of the NoXerve runtime library, one trait for a step from a state and an input to the next state and its outputs, the determinism law that every state machine obeys, and a seeded generator and hexadecimal text for any crate to share"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
