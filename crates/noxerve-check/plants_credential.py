@@ -81,7 +81,7 @@ PLANTS |= {
             "Ok((subject, epoch, issued_epoch(issued)))",
             f"Ok((subject, epoch, if {on('printed-epoch')} {{ token.print_block_source(0).unwrap_or_default()"
             ".lines().filter_map(|l| l.trim().strip_prefix(\"check if epoch($e), $e <= \")?"
-            ".strip_suffix(';')?.parse::<u64>().ok()).min().unwrap_or(u64::MAX) }} "
+            ".strip_suffix(';')?.parse::<u64>().ok()).min().unwrap_or(u64::MAX) } "
             "else { issued_epoch(issued) }))",
         )
     ],
