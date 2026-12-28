@@ -680,7 +680,10 @@ impl Mesh {
 
     /// A direct dial to member `id`, reported to the links machine.
     async fn dial_member(self: &Arc<Self>, id: WorkerId) -> Result<Arc<Link>, Failure> {
-        match self.reach_member(id).await {
+        let reached = self.reach_member(id).await;
+        #[cfg(test)]
+        self.relays.probes.dial_ended(id);
+        match reached {
             Ok(link) => {
                 self.step_links(links::Input::DirectFailed(id, false));
                 Ok(link)

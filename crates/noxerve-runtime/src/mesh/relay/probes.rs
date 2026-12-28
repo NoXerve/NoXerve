@@ -49,6 +49,8 @@ pub(crate) struct Probes {
     /// Each relayed open begun beside a dial: to whom, in which round of
     /// membership the call came, and in which it began.
     begun_beside: Mutex<Vec<(WorkerId, u64, u64)>>,
+    /// To whom each direct dial beside a relayed open ended, opened or not.
+    dials_ended: Mutex<Vec<WorkerId>>,
     /// The workers whose news membership does not hear, as if it came
     /// late, every membership message from one or that names one.
     deaf: Mutex<BTreeSet<WorkerId>>,
@@ -82,6 +84,11 @@ impl Probes {
     pub(super) fn begun_beside(&self, id: WorkerId, called: u64, now: u64) {
         let mut begun = self.begun_beside.lock().expect("probes lock");
         begun.push((id, called, now));
+    }
+
+    /// A direct dial to `id` beside a relayed open ended.
+    pub(super) fn dial_ended(&self, id: WorkerId) {
+        self.dials_ended.lock().expect("probes lock").push(id);
     }
 
     /// This worker holds an open until its view holds the ends.
@@ -296,6 +303,13 @@ impl Mesh {
             .filter(|b| b.0 == id)
             .map(|b| (b.1, b.2))
             .collect()
+    }
+
+    /// How many direct dials to `id` beside a relayed open ended so far,
+    /// opened or not (tests only).
+    pub(crate) fn dials_ended(&self, id: WorkerId) -> usize {
+        let ended = self.relays.probes.dials_ended.lock().expect("probes lock");
+        ended.iter().filter(|&&w| w == id).count()
     }
 
     /// Whether a relayed open to member `id` is under way (tests only).
