@@ -151,7 +151,7 @@ async fn a_dial_that_hangs_holds_up_no_path_a_worker_holds() {
 }
 
 /// Calls S to D, whose dial hangs, with R between them as the relay, and
-/// gives each relayed open S began beside a dial to D since the link S
+/// gives each relayed open S began beside a dial to D since the links S
 /// held to D closed, as the round of membership of its call and that in
 /// which the open began. S still dials D when the call is made, so the
 /// dial hangs beside it. The call ends by relay within the round after
@@ -160,7 +160,9 @@ async fn a_dial_that_hangs_holds_up_no_path_a_worker_holds() {
 async fn call_past_a_hung_dial(s: &Member, d: &Member) -> Vec<(u64, u64)> {
     let (mesh, to) = (s.worker.mesh(), d.worker.id());
     let before = mesh.begun_beside(to).len();
-    if let Some(early) = pooled(s, d) {
+    // Every link S holds to D closes, pooled or not, so that the call
+    // finds none open.
+    while let Some(early) = pooled(s, d).or_else(|| mesh.serving_link(to)) {
         early.conn.close().await;
         early.gone().await;
     }
