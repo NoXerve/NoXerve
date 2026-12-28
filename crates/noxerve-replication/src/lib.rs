@@ -18,6 +18,9 @@
 //!   fenced by epochs, succession by placement and planned handover.
 //! - [`reconcile`]: coordination-free. Two copies of any content kept by
 //!   name find where they differ, and send only that, in pieces.
+//! - [`tree`]: a set of keys with a digest that each key changes in
+//!   `O(log n)`, and by which two copies find, range by range, the keys
+//!   one lacks.
 //! - [`watch`]: read-only replicas of a projection of `map` or `log`
 //!   state, fed by optimal deltas from any replica, with portable cursors.
 //!
@@ -61,6 +64,7 @@ pub mod reconcile;
 pub mod register;
 pub mod sets;
 pub mod spread;
+pub mod tree;
 pub mod watch;
 pub mod zset;
 
