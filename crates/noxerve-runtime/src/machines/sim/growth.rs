@@ -887,13 +887,16 @@ fn an_attempt_asks_the_voters_of_the_set_its_worker_uses_now() {
 /// asker was found only so, as a set of one its member placed without the
 /// workers that had asked it, until the shape asked that the member placed
 /// it over every worker it knew of. Breaking the rule for crashes is not
-/// here: its test finds it only as item 26, in seed 8457.
+/// here: its test finds it only as item 26, in seed 8457. Joiners that do
+/// not hear of each other split as the sweep counts in about one seed in
+/// 100,000 (3 of the first 295,000, searched December 2026), and as item
+/// 26 more often.
 #[test]
 fn plants_are_found_as_the_nightly_sweep_counts() {
     let cases = [
         (Plant::SkipCatchUp, 3, 16..17, true),
         (Plant::ForgetAsker, 3, 1_504..1_505, true),
-        (Plant::NameNobody, 3, 104_017..104_018, true),
+        (Plant::NameNobody, 3, 164_662..164_663, true),
         (Plant::StaleAttempt, 3, 13..14, true),
     ];
     for (plant, n, seeds, crashes) in cases {
@@ -914,30 +917,31 @@ fn plants_are_found_as_the_nightly_sweep_counts() {
 
 /// Plants that only `growth_counts` ran, which asserts nothing: a worker
 /// that advertises its voter's pin before a majority granted it leaves a
-/// worker of seed 9025 of five asking that set untold, where without the
-/// bug it is told (one of 10,000 seeds searched when pinned, December
-/// 2026, since a refusal for an epoch names the set; the scripted tests
+/// worker of seed 49355 of five asking that set untold, where without the
+/// bug it is told (2 of the first 110,000 seeds, searched December 2026,
+/// since a refusal for an epoch names the set; the scripted tests
 /// of `votes` show it directly, and a move into the set of another
 /// lineage, which the sweep no longer reaches). A voter that keeps a first
 /// pin a majority of its set refused leaves a worker of seed 1114 of four
 /// waiting untold, where without the bug every program is told (8 of the
 /// first 8,820 seeds, searched December 2026).
 /// A start that has not caught up and asks only whom its own admission
-/// lists, not whom its earlier start asked, splits seed 152686 of four;
+/// lists, not whom its earlier start asked, splits seed 94005 of four (1
+/// of the first 245,000 seeds, searched December 2026);
 /// and joins while a worker is down end seed 9400 of four as item 26 (2
 /// of the first 28,549 seeds, searched December 2026).
 /// Each of the others ends whole without the bug.
 #[test]
 fn plants_only_counted_are_found() {
-    assert_eq!(ended(152_686, 4, true, Plant::None).end(), End::Whole);
-    let end = ended(152_686, 4, true, Plant::ForgetAsking).end();
+    assert_eq!(ended(94_005, 4, true, Plant::None).end(), End::Whole);
+    let end = ended(94_005, 4, true, Plant::ForgetAsking).end();
     assert!(matches!(end, End::Split(_)), "{end:?}");
     assert_eq!(ended(9_400, 4, true, Plant::None).end(), End::Whole);
     let end = ended(9_400, 4, true, Plant::BreakRule).end();
     assert!(matches!(end, End::Item26(_)), "{end:?}");
-    let end = ended(9_025, 5, true, Plant::None).end();
+    let end = ended(49_355, 5, true, Plant::None).end();
     assert!(matches!(end, End::Told(_)), "{end:?}");
-    let end = ended(9_025, 5, true, Plant::AdvertiseUncertified).end();
+    let end = ended(49_355, 5, true, Plant::AdvertiseUncertified).end();
     assert!(matches!(end, End::Untold(_)), "{end:?}");
     let end = ended(1_114, 4, true, Plant::None).end();
     assert!(matches!(end, End::Told(_)), "{end:?}");
