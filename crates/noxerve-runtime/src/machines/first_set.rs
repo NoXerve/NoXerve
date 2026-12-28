@@ -28,6 +28,13 @@
 //! the runtime's hold took one so, and knew two sets in use where one was,
 //! until each reply named the set its round asked. The growth sim checks
 //! that rule, with a planted bug that breaks it (`NamesByCurrent`).
+//!
+//! A worker is asked for its pins while the asker holds no whole answer
+//! of it, as the runtime asks again only on events: once the machine drops
+//! the answer, as when its worker's view is another by then, or the asker
+//! asks everyone again, it is asked once more. A link that closes, the
+//! other such event, is not modelled: links here do not close, and a cut
+//! only keeps steps from being taken.
 
 use std::collections::{BTreeMap, BTreeSet};
 
