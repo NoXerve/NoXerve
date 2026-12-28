@@ -615,9 +615,12 @@ impl Mesh {
     /// A direct dial, where the links machine allows one, runs as a task of
     /// its own, to its own end, and reports to the links machine as ever.
     /// Alongside it a relayed open starts once a relay path to `id` is
-    /// known, at once or on the step that makes one known: the first link
-    /// to open carries the frame, and a frame never waits on a dial that
-    /// does not end while a relay can take it. A direct link that opens
+    /// known and the dial is due one: at once for a member out of this
+    /// worker's reach, and for one in reach once a round of membership
+    /// ended since the call, so that a dial that opens within a round,
+    /// as nearly every one does, never races. The first link to open
+    /// carries the frame, and a frame never waits on a dial that does not
+    /// end while a relay can take it. A direct link that opens
     /// after a relayed one replaces it by the pool's usual rule. Dials to
     /// one address and relayed opens to one member are each shared by
     /// every caller meanwhile, so there is at most one of each per member.
@@ -693,15 +696,24 @@ impl Mesh {
 
     /// A relayed open to member `id` beside a direct dial under way: it
     /// starts once a relay path to `id` is known through a link this worker
-    /// holds, so that it dials nobody to begin, looking again on each step
-    /// of this worker, as membership's news and links come.
+    /// holds, so that it dials nobody to begin, and once the dial is due
+    /// one: at once if `id` is out of this worker's reach, as it may be at
+    /// the call or come to be during the dial, and else once a round of
+    /// membership ended since the call. It looks again on each step of
+    /// this worker, as membership's news, its rounds and links come.
     async fn relayed_once_known(self: &Arc<Self>, id: WorkerId) -> Result<Arc<Link>, Failure> {
+        let called = *self.leaving.rounds.borrow();
         loop {
             let stepped = self.stepped.notified();
             tokio::pin!(stepped);
             stepped.as_mut().enable();
+            let now = *self.leaving.rounds.borrow();
+            let out = self.with_membership(|m| m.is_out_of_reach(id));
+            let due = out.unwrap_or(true) || now > called;
             let candidates = self.relay_candidates(id, &[], self.hop_limit());
-            if candidates.iter().any(|c| !c.dial) {
+            if due && candidates.iter().any(|c| !c.dial) {
+                #[cfg(test)]
+                self.relays.probes.begun_beside(id, called, now);
                 let dialling = Failure::new(
                     FailureKind::Unavailable,
                     format!("a direct link to worker {id} is being dialled"),

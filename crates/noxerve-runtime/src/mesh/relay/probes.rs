@@ -46,6 +46,9 @@ pub(crate) struct Probes {
     closes: Mutex<BTreeMap<Key, u64>>,
     /// Woken as one comes.
     closed: Notify,
+    /// Each relayed open begun beside a dial: to whom, in which round of
+    /// membership the call came, and in which it began.
+    begun_beside: Mutex<Vec<(WorkerId, u64, u64)>>,
     /// The workers whose news membership does not hear, as if it came
     /// late, every membership message from one or that names one.
     deaf: Mutex<BTreeSet<WorkerId>>,
@@ -72,6 +75,13 @@ impl Probes {
         let text = format!("{message:?}");
         deaf.iter()
             .any(|&w| w == from || text.contains(&w.to_string()))
+    }
+
+    /// A relayed open to `id` began beside a dial in round `now`, for a
+    /// call in round `called`.
+    pub(super) fn begun_beside(&self, id: WorkerId, called: u64, now: u64) {
+        let mut begun = self.begun_beside.lock().expect("probes lock");
+        begun.push((id, called, now));
     }
 
     /// This worker holds an open until its view holds the ends.
@@ -275,6 +285,17 @@ impl Mesh {
     pub(crate) fn was_unlinked(&self, id: WorkerId) -> bool {
         let unlinked = self.relays.probes.unlinked.lock().expect("probes lock");
         unlinked.contains(&id)
+    }
+
+    /// Each relayed open to `id` this worker began beside a dial: the
+    /// round of membership of the call, and that in which it began (tests
+    /// only).
+    pub(crate) fn begun_beside(&self, id: WorkerId) -> Vec<(u64, u64)> {
+        let begun = self.relays.probes.begun_beside.lock().expect("probes lock");
+        (begun.iter())
+            .filter(|b| b.0 == id)
+            .map(|b| (b.1, b.2))
+            .collect()
     }
 
     /// This worker's rounds of membership so far, which change as each

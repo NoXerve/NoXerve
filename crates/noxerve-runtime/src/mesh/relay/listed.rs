@@ -150,6 +150,102 @@ async fn a_dial_that_hangs_holds_up_no_path_a_worker_holds() {
     }
 }
 
+/// Calls S to D, whose dial hangs, with R between them as the relay, and
+/// gives each relayed open S began beside the dial for it, as the round
+/// of membership of the call and that in which the open began. The call
+/// ends by relay within the round after its own: a wait past that panics,
+/// counted in S's rounds, so a relay that never starts fails the test
+/// rather than holding it up. A link S opened for its catch-up counts for
+/// nothing.
+async fn call_past_a_hung_dial(s: &Member, d: &Member) -> Vec<(u64, u64)> {
+    if let Some(early) = pooled(s, d) {
+        early.conn.close().await;
+        early.gone().await;
+    }
+    let (mesh, to) = (s.worker.mesh(), d.worker.id());
+    let before = mesh.begun_beside(to).len();
+    let mut rounds = mesh.rounds();
+    let called = *rounds.borrow_and_update();
+    let call = whoami(s, d);
+    tokio::pin!(call);
+    let got = loop {
+        tokio::select! {
+            got = &mut call => break got,
+            changed = rounds.changed() => {
+                assert!(changed.is_ok(), "s left");
+                let now = *rounds.borrow_and_update();
+                assert!(now <= called + 1, "the call waited past the round after its own");
+            }
+        }
+    };
+    assert_eq!(got.ok(), Some(Value::Int(to as i64)));
+    let link = pooled(s, d).expect("a pooled link to d");
+    assert!(link.relayed, "the hung dial opened a link");
+    let begun = mesh.begun_beside(to).split_off(before);
+    assert!(!begun.is_empty(), "no relayed open began beside the dial");
+    begun
+}
+
+/// S's dial to D hangs, and D is in S's reach, as S hears R, which hears
+/// D. The relayed open beside the dial waits for the end of a round of
+/// membership after the call, and no longer: a dial that opens within a
+/// round never races, and one that hangs gives way one round later.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hung_dial_to_a_member_in_reach_gives_way_to_a_relay_a_round_after_the_call() {
+    let [ks, kr, kd] = keys();
+    hang_direct(ks.peer_id(), kd.peer_id());
+    let r = start(kr, None).await;
+    let s = start(ks, Some(&r.worker)).await;
+    let d = start(kd, Some(&r.worker)).await;
+    all_see(&[&s, &r, &d]).await;
+    settled(&s).await;
+    let (mesh, to) = (s.worker.mesh(), d.worker.id());
+    assert_eq!(mesh.with_membership(|m| m.is_out_of_reach(to)), Some(false));
+
+    for (called, began) in call_past_a_hung_dial(&s, &d).await {
+        assert_eq!(
+            began,
+            called + 1,
+            "a relayed open began in round {began} for a call in {called}"
+        );
+    }
+
+    for m in [d, s, r] {
+        m.worker.shutdown().await;
+    }
+}
+
+/// As above, but S hears nobody, so D is out of its reach: the relayed
+/// open beside the hung dial begins at once, in the round of the call.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hung_dial_to_a_member_out_of_reach_gives_way_to_a_relay_at_once() {
+    let [ks, kr, kd] = keys();
+    hang_direct(ks.peer_id(), kd.peer_id());
+    let r = start(kr, None).await;
+    let s = start(ks, Some(&r.worker)).await;
+    let d = start(kd, Some(&r.worker)).await;
+    all_see(&[&s, &r, &d]).await;
+    settled(&s).await;
+    let (mesh, to) = (s.worker.mesh(), d.worker.id());
+    mesh.deafen_to(r.worker.id());
+    mesh.deafen_to(to);
+    hears(&s.worker, || {
+        mesh.with_membership(|m| m.is_out_of_reach(to)) == Some(true)
+    })
+    .await;
+
+    for (called, began) in call_past_a_hung_dial(&s, &d).await {
+        assert_eq!(
+            began, called,
+            "a relayed open began in round {began} for a call in {called}"
+        );
+    }
+
+    for m in [d, s, r] {
+        m.worker.shutdown().await;
+    }
+}
+
 /// S cannot link to D, and R is its only relay. R's link to D drops, and
 /// R answers S that it has no path to D: while S marks R for it, R stays
 /// among S's relays to D, only after any other. Then the link comes back,

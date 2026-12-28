@@ -680,6 +680,10 @@ CHECKS = {
     "sim::tests::relayed::callers_to_one_member_share_one_open",
     "open-outlives-panic": FAILS + "-p noxerve-runtime --lib "
     "mesh::relay::tests::an_open_that_panics_leaves_no_open_behind -- --exact",
+    "never-relays-beside-a-dial-in-reach": FAILS + "-p noxerve-runtime --lib -- --exact "
+    "mesh::relay::listed::a_hung_dial_to_a_member_in_reach_gives_way_to_a_relay_a_round_after_the_call",
+    "relays-at-once-beside-a-dial-in-reach": FAILS + "-p noxerve-runtime --lib -- --exact "
+    "mesh::relay::listed::a_hung_dial_to_a_member_in_reach_gives_way_to_a_relay_a_round_after_the_call",
     "relayed-displaces-direct": FAILS + "-p noxerve-runtime --lib "
     "mesh::relay::tests::a_relayed_link_takes_no_open_direct_links_place -- --exact",
     "keeps-no-early-close": FAILS + "-p noxerve-runtime --lib -- --exact "
