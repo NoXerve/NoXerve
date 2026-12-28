@@ -192,12 +192,16 @@ impl Drop for ImportRef {
 enum Exported {
     Own(OwnRef),
     Proxy(Arc<ImportRef>),
+    /// A callable named by owner and local id, lent to a peer outside the
+    /// group, which may not name callables itself. Nothing counts it.
+    Named,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum ExportKey {
     Own(u64),
     Proxy(usize, u64),
+    Named(u64, u64),
 }
 
 #[derive(Debug)]
@@ -227,6 +231,8 @@ pub(crate) enum ExportTarget {
     Own(u64),
     /// Through another connection.
     Proxy(Arc<ImportRef>),
+    /// By name, through a link to its owner.
+    Named(CallableRef),
 }
 
 impl Exports {
@@ -240,12 +246,18 @@ impl Exports {
     ) -> Desc {
         let name = handle.name;
         let (key, target) = match handle.route {
-            Route::Named => {
+            // Only workers of the group name callables. A peer outside it
+            // could make up a name, so it is lent the callable instead.
+            Route::Named if this.is_member() => {
                 return Desc::Named {
                     owner: name.owner,
                     local_id: name.local_id,
                 };
             }
+            Route::Named => (
+                ExportKey::Named(name.owner, name.local_id),
+                Some(Exported::Named),
+            ),
             Route::Import(import) if Arc::ptr_eq(&import.link, this) => {
                 let export = import.export;
                 given_up.0.push(Exported::Proxy(import));
@@ -298,6 +310,7 @@ impl Exports {
         let route = match &entry.target {
             Exported::Own(r) => Route::Own(Some(r.clone())),
             Exported::Proxy(i) => Route::Import(i.clone()),
+            Exported::Named => Route::Named,
         };
         Ok(Handle {
             name: entry.name,
@@ -311,6 +324,7 @@ impl Exports {
         Ok(match &entry.target {
             Exported::Own(r) => ExportTarget::Own(r.local_id),
             Exported::Proxy(i) => ExportTarget::Proxy(i.clone()),
+            Exported::Named => ExportTarget::Named(entry.name),
         })
     }
 

@@ -126,12 +126,34 @@ async fn a_read_only_call_cannot_write() {
     let r = types::HostCallable::call(s, own, args).await.unwrap();
     assert!(r.as_ref().is_err_and(refused), "{r:?}");
     let reader = types::HostCallable::new(s, 6).await.unwrap();
+    let rep = reader.rep();
     let args = payload(s);
     let r = types::HostCallable::call(s, reader, args).await.unwrap();
     assert!(
         matches!(&r, Err(WitError::Invalid(m)) if m.starts_with(OWN_CALLABLE)),
         "{r:?}"
     );
+    // The SDK would run it in place, under the law of the call that runs
+    // then, so in a call that changes something the host does not hand it
+    // over. Another worker would run it as a call that reads.
+    s.set_outside(tasks::Context {
+        path: vec!["greet.remember".into()],
+        ..Default::default()
+    });
+    let args = payload(s);
+    let r = types::HostCallable::call(s, Resource::new_borrow(rep), args)
+        .await
+        .unwrap();
+    assert!(
+        matches!(&r, Err(WitError::Invalid(m)) if !m.starts_with(OWN_CALLABLE)
+            && m.contains("minted in a call that reads")),
+        "{r:?}"
+    );
+    s.set_outside(tasks::Context {
+        path: vec!["greet.relay".into()],
+        reads: true,
+        ..Default::default()
+    });
 
     // Calls by `peer`. One of a function that is not read-only is refused,
     // and one of a function that reads is not refused for this reason.

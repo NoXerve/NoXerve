@@ -16,7 +16,10 @@
 //! handle may name one of this worker's own callables, for instance one
 //! read back from declared state. The host cannot run such a call, because
 //! a component cannot be entered again while it is running, so the SDK
-//! runs the closure here instead.
+//! runs the closure here instead. It runs there under the law of the call
+//! that runs now, so the host hands it over only when that law is the one
+//! the callable was minted with, and refuses a call that changes something
+//! the call of one of its own callables minted in a call that reads.
 //!
 //! ```ignore
 //! fn greeter() -> noxerve::Callable {

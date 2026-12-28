@@ -8,7 +8,6 @@
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use wasmtime::component::{HasData, Linker, Resource, ResourceTable, ResourceTableError};
@@ -89,9 +88,11 @@ pub(crate) trait Reading: Send + Sync {
     fn reads(&self) -> bool;
 }
 
-impl Reading for AtomicBool {
+/// A law the test sets by hand.
+#[cfg(test)]
+impl Reading for std::sync::atomic::AtomicBool {
     fn reads(&self) -> bool {
-        self.load(Ordering::Relaxed)
+        self.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -805,6 +806,8 @@ impl OutputStream for Writer {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::super::memory::Memory;
     use super::super::{ENTRY, Mode};
     use super::*;

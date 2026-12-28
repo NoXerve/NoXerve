@@ -151,6 +151,17 @@ impl types::HostCallable for WorkerState {
                 ));
                 return Ok(Err(refusal.into()));
             }
+            // The SDK runs its own closure in place, under the law of the
+            // call that runs now, so one minted in a call that reads may
+            // not run so inside a call that changes something. Every other
+            // worker runs it as a call that reads.
+            if minted && !reads {
+                let function = self.context().path.last().cloned().unwrap_or_default();
+                return Ok(Err(WitError::Invalid(format!(
+                    "`{function}` changes something, and this callable was minted in a call \
+                     that reads, so its own worker runs it only in a call that reads"
+                ))));
+            }
             // The SDK runs its own closure when it sees this answer.
             return Ok(Err(WitError::Invalid(if handles.is_empty() {
                 format!("{OWN_CALLABLE}{local_id}")

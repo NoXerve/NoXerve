@@ -26,20 +26,38 @@ use test::calls::park;
 /// deadline to inherit: a minute, in nanoseconds.
 const START_BOUND: u64 = 60_000_000_000;
 
-/// The id of the guest's one callable, which calls `charge`.
+/// The id of the guest's callable that calls `charge` on any worker.
 const CHARGER: u64 = 1;
+
+/// The id of the guest's callable that calls `charge` on the worker for
+/// the key `lend-routed` was given.
+const ROUTED: u64 = 2;
 
 thread_local! {
     /// The file `keep` keeps open, for later calls to write to.
     static KEPT: RefCell<Option<std::fs::File>> = const { RefCell::new(None) };
+    /// The callable `lifecycle.start` made, for `lend-started`.
+    static STARTED: RefCell<Option<Callable>> = const { RefCell::new(None) };
+    /// The key `ROUTED` calls `charge` by.
+    static CHARGE_KEY: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Makes the guest's callable in the call that runs now, and calls
 /// `target(callable, args)` on the worker for `key`.
 async fn lend_to(key: Vec<u8>, target: String, args: Vec<u8>) -> Result<Vec<String>, String> {
+    lend_this(Callable::new(CHARGER), key, target, args).await
+}
+
+/// Calls `target(callable, args)` on the worker for `key`.
+async fn lend_this(
+    callable: Callable,
+    key: Vec<u8>,
+    target: String,
+    args: Vec<u8>,
+) -> Result<Vec<String>, String> {
     let value = Value {
         elements: vec![Element::List(2), Element::Callable(0), Element::Bytes(args)],
-        callables: vec![Callable::new(CHARGER)],
+        callables: vec![callable],
     };
     answer(call::call(Route::Key(key), target, value, None).await)
 }
@@ -412,6 +430,40 @@ impl probe::Guest for Guest {
         apply_to(c, args)
     }
 
+    async fn apply_changing(c: Callable, args: Vec<u8>) -> Result<String, String> {
+        apply_to(c, args)
+    }
+
+    async fn mint() -> Callable {
+        Callable::new(CHARGER)
+    }
+
+    async fn lend_routed(
+        key: Vec<u8>,
+        target: String,
+        args: Vec<u8>,
+        charge_key: Vec<u8>,
+    ) -> Result<Vec<String>, String> {
+        CHARGE_KEY.with(|k| *k.borrow_mut() = charge_key);
+        lend_this(Callable::new(ROUTED), key, target, args).await
+    }
+
+    async fn trap() {
+        std::process::abort()
+    }
+
+    async fn lend_started(
+        key: Vec<u8>,
+        target: String,
+        args: Vec<u8>,
+    ) -> Result<Vec<String>, String> {
+        let started = STARTED.with(|s| s.borrow_mut().take());
+        let Some(callable) = started else {
+            return Err("start made no callable".into());
+        };
+        lend_this(callable, key, target, args).await
+    }
+
     async fn keep(tag: String) -> Result<String, String> {
         let file = std::fs::OpenOptions::new()
             .create(true)
@@ -486,6 +538,8 @@ impl lifecycle::Guest for Guest {
             Ok(_) => park::note("start-charge:answered"),
             Err(e) => park::note(&format!("start-charge:{}:{}", kind(&e), failure(&e))),
         }
+        // A callable made here is made in a call that reads.
+        STARTED.with(|s| *s.borrow_mut() = Some(Callable::new(CHARGER)));
         Ok(())
     }
 
@@ -493,13 +547,17 @@ impl lifecycle::Guest for Guest {
 }
 
 impl callables::Guest for Guest {
-    /// The guest's one callable calls `charge` with the data it is
-    /// invoked with, which a call that reads may not do.
+    /// The guest's callables call `charge` with the data they are invoked
+    /// with, which a call that reads may not do.
     fn invoke(local_id: u64, args: Payload) -> Result<Payload, Error> {
-        if local_id != CHARGER {
-            return Err(Error::NotFound(format!("no callable {local_id}")));
+        match local_id {
+            CHARGER => noxerve::platform0_1_0::peer::call_any("probe.charge", args),
+            ROUTED => {
+                let key = CHARGE_KEY.with(|k| k.borrow().clone());
+                noxerve::platform0_1_0::peer::call_key(&key, 0, "probe.charge", args)
+            }
+            _ => Err(Error::NotFound(format!("no callable {local_id}"))),
         }
-        noxerve::platform0_1_0::peer::call_any("probe.charge", args)
     }
 
     fn drop(_local_id: u64) {}

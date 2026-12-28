@@ -341,8 +341,9 @@ pub enum Desc {
         export: u64,
     },
     /// A callable named by owner and local id, as kept in replicated state.
-    /// Holders invoke it with [`Target::Named`] through a link to the owner;
-    /// no table counts it.
+    /// Holders invoke it with [`Target::Named`] through a link to the owner,
+    /// and no table counts it. Only workers of the group send it, since
+    /// the local id carries the law the callable was made under.
     Named {
         /// The worker that created the callable.
         owner: WorkerId,
@@ -1505,9 +1506,10 @@ pub struct Failure {
     pub kind: FailureKind,
     /// A message for people.
     pub message: String,
-    /// Whether the outcome is settled. An effect record keeps it, so every
-    /// copy of the call, sent anywhere, answers the same, and NoXerve sends
-    /// none again whatever its kind.
+    /// Whether the outcome is settled, so that every copy of the call, sent
+    /// anywhere, answers alike and NoXerve sends none again, whatever the
+    /// kind. It is set for an unknown outcome, a run cut short under its
+    /// claim, and for a copy whose root is closed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub settled: bool,
     /// What this process knows of the failure beyond its kind, which no
@@ -1608,7 +1610,7 @@ impl Failure {
         }
     }
 
-    /// This failure, settled, since an effect record keeps it.
+    /// This failure, settled, since every copy of the call answers it.
     pub(crate) fn settled(mut self) -> Self {
         self.settled = true;
         self

@@ -2046,6 +2046,14 @@ impl Link {
             Desc::Returned { export } => {
                 self.exports.lock().expect("exports lock").returned(export)
             }
+            // A name is trusted only from a worker of the group, which runs
+            // the same program and keeps the names its host gave out. A
+            // peer outside the group passes back what it was lent.
+            Desc::Named { .. } if !self.is_member() => Err(Failure::new(
+                FailureKind::Denied,
+                "only workers of the service name callables; pass back the callable as it \
+                 was lent",
+            )),
             Desc::Named { owner, local_id } => Ok(Handle::named(crate::callables::CallableRef {
                 owner,
                 local_id,

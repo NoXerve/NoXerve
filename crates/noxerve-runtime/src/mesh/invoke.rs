@@ -53,9 +53,11 @@ impl Mesh {
         reads: bool,
     ) -> Answer {
         let name = handle.name();
-        // Worker ids fit a signed integer, and callables are counted from 1.
-        let of = [name.owner, name.local_id].map(|n| Value::Int(n as i64));
-        let [owner, local_id] = of;
+        // Worker ids fit a signed integer. A local id uses all 64 bits, its
+        // top bit the law it was minted with, so it goes as 8 bytes, big
+        // endian.
+        let owner = Value::Int(name.owner as i64);
+        let local_id = Value::Bytes(name.local_id.to_be_bytes().to_vec());
         let named = [owner, local_id, args];
         let (pedigree, _root) = self.begin(parent, INVOKE, &named);
         let [_, _, args] = named;
@@ -167,6 +169,31 @@ impl Mesh {
                         .invoke(target, invoke.args, handles, deadline, &pedigree, reads)
                         .await
                 }
+                // A callable this worker lent by name to a peer outside
+                // the group, which it invokes by name on its owner.
+                Ok(ExportTarget::Named(name)) if name.owner == mesh.me() => {
+                    mesh.invoke_local(
+                        name.local_id,
+                        invoke.args,
+                        handles,
+                        Some(peer),
+                        deadline,
+                        pedigree,
+                        reads,
+                    )
+                    .await
+                }
+                Ok(ExportTarget::Named(name)) => match mesh.member_link(name.owner).await {
+                    Ok(owner) => {
+                        let target = Target::Named(name.local_id);
+                        (owner.invoke(target, invoke.args, handles, deadline, &pedigree, reads))
+                            .await
+                    }
+                    Err(f) => Err(Failure::new(
+                        FailureKind::Unavailable,
+                        format!("the owner of {name} is gone: {}", f.message),
+                    )),
+                },
             };
             drop(root);
             owed.answer(answer);

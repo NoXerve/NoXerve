@@ -102,8 +102,10 @@ fn unhex(text: &str) -> Vec<u8> {
         .collect()
 }
 
-/// Effect keys as a runtime library encodes them: here, the CBOR of a
-/// text and of an integer.
+/// Effect keys, as encoded values. The hash takes the bytes as they come,
+/// so the first is not one CBOR item but three, the text `write` and two
+/// integers. The second is the CBOR of an integer, and the third of a
+/// text.
 const KEYS: [(&str, &str); 3] = [
     ("kv.put", "6577726974652d31"),
     ("kv.put", "1903e8"),
