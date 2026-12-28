@@ -603,5 +603,35 @@ pub(super) fn frames() -> Vec<(&'static str, Frame)> {
                 }),
             }),
         ),
+        (
+            "local-hold-event held, for the client that watches",
+            Frame::LocalHoldEvent(LocalHoldEvent {
+                id: 6,
+                name: "leader".to_string(),
+                event: LocalHoldNews::Held {
+                    token: grant(5),
+                    certificate: certificate(),
+                },
+            }),
+        ),
+        (
+            "local-hold-event lost",
+            Frame::LocalHoldEvent(LocalHoldEvent {
+                id: 6,
+                name: "leader".to_string(),
+                event: LocalHoldNews::Lost(grant(5)),
+            }),
+        ),
+        (
+            "local-hold-event holder, another worker under a later epoch",
+            Frame::LocalHoldEvent(LocalHoldEvent {
+                id: 6,
+                name: "leader".to_string(),
+                event: LocalHoldNews::Holder {
+                    worker: 20,
+                    token: grant(6),
+                },
+            }),
+        ),
     ]
 }

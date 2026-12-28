@@ -1,23 +1,39 @@
 """The protocol's test vectors: spec/vectors/net.json (peer keys, frames, the
 Unix handshake and what it exports), spec/vectors/datatype.json (NoxDataType
-payloads), and the `invoke` frames and the proof of a shared secret of
-spec/vectors/state.json."""
+payloads), and from spec/vectors/state.json the frames between a worker and
+a client (the client's hello, calls, invocations, the requests about a lent
+hold, their answers and news, and a refusal) and the proof of a shared
+secret. The Rust tests check the same files, so the two cannot drift."""
 
 import json
+import queue
 import struct
 from pathlib import Path
 
 import pytest
 
-from noxerve import datatype, link
-from noxerve.client import ACCEPT, DIAL, PROOF_LABEL, Callable, Client, proof
+from noxerve import ProtocolError, Refused, datatype, link
+from noxerve.client import (
+    ACCEPT,
+    DIAL,
+    PROOF_LABEL,
+    VERSION,
+    Callable,
+    Client,
+    Hold,
+    HoldEvent,
+    hello,
+    proof,
+)
 from noxerve.datatype import DanglingCallable, DecodeError, Index
+from noxerve.fence import Certificate, Token, VoterSet
 from noxerve.keys import PeerKey, parse_peer_id, peer_id, peer_id_text, worker_id
 
 VECTORS = Path(__file__).resolve().parents[3] / "spec" / "vectors"
 NET = json.loads((VECTORS / "net.json").read_text())
 STATE = json.loads((VECTORS / "state.json").read_text())
-INVOKE = {c["name"]: bytes.fromhex(c["cbor"]) for c in STATE["frames"] if c["name"].startswith("invoke ")}
+FRAMES = {c["name"]: bytes.fromhex(c["cbor"]) for c in STATE["frames"]}
+INVOKE = {name: cbor for name, cbor in FRAMES.items() if name.startswith("invoke ")}
 DATATYPE = json.loads((VECTORS / "datatype.json").read_text())
 
 
@@ -103,9 +119,10 @@ def test_the_proof_of_a_shared_secret():
     assert PROOF_LABEL == h(p["label"])
     assert (DIAL, ACCEPT) == (h(p["side"]), h(p["side_accepted"]))
     assert proof(h(p["secret"]), h(p["exporter"]), DIAL, h(p["prover"])) == h(p["proof"])
-    # The vectors' client hello carries it.
-    (frame,) = [c for c in STATE["frames"] if "proof of a shared secret" in c["name"]]
-    assert datatype.loads(h(frame["cbor"]))["hello"]["proof"] == h(p["proof"])
+    # The vectors' client hello is the one this client sends with it.
+    frame = FRAMES["a client's hello with the proof of a shared secret"]
+    assert datatype.dumps(hello(proof=h(p["proof"]))) == frame
+    assert datatype.loads(frame)["hello"]["version"] == VERSION
 
 
 def test_unix_handshake_refuses_a_bad_message_2():
@@ -232,3 +249,131 @@ def test_invoke_between_workers_reads_with_its_root():
         },
         "mark": 9,
     }
+
+
+# ----- a client and a worker, frame by frame -----------------------------------
+
+SERVICE = "org.noxerve.example.hello"
+
+
+class _Worker:
+    """A link to a worker that says hello to the client's hello, answers
+    each request with the frames given for its id, and keeps the bytes the
+    client sent."""
+
+    peer_id = bytes(32)
+
+    def __init__(self, answers: dict[int, list[bytes]] | None = None, first: bytes | None = None):
+        self.answers = answers or {}
+        self.first = first or datatype.dumps({"hello": {"version": VERSION, "service": SERVICE}})
+        self.sent: list[bytes] = []
+        self.inbox: queue.Queue = queue.Queue()
+
+    def send(self, payload: bytes) -> None:
+        self.sent.append(payload)
+        ((kind, body),) = datatype.loads(payload).items()
+        if kind == "hello":
+            self.inbox.put(self.first)
+            return
+        for answer in self.answers.get(body["id"], []):
+            self.inbox.put(answer)
+
+    def recv(self):
+        return self.inbox.get()
+
+    def close(self) -> None:
+        self.inbox.put(None)
+
+
+class _Numbered(Client):
+    """A client that numbers its requests from `first` on."""
+
+    def __init__(self, link, first: int, **options):
+        self._number = first
+        super().__init__(link, **options)
+
+    def _new_id(self) -> int:
+        self._number += 1
+        return self._number - 1
+
+
+def _ok(id: int) -> bytes:
+    return datatype.dumps({"reply": {"id": id, "result": {"Ok": {"value": "Null"}}}})
+
+
+def test_calls_as_the_client_sends_them():
+    worker = _Worker({8: [_ok(8)], 9: [_ok(9)]})
+    client = _Numbered(worker, 8, call_credential=bytes([0xC5]) * 8)
+    lent = Callable(3, 1, 2)
+    client.call(
+        SERVICE,
+        "greet.greeter",
+        ["ada", lent],
+        key=b"ada",
+        idempotent=True,
+        request=bytes(range(16, 32)),
+        deadline=5.0,
+    )
+    client.call(SERVICE, "greet.hello", any=True, deadline=5.0)
+    client.close()
+    assert worker.sent[1:] == [
+        FRAMES[
+            "call from a client by key, presenting a credential under its number, "
+            "with a request id and a callable given back"
+        ],
+        FRAMES["call from a client to any worker, naming the credential presented before"],
+    ]
+
+
+def test_a_request_id_has_16_bytes():
+    client = _Numbered(_Worker(), 1)
+    with pytest.raises(ValueError):
+        client.call(SERVICE, "greet.hello", request=bytes(15))
+    client.close()
+
+
+def test_a_lent_hold_as_the_client_asks_and_reads():
+    worker = _Worker(
+        {
+            4: [FRAMES["local-hold-reply held"]],
+            5: [FRAMES["local-hold-reply voters"]],
+            6: [
+                datatype.dumps({"local-hold-reply": {"id": 6, "result": {"Ok": "done"}}}),
+                FRAMES["local-hold-event held, for the client that watches"],
+                FRAMES["local-hold-event lost"],
+                FRAMES["local-hold-event holder, another worker under a later epoch"],
+            ],
+        }
+    )
+    client = _Numbered(worker, 4)
+    held = datatype.loads(FRAMES["local-hold-reply held"])["local-hold-reply"]["result"]["Ok"]["held"]
+    certificate = Certificate.from_wire(held["certificate"])
+    hold = Hold(client, "leader", Token(5, 0), certificate)
+    assert hold.confirm()
+    voters = client.voters("leader")
+    answer = datatype.loads(FRAMES["local-hold-reply voters"])["local-hold-reply"]["result"]["Ok"]["voters"]
+    assert voters == VoterSet.of(answer["instance"], answer["keys"])
+    certificate.verify(voters)
+    watch = client.watch("leader")
+    assert [watch.next(5.0) for _ in range(3)] == [
+        HoldEvent("held", Token(5, 0), certificate=certificate),
+        HoldEvent("lost", Token(5, 0)),
+        HoldEvent("holder", Token(6, 0), 20),
+    ]
+    client.close()
+    assert worker.sent[1:3] == [FRAMES["local-hold confirm"], FRAMES["local-hold voters"]]
+
+
+def test_a_refused_hello_as_the_client_reads_it():
+    client = Client(_Worker(first=FRAMES["refused, the answer to a hello that the worker does not admit"]))
+    with pytest.raises(Refused) as refused:
+        client.functions(deadline=5.0)
+    assert (refused.value.reason, refused.value.message) == ("denied", "not admitted")
+    client.close()
+
+
+def test_a_hello_of_another_version_ends_the_connection():
+    client = Client(_Worker(first=datatype.dumps({"hello": {"version": VERSION + 1}})))
+    with pytest.raises(ProtocolError):
+        client.functions(deadline=5.0)
+    client.close()
