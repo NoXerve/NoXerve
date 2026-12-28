@@ -136,6 +136,21 @@ impl Group {
         }
     }
 
+    /// Waits until `ready` holds, for at most a minute of the world's time;
+    /// then prints what befell and panics, naming `what`.
+    async fn until(&self, what: &str, ready: impl Fn() -> bool) {
+        for _ in 0..600 {
+            if ready() {
+                return;
+            }
+            self.world.sleep(millis(100)).await;
+        }
+        for line in self.log.lock().unwrap().iter() {
+            eprintln!("{line}");
+        }
+        panic!("seed {}: {what} not after a minute", self.seed);
+    }
+
     /// Waits until every worker sees every other and has caught up.
     async fn whole(&self, size: u64) {
         for _ in 0..600 {
@@ -738,7 +753,12 @@ fn a_replica_that_was_down_at_a_keys_first_use_takes_its_set() {
 /// 3 go down, and leave the view, and 1 loses its state. It comes back to
 /// workers 4 and 5, which never held some of those keys, and then 2 comes
 /// back. One worker lost its state, so every write is still read, or the
-/// read waits for 3; and once 3 is back, every write is read.
+/// read waits for 3. Worker 1 has not heard 3: its catch-up waits for 3
+/// if an answer named it, as for every worker it asks, which a worker that
+/// never comes back holds up for good (docs/protocol.md, section 9.5, and
+/// section 13, item 26), or it caught up without it and keeps it as not
+/// heard. Once 3 is back, worker 1 has caught up and heard everyone, and
+/// every write is read.
 #[test]
 fn a_worker_that_lost_its_state_asks_for_keys_that_only_workers_down_hold() {
     const NAMES: u8 = 60;
@@ -772,10 +792,17 @@ fn a_worker_that_lost_its_state_asks_for_keys_that_only_workers_down_hold() {
             world.pass(1, 2);
             group.crash(1);
             group.start_from(1, "empty").await;
-            group.whole(3).await;
-            group.befell("machine 1 caught up");
+            let first = group.one(1);
+            group
+                .until("machine 1 sees 4 and 5", || first.peers().len() == 3)
+                .await;
+            group.befell("machine 1 is back");
             group.start(2).await;
-            group.whole(4).await;
+            group
+                .until("machines 1 and 2 see each other", || {
+                    first.peers().len() == 4 && group.one(2).peers().len() == 4
+                })
+                .await;
             let sums = group.one(2).register("sums").unwrap();
             let mut lost = Vec::new();
             for k in 0..NAMES {
@@ -785,15 +812,22 @@ fn a_worker_that_lost_its_state_asks_for_keys_that_only_workers_down_hold() {
                     other => lost.push((k, format!("{other:?}"))),
                 }
             }
-            // Once worker 3 named its keys, the first one knows them all.
-            let first = group.one(1);
-            assert_eq!(
-                first.unheard(),
-                [crate::serve::worker_id(&World::key(3).peer_id())]
-            );
+            // Worker 1 has not heard 3, and waits for it in its catch-up
+            // or keeps it as not heard; it has heard everyone else.
+            let three = crate::serve::worker_id(&World::key(3).peer_id());
+            group
+                .until("worker 1 has not heard worker 3 alone", || {
+                    match first.is_catching_up() {
+                        true => first.mesh().pins(|p| p.awaited()) == [three],
+                        false => first.unheard() == [three],
+                    }
+                })
+                .await;
             assert!(!first.is_restored());
+            // Once worker 3 named its keys, the first one knows them all.
             group.start(3).await;
             first.restored().await;
+            assert!(!first.is_catching_up());
             assert_eq!((first.unresolved(), first.unheard()), (0, vec![]));
             for k in 0..NAMES {
                 let found = sums.get(&[k]).await.unwrap().map(|r| r.value);
