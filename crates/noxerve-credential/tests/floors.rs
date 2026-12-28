@@ -147,7 +147,8 @@ fn the_issued_block_states_the_subject_epoch_and_its_check() {
 /// Authorizes `credential` for a read-only call of `org.x.kv.store.get` as
 /// a checker that predates floors did, with the request facts of the
 /// protocol's section 14.6 at that time, which state no `floor`, and the
-/// single policy `allow if true`.
+/// single policy `allow if true`, within the bounds of the real checker,
+/// whose time bound never decides.
 fn checked_before_floors(credential: &Credential) -> Result<usize, Token> {
     let root = PublicKey::from_bytes(&issuer().public_key(), Algorithm::Ed25519).unwrap();
     let token: Biscuit = UnverifiedBiscuit::from(credential.to_bytes())
@@ -160,6 +161,7 @@ fn checked_before_floors(credential: &Credential) -> Result<usize, Token> {
                name("org.x.kv.store.get"); hint("read-only");"#,
         )?
         .policy("allow if true")?
+        .set_limits(checker_limits())
         .build(&token)?
         .authorize()
 }

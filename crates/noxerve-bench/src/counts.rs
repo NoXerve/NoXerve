@@ -81,6 +81,11 @@ impl Counts {
                 for (cost, tree) in run["costs"].as_object().ok_or("a run without costs")? {
                     let metrics = found.entry((cost.clone(), n)).or_default();
                     for (metric, value) in flat(tree) {
+                        if is_kept(&metric) {
+                            return Err(format!(
+                                "{cost}: a metric named {metric:?}, a name that the counts keep for their seeds"
+                            ));
+                        }
                         metrics.entry(metric).or_default().push(value);
                     }
                 }
@@ -236,6 +241,12 @@ pub(crate) fn spread(metrics: &mut Metrics, metric: &str, n: u64, values: &[f64]
     metrics.insert(format!("{MOST}{metric}"), rounded(most));
 }
 
+/// Whether the counts name `metric` themselves, for the number of seeds or
+/// the least and the most of them, so that no run may count it.
+fn is_kept(metric: &str) -> bool {
+    metric == SEEDS || metric.starts_with(LEAST) || metric.starts_with(MOST)
+}
+
 /// The metric whose least or most seed `metric` is, or `metric` itself.
 pub fn spread_of(metric: &str) -> &str {
     let of = metric.strip_prefix(LEAST);
@@ -381,6 +392,18 @@ mod tests {
         assert_eq!(spread_of("least seed/frames"), "frames");
         assert_eq!(spread_of("most seed/rounds/known"), "rounds/known");
         assert_eq!(spread_of("frames"), "frames");
+    }
+
+    #[test]
+    fn refuses_a_metric_named_as_the_counts_name_their_seeds() {
+        for name in [SEEDS, "least seed/frames", "most seed/frames"] {
+            let mut cost = Map::new();
+            cost.insert(name.to_string(), json!(2));
+            let runs = [json!({"members": 3, "seed": 1, "costs": {"a call": cost}})];
+            let file = json!({"runs": runs, "declared": []}).to_string();
+            let refused = Counts::of_runs(&[file]).unwrap_err();
+            assert!(refused.contains(&format!("{name:?}")), "{refused}");
+        }
     }
 
     #[test]
