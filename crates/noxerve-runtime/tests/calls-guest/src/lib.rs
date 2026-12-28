@@ -448,10 +448,6 @@ impl probe::Guest for Guest {
         lend_this(Callable::new(ROUTED), key, target, args).await
     }
 
-    async fn trap() {
-        std::process::abort()
-    }
-
     async fn lend_started(
         key: Vec<u8>,
         target: String,

@@ -1,7 +1,7 @@
 //! The host holds every call to its law across workers, callables,
 //! streams and `start`. A callable runs under the law of the call that
-//! made it, `start` included, on whichever worker invokes it, and is gone
-//! once its instance ended. A file stream kept from a call that changed
+//! made it, `start` included, on whichever worker invokes it. A file
+//! stream kept from a call that changed
 //! something writes nothing in a call that reads, even while that call
 //! waits, and `start` reads.
 //!
@@ -66,16 +66,10 @@ async fn a_callable_runs_under_the_law_of_the_call_that_made_it_on_any_worker() 
     );
     assert!(!reader.contains("minted"), "{reader}");
 
-    // Made in a call that reads and invoked from a call that changes
-    // something, it still runs as a call that reads.
-    let still = applied(lend("probe.lend-reading", "probe.apply-changing").await);
-    assert!(
-        still.contains("read-only: ") && still.contains("probe.charge"),
-        "{still}"
-    );
-
-    // Made in `lifecycle.start`, which reads, it runs as a call that
-    // reads wherever it is invoked from.
+    // Made in `lifecycle.start`, which reads, and invoked from a call that
+    // changes something, it still runs as a call that reads. A function
+    // that reads cannot call one that changes, so `start` is where a call
+    // that changes something gets one.
     let started = applied(lend("probe.lend-started", "probe.apply-changing").await);
     assert!(
         started.contains("read-only: ") && started.contains("probe.charge"),
@@ -106,41 +100,6 @@ async fn a_callable_made_and_invoked_in_calls_that_change_something_changes_some
     let seen = park.seen.lock().unwrap();
     let on = seen.notes.iter().find(|(_, n)| n == "charge:closure");
     assert_eq!(on.map(|(w, _)| *w), Some(c.id()), "{:?}", seen.notes);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs the calls guest, named by NOXERVE_CALLS_GUEST"]
-async fn a_callable_of_an_instance_that_ended_is_gone_for_a_call_that_reads() {
-    let park = Arc::new(Park::default());
-    let dir = tempfile::tempdir().unwrap();
-    let workers = group(&host(&park), dir.path(), 1).await;
-    let a = &workers[0];
-    let starts = |seen: &Seen| {
-        let started = seen
-            .notes
-            .iter()
-            .filter(|(_, n)| n.starts_with("start-charge:"));
-        started.count()
-    };
-    park.until(|s| starts(s) == 1).await;
-    // Minted in a call that changes something, by the instance that then
-    // traps and is made again.
-    let mut minted = a
-        .call(a.id(), "probe.mint", Vec::new(), Vec::new())
-        .await
-        .unwrap();
-    let handle = minted.callables.remove(0).0;
-    assert!(call(a, "probe.trap", Vec::new()).await.is_err());
-    park.until(|s| starts(s) == 2).await;
-    // A call that reads invokes it. It is gone, and not refused for its
-    // law, so the caller learns the true answer.
-    let mesh = a.mesh();
-    let deadline = mesh.driver.deadline(Duration::from_secs(60));
-    let answer = mesh
-        .invoke(&handle, Value::Null, Vec::new(), None, deadline, true)
-        .await;
-    let failure = answer.expect_err("a callable of an instance that ended answers");
-    assert_eq!(failure.kind, FailureKind::NotFound, "{failure:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

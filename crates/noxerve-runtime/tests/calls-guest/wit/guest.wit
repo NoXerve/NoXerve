@@ -119,8 +119,6 @@ interface probe {
     /// Law: idempotent. As `lend`, with a callable that calls `charge` on
     /// the worker for `charge-key`, through level 1's `peer.call-key`.
     lend-routed: async func(key: list<u8>, target: string, args: list<u8>, charge-key: list<u8>) -> result<list<string>, string>;
-    /// Law: read-only. Traps, so that the worker makes its instance again.
-    trap: async func();
     /// Law: idempotent. As `lend`, with the callable `lifecycle.start`
     /// made, which it then no longer keeps.
     lend-started: async func(key: list<u8>, target: string, args: list<u8>) -> result<list<string>, string>;
