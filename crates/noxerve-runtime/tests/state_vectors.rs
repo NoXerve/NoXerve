@@ -1,9 +1,9 @@
 //! Checks `hello` frames and the proof of a shared secret, `map` entries and digests, `register` and `epoch`
 //! frames, hold frames, between workers and lent to local clients, the
 //! frames of effect records' waits, `invoke` frames and the frames of a
-//! worker in limbo's watch, the hellos of links opened to ask, and the
-//! echo that gives a replaced link its place back,
-//! against `spec/vectors/state.json` (see `spec/vectors/README.md`).
+//! worker in limbo's watch, the hellos of links opened to ask, the echo
+//! that gives a replaced link its place back, and a client's calls and the
+//! refusal of a hello, against `spec/vectors/state.json` (see `spec/vectors/README.md`).
 //!
 //! `cargo test -p noxerve-runtime --test state_vectors -- --ignored generate_vectors`
 //! writes the file again from the current code.
@@ -12,20 +12,22 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use ed25519_dalek::SigningKey;
+use noxerve_runtime::datatype::CallableIndex;
 use noxerve_runtime::replication::Stamp;
 use noxerve_runtime::replication::hold::{
     self as machine, Holder, Instance, RoundId, SignedReply, SignedVote, Signer,
 };
 use noxerve_runtime::replication::map::{Delta, Entry, Map, Tag};
 use noxerve_runtime::wire::{
-    self, Asks, Drain, Echo, EffectClaim, EffectDone, EffectWait, EpochAnswer, EpochClaim,
-    EpochReply, EpochRequest, EpochValue, Frame, Hello, HoldCertificate, HoldFrame, HoldHolder,
-    HoldKey, HoldMessage, HoldPeer, HoldProof, HoldRefusal, HoldReply, HoldRequest, HoldRound,
-    HoldSeal, HoldToken, HoldVote, Invoke, LocalHold, LocalHoldAnswer, LocalHoldOp, LocalHoldReply,
-    MapEntry, Recovered, RegisterAnswer, RegisterId, RegisterReply, RegisterRequest, RegisterTag,
-    Root, Start, StartGone, StateFrame, StateMessage, Target, WatchStart,
+    self, Asks, Call, Desc, Drain, Echo, EffectClaim, EffectDone, EffectWait, EpochAnswer,
+    EpochClaim, EpochReply, EpochRequest, EpochValue, Frame, Hello, HoldCertificate, HoldFrame,
+    HoldHolder, HoldKey, HoldMessage, HoldPeer, HoldProof, HoldRefusal, HoldReply, HoldRequest,
+    HoldRound, HoldSeal, HoldToken, HoldVote, Invoke, LocalHold, LocalHoldAnswer, LocalHoldEvent,
+    LocalHoldNews, LocalHoldOp, LocalHoldReply, MapEntry, Recovered, Refused, RegisterAnswer,
+    RegisterId, RegisterReply, RegisterRequest, RegisterTag, Root, Start, StartGone, StateFrame,
+    StateMessage, Target, WatchStart,
 };
-use noxerve_runtime::{PROOF_LABEL, PeerId, SharedSecret, Side, Value};
+use noxerve_runtime::{PROOF_LABEL, PeerId, RefusedReason, SharedSecret, Side, Value};
 use serde_json::{Value as Json, json};
 
 #[path = "state_vectors/hold.rs"]
@@ -633,6 +635,56 @@ fn frames() -> Vec<(&'static str, Frame)> {
                 mark: None,
             }),
         ),
+        (
+            "call from a client by key, presenting a credential under its number, with a request id and a callable given back",
+            Frame::Call(Call {
+                id: 8,
+                function: "greet.greeter".to_string(),
+                args: vec![
+                    Value::Text("ada".to_string()),
+                    Value::Callable(CallableIndex(0)),
+                ],
+                callables: vec![Desc::Returned { export: 3 }],
+                key: Some(b"ada".to_vec()),
+                deadline_ms: 5000,
+                idempotent: true,
+                any: false,
+                credential: Some(vec![0xc5; 8]),
+                credential_ref: Some(1),
+                caller_peer: None,
+                request: Some((16..32).collect()),
+                root: None,
+                mark: None,
+            }),
+        ),
+        (
+            "call from a client to any worker, naming the credential presented before",
+            Frame::Call(Call {
+                id: 9,
+                function: "greet.hello".to_string(),
+                args: vec![],
+                callables: vec![],
+                key: None,
+                deadline_ms: 5000,
+                idempotent: false,
+                any: true,
+                credential: None,
+                credential_ref: Some(1),
+                caller_peer: None,
+                request: None,
+                root: None,
+                mark: None,
+            }),
+        ),
+        (
+            "refused, the answer to a hello that the worker does not admit",
+            Frame::Refused(Refused {
+                id: 0,
+                reason: RefusedReason::Denied,
+                message: "not admitted".to_string(),
+                incarnation: None,
+            }),
+        ),
     ])
     .collect()
 }
@@ -705,7 +757,7 @@ fn unknown() -> Vec<Json> {
 
 fn generated() -> Json {
     json!({
-        "about": "Frames between workers, and hold and `invoke` frames between a worker and a local client (docs/protocol.md, sections 2.5, 7.5, 9.1, 9.4, 9.5, 9.5.1, 9.7 and 9.11). `frames`: frames and their encoding, as sent on a link. `unknown`: frames of a later version, which a worker reads and refuses: a `hello` whose `asks` this version does not know, read as an unknown question. `proof`: the proof of a shared secret in a hello, HMAC-SHA256(secret, exporter || side || prover's peer ID), by the side that opened a link that exports `exporter` under `label`; `side_accepted` is the label of the other side. `map`: the entries of the `map-delta` frame and the digest of a map that holds them, as the non-zero buckets [index, 128-bit value in hex]. Entry tags are (counter, writer, incarnation); worker ids and incarnations use the full 64-bit range.",
+        "about": "Frames between workers, and hold, `invoke`, `call` and `refused` frames between a worker and a local client (docs/protocol.md, sections 2.5, 7.5, 9.1, 9.3, 9.4, 9.5, 9.5.1, 9.7 and 9.11). `frames`: frames and their encoding, as sent on a link. `unknown`: frames of a later version, which a worker reads and refuses: a `hello` whose `asks` this version does not know, read as an unknown question. `proof`: the proof of a shared secret in a hello, HMAC-SHA256(secret, exporter || side || prover's peer ID), by the side that opened a link that exports `exporter` under `label`; `side_accepted` is the label of the other side. `map`: the entries of the `map-delta` frame and the digest of a map that holds them, as the non-zero buckets [index, 128-bit value in hex]. Entry tags are (counter, writer, incarnation); worker ids and incarnations use the full 64-bit range.",
         "frames": frames()
             .into_iter()
             .map(|(name, f)| json!({ "name": name, "cbor": hex(&wire::encode(&f).unwrap()) }))
