@@ -4,7 +4,7 @@
 //! quorum holds the value.
 
 use super::*;
-use crate::Health;
+use crate::{Health, HoldError};
 
 /// The replicas of a key, if the group has as many workers.
 const REPLICAS: usize = 5;
@@ -154,3 +154,73 @@ fn a_worker_that_lost_its_state_recovers_on_the_first_set_in_use() {
         world.run(group.two_first_sets());
     }
 }
+
+/// Four workers, the voter of hold `lead` of each pinned at epoch 7 to the
+/// workers but the one after it in the order of their ids: no set has a
+/// majority of its voters pinned to it. The first worker gets the hold,
+/// and its voters drop or keep their pins by rule 7; then each other
+/// worker gets it in turn on the same set. A worker shown the holder's
+/// certificate takes it as one of its own voter set only if the holder
+/// names that set (docs/protocol.md, voter set, rule 4): a quorum of the
+/// holder's set is one of the next worker's set too, and taken as
+/// certified, that set would be a second first set in use, which the
+/// next worker's program would be told while its voter still pins it.
+#[test]
+fn a_hold_none_of_whose_sets_has_a_majority_ends_on_one_set() {
+    for seed in seeds().0.chain(SHOWN_ANOTHER_SET.iter().copied()) {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        let mut ids: Vec<(WorkerId, u64)> = (1..=4)
+            .map(|m| (crate::serve::worker_id(&World::key(m).peer_id()), m))
+            .collect();
+        ids.sort_unstable();
+        for (i, &(me, machine)) in ids.iter().enumerate() {
+            let home = world.home(machine, &World::key(machine));
+            let data = crate::storage::StoragePath::new(Arc::new(home), "data");
+            crate::replicas::Replicas::store_caught_up(&data, me, &["sum", "marks"]);
+            let next = ids[(i + 1) % ids.len()].0;
+            let voters: Vec<WorkerId> = (ids.iter())
+                .map(|&(w, _)| w)
+                .filter(|&w| w != next)
+                .collect();
+            crate::hold::store_voter(&data, "lead", me, &voters, 7);
+        }
+        world.run(async move {
+            for machine in 1..=4 {
+                group.start(machine).await;
+            }
+            group.whole().await;
+            group.know_the_pins(&[1, 2, 3, 4]).await;
+            let hold = |i: usize| group.worker(ids[i].1).unwrap().hold("lead").unwrap();
+            match hold(0).acquire().await {
+                Ok(token) => {
+                    assert!(token.epoch > 7, "seed {seed}: {token:?}");
+                    let set = hold(0).voters().unwrap();
+                    hold(0).release().await.unwrap();
+                    for i in 1..ids.len() {
+                        let got = hold(i).acquire().await;
+                        let first_sets = hold(i).first_sets();
+                        let token = got.unwrap_or_else(|e| {
+                            panic!("seed {seed}, worker {i}: {e:?}, {first_sets:?}")
+                        });
+                        assert!(token.epoch > 7, "seed {seed}: {token:?}");
+                        assert_eq!(hold(i).voters().as_ref(), Some(&set), "seed {seed}");
+                        hold(i).release().await.unwrap();
+                    }
+                }
+                Err(HoldError::FirstSets) => {
+                    // Most of the voters of the set it asks never pin it.
+                    let (asked, _) = hold(0).first_sets().unwrap();
+                    let voters = (0..ids.len()).filter(|&i| asked.contains(&ids[i].0));
+                    let away = voters.filter(|&i| hold(i).voter_pin().as_ref() != Some(&asked));
+                    assert!(away.count() > asked.len() / 2, "seed {seed}: {asked:?}");
+                }
+                Err(e) => panic!("seed {seed}: {e:?}"),
+            }
+        });
+    }
+}
+
+/// Seeds in which the next worker is shown the holder's certificate while
+/// it asks its own voter's set.
+const SHOWN_ANOTHER_SET: &[u64] = &[];

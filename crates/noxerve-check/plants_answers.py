@@ -3,8 +3,9 @@ each with the check that must find it. They are a catch-up that drops a
 dead or lost worker it waits for, a voter that cannot vote and drops or
 keeps silent a request it kept, a question left waiting once its
 worker's last link closed, an ask for a list whose reply is dropped, a
-durable store that failed, and a worker that
-leaves while it owes a catch-up its answer.
+durable store that failed, a worker that
+leaves while it owes a catch-up its answer, and a certificate of another
+set taken as one of the worker's own.
 Each check runs through fails.sh, so that a plant that does not build
 fails as itself and not as found.
 """
@@ -37,6 +38,20 @@ PLANTS = {
             "    fn unable(&self, mesh: &Mesh) -> bool {\n",
             "    fn unable(&self, mesh: &Mesh) -> bool {\n"
             f"        if {on_runtime('silent-when-unable')} {{\n            return false;\n        }}\n",
+        )
+    ],
+    # A certificate that checks against this worker's voter set, shown by a
+    # holder that names another set, certifies nothing of it: a quorum of
+    # the holder's set may be one of this set too (docs/protocol.md, voter
+    # set, rule 4). Taken as certified, this set is a second first set in
+    # use, and the worker is told it cannot get the hold while its voter
+    # still pins the set.
+    "certifies-its-own-set": [
+        (
+            RUNTIME + "hold.rs",
+            "        let ours = of.is_some_and(|of| st.voters.as_deref() == Some(of));\n",
+            "        let ours = of.is_some_and(|of| st.voters.as_deref() == Some(of))\n"
+            f"            || {on_runtime('certifies-its-own-set')};\n",
         )
     ],
     "drops-lost-lists": [
@@ -91,6 +106,8 @@ PLANTS = {
 }
 
 CHECKS = {
+    "certifies-its-own-set": FAILS + "-p noxerve-runtime --lib -- --exact "
+    "sim::tests::first_sets::a_hold_none_of_whose_sets_has_a_majority_ends_on_one_set",
     "drops-the-dead": FAILS + "-p noxerve-runtime --lib -- --exact "
     "machines::pins::tests::a_catch_up_waits_for_a_worker_declared_dead_until_it_says_its_state_is_lost",
     "drops-a-kept-request": FAILS + "-p noxerve-runtime --lib -- --exact "

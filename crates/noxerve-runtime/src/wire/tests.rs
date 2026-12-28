@@ -338,6 +338,7 @@ fn frames_round_trip() {
             },
             holding: true,
             certificate: Some(certificate()),
+            voters: Some(vec![1, 2, 3]),
         },
     }));
     round_trip(Frame::Hold(HoldFrame {

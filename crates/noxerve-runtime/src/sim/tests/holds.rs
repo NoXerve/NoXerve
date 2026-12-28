@@ -495,6 +495,7 @@ fn a_request_goes_over_a_new_link_when_its_link_closes() {
             token: Default::default(),
             holding: false,
             certificate: None,
+            voters: None,
         },
     };
     let mut met = 0;

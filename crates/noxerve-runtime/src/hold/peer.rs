@@ -82,10 +82,11 @@ impl HoldRt {
         from: WorkerId,
         token: Token,
         certificate: Certificate,
+        of: Option<Vec<WorkerId>>,
     ) {
         let Some(candidate) = st.candidate.as_ref() else {
             if st.unheard.as_ref().is_none_or(|u| token >= u.1) {
-                st.unheard = Some((from, token, certificate));
+                st.unheard = Some((from, token, certificate, of));
             }
             return;
         };
@@ -97,7 +98,7 @@ impl HoldRt {
             st.holder = Some((from, token));
             let _ = self.events.send(HoldEvent::Holder(from, token));
         }
-        self.take_certificate(mesh, st, certificate);
+        self.take_certificate(mesh, st, certificate, of.as_deref());
         // Only a worker that ranks before the holder tells it again that it
         // is back: the holder hands the hold to that one. Those after it
         // would tell it nothing it can act on, and there may be a whole

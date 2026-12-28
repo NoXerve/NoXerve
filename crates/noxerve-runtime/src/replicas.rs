@@ -438,6 +438,18 @@ impl Replicas {
         }
     }
 
+    /// Leaves under `dir` the registers' state of worker `me` after a
+    /// start that caught up: an earlier start's, without its mark of
+    /// catching up.
+    #[cfg(test)]
+    pub(crate) fn store_caught_up(dir: &StoragePath, me: WorkerId, kinds: &[&str]) {
+        let kinds: BTreeMap<String, StateKind> = (kinds.iter())
+            .map(|k| (k.to_string(), StateKind::Register))
+            .collect();
+        Self::new(me, 1, kinds).open_dir(dir, false).unwrap();
+        dir.join("registers").join(CATCHING_UP).remove().unwrap();
+    }
+
     /// Keeps register replicas' state under `dir` from now on, and loads
     /// what an earlier run of this worker stored there. Returns whether
     /// `dir` held no state of a run before. A worker that was a `member`

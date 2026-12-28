@@ -702,7 +702,7 @@ impl Hold {
     pub fn observe_certified(&self, certificate: &Certificate) {
         let mut st = self.rt.lock();
         self.rt
-            .take_certificate(&self.mesh, &mut st, certificate.clone());
+            .take_certificate(&self.mesh, &mut st, certificate.clone(), None);
     }
 
     /// The holder this worker knows of: itself, or the worker that last
@@ -1042,7 +1042,7 @@ struct RtState {
     /// The newest announcement of a holder that this worker could not
     /// check yet, having no candidate to check it with: it is checked once
     /// there is one.
-    unheard: Option<(WorkerId, Token, Certificate)>,
+    unheard: Option<(WorkerId, Token, Certificate, Option<Vec<WorkerId>>)>,
     /// The refusals the current attempt got, each with the newest token its
     /// voter has granted.
     refusals: Vec<(Refusal, Token)>,
@@ -1711,8 +1711,8 @@ impl HoldRt {
             st.candidate = Some(candidate);
             self.tell_reach(mesh, st);
             // An announcement that came before the candidate is checked now.
-            if let Some((from, token, certificate)) = st.unheard.take() {
-                self.take_holder(mesh, st, from, token, certificate);
+            if let Some((from, token, certificate, of)) = st.unheard.take() {
+                self.take_holder(mesh, st, from, token, certificate, of);
             }
             // It asks at once if the one before was asking: no round of
             // its own starts an attempt that the member made once.
@@ -2453,7 +2453,13 @@ impl HoldRt {
     /// Takes in a certificate shown by another worker or a sink: kept if
     /// valid, checked against the others for its epoch, and passed to the
     /// candidate, which stops holding an older epoch.
-    fn take_certificate(&self, mesh: &Arc<Mesh>, st: &mut RtState, certificate: Certificate) {
+    fn take_certificate(
+        &self,
+        mesh: &Arc<Mesh>,
+        st: &mut RtState,
+        certificate: Certificate,
+        of: Option<&[WorkerId]>,
+    ) {
         if !st
             .candidate
             .as_ref()
@@ -2461,7 +2467,8 @@ impl HoldRt {
         {
             return;
         }
-        self.remember(mesh, st, certificate.clone());
+        let ours = of.is_some_and(|of| st.voters.as_deref() == Some(of));
+        self.remember(mesh, st, certificate.clone(), ours);
         if let Some(c) = st.candidate_mut() {
             let out = c.observe_certified(&certificate);
             self.run(mesh, st, out);
@@ -2470,9 +2477,13 @@ impl HoldRt {
 
     /// Keeps `certificate`, already checked, among those of recent epochs;
     /// one for an epoch that another certificate gave another holder
-    /// convicts the voters that signed both.
-    fn remember(&self, mesh: &Arc<Mesh>, st: &mut RtState, certificate: Certificate) {
-        if let Some(voters) = &st.voters {
+    /// convicts the voters that signed both. It certifies this worker's
+    /// voter set if `ours`: this worker held on it, or the holder named it.
+    /// A quorum of another set may share a quorum with it, as a vote names
+    /// no set, so a certificate that only checks against it certifies
+    /// nothing of it (docs/protocol.md, voter set, rule 4).
+    fn remember(&self, mesh: &Arc<Mesh>, st: &mut RtState, certificate: Certificate, ours: bool) {
+        if let Some(voters) = st.voters.as_ref().filter(|_| ours) {
             self.desk.shown(voters);
             let mut certified = self.certified.lock().expect("certified lock");
             if certified.as_ref() != Some(voters) {
@@ -2565,9 +2576,10 @@ impl HoldRt {
             MachineEvent::Acquired { token, certificate } => {
                 st.held = Some(token);
                 st.calls.granted(token);
-                self.remember(mesh, st, certificate.clone());
+                self.remember(mesh, st, certificate.clone(), true);
                 let _ = self.events.send(HoldEvent::Held(token));
-                self.announce(mesh, token, Some(&certificate));
+                let voters = st.voters.clone().unwrap_or_default();
+                self.announce(mesh, token, Some((&certificate, &voters)));
             }
             MachineEvent::Confirmed { token } => {
                 st.confirmed += 1;
@@ -2578,8 +2590,9 @@ impl HoldRt {
                 let fresh = st.voters != *self.certified.lock().expect("certified lock");
                 let certificate = st.candidate.as_ref().and_then(|c| c.certificate().cloned());
                 if let Some(certificate) = certificate.filter(|_| fresh) {
-                    self.remember(mesh, st, certificate.clone());
-                    self.announce(mesh, token, Some(&certificate));
+                    self.remember(mesh, st, certificate.clone(), true);
+                    let voters = st.voters.clone().unwrap_or_default();
+                    self.announce(mesh, token, Some((&certificate, &voters)));
                 }
             }
             MachineEvent::Unconfirmed { token } => {
@@ -2593,7 +2606,7 @@ impl HoldRt {
             MachineEvent::HandedOver { certificate, .. } => {
                 st.let_go += 1;
                 st.handed += 1;
-                self.remember(mesh, st, certificate);
+                self.remember(mesh, st, certificate, true);
             }
             MachineEvent::NotHandedOver { .. } => st.not_handed += 1,
             MachineEvent::Moving => st.frozen = true,
@@ -2611,13 +2624,13 @@ impl HoldRt {
     }
 
     /// Tells every other member in scope that this worker holds the hold
-    /// under `token`, by `certificate`, or, without one, that it stopped.
-    /// One that comes later, or whose link was down, is told when it is
-    /// [back](Self::back).
-    fn announce(&self, mesh: &Arc<Mesh>, token: Token, certificate: Option<&Certificate>) {
+    /// under `token`, by `certificate` of `voters`, or, without one, that it
+    /// stopped. One that comes later, or whose link was down, is told when
+    /// it is [back](Self::back).
+    fn announce(&self, mesh: &Arc<Mesh>, token: Token, shown: Option<(&Certificate, &[WorkerId])>) {
         for w in self.scoped(mesh).members() {
             if *w != self.me {
-                self.tell_holder(mesh, *w, token, certificate);
+                self.tell_holder(mesh, *w, token, shown);
             }
         }
     }
@@ -2628,12 +2641,13 @@ impl HoldRt {
         mesh: &Arc<Mesh>,
         worker: WorkerId,
         token: Token,
-        certificate: Option<&Certificate>,
+        shown: Option<(&Certificate, &[WorkerId])>,
     ) {
         let message = HoldMessage::Holder {
             token: token_to_wire(token),
-            holding: certificate.is_some(),
-            certificate: certificate.map(certificate_to_wire),
+            holding: shown.is_some(),
+            certificate: shown.map(|(c, _)| certificate_to_wire(c)),
+            voters: shown.map(|(_, v)| v.to_vec()),
         };
         self.send(mesh, worker, message);
     }
@@ -3030,7 +3044,7 @@ impl HoldRt {
                     if let Some(c) = certificate
                         && st.candidate.as_ref().is_some_and(|cand| cand.certified(c))
                     {
-                        self.remember(mesh, &mut st, c.clone());
+                        self.remember(mesh, &mut st, c.clone(), true);
                     }
                 }
                 if matches!(message, PeerMessage::Back { .. }) {
@@ -3042,6 +3056,7 @@ impl HoldRt {
                 token,
                 holding,
                 certificate,
+                voters,
             } => {
                 let token = token_from_wire(token);
                 let mut st = self.lock();
@@ -3060,7 +3075,7 @@ impl HoldRt {
                     && certificate.token == token
                     && certificate.holder.worker == from
                 {
-                    self.take_holder(mesh, &mut st, from, token, certificate);
+                    self.take_holder(mesh, &mut st, from, token, certificate, voters);
                 }
             }
             HoldMessage::Proof(proof) => {

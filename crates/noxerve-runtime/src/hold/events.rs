@@ -68,11 +68,16 @@ impl HoldRt {
     /// candidate that voters named it to, and that ranks before it, tells
     /// it again that it is back, as the first `back` may have found no way.
     pub(crate) fn back(&self, mesh: &Arc<Mesh>, worker: WorkerId) {
-        self.lock().told.forget(worker);
+        let voters = {
+            let mut st = self.lock();
+            st.told.forget(worker);
+            st.voters.clone().unwrap_or_default()
+        };
         if let Some(certificate) = self.certificate()
             && self.scoped(mesh).contains(worker)
         {
-            self.tell_holder(mesh, worker, certificate.token, Some(&certificate));
+            let shown = Some((&certificate, voters.as_slice()));
+            self.tell_holder(mesh, worker, certificate.token, shown);
         }
         self.step(mesh, |c| c.voter_back(worker));
         if self.ranks_before(mesh, worker) {

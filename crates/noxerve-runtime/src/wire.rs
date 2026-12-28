@@ -1081,6 +1081,10 @@ pub enum HoldMessage {
         /// The certificate of the token's grant, while holding.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         certificate: Option<HoldCertificate>,
+        /// The voter set that granted it, while holding: a quorum of more
+        /// than one set may have signed it, as a vote names no set.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        voters: Option<Vec<WorkerId>>,
     },
     /// To every member: two votes by one voter for one epoch and two
     /// holders, which prove that the voter lied.
