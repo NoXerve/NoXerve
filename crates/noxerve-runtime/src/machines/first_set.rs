@@ -630,9 +630,9 @@ impl World {
                 };
                 // Its asker may fetch that view after this worker's
                 // changed, as the runtime keeps it.
-                if let Answer::Pins { knows, .. } = &answer {
-                    let (asker, view) = (from, knows.view);
-                    w.input(to, Input::Answered { asker, view });
+                if let Answer::Pins { knows, after, .. } = &answer {
+                    let (asker, view, fresh) = (from, knows.view, after.is_none());
+                    w.input(to, Input::Answered { asker, view, fresh });
                 }
                 w.net.insert((to, from, answer));
             }

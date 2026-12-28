@@ -453,7 +453,7 @@ impl Replicas {
                     all,
                     lost,
                 };
-                Self::answer_query(mesh, link, question);
+                Self::answer_query(mesh, link, question, false);
             }
             PinsMessage::ObjectsQuery { id } => {
                 let this = &mesh.state;
@@ -563,7 +563,8 @@ impl Replicas {
         }
     }
 
-    fn answer_query(mesh: &Arc<Mesh>, link: &Arc<Link>, question: Question) {
+    /// Answers `question`, or answers it again as a push (`pushed`).
+    fn answer_query(mesh: &Arc<Mesh>, link: &Arc<Link>, question: Question, pushed: bool) {
         // From now on, the first set this worker accepts for an object is
         // placed with the asker in its universe: one first used later is
         // one the asker learns of as any other worker does.
@@ -580,11 +581,11 @@ impl Replicas {
                 incarnation,
             });
             if !this.record_losses(&mesh, of.as_slice()).await {
-                return Self::cannot_answer(&mesh, &link, &question);
+                return Self::cannot_answer(&mesh, &link, &question, pushed);
             }
             if !this.keeps_lists(&mesh) {
                 // Answered again once the workers known are stored.
-                Self::cannot_answer(&mesh, &link, &question);
+                Self::cannot_answer(&mesh, &link, &question, pushed);
                 this.kept.keep(link.worker, &link, question);
                 let (weak, asker) = (Arc::downgrade(&mesh), link.worker);
                 let push = Box::new(move || {
@@ -611,7 +612,7 @@ impl Replicas {
                     Ok(part) => part,
                     Err(e) => {
                         mesh.fault(format!("cannot read the pins: {e}"));
-                        return Self::cannot_answer(&mesh, &link, &question);
+                        return Self::cannot_answer(&mesh, &link, &question, pushed);
                     }
                 };
                 let losses = this.losses_digest();
@@ -639,11 +640,11 @@ impl Replicas {
                 true => this.kept.keep(asker, &link, next),
                 false => this.kept.forget(asker),
             }
-            let view = knows.view;
+            let (view, fresh) = (knows.view, !pushed && question.after.is_none());
             let answer = part.answer(question.id, question.after, knows, lost, waits, nearby);
             let _ = link.post(&Frame::Pins(answer));
             // Its asker may fetch that view after this worker's changed.
-            mesh.step_pins(pins::Input::Answered { asker, view });
+            mesh.step_pins(pins::Input::Answered { asker, view, fresh });
             if incomplete {
                 // A question's id is the start of its asker.
                 let start = question.id;
@@ -663,7 +664,7 @@ impl Replicas {
     /// again, as for a store of the workers known that failed and is tried
     /// again. The asker asks again as a link opens or closes, as to this
     /// worker's next start.
-    fn cannot_answer(mesh: &Arc<Mesh>, link: &Link, question: &Question) {
+    fn cannot_answer(mesh: &Arc<Mesh>, link: &Link, question: &Question, pushed: bool) {
         let asker = link.worker;
         mesh.state.kept.forget(asker);
         let losses = mesh.state.losses_digest();
@@ -673,7 +674,8 @@ impl Replicas {
         let view = knows.view;
         let answer = Part::default().answer(question.id, after, knows, lost, true, None);
         let _ = link.post(&Frame::Pins(answer));
-        mesh.step_pins(pins::Input::Answered { asker, view });
+        let fresh = !pushed && question.after.is_none();
+        mesh.step_pins(pins::Input::Answered { asker, view, fresh });
     }
 
     /// Answers again the question of `asker` whose answer was not
@@ -681,7 +683,7 @@ impl Replicas {
     /// asks again then.
     pub(crate) fn push(mesh: &Arc<Mesh>, asker: WorkerId) {
         if let Some((link, question)) = mesh.state.kept.take(asker) {
-            Self::answer_query(mesh, &link, question);
+            Self::answer_query(mesh, &link, question, true);
         }
     }
 

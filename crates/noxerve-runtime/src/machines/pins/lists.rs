@@ -136,10 +136,13 @@ impl Pins {
     /// changed since the answer differs from the one asked about.
     pub(crate) fn ranges(&self, list: List, asker: WorkerId, asked: &Asked) -> Ranges {
         match list {
-            List::View => match self.answered_by.get(&asker) {
-                Some(by) if by.digest() == asked.of => ranges_of(by, asked),
-                _ => ranges_of(&self.view_with(asker), asked),
-            },
+            List::View => {
+                let mut kept = self.answered_by.get(&asker).into_iter().flatten();
+                match kept.find(|by| by.digest() == asked.of) {
+                    Some(by) => ranges_of(by, asked),
+                    None => ranges_of(&self.view_with(asker), asked),
+                }
+            }
             List::Universe | List::Losses => ranges_of(&self.universe_tree, asked),
         }
     }
@@ -153,7 +156,7 @@ impl Pins {
     /// The views kept for askers' fetches ([`Input::Answered`]), for tests.
     #[cfg(test)]
     pub(crate) fn answered_by(&self) -> impl Iterator<Item = &Tree<WorkerId>> {
-        self.answered_by.values()
+        self.answered_by.values().flatten()
     }
 
     /// The view, as a digest tree, for tests.

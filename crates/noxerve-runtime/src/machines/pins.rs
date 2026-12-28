@@ -148,12 +148,16 @@ pub(crate) enum Input {
     /// This worker answered `asker`, naming the view `view` (the digest of
     /// its view with the asker) as the one its pins were picked by. While
     /// that is its view still, it keeps that view for the asker's fetch
-    /// ([`Pins::ranges`]).
+    /// ([`Pins::ranges`]), beside those of the answer's parts before.
     Answered {
         /// Who asked.
         asker: WorkerId,
         /// The view the answer named.
         view: Digest,
+        /// Whether the answer begins anew: one to a question that names no
+        /// place, and not a push. The views of the answers before it are
+        /// no longer kept then.
+        fresh: bool,
     },
     /// The last link to this worker closed.
     Gone(WorkerId),
@@ -424,12 +428,13 @@ pub(crate) struct Pins {
     /// ([`Input::Incomplete`]), with the start that asked, and whether that
     /// waits for its catch-up.
     pushes: BTreeMap<WorkerId, (Incarnation, bool)>,
-    /// The view with the asker by which this worker's last answer to each
-    /// asker picked its pins, kept so that the asker can fetch it after
-    /// the view changed: one for each asker with a link, replaced by its
-    /// next answer and dropped as its last link closes. The tree shares
-    /// all but the nodes that the view's changes since rebuilt.
-    answered_by: BTreeMap<WorkerId, Tree<WorkerId>>,
+    /// The views with the asker by which this worker's answer to each
+    /// asker picked its pins, each part and push of it, kept so that the
+    /// asker can fetch them after the view changed: for each asker with a
+    /// link, those since its last question that began anew, dropped as its
+    /// last link closes. Each tree shares all but the nodes that the
+    /// view's changes since rebuilt.
+    answered_by: BTreeMap<WorkerId, Vec<Tree<WorkerId>>>,
 }
 
 impl Pins {
@@ -824,12 +829,15 @@ impl Machine for Pins {
                 }
                 self.step(Input::Seen(vec![worker]), out);
             }
-            Input::Answered { asker, view } => {
+            Input::Answered { asker, view, fresh } => {
+                let kept = self.answered_by.entry(asker).or_default();
+                if fresh {
+                    kept.clear();
+                }
                 let now = self.view_with(asker);
-                match now.digest() == view {
-                    true => self.answered_by.insert(asker, now),
-                    false => self.answered_by.remove(&asker),
-                };
+                if now.digest() == view && kept.iter().all(|k| k.digest() != view) {
+                    kept.push(now);
+                }
             }
             Input::Gone(worker) => {
                 self.answered_by.remove(&worker);

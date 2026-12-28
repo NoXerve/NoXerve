@@ -109,20 +109,18 @@ PLANTS = {
             "                    }\n",
         )
     ],
-    # A worker that answered serves its asker's fetch of the view from the
-    # view its answer named, kept until the asker's next answer or its
-    # link closes (docs/protocol.md, section 9.5). Here it serves the view
+    # A worker that answered serves its asker's fetch of a view from the
+    # view its answer named, kept until the asker's next question that
+    # begins anew or its link closes (docs/protocol.md, section 9.5). Here it serves the view
     # as it is by then, so a view that grew meanwhile makes the asker let
     # the answer go and ask for the pins again.
     "serves-the-live-view": [
         (
             LISTS,
-            "                Some(by) if by.digest() == asked.of => ranges_of(by, asked),\n",
-            "                Some(by)\n"
-            f"                    if by.digest() == asked.of && !{on_runtime('serves-the-live-view')} =>\n"
-            "                {\n"
-            "                    ranges_of(by, asked)\n"
-            "                }\n",
+            "                match kept.find(|by| by.digest() == asked.of) {\n",
+            "                match kept.find(|by| {\n"
+            f"                    by.digest() == asked.of && !{on_runtime('serves-the-live-view')}\n"
+            "                }) {\n",
         )
     ],
     # The set an epoch request names chooses which losses a replica that

@@ -93,6 +93,8 @@ enum Event {
         id: u64,
         after: Option<Place>,
         all: bool,
+        /// Not a question: `to` answers the one it kept again, as a push.
+        pushed: bool,
     },
     /// Worker `from` answers listing `id` of `to` with the set it uses,
     /// unless it named that before or leaves it out, and the digests of
@@ -472,6 +474,7 @@ impl Bus {
                 id: listing,
                 after,
                 all,
+                pushed: true,
             };
             self.at(0, again);
         }
@@ -650,6 +653,7 @@ impl Bus {
                 id,
                 after,
                 all,
+                pushed,
             } => {
                 if !self.workers[&to].up {
                     return self.unsent(from, to);
@@ -694,8 +698,11 @@ impl Bus {
                     }
                 }
                 // Its asker may fetch that view after this worker's changed.
-                let (asker, view) = (from, knows.view);
-                self.input(to, Input::Pins(pins::Input::Answered { asker, view }));
+                let (asker, view, fresh) = (from, knows.view, !pushed && after.is_none());
+                self.input(
+                    to,
+                    Input::Pins(pins::Input::Answered { asker, view, fresh }),
+                );
                 let delay = 1 + self.rng.below(30);
                 self.at(
                     delay,

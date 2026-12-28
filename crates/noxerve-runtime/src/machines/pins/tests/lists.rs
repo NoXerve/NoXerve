@@ -75,7 +75,15 @@ fn a_fetch_after_the_answerer_s_view_grew_takes_the_view_answered_by() {
     a.step(Input::View(vec![2, 3, 4]), &mut out);
     let knows = a.digests(1, loss_tree_of([]).digest());
     let view = knows.view;
-    a.step(Input::Answered { asker: 1, view }, &mut out);
+    let fresh = true;
+    a.step(
+        Input::Answered {
+            asker: 1,
+            view,
+            fresh,
+        },
+        &mut out,
+    );
     let mut m = Pins::new(1, 7);
     m.restore([2], true);
     m.step(Input::View(vec![1, 2]), &mut out);
