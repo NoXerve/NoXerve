@@ -76,3 +76,37 @@ impl Worker {
             .map(Reply::from_answer)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A callable of Rust code has no law of its own, so its worker refuses
+    /// an invocation from a call that reads, definitely, and runs one from
+    /// a call that changes something.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_that_reads_invokes_no_callable_of_rust_code() {
+        let worker = Worker::builder("org.example.functions")
+            .admit_any()
+            .start()
+            .await
+            .unwrap();
+        let callable = worker
+            .callable(|_| async { Ok(Reply::new(Value::Null)) })
+            .unwrap();
+        let mesh = worker.mesh().clone();
+        let deadline = mesh.driver.deadline(crate::mesh::CALL_DEADLINE);
+        let read = mesh
+            .invoke(&callable.0, Value::Null, Vec::new(), None, deadline, true)
+            .await;
+        assert!(
+            matches!(&read, Err(f) if f.kind == FailureKind::Invalid
+                && f.message.starts_with(crate::wire::READ_ONLY)
+                && !f.is_retryable()),
+            "{read:?}"
+        );
+        let changed = worker.invoke(&callable, Value::Null, Vec::new()).await;
+        assert!(changed.is_ok(), "{changed:?}");
+        worker.shutdown().await;
+    }
+}
