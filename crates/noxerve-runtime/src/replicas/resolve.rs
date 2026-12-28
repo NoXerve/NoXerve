@@ -671,6 +671,7 @@ impl Replicas {
         set: Vec<WorkerId>,
     ) -> Option<EpochDurable> {
         let config = register::Config::majority(set).ok()?;
+        let members = config.replicas().to_vec();
         let op_no = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         let (mut recovery, out) = Recovery::start(self.me, self.incarnation, config, op_no);
         let (tx, mut replies) = mpsc::unbounded_channel();
@@ -680,7 +681,7 @@ impl Replicas {
             .insert(op_no, tx);
         let send = |out: Vec<(WorkerId, epoch::EpochRequest)>| {
             for (to, request) in out {
-                self.send_epoch(mesh, &k.0, &k.1, to, request);
+                self.send_epoch(mesh, &k.0, &k.1, &members, to, request);
             }
         };
         send(out);

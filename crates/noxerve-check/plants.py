@@ -72,6 +72,7 @@ from plants_paths import (
 import plants_answers
 import plants_ends
 import plants_host
+import plants_lists
 import plants_register
 import plants_starts
 from plants_links import PLANTS as LINK_PLANTS
@@ -887,6 +888,8 @@ CHECKS |= plants_answers.CHECKS
 CHECKS |= plants_ends.CHECKS
 PLANTS |= plants_host.PLANTS
 CHECKS |= plants_host.CHECKS
+PLANTS |= plants_lists.PLANTS
+CHECKS |= plants_lists.CHECKS
 TESTS |= plants_ends.TESTS
 
 SEEDED = [

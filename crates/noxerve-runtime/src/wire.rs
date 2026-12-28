@@ -542,6 +542,11 @@ pub enum StateMessage {
         key: Vec<u8>,
         /// The request.
         request: EpochRequest,
+        /// The set the operation asks, sorted: a replica that does not know
+        /// the key's set names the losses of these workers alone, and
+        /// takes it for nothing else.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        set: Vec<WorkerId>,
     },
     /// The epoch counter of a register key: a replica's reply.
     EpochReply {

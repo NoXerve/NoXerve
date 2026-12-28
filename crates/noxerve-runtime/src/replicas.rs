@@ -63,6 +63,8 @@ mod answers;
 mod asking_tests;
 mod convert;
 #[cfg(test)]
+mod epoch_set_tests;
+#[cfg(test)]
 mod fence_tests;
 mod grows;
 mod growth;
@@ -2030,12 +2032,15 @@ impl Replicas {
     /// Serves a request from `from` to this worker's epoch counter replica
     /// of `key` of `name`, and raises the key's register epoch to the
     /// counter's, as [`Replicas::serve`] does. A replica that lost its
-    /// state answers nothing until it recovered on the key's set.
-    async fn serve_epoch(
+    /// state answers nothing until it recovered on the key's set. `set`
+    /// is the set the request names, which only chooses the losses that a
+    /// replica that does not know the key's set names.
+    pub(crate) async fn serve_epoch(
         &self,
         mesh: &Arc<Mesh>,
         name: &str,
         key: &[u8],
+        set: &[WorkerId],
         from: WorkerId,
         request: epoch::EpochRequest,
     ) -> Option<epoch::EpochReply> {
@@ -2050,11 +2055,11 @@ impl Replicas {
         let mut next = before.clone();
         let mut reply = next.counter.handle(from, request);
         if next.register.set().is_empty() {
-            // It does not know the key's set, which the request does not
-            // name: it names every loss its worker knows of.
-            reply.recovered = (self.losses().iter())
-                .map(|r| (r.worker, r.incarnation))
-                .collect();
+            // It does not know the key's set: it names the losses of the
+            // members of the set the operation asks, as a quorum of that
+            // set counts their answers alone. It takes the set for
+            // nothing else.
+            reply.recovered = self.losses_of(set.iter());
         }
         if next.counter.is_recovering() {
             self.resolve(mesh, &k);
@@ -2074,14 +2079,20 @@ impl Replicas {
         mesh: &Arc<Mesh>,
         name: &str,
         key: &[u8],
+        set: &[WorkerId],
         to: WorkerId,
         request: epoch::EpochRequest,
     ) {
         if to == self.me {
-            let (mesh, name, key) = (mesh.clone(), name.to_string(), key.to_vec());
+            let (mesh, name, key, set) =
+                (mesh.clone(), name.to_string(), key.to_vec(), set.to_vec());
             mesh.driver.clone().spawn(async move {
                 let this = &mesh.state;
-                if let Some(reply) = this.serve_epoch(&mesh, &name, &key, this.me, request).await {
+                let me = this.me;
+                if let Some(reply) = this
+                    .serve_epoch(&mesh, &name, &key, &set, me, request)
+                    .await
+                {
                     this.route_epoch_reply(this.me, reply);
                 }
             });
@@ -2094,6 +2105,7 @@ impl Replicas {
                 message: StateMessage::EpochRequest {
                     key: key.to_vec(),
                     request: epoch_request_to_wire(request),
+                    set: set.to_vec(),
                 },
             },
         );
@@ -2212,7 +2224,7 @@ impl Replicas {
             .insert(op_no, tx);
         let send = |out: Vec<(WorkerId, epoch::EpochRequest)>| {
             for (to, request) in out {
-                self.send_epoch(mesh, name, key, to, request);
+                self.send_epoch(mesh, name, key, config.replicas(), to, request);
             }
         };
         send(out);
@@ -2397,13 +2409,14 @@ impl Replicas {
                     }
                 });
             }
-            StateMessage::EpochRequest { key, request } => {
+            StateMessage::EpochRequest { key, request, set } => {
                 let (mesh, link) = (mesh.clone(), link.clone());
                 mesh.driver.clone().spawn(async move {
                     let this = &mesh.state;
                     let request = epoch_request_from_wire(request);
                     let from = link.worker;
-                    if let Some(reply) = this.serve_epoch(&mesh, &name, &key, from, request).await {
+                    let served = this.serve_epoch(&mesh, &name, &key, &set, from, request);
+                    if let Some(reply) = served.await {
                         let _ = link.post(&Frame::State(StateFrame {
                             name,
                             message: StateMessage::EpochReply {

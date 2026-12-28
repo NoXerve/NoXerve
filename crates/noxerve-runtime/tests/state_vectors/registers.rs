@@ -420,6 +420,7 @@ pub(super) fn frames() -> Vec<(&'static str, Frame)> {
                         epoch: epoch(4, 10, 7),
                         ballot: epoch(5, 20, 1),
                     },
+                    set: vec![10, 20, 30],
                 },
             ),
         ),
@@ -435,6 +436,7 @@ pub(super) fn frames() -> Vec<(&'static str, Frame)> {
                         since: 4,
                         bids: 2,
                     },
+                    set: vec![10, 20, 30],
                 },
             ),
         ),
@@ -445,6 +447,7 @@ pub(super) fn frames() -> Vec<(&'static str, Frame)> {
                 StateMessage::EpochRequest {
                     key: b"k".to_vec(),
                     request: EpochRequest::Recover { id: ID },
+                    set: vec![10, 20, 30],
                 },
             ),
         ),
