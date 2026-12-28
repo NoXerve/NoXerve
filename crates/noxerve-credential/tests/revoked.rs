@@ -135,12 +135,12 @@ fn an_epoch_is_read_from_the_encoding_not_the_print() {
         r#"subject("alice"); group("ops"); check if epoch($x), $x <= 3;"#,
         None,
     );
-    assert_eq!(checker().verify(&renamed).unwrap().epoch(), 3);
+    assert_eq!(at_epoch(0).verify(&renamed).unwrap().epoch(), 3);
     let plain = crafted(
         r#"subject("alice"); group("ops"); check if epoch($e), $e <= 9; check if epoch($e), $e <= 4;"#,
         None,
     );
-    assert_eq!(checker().verify(&plain).unwrap().epoch(), 4);
+    assert_eq!(at_epoch(0).verify(&plain).unwrap().epoch(), 4);
 }
 
 /// `checker()` at the trust set epoch `epoch`.

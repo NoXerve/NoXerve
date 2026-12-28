@@ -2496,7 +2496,7 @@ A checker holds a trust set and a policy. It checks a credential's bytes for a r
 
 A credential's restrictions limit it; only the policy grants. A credential without restrictions allows exactly what the policy allows its subject and groups.
 
-Steps 1 to 8 depend on the credential and the trust set only, and steps 9 to 12 on the request too, so an implementation verifies a credential once and authorizes it for each request; it reads the revocations and the subject's floor again whenever the trust set changes. An implementation may also stop after step 10, to **authenticate** a credential without the policy (section 14.9).
+Steps 1 to 8 depend on the credential and the trust set only, and steps 9 to 12 on the request too, so an implementation verifies a credential once and authorizes it for each request; it reads the revocations, the subject's floor and the epoch again whenever the trust set changes. An implementation may also stop after step 10, to **authenticate** a credential without the policy (section 14.9).
 
 ### 14.8 Admission credentials
 
