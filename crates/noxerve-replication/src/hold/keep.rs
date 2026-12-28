@@ -140,6 +140,8 @@ impl HoldCandidate {
         // voters that keep an epoch for it, as a claim may now reach it.
         let marked = self.unreleased.len();
         self.unreleased.retain(|&v, m| v != voter && *m != voter);
+        let unreleased = &self.unreleased;
+        self.unreleased_at.retain(|v, _| unreleased.contains_key(v));
         if self.config.voters.binary_search(&voter).is_err() {
             let cleared = self.unreleased.len() < marked;
             return if cleared {

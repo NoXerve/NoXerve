@@ -203,6 +203,7 @@ fn a_handover_held_back_falls_with_the_voter_that_lied() {
             certificate: Some(Certificate::from_votes(token(4), lifetime(10), votes)),
             version: 0,
             back: false,
+            failed: false,
         };
         c.handle_peer(20, take_over);
         assert_eq!(c.holding(), None, "no voter answered yet");

@@ -493,6 +493,7 @@ pub(super) fn frames() -> Vec<(&'static str, Frame)> {
                     certificate: Some(certificate()),
                     version: 6,
                     back: false,
+                    failed: false,
                 },
             }),
         ),
@@ -520,6 +521,20 @@ pub(super) fn frames() -> Vec<(&'static str, Frame)> {
                     certificate: None,
                     version: 6,
                     back: true,
+                    failed: false,
+                },
+            }),
+        ),
+        (
+            "hold peer take-over of a handover that failed, without a certificate",
+            hold(HoldMessage::Peer {
+                voters: vec![10, 20, 30],
+                message: HoldPeer::TakeOver {
+                    token: grant(6),
+                    certificate: None,
+                    version: 6,
+                    back: false,
+                    failed: true,
                 },
             }),
         ),

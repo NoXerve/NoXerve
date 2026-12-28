@@ -92,10 +92,16 @@ impl HoldCandidate {
     /// voters it waited at can name another member, and it asks again at
     /// membership's heartbeat or when a voter is back ([`Self::is_stalled`]).
     /// The voter counts out of reach only until this candidate hears from
-    /// it a frame that does not name `from` as holder, or a link to it
-    /// opens ([`Self::heard_from`], [`Self::voter_back`]); an attempt that
+    /// it a frame that does not name `from` as holder, or names it at an
+    /// epoch newer than `token`, or a link to it opens
+    /// ([`Self::heard_from`], [`Self::voter_back`]); an attempt that
     /// stalled then asks anew.
-    pub(super) fn take_unreleased(&mut self, from: WorkerId, voter: WorkerId) -> Vec<Output> {
+    pub(super) fn take_unreleased(
+        &mut self,
+        from: WorkerId,
+        token: Stamp,
+        voter: WorkerId,
+    ) -> Vec<Output> {
         if from == self.id || self.config.voters.binary_search(&voter).is_err() {
             return Vec::new();
         }
@@ -106,6 +112,7 @@ impl HoldCandidate {
             return Vec::new();
         }
         self.unreleased.insert(voter, from);
+        self.unreleased_at.insert(voter, token);
         self.make_way_for_unreleased()
     }
 
@@ -144,6 +151,8 @@ impl HoldCandidate {
         self.apart = apart;
         let marked = self.unreleased.len();
         self.unreleased.retain(|_, m| !back.contains(m));
+        let unreleased = &self.unreleased;
+        self.unreleased_at.retain(|v, _| unreleased.contains_key(v));
         let mut out = if self.unreleased.len() < marked {
             self.counted_in_again()
         } else {
@@ -165,6 +174,9 @@ impl HoldCandidate {
             .filter(|&(v, h)| self.apart.contains(h) && !round.yes.contains(v))
             .map(|(&v, &h)| (v, h))
             .collect();
+        for &(v, _) in &voters {
+            self.unreleased_at.remove(&v);
+        }
         self.unreleased.extend(voters);
     }
 
@@ -196,6 +208,7 @@ impl HoldCandidate {
         round.word.insert(voter, holder);
         if self.apart.contains(&holder) && !round.yes.contains(&voter) {
             self.unreleased.insert(voter, holder);
+            self.unreleased_at.remove(&voter);
         }
     }
 
@@ -232,24 +245,31 @@ impl HoldCandidate {
     }
 
     /// A frame came from `voter`: unless it names the member whose release
-    /// found no way to it as holder, the voter counts in reach again.
+    /// found no way to it as holder, the voter counts in reach again. So
+    /// it does if it names that member at an epoch newer than the one the
+    /// member's word said it keeps, as the voter keeps that epoch no more,
+    /// and the word was of it alone.
     pub(super) fn heard_from(&mut self, voter: WorkerId, reply: &HoldReply) {
         let Some(&member) = self.unreleased.get(&voter) else {
             return;
         };
-        let names = match reply {
+        let kept = self.unreleased_at.get(&voter).copied();
+        let names = match *reply {
             HoldReply::PreVote {
                 refusal: Some(Refusal::Held { holder }),
+                highest,
                 ..
             }
             | HoldReply::Refused {
                 refusal: Refusal::Held { holder },
+                highest,
                 ..
-            } => *holder == member,
+            } => holder == member && kept.is_none_or(|t| highest <= t),
             _ => false,
         };
         if !names {
             self.unreleased.remove(&voter);
+            self.unreleased_at.remove(&voter);
         }
     }
 }

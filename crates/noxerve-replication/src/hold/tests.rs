@@ -9,6 +9,7 @@ mod losses;
 mod moves;
 mod place;
 mod stall;
+mod taken_back;
 mod told;
 mod votes;
 mod waits;
@@ -1353,6 +1354,7 @@ fn a_word_to_ask_that_comes_late_is_ignored() {
         certificate: None,
         version: 0,
         back: false,
+        failed: true,
     };
     let out = w.cands.get_mut(&10).unwrap().hand_over(lifetime(20));
     w.run(10, out);
@@ -1413,6 +1415,7 @@ fn a_handover_says_whether_it_answers_a_back() {
             certificate: None,
             version: 0,
             back: asked,
+            failed: true,
         };
         c20.handle_peer(10, word);
         assert_eq!(c20.is_attempting(), !asked);
@@ -1433,6 +1436,7 @@ fn a_member_that_holds_nothing_clears_what_a_voter_keeps_for_it() {
             certificate: None,
             version: 0,
             back: false,
+            failed: true,
         },
     );
     for o in out {
@@ -2001,6 +2005,7 @@ fn a_successor_refuses_a_handover_it_cannot_act_on() {
                 certificate: Some(votes(token(4), lifetime(30))),
                 version,
                 back: false,
+                failed: false,
             },
         )
     };

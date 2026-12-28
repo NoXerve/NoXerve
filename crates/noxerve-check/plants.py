@@ -756,6 +756,16 @@ CHECKS = {
 # noxerve-replication unless IN_RUNTIME names it.
 TESTS = {
     "proves-by-a-later-counted-vote": "hold::signed::tests::a_vote_signed_again_after_a_recovery_and_counted_proves_nothing",
+    "asks-again-on-no-handover": "hold::tests::handover::a_word_that_no_handover_comes_starts_nothing",
+    "tells-no-member-its-yes-is-void": "hold::tests::taken_back::a_member_named_hears_that_another_came_to_hold_whatever_its_rank",
+    "keeps-a-yes-taken-back": "hold::tests::taken_back::a_yes_that_a_voter_takes_back_counts_no_more",
+    "counts-a-stale-answer": "hold::tests::taken_back::a_held_answer_older_than_one_heard_already_counts_for_nothing",
+    "voids-a-yes-on-a-held-of-itself": "hold::tests::taken_back::a_voter_that_comes_to_hold_for_the_member_itself_keeps_its_yes",
+    "asks-no-voter-again-on-a-late-held": "hold::tests::taken_back::a_held_answer_of_no_newer_epoch_than_a_yes_asks_that_voter_again",
+    "takes-in-nothing-of-a-yes-taken-back": "hold::tests::taken_back::a_holder_named_only_by_a_voter_that_said_yes_hears_that_the_member_is_back",
+    "counts-out-a-voter-the-member-holds-again": "hold::tests::way::a_voter_that_names_the_member_at_a_newer_epoch_counts_in_again",
+    "tells-again-after-no-handover": "hold::tests::handover::a_word_that_no_handover_comes_starts_nothing",
+    "tells-its-successor-no-handover": "hold::tests::handover::a_successor_hears_nothing_while_the_handover_to_it_is_under_way",
     "forgets-a-waiter-told-behind": "hold::tests::place::a_late_release_names_nobody_once_a_waiter_was_told_it_is_behind",
     "made-way-past-a-sent-away-round": "hold::tests::place::a_grant_refused_named_waits_after_its_pre_vote_was_told_it_is_behind",
     "names-on-a-release-older-than-an-answer": "hold::tests::place::a_late_release_names_nobody_once_a_newer_pre_vote_was_answered",

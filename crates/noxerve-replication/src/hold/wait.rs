@@ -67,6 +67,12 @@ pub(super) struct Waiting {
     /// heard of while nobody held: the member and its epoch. Each waiter
     /// hears of each such tenure that blocks it once.
     tenures_told: BTreeMap<WorkerId, (WorkerId, Stamp)>,
+    /// The members named until the voter named another or came to hold
+    /// for another, each with the round of the pre-vote it named, open
+    /// here again. Once a member holds here, each hears so, whatever its
+    /// rank ([`retell`](HoldVoter::retell)), as the yes it had of this
+    /// voter counts no more.
+    unnamed: BTreeMap<WorkerId, RoundId>,
     /// The link that each candidate's kept pre-vote came on: it waits, or
     /// stays named, as long as that link lasts, and its late answer goes
     /// on it.
@@ -118,6 +124,22 @@ impl Waiting {
         if (self.sent_away.get(&member)).is_some_and(earlier) {
             self.sent_away.remove(&member);
         }
+    }
+
+    /// The pre-vote of `w` waits here no more, nor its naming in the
+    /// voter's place.
+    fn close(&mut self, w: &WorkerId) -> Option<(RoundId, u64)> {
+        self.unnamed.remove(w);
+        self.open.remove(w)
+    }
+
+    /// The pre-vote of `w` of `round` waits here, and what told of another
+    /// round of it is over.
+    fn keep(&mut self, w: WorkerId, round: RoundId, version: u64) {
+        if self.unnamed.get(&w) != Some(&round) {
+            self.unnamed.remove(&w);
+        }
+        self.open.insert(w, (round, version));
     }
 
     /// The pre-vote of `from` of `round` was answered and waits no more:
@@ -200,6 +222,7 @@ impl Waiting {
     fn reopen(&mut self, n: WorkerId, round: RoundId, version: u64) {
         if !std::mem::take(&mut self.made_way) {
             self.open.insert(n, (round, version));
+            self.unnamed.insert(n, round);
         }
     }
 
@@ -278,7 +301,7 @@ impl HoldVoter {
         if self.kept_round(from).is_some() || over(&w.withdrawn) || over(&w.answered) {
             return;
         }
-        self.waiting.open.insert(from, (round, version));
+        self.waiting.keep(from, round, version);
         self.waiting.links.insert(from, link);
     }
 
@@ -326,7 +349,7 @@ impl HoldVoter {
         {
             return;
         }
-        self.waiting.open.remove(&from);
+        self.waiting.close(&from);
         self.waiting.named = Some((from, round, version));
         self.waiting.made_way = true;
         self.waiting.links.insert(from, link);
@@ -381,7 +404,7 @@ impl HoldVoter {
                 && let Some(&(round, _)) = self.waiting.open.get(&from)
                 && round < request.round()
             {
-                self.waiting.open.remove(&from);
+                self.waiting.close(&from);
                 self.waiting.let_go(from, round);
             }
             if let HoldReply::Refused {
@@ -446,13 +469,13 @@ impl HoldVoter {
                 refusal: Some(Refusal::Named { .. }),
                 ..
             } => {
-                self.waiting.open.insert(from, (round, version));
+                self.waiting.keep(from, round, version);
             }
             HoldReply::PreVote {
                 refusal: Some(Refusal::Held { holder }),
                 ..
             } => {
-                self.waiting.open.insert(from, (round, version));
+                self.waiting.keep(from, round, version);
                 if self.holding().map(|h| h.worker) == Some(*holder) {
                     let holding = (*holder, self.durable.highest);
                     self.waiting.told = Some(holding);
@@ -467,7 +490,7 @@ impl HoldVoter {
             // naming from ([`due`](Self::due)): its yes binds nobody, and
             // its attempt may need this voter once the better one is done.
             HoldReply::PreVote { refusal: None, .. } => {
-                self.waiting.open.remove(&from);
+                self.waiting.close(&from);
                 let before = self.waiting.named.replace((from, round, version));
                 match before.filter(|&(n, ..)| n != from) {
                     Some((n, r, v)) => self.waiting.reopen(n, r, v),
@@ -477,7 +500,7 @@ impl HoldVoter {
             // Any other answer sends it away: a release of an older round
             // that comes after names its member nowhere ([`keep_place`]).
             _ => {
-                self.waiting.open.remove(&from);
+                self.waiting.close(&from);
                 self.waiting.send_away(from, round);
             }
         }
@@ -547,7 +570,7 @@ impl HoldVoter {
             .get(&from)
             .is_some_and(|&(r, _)| r <= round)
         {
-            self.waiting.open.remove(&from);
+            self.waiting.close(&from);
         }
         if self
             .waiting
@@ -575,7 +598,7 @@ impl HoldVoter {
             .find(|&(&w, &(r, _))| self.takes_for_dead(w, r.incarnation))
             .map(|(&w, &(r, _))| (w, r));
         if let Some((w, round)) = dead {
-            self.waiting.open.remove(&w);
+            self.waiting.close(&w);
             self.waiting.send_away(w, round);
             let reply = HoldReply::PreVote {
                 round,
@@ -585,7 +608,7 @@ impl HoldVoter {
             return Some((w, reply));
         }
         if let Some(holder) = self.waiting.handed.take()
-            && let Some((round, _)) = self.waiting.open.remove(&holder)
+            && let Some((round, _)) = self.waiting.close(&holder)
         {
             self.waiting.let_go(holder, round);
             let reply = HoldReply::PreVote {
@@ -622,7 +645,7 @@ impl HoldVoter {
             if self.holding().is_none()
                 && let Some((w, round)) = behind
             {
-                self.waiting.open.remove(&w);
+                self.waiting.close(&w);
                 self.waiting.send_away(w, round);
                 let reply = HoldReply::PreVote {
                     round,
@@ -636,7 +659,7 @@ impl HoldVoter {
             return self.retell();
         }
         let best = self.waiting.best(can);
-        let (round, version) = self.waiting.open.remove(&best).expect("open");
+        let (round, version) = self.waiting.close(&best).expect("open");
         self.waiting.named = Some((best, round, version));
         self.waiting.made_way = false;
         let reply = HoldReply::PreVote {
@@ -669,7 +692,7 @@ impl HoldVoter {
             return None;
         }
         let best = self.waiting.best(better);
-        let (round, version) = self.waiting.open.remove(&best).expect("open");
+        let (round, version) = self.waiting.close(&best).expect("open");
         if let Some((n, r, v)) = self.waiting.named.replace((best, round, version)) {
             self.waiting.reopen(n, r, v);
         }
@@ -696,7 +719,7 @@ impl HoldVoter {
             .filter(|&(w, ..)| self.ranks_before(w, named))
             .find(|&(w, _, v)| matches!(self.check(w, v), Err(Refusal::Behind { .. })));
         let (w, round, _) = behind?;
-        self.waiting.open.remove(&w);
+        self.waiting.close(&w);
         self.waiting.send_away(w, round);
         let reply = HoldReply::PreVote {
             round,
@@ -716,7 +739,10 @@ impl HoldVoter {
     /// for a handover, and waits at the voters that name the waiter. Were
     /// only the best-ranked waiter told, and its claim found no way to
     /// the holder, the next one would wait here for good (protocol
-    /// section 7.5).
+    /// section 7.5). A waiter that this voter named before the holder came
+    /// is told too, whatever its rank, as it counts the yes it had of this
+    /// voter no longer, and would otherwise start a grant round that could
+    /// not win.
     ///
     /// [`PeerMessage::Back`]: super::PeerMessage::Back
     fn retell(&mut self) -> Option<(WorkerId, HoldReply)> {
@@ -726,8 +752,10 @@ impl HoldVoter {
         let open: Vec<WorkerId> = self.waiting.open.keys().copied().collect();
         let holding = (holder, self.durable.highest);
         let heard = self.waiting.heard(holding).clone();
+        let unnamed =
+            |w: &WorkerId| self.waiting.unnamed.get(w) == self.waiting.open.get(w).map(|(r, _)| r);
         let before: Vec<WorkerId> = (open.iter().copied())
-            .filter(|&w| !heard.contains(&w) && self.ranks_before(w, holder))
+            .filter(|&w| !heard.contains(&w) && (self.ranks_before(w, holder) || unnamed(&w)))
             .collect();
         let best = match before.is_empty() {
             false => self.waiting.best(before),
@@ -744,6 +772,7 @@ impl HoldVoter {
             }
         };
         self.waiting.heard(holding).insert(best);
+        self.waiting.unnamed.remove(&best);
         let (round, _) = self.waiting.open[&best];
         let reply = HoldReply::PreVote {
             round,

@@ -645,11 +645,13 @@ pub(crate) fn peer_to_wire(m: PeerMessage) -> HoldPeer {
             certificate,
             version,
             back,
+            failed,
         } => HoldPeer::TakeOver {
             token: token_to_wire(token),
             certificate: certificate.as_ref().map(certificate_to_wire),
             version,
             back,
+            failed,
         },
         PeerMessage::Unreleased { token, voter } => HoldPeer::Unreleased {
             token: token_to_wire(token),
@@ -680,6 +682,7 @@ pub(super) fn peer_from_wire(m: HoldPeer) -> Option<PeerMessage> {
             certificate,
             version,
             back,
+            failed,
         } => PeerMessage::TakeOver {
             token: token_from_wire(token),
             certificate: match certificate {
@@ -688,6 +691,7 @@ pub(super) fn peer_from_wire(m: HoldPeer) -> Option<PeerMessage> {
             },
             version,
             back,
+            failed,
         },
         HoldPeer::Unreleased { token, voter } => PeerMessage::Unreleased {
             token: token_from_wire(token),

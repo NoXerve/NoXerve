@@ -363,6 +363,7 @@ fn a_release_after_holding_reaches_a_voter_where_the_attempt_made_way() {
         certificate: Some(handed(t, &[1, 2])),
         version: 0,
         back: true,
+        failed: false,
     };
     c.handle_peer(10, take_over);
     assert_eq!(c.holding(), Some(t));
@@ -420,6 +421,7 @@ fn a_handover_that_a_member_cannot_take_is_released_where_it_made_way() {
         certificate: Some(handed(t, &[1, 2])),
         version: 3,
         back: true,
+        failed: false,
     };
     let out = c.handle_peer(10, take_over);
     assert_eq!(c.holding(), None);
@@ -472,6 +474,7 @@ fn a_handover_of_an_epoch_already_let_go_is_released_where_it_made_way() {
         certificate: Some(handed(t, &[1, 2])),
         version: 0,
         back: true,
+        failed: false,
     };
     assert_eq!(c.handle_peer(30, take_over), []);
     assert_eq!(c.holding(), None);

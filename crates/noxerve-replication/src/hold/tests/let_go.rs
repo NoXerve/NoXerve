@@ -3,8 +3,9 @@
 
 use super::*;
 
-/// The take-overs without a certificate that `out` sends, by member and
-/// epoch: each tells a member that no handover of that epoch comes.
+/// The take-overs without a certificate or `failed` that `out` sends, by
+/// member and epoch, each telling a member that no handover of that epoch
+/// comes.
 fn no_handovers(out: &[Output]) -> Vec<(WorkerId, Stamp)> {
     (out.iter())
         .filter_map(|o| match o {
@@ -14,6 +15,7 @@ fn no_handovers(out: &[Output]) -> Vec<(WorkerId, Stamp)> {
                     token,
                     certificate: None,
                     back: true,
+                    failed: false,
                     ..
                 },
             ) => Some((*w, *token)),
@@ -252,6 +254,7 @@ fn a_word_that_no_handover_comes_hands_no_epoch() {
         certificate: None,
         version: 0,
         back: true,
+        failed: false,
     };
     let out = c.handle_peer(10, word);
     assert_eq!(releases(&out, t), [2, 3], "not at 1: {out:?}");
