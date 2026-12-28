@@ -298,6 +298,15 @@ impl Mesh {
             .collect()
     }
 
+    /// Whether a call to member `id` would dial it now, beside a relayed
+    /// open, rather than open a relayed link at once (tests only).
+    pub(crate) fn dials(&self, id: WorkerId) -> bool {
+        matches!(
+            self.step_links(crate::machines::links::Input::Direct(id))[..],
+            [crate::machines::links::Output::Direct(_, true)]
+        )
+    }
+
     /// This worker's rounds of membership so far, which change as each
     /// round is over and the links machine has had it (tests only).
     pub(crate) fn rounds(&self) -> tokio::sync::watch::Receiver<u64> {

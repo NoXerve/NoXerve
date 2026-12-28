@@ -151,22 +151,20 @@ async fn a_dial_that_hangs_holds_up_no_path_a_worker_holds() {
 }
 
 /// Calls S to D, whose dial hangs, with R between them as the relay, and
-/// gives each relayed open S began beside a dial to D, as the round of
-/// membership of its call and that in which the open began: from the
-/// start, or, if `afresh`, only those after the link S held to D closed.
-/// The call ends by relay within the round after its own: a wait past
-/// that panics, counted in S's rounds, so a relay that never starts fails
-/// the test rather than holding it up.
-async fn call_past_a_hung_dial(s: &Member, d: &Member, afresh: bool) -> Vec<(u64, u64)> {
+/// gives each relayed open S began beside a dial to D since the link S
+/// held to D closed, as the round of membership of its call and that in
+/// which the open began. S still dials D when the call is made, so the
+/// dial hangs beside it. The call ends by relay within the round after
+/// its own: a wait past that panics, counted in S's rounds, so a relay
+/// that never starts fails the test rather than holding it up.
+async fn call_past_a_hung_dial(s: &Member, d: &Member) -> Vec<(u64, u64)> {
     let (mesh, to) = (s.worker.mesh(), d.worker.id());
-    let mut before = 0;
-    if afresh {
-        if let Some(early) = pooled(s, d) {
-            early.conn.close().await;
-            early.gone().await;
-        }
-        before = mesh.begun_beside(to).len();
+    let before = mesh.begun_beside(to).len();
+    if let Some(early) = pooled(s, d) {
+        early.conn.close().await;
+        early.gone().await;
     }
+    assert!(mesh.dials(to), "S gave up dialling D before the call");
     let mut rounds = mesh.rounds();
     let called = *rounds.borrow_and_update();
     let call = whoami(s, d);
@@ -177,7 +175,10 @@ async fn call_past_a_hung_dial(s: &Member, d: &Member, afresh: bool) -> Vec<(u64
             changed = rounds.changed() => {
                 assert!(changed.is_ok(), "s left");
                 let now = *rounds.borrow_and_update();
-                assert!(now <= called + 1, "the call waited past the round after its own");
+                assert!(
+                    now <= called + 1,
+                    "the call outlived its round: its dial hangs, and no relay carried it by the round after the call's"
+                );
             }
         }
     };
@@ -209,7 +210,7 @@ async fn a_hung_dial_to_a_member_in_reach_gives_way_to_a_relay_a_round_after_the
     let (mesh, to) = (s.worker.mesh(), d.worker.id());
     assert_eq!(mesh.with_membership(|m| m.is_out_of_reach(to)), Some(false));
 
-    for (called, began) in call_past_a_hung_dial(&s, &d, false).await {
+    for (called, began) in call_past_a_hung_dial(&s, &d).await {
         assert_eq!(
             began,
             called + 1,
@@ -242,7 +243,7 @@ async fn a_hung_dial_to_a_member_out_of_reach_gives_way_to_a_relay_at_once() {
     })
     .await;
 
-    for (called, began) in call_past_a_hung_dial(&s, &d, true).await {
+    for (called, began) in call_past_a_hung_dial(&s, &d).await {
         assert_eq!(
             began, called,
             "a relayed open began in round {began} for a call in {called}"
