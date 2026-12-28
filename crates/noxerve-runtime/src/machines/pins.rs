@@ -830,11 +830,11 @@ impl Machine for Pins {
                 self.step(Input::Seen(vec![worker]), out);
             }
             Input::Answered { asker, view, fresh } => {
+                let now = self.view_with(asker);
                 let kept = self.answered_by.entry(asker).or_default();
                 if fresh {
                     kept.clear();
                 }
-                let now = self.view_with(asker);
                 if now.digest() == view && kept.iter().all(|k| k.digest() != view) {
                     kept.push(now);
                 }
