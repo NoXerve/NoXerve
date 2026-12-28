@@ -1,0 +1,86 @@
+//! What the machine knows, read without a step: the workers it has not
+//! heard, owes or awaits, and its universe.
+
+use std::collections::BTreeSet;
+
+use super::Pins;
+use noxerve_placement::WorkerId;
+
+impl Pins {
+    /// The workers this one has not heard since it lost its state, sorted.
+    pub(crate) fn unheard(&self) -> Vec<WorkerId> {
+        self.unheard.iter().copied().collect()
+    }
+
+    /// The askers this worker still owes a complete answer, first those it
+    /// answers in full once its first view is complete and no newcomer is
+    /// awaited, then those it answered that it lost its state, which wait
+    /// for its catch-up. A leave that ends while it owes one is not
+    /// complete.
+    pub(crate) fn owed(&self) -> (Vec<WorkerId>, Vec<WorkerId>) {
+        let of = |lost: bool| -> Vec<WorkerId> {
+            (self.pushes.iter())
+                .filter(|(_, (_, l))| *l == lost)
+                .map(|(&w, _)| w)
+                .collect()
+        };
+        (of(false), of(true))
+    }
+
+    /// The workers whose answers a worker that catches up still waits for,
+    /// sorted: empty once it has them all.
+    pub(crate) fn awaited(&self) -> Vec<WorkerId> {
+        let pending = self.catch_up.as_ref().and_then(|c| c.pending.as_ref());
+        pending.into_iter().flatten().copied().collect()
+    }
+
+    /// The workers this worker's catch-up waits for that cannot answer it
+    /// now: their last answer was not complete, or said they lost their
+    /// state, so they wait for others themselves; or their last link
+    /// closed.
+    pub(crate) fn cannot_answer(&self) -> Vec<WorkerId> {
+        let waiting = self.catch_up.as_ref().map(|c| &c.cannot);
+        let waits = |w: &&WorkerId| waiting.is_some_and(|c| c.contains(*w));
+        self.awaited().iter().filter(waits).copied().collect()
+    }
+
+    /// Whether this worker, which holds no pin of an object, may have held
+    /// one to `set` before it lost its state: with it, those of `set` that
+    /// it has not heard since make a quorum.
+    pub(crate) fn withholds(&self, set: &[WorkerId]) -> bool {
+        let unheard = set.iter().filter(|w| self.unheard.contains(w));
+        unheard.count() >= (set.len() / 2).max(1)
+    }
+
+    /// The workers a first set is placed among: the universe and `with`,
+    /// the members of a set a request names.
+    pub(crate) fn base(&self, with: &[WorkerId]) -> BTreeSet<WorkerId> {
+        self.universe.iter().chain(with).copied().collect()
+    }
+
+    /// The members of the current view that `set` does not hold: the
+    /// workers a set too small for its object grows to.
+    pub(crate) fn outside(&self, set: &[WorkerId]) -> Vec<WorkerId> {
+        self.view
+            .iter()
+            .copied()
+            .filter(|w| !set.contains(w))
+            .collect()
+    }
+
+    /// Whether `worker` is in the universe.
+    pub(crate) fn has_seen(&self, worker: WorkerId) -> bool {
+        self.universe.contains(&worker)
+    }
+
+    /// The universe, sorted.
+    pub(crate) fn universe(&self) -> Vec<WorkerId> {
+        self.universe.iter().copied().collect()
+    }
+
+    /// How many workers are in the universe. It only grows, so this says
+    /// which one it is.
+    pub(crate) fn seen(&self) -> usize {
+        self.universe.len()
+    }
+}
