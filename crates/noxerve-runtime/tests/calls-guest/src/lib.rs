@@ -502,6 +502,8 @@ impl lifecycle::Guest for Guest {
                 std::hint::spin_loop();
             }
         }
+        // A callable made here is made in a call that reads.
+        STARTED.with(|s| *s.borrow_mut() = Some(Callable::new(CHARGER)));
         if !park::starting() {
             return Ok(());
         }
@@ -534,8 +536,6 @@ impl lifecycle::Guest for Guest {
             Ok(_) => park::note("start-charge:answered"),
             Err(e) => park::note(&format!("start-charge:{}:{}", kind(&e), failure(&e))),
         }
-        // A callable made here is made in a call that reads.
-        STARTED.with(|s| *s.borrow_mut() = Some(Callable::new(CHARGER)));
         Ok(())
     }
 
