@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 330" width="480" height="330" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#8c959f">
+<title>a group forms: catch-up pairs/list bytes per pair: 0 at 3, 441 at 30, 4,297 at 300 workers. Declared growth: n.</title>
+<text x="10" y="22" font-size="13" font-weight="600">a group forms: catch-up pairs/list bytes per pair</text>
+<path d="M10.0,44.0 L34.0,44.0" fill="none" stroke="#f8c02c" stroke-width="2.5"/>
+<circle cx="22.0" cy="44.0" r="4.5" fill="#f8c02c"/>
+<text x="42.0" y="48.0" text-anchor="start">measured</text>
+<path d="M118.0,44.0 L142.0,44.0" fill="none" stroke="#8c959f" stroke-width="1.5" stroke-dasharray="5 4"/>
+<text x="150.0" y="48.0" text-anchor="start">declared: n</text>
+<path d="M92,258.0 H446" stroke="#8c959f" stroke-opacity="0.3"/>
+<text x="84.0" y="262.0" text-anchor="end">0</text>
+<path d="M92,239.2 H446" stroke="#8c959f" stroke-opacity="0.3"/>
+<text x="84.0" y="243.2" text-anchor="end">0</text>
+<path d="M92,220.4 H446" stroke="#8c959f" stroke-opacity="0.3"/>
+<text x="84.0" y="224.4" text-anchor="end">0</text>
+<path d="M92,201.6 H446" stroke="#8c959f" stroke-opacity="0.3"/>
+<text x="84.0" y="205.6" text-anchor="end">0</text>
+<path d="M92,182.8 H446" stroke="#8c959f" stroke-opacity="0.3"/>
+<text x="84.0" y="186.8" text-anchor="end">0.01</text>
+<path d="M92,164.0 H446" stroke="#8c959f" stroke-opacity="0.3"/>
+<text x="84.0" y="168.0" text-anchor="end">0.1</text>
+<path d="M92,145.2 H446" stroke="#8c959f" stroke-opacity="0.3"/>
+<text x="84.0" y="149.2" text-anchor="end">1</text>
+<path d="M92,126.4 H446" stroke="#8c959f" stroke-opacity="0.3"/>
+<text x="84.0" y="130.4" text-anchor="end">10</text>
+<path d="M92,107.6 H446" stroke="#8c959f" stroke-opacity="0.3"/>
+<text x="84.0" y="111.6" text-anchor="end">100</text>
+<path d="M92,88.8 H446" stroke="#8c959f" stroke-opacity="0.3"/>
+<text x="84.0" y="92.8" text-anchor="end">1,000</text>
+<path d="M92,70.0 H446" stroke="#8c959f" stroke-opacity="0.3"/>
+<text x="84.0" y="74.0" text-anchor="end">10 k</text>
+<path d="M269.0,95.5 L422.0,76.7" fill="none" stroke="#8c959f" stroke-width="1.5" stroke-dasharray="5 4"/>
+<path d="M116.0,258.0 L269.0,95.5" fill="none" stroke="#f8c02c" stroke-width="2.5"/>
+<path d="M269.0,95.5 L422.0,76.9" fill="none" stroke="#f8c02c" stroke-width="2.5"/>
+<circle cx="116.0" cy="258.0" r="4.5" fill="#f8c02c"/>
+<circle cx="269.0" cy="95.5" r="4.5" fill="#f8c02c"/>
+<circle cx="422.0" cy="76.9" r="4.5" fill="#f8c02c"/>
+<text x="10.0" y="282.0" text-anchor="start">workers</text>
+<text x="116.0" y="282.0" text-anchor="middle">3</text>
+<text x="269.0" y="282.0" text-anchor="middle">30</text>
+<text x="422.0" y="282.0" text-anchor="middle">300</text>
+<text x="10.0" y="300.0" text-anchor="start">measured</text>
+<text x="116.0" y="300.0" text-anchor="middle">0</text>
+<text x="269.0" y="300.0" text-anchor="middle">441</text>
+<text x="422.0" y="300.0" text-anchor="middle">4,297</text>
+<text x="10.0" y="318.0" text-anchor="start">declared</text>
+<text x="116.0" y="318.0" text-anchor="middle">–</text>
+<text x="269.0" y="318.0" text-anchor="middle">441</text>
+<text x="422.0" y="318.0" text-anchor="middle">4,412</text>
+</svg>
