@@ -829,7 +829,12 @@ fn a_start_takes_its_stored_pins_before_it_is_admitted() {
     assert!(!bus.workers[&1].up && bus.workers[&2].by == Some(1));
     let p = bus.workers[&2].pins();
     assert!(p.is_catching_up());
-    assert_eq!(p.universe(), stored);
+    // What it stored are the others it knows of; it knows itself.
+    let mut known = stored;
+    known.push(2);
+    known.sort_unstable();
+    known.dedup();
+    assert_eq!(p.universe(), known);
 }
 
 /// A candidate whose voter is not pinned asks a set that a voter named,

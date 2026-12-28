@@ -355,11 +355,20 @@ fn a_list_of_workers_is_asked_of_one_worker() {
     assert_eq!(names(&out), [3]);
     out.clear();
     m.step(workers(&m, 3, &[2, 3, 4, 5, 6, 7]), &mut out);
-    assert_eq!(names(&out), [4]);
-    // Worker 3 picked its pins by another view: it is asked again.
-    assert_eq!(asks(&out), [3, 6, 7]);
+    // Worker 3 knows more by now. Its universe only grows, so the fetch
+    // goes on from it at what it is now; it picked its pins by another
+    // view, so it is asked for them again, and the view the others gave
+    // is fetched from worker 4.
+    assert_eq!(names(&out), [3, 4]);
+    assert_eq!(asks(&out), [3]);
+    out.clear();
+    m.step(workers(&m, 3, &[2, 3, 4, 5, 6, 7]), &mut out);
+    assert_eq!(m.universe(), [1, 2, 3, 4, 5, 6, 7]);
     out.clear();
     m.step(workers(&m, 4, &seen), &mut out);
+    // Worker 6 is in the view the others gave.
+    assert_eq!(asks(&out), [6]);
+    out.clear();
     for from in [3, 5, 6, 7] {
         m.step(answer(from, &seen, true), &mut out);
     }
@@ -523,10 +532,17 @@ fn an_answer_from_before_a_loss_does_not_count() {
     m.step(Input::Lost(2, 5), &mut out);
     assert_eq!(asks(&out), [2]);
     out.clear();
-    m.step(answer(3, &seen, true), &mut out);
+    // Those that answer now know of the loss.
+    let knowing = |mut answer: Input| {
+        if let Input::Listed { knows, .. } = &mut answer {
+            knows.losses = loss_tree_of([(2, 5)]).digest();
+        }
+        answer
+    };
+    m.step(knowing(answer(3, &seen, true)), &mut out);
     m.step(of(1), &mut out);
     assert!(m.asks(2) && out.is_empty(), "{out:?}");
-    m.step(of(5), &mut out);
+    m.step(knowing(of(5)), &mut out);
     assert_eq!(out, [Output::Learned(BTreeMap::new())]);
     // Heard of after it answered, the loss changes nothing.
     let mut m2 = Pins::new(1, 7);

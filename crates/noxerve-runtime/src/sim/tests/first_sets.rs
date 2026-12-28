@@ -102,7 +102,13 @@ impl Group {
         self.start_wide(2).await;
         self.see(&[1, 2], 2).await;
         self.know_the_pins(&[1, 2]).await;
-        world.fail_writes(|machine, file| machine == 2 && file.ends_with("universe"));
+        // The universe is kept in a first file and files of what it grew
+        // by since, `universe-1` and on: writes to any of them fail.
+        let universe = |file: &std::path::Path| {
+            let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            name == "universe" || name.starts_with("universe-")
+        };
+        world.fail_writes(move |machine, file| machine == 2 && universe(file));
         self.start_wide(3).await;
         self.see(&[1, 2, 3], 3).await;
         let marks = |m| self.worker(m).unwrap().register("marks").unwrap();

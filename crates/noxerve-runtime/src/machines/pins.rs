@@ -502,6 +502,13 @@ impl Pins {
             .is_some_and(|p| p.contains(&worker))
     }
 
+    /// Whether it holds a whole answer of `worker`, which may wait for a
+    /// list: it asks `worker` for its pins no more.
+    #[cfg(test)]
+    pub(super) fn answered(&self, worker: WorkerId) -> bool {
+        self.answers.get(&worker).is_some_and(|a| a.whole)
+    }
+
     /// The lists it waits for `worker` to name.
     #[cfg(test)]
     pub(super) fn wants(&self, worker: WorkerId) -> BTreeSet<List> {

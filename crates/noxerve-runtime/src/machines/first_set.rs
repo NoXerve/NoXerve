@@ -515,11 +515,16 @@ impl World {
                 }
                 let waits = n.pins.is_catching_up()
                     && !self.net.iter().any(|(a, b, _)| (*a, *b) == (who, id));
+                // A whole answer that waits for a list fetched elsewhere,
+                // or not yet, as the first view is not complete, asks
+                // nothing of its worker: the runtime asks again on events
+                // alone.
                 if waits && !other.down && n.pins.asks(who) {
-                    steps.push(match n.pins.wants(who).is_empty() {
-                        true => Step::Ask { from: id, to: who },
-                        false => Step::AskWorkers { from: id, to: who },
-                    });
+                    match (n.pins.wants(who).is_empty(), n.pins.answered(who)) {
+                        (true, false) => steps.push(Step::Ask { from: id, to: who }),
+                        (false, _) => steps.push(Step::AskWorkers { from: id, to: who }),
+                        (true, true) => {}
+                    }
                 }
             }
             if !n.complete && n.listed.iter().all(|&w| self.views(id, w)) && self.views(n.by, id) {
