@@ -263,8 +263,9 @@ impl Hosted {
         };
         self.store
             .run_concurrent(async move |acc| {
+                let worker = super::isolation::Account::Worker;
                 exports
-                    .call(acc, function, args, Vec::new(), None, context)
+                    .call(acc, function, args, Vec::new(), None, context, worker)
                     .await
             })
             .await?
