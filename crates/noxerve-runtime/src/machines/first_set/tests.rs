@@ -3,7 +3,7 @@
 //! The searches of every state run with the nightly protocol checks, each
 //! as a test of its own: they take up to tens of millions of states.
 
-use super::search::{Found, search, search_deep_from, search_from, walks, walks_past};
+use super::search::{Found, search, search_from, walks, walks_past};
 use super::*;
 
 /// How many states the walks of one rule and one placement see.
@@ -142,51 +142,6 @@ fn four_workers_walk_far_to_one_set() {
         assert!(found.split.is_none(), "{rank:?}: {:#?}", found.split);
         assert!(found.stuck.is_none(), "{rank:?}: {:#?}", found.stuck);
     }
-}
-
-/// Four workers that join one after another, each once every other one
-/// caught up and has every other in view, through any member, in any
-/// order, and first use the object at any step: a search of every state,
-/// depth first. Joins at once as well take more states than a runner
-/// holds, so the walks above take those.
-const FOUR_IN_TURN: Rules = Rules {
-    all_in_view: true,
-    ..ANY
-};
-
-/// Every order in which four workers join one after another and first use
-/// the object, with worker 1 ranked `rank`: one set, and every worker uses
-/// it in some world.
-fn four_use_one_set_in_every_order(rank: &'static [WorkerId]) {
-    let found = search_deep_from(&World::of(4), rank, FOUR_IN_TURN);
-    eprintln!("four workers, {rank:?}: {} states", found.states);
-    assert!(found.split.is_none(), "two sets: {:#?}", found.split);
-    assert!(found.stuck.is_none(), "stuck: {:#?}", found.stuck);
-    assert!(found.all_used, "{}", found.states);
-}
-
-#[test]
-#[ignore = "millions of states"]
-fn four_use_one_set_in_every_order_if_the_founder_ranks_first() {
-    four_use_one_set_in_every_order(RANKS_ALL_OF_FOUR[0]);
-}
-
-#[test]
-#[ignore = "millions of states"]
-fn four_use_one_set_in_every_order_if_the_founder_ranks_second() {
-    four_use_one_set_in_every_order(RANKS_ALL_OF_FOUR[1]);
-}
-
-#[test]
-#[ignore = "millions of states"]
-fn four_use_one_set_in_every_order_if_the_founder_ranks_third() {
-    four_use_one_set_in_every_order(RANKS_ALL_OF_FOUR[2]);
-}
-
-#[test]
-#[ignore = "millions of states"]
-fn four_use_one_set_in_every_order_if_the_founder_ranks_last() {
-    four_use_one_set_in_every_order(RANKS_ALL_OF_FOUR[3]);
 }
 
 /// A planted bug, or a gap: the steps that lead to two sets.

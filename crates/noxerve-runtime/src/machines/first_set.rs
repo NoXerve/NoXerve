@@ -8,8 +8,17 @@
 //! complete, a worker picks the set it uses the object on, or a member of
 //! that set grants it. Answers wait any time, so every loss and delay is
 //! the prefix of a run; a question changes nothing until it arrives, so it
-//! is asked as it arrives. The nightly protocol checks visit every state;
-//! every change runs random walks from fixed seeds over the same steps.
+//! is asked as it arrives. The nightly protocol checks visit every state
+//! of three workers; every change runs random walks from fixed seeds over
+//! the same steps.
+//!
+//! Four workers are checked by walks only: walks from fixed seeds on
+//! every change, and far walks from a seed of the night in the nightly
+//! run. They find the plants of the lists that workers name to each other
+//! (`crates/noxerve-check/plants_lists.py`). A search of every state of
+//! four does not fit in a runner, even with joins one after another and
+//! depth first: it went past 40,000,000 states in an hour with the founder
+//! ranked first, and how many there are is not known.
 //!
 //! A worker enters the view of the member that admitted it first, and
 //! another's view from a view it is in, as gossip spreads it. A first view

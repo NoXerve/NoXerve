@@ -102,29 +102,6 @@ pub(super) fn search_from(
     rules: Rules,
     known: impl Fn(&World) -> bool,
 ) -> Found {
-    search_in(first, rank, rules, known, false)
-}
-
-/// Every world from `first`, as [`search_from`] visits them, but depth
-/// first. Both keep a print of every world seen, and go on from each one
-/// once, so both visit the same worlds and end once none is new: the epochs
-/// a world may reach are bounded, and so the worlds are. Only the worlds
-/// still to go on from differ: breadth first holds a whole frontier, which
-/// for four workers is more than a runner holds, and depth first holds
-/// those along the way it is on and beside it. Whether a world is stuck is
-/// found from the steps between worlds, in either order. A split it finds
-/// is on some way, not the shortest.
-pub(super) fn search_deep_from(first: &World, rank: &'static [WorkerId], rules: Rules) -> Found {
-    search_in(first, rank, rules, |_| false, true)
-}
-
-fn search_in(
-    first: &World,
-    rank: &'static [WorkerId],
-    rules: Rules,
-    known: impl Fn(&World) -> bool,
-    deep: bool,
-) -> Found {
     let first = first.clone();
     let print = |w: &World| {
         let mut h = DefaultHasher::new();
@@ -142,11 +119,7 @@ fn search_in(
     let mut queue = VecDeque::from([(0, first)]);
     let mut done: Vec<u32> = Vec::new();
     let mut found = Found::default();
-    let pop = |queue: &mut VecDeque<(u32, World)>| match deep {
-        true => queue.pop_back(),
-        false => queue.pop_front(),
-    };
-    while let Some((at, w)) = pop(&mut queue) {
+    while let Some((at, w)) = queue.pop_front() {
         found.states += 1;
         if found.states % 10_000_000 == 0 {
             eprintln!(
