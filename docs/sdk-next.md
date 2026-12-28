@@ -228,7 +228,7 @@ What went:
 
 ### The host rule, a call that reads changes nothing
 
-Built, the slice of step 9 that refuses changes. In any call whose law is `read-only`, the host refuses every import that changes something, naming the function and what it tried. That is the same rule for both forms and every language, since the host reads the law from the manifest and the import from the call, not from the SDK's types. The refusal is definite, since every run of the call would be refused alike. It is `refused` at level 2, and `invalid`, with a message that starts `read-only:`, at level 1 and on the wire, until the wire has a kind for refusals (step 10), so no caller sends the call again (`a_read_only_refusal_is_not_sent_again`). It covers the following.
+Built, the slice of step 9 that refuses changes. In any call whose law is `read-only`, the host refuses every import that changes something, naming the function and what it tried. That is the same rule for both forms and every language, since the host reads the law from the manifest and the import from the call, not from the SDK's types. The refusal is definite, since every run of the call would be refused alike. It is `read-only` at level 2, and `invalid`, with a message that starts `read-only:`, at level 1 and on the wire, until the wire has a kind for refusals (step 10), so no caller sends the call again (`a_read_only_refusal_is_not_sent_again`). It covers the following.
 
 - `state` writes and removals.
 - `hold` acquire, release and handover, and try-acquire, which answers `gives-way`, since the frozen 0.1 interface has no case of its own for it.
@@ -283,7 +283,7 @@ A call ends in one of three ways, and the caller can tell which. The kinds are t
 | a hook that takes `&mut self`, or no receiver (`hook_changes`) | compile | `` `start` takes `&self`, since every worker runs a hook, and a change made there would take effect once per worker; ... `` and `` `stop` is a hook, and takes `&self`, since every worker runs it `` |
 | the view, or a call, kept past its call (`view_escapes`, `task_escapes`) | compile | borrow errors |
 | `self.invoke`, or `self.manage()`'s changes, in a function that takes `&self` (`write_in_read`) | compile | `` a function that takes `&self` reads, and changes nothing, but this changes something `` |
-| any change from a call whose law is `read-only`, from code that calls the raw imports past its SDK's types, in any language, or from a service in the manifest form | host | `` read-only: `seen` reads, and a write to declared state changes something ``, as `invalid` at level 1, never sent again, and `read-only` from the file system (built, [the host rule](#the-host-rule-a-call-that-reads-changes-nothing)) |
+| any change from a call whose law is `read-only`, from code that calls the raw imports past its SDK's types, in any language, or from a service in the manifest form | host | `` read-only: `seen` reads, and a write to declared state changes something ``, as `read-only` at level 2 and `invalid` at level 1, never sent again, and `read-only` from the file system (built, [the host rule](#the-host-rule-a-call-that-reads-changes-nothing)) |
 
 ### Laws in the manifest
 
