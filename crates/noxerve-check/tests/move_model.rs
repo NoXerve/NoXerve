@@ -637,19 +637,17 @@ fn shown(a: &Action) -> String {
     out
 }
 
-/// A walk of the five-voter world, as a random walk found it: 10 starts
-/// again and holds epoch 2 by the votes of 2 and 3, while its grant to 1
-/// is overtaken by its withdrawal there. 1 then grants epoch 3 to 11,
-/// which never has a quorum and keeps it. The set moves to 1 to 4 under
-/// the seals of 1 and 3, so the voters of the new set keep both epochs as
-/// open tenures, and 10 confirms epoch 2 there. Then 2 loses its state,
-/// and recovers from 1, the one installed voter it reads. Replays the
-/// recorded actions while each is offered, judging the rules of
-/// [`SAFETY`] after each. Returns how many it took, and the rule broken.
+/// A walk of the five-voter world, as a random walk with the planted bug
+/// found it: 10 starts again and holds epoch 2 by the votes of 1 and 3,
+/// while 2, which 10 withdrew from, grants epoch 2 to 11 as well, which
+/// never has a quorum for it. Then 3 loses its state, and recovers from 1,
+/// which keeps 10's epoch 2, and 2, which keeps 11's. Replays the recorded
+/// actions while each is offered, judging the rules of [`SAFETY`] after
+/// each. Returns how many it took, and the rule broken.
 fn replays_a_stray_epoch(mutant: Mutant) -> (usize, Option<&'static str>, Vec<Action>) {
     let [.., world] = joining();
-    // As the walks set it for seed 56879, which found it.
-    let horizon = 2 + 56879 % world.horizon;
+    // As the walks set it for seed 90428, which found it.
+    let horizon = 2 + 90428 % world.horizon;
     let m = MoveModel {
         mutant,
         horizon,
@@ -683,26 +681,27 @@ fn replays_a_stray_epoch(mutant: Mutant) -> (usize, Option<&'static str>, Vec<Ac
 }
 
 /// An epoch that never had a quorum ends no open tenure: the voter that
-/// recovers keeps 10's epoch 2 besides 11's epoch 3, and refuses 11 while
-/// 10 holds, where the walk as recorded had it vote for 11. A planted bug
-/// keeps only the newest: 10 runs on an epoch that no quorum keeps.
+/// recovers keeps 10's epoch 2 besides 11's, and refuses 11 while 10
+/// holds, where the walk as recorded had it vote for 11. A planted bug
+/// keeps only the newest start's: 11 holds epoch 3 by that vote, and 10
+/// runs on an epoch that no quorum keeps.
 #[test]
 fn an_epoch_that_never_had_a_quorum_ends_no_tenure() {
     let (taken, broken, offered) = replays_a_stray_epoch(Mutant::None);
     assert_eq!(broken, None);
     let path: Vec<&str> = include_str!("move_model/stray_epoch.txt").lines().collect();
-    let forget = path.iter().position(|&l| l == "Forget(2)");
-    assert!(taken > forget.expect("2 loses its state"), "past the loss");
-    let answer = "Deliver(Envelope { from: 2, to: 11, msg: Reply(PreVote";
+    let forget = path.iter().position(|&l| l == "Forget(3)");
+    assert!(taken > forget.expect("3 loses its state"), "past the loss");
+    let answer = "Deliver(Envelope { from: 3, to: 11, msg: Reply(PreVote";
     assert!(
         path[taken].starts_with(answer),
-        "stops at 2's answer: {taken}"
+        "stops at 3's answer: {taken}"
     );
     let refused = |a: &Action| {
         let a = format!("{a:?}");
         a.starts_with(answer) && a.contains("refusal: Some(Held { holder: 10 })")
     };
-    assert!(offered.iter().any(refused), "2 refuses 11 while 10 holds");
+    assert!(offered.iter().any(refused), "3 refuses 11 while 10 holds");
     let (_, broken, _) = replays_a_stray_epoch(Mutant::CappedTenures);
     assert_eq!(broken, Some("a holder that runs keeps its epoch"));
 }
