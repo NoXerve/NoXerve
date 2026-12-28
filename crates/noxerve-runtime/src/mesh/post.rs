@@ -351,7 +351,8 @@ impl Mesh {
 
     /// Sends `frame` to worker `to`: at once over the pooled link, or from
     /// a task. A task calls `failed`, if given, when no link takes the
-    /// frame: never the caller, which may hold a lock that it needs.
+    /// frame: never the caller, which may hold a lock that it needs. Tests
+    /// count each frame that no link took.
     fn send_to(self: &Arc<Self>, to: WorkerId, frame: Frame, failed: Option<Failed>) {
         let pooled = self.pool.lock().expect("pool lock").open(to);
         let refused = match pooled.map(|link| (link.post(&frame), link)) {
@@ -365,9 +366,12 @@ impl Mesh {
         };
         let mesh = self.clone();
         self.driver.spawn(async move {
-            if mesh.deliver(to, &frame, refused).await.is_err()
-                && let Some(failed) = failed
-            {
+            let undelivered = mesh.deliver(to, &frame, refused).await.is_err();
+            #[cfg(test)]
+            if undelivered {
+                (mesh.undelivered.lock().expect("undelivered lock")).push(frame);
+            }
+            if undelivered && let Some(failed) = failed {
                 failed();
             }
         });
@@ -485,6 +489,7 @@ impl Link {
         self.queues.main.fetch_add(size, Ordering::Relaxed);
         self.out.send(Outgoing { bytes, written }).map_err(|_| {
             self.queues.main.fetch_sub(size, Ordering::Relaxed);
+            self.ended();
             Failure::new(FailureKind::Unavailable, "the link closed")
         })
     }
@@ -517,6 +522,7 @@ impl Link {
         }
         self.bulk.send(Bulk { pieces }).map_err(|_| {
             self.queues.bulk.fetch_sub(bytes, Ordering::Relaxed);
+            self.ended();
             Failure::new(FailureKind::Unavailable, "the link closed")
         })
     }

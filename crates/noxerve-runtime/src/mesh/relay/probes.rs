@@ -5,9 +5,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use noxerve_placement::WorkerId;
+use tokio::sync::{Notify, oneshot};
 
-use super::{Link, Mesh, PeerId};
+use super::{Key, Link, Mesh, PeerId};
 use crate::{Failure, FailureKind};
+
+/// What tells a test the two halves of a stream it held.
+type Told = oneshot::Sender<(Key, Key)>;
 
 /// What tests set of this worker's relaying, and read of it.
 #[derive(Default)]
@@ -27,6 +31,18 @@ pub(crate) struct Probes {
     posted: Mutex<Vec<(u64, PeerId)>>,
     /// The members a direct link failed to, ever.
     unlinked: Mutex<BTreeSet<WorkerId>>,
+    /// Whether the next stream this worker ends closes as soon as it
+    /// answered that it opened it.
+    closes_next_end: AtomicBool,
+    /// Told once the next stream this worker passes on to the peer named
+    /// is bridged or refused, with the stream's two halves. The stream
+    /// waits between its next hop's answer and that, until a `relay-close`
+    /// for its next half came.
+    gap: Mutex<Option<(PeerId, Told)>>,
+    /// The streams a `relay-close` came for, and how many came for each.
+    closes: Mutex<BTreeMap<Key, u64>>,
+    /// Woken as one comes.
+    closed: Notify,
 }
 
 impl Probes {
@@ -63,6 +79,48 @@ impl Probes {
     /// A direct link to `id` failed.
     pub(crate) fn unlinked(&self, id: WorkerId) {
         self.unlinked.lock().expect("probes lock").insert(id);
+    }
+
+    /// Whether a test asked the stream this worker ends now to close as
+    /// soon as it answered that it opened it.
+    pub(super) fn closes_at_once(&self) -> bool {
+        self.closes_next_end.swap(false, Ordering::Relaxed)
+    }
+
+    /// A `relay-close` came for stream `key`.
+    pub(super) fn close_came(&self, key: Key) {
+        *self
+            .closes
+            .lock()
+            .expect("probes lock")
+            .entry(key)
+            .or_default() += 1;
+        self.closed.notify_waiters();
+    }
+
+    /// If a test holds the stream this worker passes on now to `to`, waits
+    /// until a `relay-close` came for its next half, `next`, and gives what
+    /// tells the test the stream was bridged or refused.
+    pub(super) async fn held(&self, to: PeerId, next: Key) -> Option<Told> {
+        let over = {
+            let mut gap = self.gap.lock().expect("probes lock");
+            gap.take_if(|(peer, _)| *peer == to)?.1
+        };
+        self.close_of(next).await;
+        Some(over)
+    }
+
+    /// Waits until a `relay-close` came for stream `key`.
+    async fn close_of(&self, key: Key) {
+        loop {
+            let came = self.closed.notified();
+            tokio::pin!(came);
+            came.as_mut().enable();
+            if self.closes.lock().expect("probes lock").contains_key(&key) {
+                return;
+            }
+            came.await;
+        }
     }
 }
 
@@ -148,6 +206,50 @@ impl Mesh {
     pub(crate) fn relay_streams(&self) -> usize {
         let streams = self.relays.streams.lock().expect("streams lock");
         streams.entries.len() + streams.pending.len()
+    }
+
+    /// Makes the next stream this worker ends close as soon as it answered
+    /// that it opened it (tests only).
+    pub(crate) fn close_next_end(&self) {
+        self.relays
+            .probes
+            .closes_next_end
+            .store(true, Ordering::Relaxed);
+    }
+
+    /// Holds the next stream this worker passes on to `to` between its
+    /// next hop's answer and its bridge, until a `relay-close` for it came
+    /// from the next hop, and tells the stream's two halves once it was
+    /// bridged or refused (tests only).
+    pub(crate) fn hold_next_gap(&self, to: PeerId) -> oneshot::Receiver<(Key, Key)> {
+        let (tell, told) = oneshot::channel();
+        *self.relays.probes.gap.lock().expect("probes lock") = Some((to, tell));
+        told
+    }
+
+    /// How many `relay-close` frames came for stream `key` (tests only).
+    pub(crate) fn closes_of(&self, key: Key) -> u64 {
+        let closes = self.relays.probes.closes.lock().expect("probes lock");
+        closes.get(&key).copied().unwrap_or(0)
+    }
+
+    /// The `relay-data` frames that came for a stream this worker did not
+    /// hold (tests only).
+    pub(crate) fn stray_frames(&self) -> u64 {
+        self.relays.streams.lock().expect("streams lock").strays.1
+    }
+
+    /// Whether this worker holds half of stream `key` (tests only).
+    pub(crate) fn holds_stream(&self, key: Key) -> bool {
+        let streams = self.relays.streams.lock().expect("streams lock");
+        streams.entries.contains_key(&key) || streams.flows.contains_key(&key)
+    }
+
+    /// The streams this worker opened whose next hop answered and that
+    /// nobody took yet (tests only).
+    pub(crate) fn relay_answered(&self) -> usize {
+        let streams = self.relays.streams.lock().expect("streams lock");
+        streams.answered.len()
     }
 
     /// Ends the link pooled for worker `id` at once (tests only).

@@ -282,6 +282,11 @@ pub(crate) struct Mesh {
     /// the conformance test of the links machine (tests only).
     #[cfg(test)]
     pub(crate) hold_links: Mutex<Vec<HoldLinkSeen>>,
+    /// The frames sent to a worker that no link took, in order, kept in
+    /// tests only for the costs to count. A frame that a link's queue took,
+    /// and that died there as the link's writer ended, is not among them.
+    #[cfg(test)]
+    pub(crate) undelivered: Mutex<Vec<Frame>>,
     /// The direct links that dials for holds' voters opened (tests only).
     #[cfg(test)]
     pub(crate) voter_links: AtomicU64,
@@ -404,6 +409,8 @@ impl Mesh {
             relays: relay::Relays::new(config.relay_limits),
             #[cfg(test)]
             hold_links: Mutex::default(),
+            #[cfg(test)]
+            undelivered: Mutex::default(),
             #[cfg(test)]
             voter_links: AtomicU64::new(0),
         });
@@ -2172,6 +2179,16 @@ impl Link {
             && !self.is_closed()
         {
             let _ = self.post(&Frame::Release(Release { export, count }));
+        }
+    }
+
+    /// A frame found the link's writer ended. The link carries no frame
+    /// any more, so it is closed from now on, once, and no caller takes it
+    /// to post again. Its reader still takes what came, and its end
+    /// closes the link in full (`Mesh::closed`).
+    fn ended(&self) {
+        if !self.closed.swap(true, Ordering::Relaxed) {
+            self.gone.notify_waiters();
         }
     }
 
