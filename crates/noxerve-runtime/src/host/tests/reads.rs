@@ -283,6 +283,7 @@ fn every_import_has_a_class() {
         ("call.[method]gather.add-all", Class::Calls),
         ("call.[method]gather.next", Class::Reads),
         ("call.call", Class::Calls),
+        ("call.invoke", Class::Calls),
         ("dynamic.[method]session.call", Class::Calls),
         ("dynamic.[static]session.open", Class::Calls),
         ("dynamic.call", Class::Calls),

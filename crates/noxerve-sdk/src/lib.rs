@@ -158,9 +158,9 @@ pub mod layout {
 
 /// Bindings for the platform imports of level 2's world,
 /// `service-worker@1.2.0`: level 1's interfaces that it keeps, and
-/// `values` and `call`. The exports (`lifecycle`, `callables`) are
-/// generated in each service by [`service`], which implements them with
-/// this crate.
+/// `values` and `call`. The exports (`lifecycle`, `callables`, both of
+/// level 2) are generated in each service by [`service`], which
+/// implements them with this crate.
 #[allow(unsafe_code, missing_docs, clippy::all)]
 mod bindings {
     wit_bindgen::generate!({
@@ -223,9 +223,8 @@ impl From<platform::types::Error> for Error {
     }
 }
 
-/// An [`Error`] as level 1's error, for the exports level 2 keeps from
-/// level 1 (`callables`): the cases level 1 lacks become the nearest it
-/// has.
+/// An [`Error`] as level 1's error, for code that still gives one. The
+/// cases level 1 lacks become the nearest it has.
 impl From<Error> for platform::types::Error {
     fn from(e: Error) -> platform::types::Error {
         use platform::types::Error as One;

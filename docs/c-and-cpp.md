@@ -20,7 +20,7 @@ Most of these rules come from other documents, and several of them are still pla
 - **Files are five fixed folders**, `/assets`, `/data`, `/cache`, `/tmp` and `/spaces/<name>`, each present only when the manifest declares it ([packages.md](packages.md#storage-fixed-places-not-arbitrary-paths)). A worker opens no other path. Today `/assets`, `/data` and `/cache` are built, and `/tmp` and named spaces are planned.
 - **Sockets are outbound only, to declared destinations** (planned, [security.md](security.md)). Today a service's component gets no sockets at all.
 - **A service never listens on a port.** This page sets the rule ([Decided](#decided), item 9). **Enforced by** (planned): the host refuses `listen` in the sockets interface it links, with `denied`, since pack time cannot tell a component that will listen from one that will only connect (`a_service_cannot_listen`).
-- **A call that waits needs level 2** (in progress). Level 2, `noxerve:platform@1.2.0`, is the asynchronous platform interface, with an async `call`, `gather` and `lifecycle.start`. A synchronous export cannot wait on an async import ([sdk-next.md](sdk-next.md#many-calls-at-once-in-one-worker)).
+- **A call that waits needs level 2** (in progress). Level 2, `noxerve:platform@1.2.0`, is the asynchronous platform interface, with an async `call`, `gather`, `lifecycle.start` and callables. A synchronous export cannot wait on an async import ([sdk-next.md](sdk-next.md#many-calls-at-once-in-one-worker)).
 - **Code is fixed when the package is signed.** The host checks the package before any of its code loads (rule H3, planned for NoXerve's own package and built for services'), so nothing loads code that the package does not hold.
 
 ## The toolchain, as of December 2026

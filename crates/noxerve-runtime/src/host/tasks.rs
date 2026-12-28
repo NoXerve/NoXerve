@@ -45,7 +45,7 @@ use noxerve_replication::effect::Root;
 use tokio::sync::{mpsc, oneshot, watch};
 use wasmtime::component::{Accessor, ResourceAny};
 
-use super::calls::{CALLABLES, Exports};
+use super::calls::Exports;
 use super::{CallError, CallFailure, HostError, Hosted, SESSION, Work, WorkerState};
 use crate::budget::{Budget, Permit};
 use crate::driver::{BoxFuture, Deadline, Driver};
@@ -846,7 +846,7 @@ impl Exports<'_> {
                 let invoked = self.invoke(acc, local_id, &args, handles, context, invoker);
                 let answer = match invoked.await {
                     Ok(Ok(r)) => Ok((r.value, r.callables)),
-                    Ok(Err(e)) => Err(e.into()),
+                    Ok(Err(f)) => Err(f),
                     Err(e) => Err(e.failure()),
                 };
                 let _ = reply.send(answer);
@@ -970,7 +970,10 @@ impl Exports<'_> {
             gone
         });
         if gone {
-            let free = acc.with(|mut a| self.typed::<(u64,), ()>(&mut a, CALLABLES, "drop"))?;
+            let free = acc.with(|mut a| {
+                let callables = self.callables(&mut a);
+                self.typed::<(u64,), ()>(&mut a, callables, "drop")
+            })?;
             free.call_concurrent(acc, (local_id,)).await?;
         }
         Ok(())

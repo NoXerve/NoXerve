@@ -202,11 +202,11 @@ fn on_struct(arguments: TokenStream, item: syn::ItemStruct) -> TokenStream {
 
                 /// Calls `callable` with `args`, wherever it lives. The host
                 /// refuses it in a function whose law is `read-only`.
-                pub fn invoke(
+                pub async fn invoke(
                     callable: &::noxerve::Callable,
                     args: ::noxerve::Payload,
                 ) -> ::core::result::Result<::noxerve::Payload, ::noxerve::Error> {
-                    ::noxerve::callables::call(callable, args)
+                    ::noxerve::callables::call(callable, args).await
                 }
 
                 /// The service management contract, for a service in kernel
@@ -283,7 +283,7 @@ fn on_struct(arguments: TokenStream, item: syn::ItemStruct) -> TokenStream {
             /// Calls `callable` with `args`, wherever it lives. A callable's
             /// law is not known, so only a function that takes `&mut self`
             /// calls one.
-            pub fn invoke(
+            pub async fn invoke(
                 &self,
                 callable: &::noxerve::Callable,
                 args: ::noxerve::Payload,
@@ -291,7 +291,7 @@ fn on_struct(arguments: TokenStream, item: syn::ItemStruct) -> TokenStream {
             where
                 G: ::noxerve::law::MayChange,
             {
-                ::noxerve::callables::call(callable, args)
+                ::noxerve::callables::call(callable, args).await
             }
 
             /// The service management contract, for a service in kernel

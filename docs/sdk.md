@@ -160,7 +160,7 @@ Today's SDK builds components of level 2 only, `noxerve:platform@1.2.0`: a servi
 On the struct, `#[noxerve::service]` does five things:
 
 1. **Bindings.** It runs `wit_bindgen::generate!` for the service's world. It reads the world's name from `world` in the `[service]` table of `manifest.toml`, so the name is written once. `#[noxerve::service(world = "example:notes/service")]` names it explicitly. The platform WIT comes with the SDK, and the service's own WIT is read from its `wit/` directory. The platform imports are mapped to the SDK's own types, so a `noxerve::Payload`, `noxerve::Callable` or `noxerve::Error` passes between the service's code and the SDK unchanged. The service's own interfaces are generated as `wit_bindgen::generate!` always generates them: exported interfaces under `exports::<package>::<name>::<interface>`, each with a `Guest` trait.
-2. **Platform exports.** It implements level 2's `lifecycle`, whose `start` is async, with the type's `noxerve::Service` hooks, and `callables` with the SDK's callables registry.
+2. **Platform exports.** It implements level 2's `lifecycle`, whose `start` is async, with the type's `noxerve::Service` hooks, and level 2's `callables`, whose `invoke` is async, with the SDK's callables registry.
 3. **Export.** It exports the type as the component's implementation.
 4. **Laws, in the second form.** When `manifest.toml` has a `[laws]` table, it reads the service's WIT and that table, and refuses to compile unless every function the world exports has exactly one valid law and every law names an exported function (see [Declaring laws](#declaring-laws)).
 5. **Function handles, in the second form.** For every plain function of an exported interface it generates a handle typed by the function's law, `functions::<interface>::<FUNCTION>`: `functions::notes::GET` is a `Function<Reads>`, and a function declared `idempotent` in `[laws]` a `Function<Idempotent>`. Calls to other workers of the service go through these handles (see [Calls](#calls)).
@@ -385,30 +385,32 @@ The attribute implements the law traits it names, and generates a `#[test]` that
 
 ### Callables
 
-A callable is a closure of this worker that anyone can hold, pass on, store in replicated state and call later. NoXerve routes every call back to this worker. Here it reaches `callables.invoke`, which runs the closure registered under the handle's local id.
+A callable is an async closure of this worker that anyone can hold, pass on, store in replicated state and call later. NoXerve routes every call back to this worker. Here it reaches `callables.invoke`, which runs the closure registered under the handle's local id.
 
 | Function | What it does |
 |---|---|
 | `callables::new(f) -> Callable` | registers `f` and returns a handle to it |
 | `callables::register(f) -> u64` | registers `f` and returns its local id; ids start at 1 and are never reused |
 | `callables::handle(id) -> Callable` | a new handle to an id registered earlier |
-| `self.invoke(&callable, args)` | calls a handle, wherever its callable lives, from a function that takes `&mut self`; one of this worker's own runs here, directly. A service whose laws are in its manifest uses `Service::invoke` |
-| `callables::invoke(id, args)` | runs the closure; `#[noxerve::service]` connects it to the platform export |
+| `self.invoke(&callable, args).await` | calls a handle, wherever its callable lives, this worker included, from a function that takes `&mut self`. A service whose laws are in its manifest uses `Service::invoke` |
+| `callables::invoke(id, args).await` | runs the closure; `#[noxerve::service]` connects it to the platform export |
 | `callables::drop(id)` | frees the closure; called when no handle to it remains anywhere |
 
-A closure takes a `Payload` and returns `Result<Payload, Error>`:
+A closure takes a `Payload` and returns `Result<Payload, Error>`. It is async, so it may make calls and invoke callables with `.await`, and its worker runs other calls while it waits. Only the `async` before its parameters sets it apart from a plain closure:
 
 ```rust
 fn greeter() -> noxerve::Callable {
-    noxerve::callables::new(|_args| {
+    noxerve::callables::new(async |_args| {
         noxerve::Payload::encode(&noxerve::Value::Text("hello".into()))
     })
 }
 ```
 
+Before, the same closure was written `callables::new(|_args| { ... })` and could not wait, and `self.invoke(&callable, args)` returned at once. Now `callables::new(async |_args| { ... })` registers it, and `self.invoke(&callable, args).await` calls it. Nothing else changes, and no type needs naming.
+
 A closure may register more callables. A callable lives only as long as the worker that created it.
 
-Call a handle with `self.invoke` rather than `callable.call`. A callable runs under the law of the call that created it, and the types take the safe side, so only a function that changes something calls one. `self.invoke` in a function that takes `&self` does not compile, and in a call whose law is `read-only` the host refuses every callable created in a call that changes something, whatever the form or the language. A worker may hold a handle to one of its own callables, for instance one read back from state. NoXerve cannot run that call, because a component cannot be entered again while it is running. It answers that the callable is the worker's own, and `self.invoke` runs the closure in place. Such a call cannot pass callables in its arguments.
+Call a handle with `self.invoke` rather than `callable.call`. A callable runs under the law of the call that created it, and the types take the safe side, so only a function that changes something calls one. `self.invoke` in a function that takes `&self` does not compile, and in a call whose law is `read-only` the host refuses every callable created in a call that changes something, whatever the form or the language. A worker may hold a handle to one of its own callables, for instance one read back from state, and invokes it as any other. The invocation gives up the worker while it waits, so the closure runs as another call of the worker, under the law of the call that created it. So does a callable that calls back into a worker whose call is waiting on it, which then never waits on itself.
 
 ### Values and payloads
 

@@ -103,13 +103,16 @@ pub(crate) use bindings::platform::call::Failure as CallFailure;
 const EPOCH_TICK: Duration = Duration::from_millis(10);
 
 /// How the host answers a worker that calls one of its own callables
-/// through `callable.call`: the error `invalid("own-callable:<local-id>")`.
+/// through level 1's `callable.call`, with the error
+/// `invalid("own-callable:<local-id>")`.
 ///
-/// The host cannot run the call itself, because a component cannot be
-/// entered again while it is running. The worker's SDK recognizes this
-/// answer and runs its own closure directly (see the SDK's
-/// `callables::call`). The host gives it only when the arguments hold no
-/// callables, since those were moved to the host with the call.
+/// That import holds the store while it waits, and a component cannot be
+/// entered again while it is running, so the host cannot run the call
+/// itself. The component recognizes this answer and runs its own closure
+/// directly. The host gives it only when the arguments hold no callables,
+/// since those were moved to the host with the call. Level 2's async
+/// `call.invoke` needs no such answer, since it gives up the store while
+/// it waits, and the callable runs as another task of the instance.
 pub const OWN_CALLABLE: &str = "own-callable:";
 
 /// How the `invalid` error begins that refuses a component's call with no

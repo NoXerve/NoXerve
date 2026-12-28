@@ -10,14 +10,35 @@ use wasmtime::component::{
     Type, TypedFunc, Val,
 };
 
+use super::bindings::platform::values::Value as WitValue;
 use super::tasks::{Context, Lent};
-use super::{CallError, HostError, Hosted, Reply, SESSION, WitPayload, WorkerState, short_name};
+use super::{
+    CallError, CallFailure, HostError, Hosted, Reply, SESSION, WitPayload, WorkerState, short_name,
+};
 use crate::callables::Handle;
 use crate::effects::EffectKey;
+use crate::wire::{Failure, FailureKind};
 
-/// The platform interface through which the host calls the worker's
-/// callables.
-pub(super) const CALLABLES: &str = "noxerve:platform/callables@0.1.0";
+/// A failure to give the guest a value. A full resource table means a busy
+/// worker, and any other failure stays as it is.
+fn table_full(e: wasmtime::Error) -> HostError {
+    if e.downcast_ref::<wasmtime::component::ResourceTableError>()
+        .is_some()
+    {
+        HostError::Busy("the worker's resource table is full".into())
+    } else {
+        HostError::Wasm(e)
+    }
+}
+
+/// The platform interfaces through which the host calls the worker's
+/// callables, level 2's first. Level 2's `invoke` is async, so a callable
+/// may wait while the instance runs its other tasks; level 1's holds the
+/// store until it returns.
+const CALLABLES: [&str; 2] = [
+    "noxerve:platform/callables@1.2.0",
+    "noxerve:platform/callables@0.1.0",
+];
 
 /// What finds the worker's exports, which are its instance and the
 /// interfaces its manifest declares. The tasks of the worker's store
@@ -30,7 +51,7 @@ pub(super) struct Exports<'a> {
 
 impl Hosted {
     /// Invokes one of this worker's callables, as if a holder of the
-    /// handle had called it.
+    /// handle had called it. Its failure is given as level 1's error.
     #[cfg(test)]
     pub async fn invoke(
         &mut self,
@@ -68,13 +89,15 @@ impl Hosted {
             instance: self.instance,
             manifest: &self.manifest,
         };
-        self.store
+        let invoked = self
+            .store
             .run_concurrent(async move |acc| {
                 exports
                     .invoke(acc, local_id, args, handles, Context::default(), invoker)
                     .await
             })
-            .await?
+            .await??;
+        Ok(invoked.map_err(CallError::from))
     }
 
     /// The functions this worker exports from its own interfaces, as
@@ -566,8 +589,21 @@ impl Exports<'_> {
         })
     }
 
+    /// The `callables` export the component has, level 2's or level 1's.
+    pub(super) fn callables(self, mut store: impl AsContextMut) -> &'static str {
+        let level_two = (self.instance)
+            .get_export_index(&mut store, None, CALLABLES[0])
+            .is_some();
+        if level_two {
+            CALLABLES[0]
+        } else {
+            CALLABLES[1]
+        }
+    }
+
     /// Invokes the worker's callable `local_id` with `args`, for
-    /// `context`.
+    /// `context`. At level 2 the invocation is a task of its own, which
+    /// gives up the store whenever it waits.
     pub(super) async fn invoke(
         self,
         acc: &Accessor<WorkerState>,
@@ -576,9 +612,7 @@ impl Exports<'_> {
         handles: Vec<Handle>,
         context: Context,
         invoker: super::isolation::Account,
-    ) -> Result<Result<Reply, CallError>, HostError> {
-        type Invoke = (u64, WitPayload);
-        type Invoked = (Result<WitPayload, CallError>,);
+    ) -> Result<Result<Reply, Failure>, HostError> {
         // The room its handles take among the callers' handles, until it
         // ends, as for a call.
         let _room = acc.with(|mut a| {
@@ -587,19 +621,62 @@ impl Exports<'_> {
         // A callable of an instance that ended is gone.
         let generation = acc.with(|mut a| a.get().generation);
         let Some(local_id) = super::renew::local_of(generation, local_id) else {
-            return Ok(Err(CallError::NotFound(super::renew::GONE.into())));
+            return Ok(Err(Failure::new(FailureKind::NotFound, super::renew::GONE)));
         };
+        let callables = acc.with(|mut a| self.callables(&mut a));
+        if callables == CALLABLES[0] {
+            self.invoke_async(acc, local_id, args, handles, context)
+                .await
+        } else {
+            self.invoke_sync(acc, local_id, args, handles, context)
+                .await
+        }
+    }
+
+    /// [`Exports::invoke`] through level 2's async `callables.invoke`.
+    async fn invoke_async(
+        self,
+        acc: &Accessor<WorkerState>,
+        local_id: u64,
+        args: &Value,
+        handles: Vec<Handle>,
+        context: Context,
+    ) -> Result<Result<Reply, Failure>, HostError> {
+        type Invoke = (u64, WitValue);
+        type Invoked = (Result<WitValue, CallFailure>,);
         let (func, call) = acc.with(|mut a| -> Result<_, HostError> {
-            let func = self.typed::<Invoke, Invoked>(&mut a, CALLABLES, "invoke")?;
-            let args = a.get().give(args, handles).map_err(|e| {
-                if e.downcast_ref::<wasmtime::component::ResourceTableError>()
-                    .is_some()
-                {
-                    HostError::Busy("the worker's resource table is full".into())
-                } else {
-                    HostError::Wasm(e)
-                }
-            })?;
+            let func = self.typed::<Invoke, Invoked>(&mut a, CALLABLES[0], "invoke")?;
+            let args = a.get().give_value(args, handles).map_err(table_full)?;
+            let call = func.start_call_concurrent(&mut a, (local_id, args))?;
+            a.get().enter(call.group(), context);
+            Ok((func, call))
+        })?;
+        let (reply,) = func.finish_call_concurrent(acc, call).await?;
+        let v = match reply {
+            Ok(v) => v,
+            Err(e) => return Ok(Err(e.into())),
+        };
+        Ok(match acc.with(|mut a| a.get().take_value(v))? {
+            Ok((value, callables)) => Ok(Reply { value, callables }),
+            Err(e) => Err(e.into()),
+        })
+    }
+
+    /// [`Exports::invoke`] through level 1's `callables.invoke`, which
+    /// holds the store until it returns.
+    async fn invoke_sync(
+        self,
+        acc: &Accessor<WorkerState>,
+        local_id: u64,
+        args: &Value,
+        handles: Vec<Handle>,
+        context: Context,
+    ) -> Result<Result<Reply, Failure>, HostError> {
+        type Invoke = (u64, WitPayload);
+        type Invoked = (Result<WitPayload, CallError>,);
+        let (func, call) = acc.with(|mut a| -> Result<_, HostError> {
+            let func = self.typed::<Invoke, Invoked>(&mut a, CALLABLES[1], "invoke")?;
+            let args = a.get().give(args, handles).map_err(table_full)?;
             let call = func.start_call_concurrent(&mut a, (local_id, args))?;
             a.get().enter(call.group(), context);
             Ok((func, call))
@@ -607,11 +684,11 @@ impl Exports<'_> {
         let (reply,) = func.finish_call_concurrent(acc, call).await?;
         let p = match reply {
             Ok(p) => p,
-            Err(e) => return Ok(Err(e)),
+            Err(e) => return Ok(Err(e.into())),
         };
         Ok(match acc.with(|mut a| a.get().take(p))? {
             Ok((value, callables)) => Ok(Reply { value, callables }),
-            Err(e) => Err(e),
+            Err(e) => Err(e.into()),
         })
     }
 

@@ -113,7 +113,7 @@ impl Guest for Hello {
     }
 
     fn greeter() -> Callable {
-        noxerve::callables::new(|_args| {
+        noxerve::callables::new(async |_args| {
             Payload::encode(&Value::Text(format!("hello from worker {}", my_id())))
         })
     }

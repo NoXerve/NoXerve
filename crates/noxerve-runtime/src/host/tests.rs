@@ -648,8 +648,9 @@ async fn own_callables_are_handed_back_to_the_sdk() {
         callables: vec![],
     };
 
-    // The worker calls a handle to its own callable 5: the host cannot
-    // enter the worker again, so it tells the SDK to run it.
+    // The worker calls a handle to its own callable 5 through level 1's
+    // import, which holds the store. The host cannot enter the worker
+    // again, so it tells the component to run it.
     let own = types::HostCallable::new(state, 5).await.unwrap();
     let answer = types::HostCallable::call(state, own, empty())
         .await

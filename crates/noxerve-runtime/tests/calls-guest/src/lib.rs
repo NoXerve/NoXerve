@@ -12,10 +12,10 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::io::Write;
 
-use exports::noxerve::platform0_1_0::{callables, holds};
-use exports::noxerve::platform1_2_0::lifecycle;
+use exports::noxerve::platform0_1_0::holds;
+use exports::noxerve::platform1_2_0::{callables, lifecycle};
 use exports::test::calls::probe::{self, Item};
-use noxerve::platform0_1_0::types::{Callable, Error, Payload};
+use noxerve::platform0_1_0::types::{Callable, Payload};
 use noxerve::platform0_1_0::{group, hold};
 use noxerve::platform1_2_0::call::Failure;
 use noxerve::platform1_2_0::call::{self, Gather, Route};
@@ -43,32 +43,30 @@ thread_local! {
 }
 
 /// Makes the guest's callable in the call that runs now, and calls
-/// `target(callable, args)` on the worker for `key`.
-async fn lend_to(key: Vec<u8>, target: String, args: Vec<u8>) -> Result<Vec<String>, String> {
-    lend_this(Callable::new(CHARGER), key, target, args).await
+/// `target(callable, order)` on the worker for `key`.
+async fn lend_to(key: Vec<u8>, target: String, order: String) -> Result<Vec<String>, String> {
+    lend_this(Callable::new(CHARGER), key, target, order).await
 }
 
-/// Calls `target(callable, args)` on the worker for `key`.
+/// Calls `target(callable, order)` on the worker for `key`.
 async fn lend_this(
     callable: Callable,
     key: Vec<u8>,
     target: String,
-    args: Vec<u8>,
+    order: String,
 ) -> Result<Vec<String>, String> {
     let value = Value {
-        elements: vec![Element::List(2), Element::Callable(0), Element::Bytes(args)],
+        elements: vec![Element::List(2), Element::Callable(0), Element::Text(order)],
         callables: vec![callable],
     };
     answer(call::call(Route::Key(key), target, value, None).await)
 }
 
-/// Invokes `c` with `args`.
-fn apply_to(c: Callable, args: Vec<u8>) -> Result<String, String> {
-    let payload = Payload {
-        data: args,
-        callables: Vec::new(),
-    };
-    c.call(payload)
+/// Invokes `c` with the arguments of `charge(order)`, through the async
+/// import, which gives up the instance while the callable runs.
+async fn apply_to(c: Callable, order: String) -> Result<String, String> {
+    call::invoke(&c, args(vec![vec![text(&order)]]), None)
+        .await
         .map(|_| "ran".to_string())
         .map_err(|e| format!("{e:?}"))
 }
@@ -414,24 +412,24 @@ impl probe::Guest for Guest {
             .map_err(|e| format!("{e:?}"))
     }
 
-    async fn lend(key: Vec<u8>, target: String, args: Vec<u8>) -> Result<Vec<String>, String> {
-        lend_to(key, target, args).await
+    async fn lend(key: Vec<u8>, target: String, order: String) -> Result<Vec<String>, String> {
+        lend_to(key, target, order).await
     }
 
     async fn lend_reading(
         key: Vec<u8>,
         target: String,
-        args: Vec<u8>,
+        order: String,
     ) -> Result<Vec<String>, String> {
-        lend_to(key, target, args).await
+        lend_to(key, target, order).await
     }
 
-    async fn apply(c: Callable, args: Vec<u8>) -> Result<String, String> {
-        apply_to(c, args)
+    async fn apply(c: Callable, order: String) -> Result<String, String> {
+        apply_to(c, order).await
     }
 
-    async fn apply_changing(c: Callable, args: Vec<u8>) -> Result<String, String> {
-        apply_to(c, args)
+    async fn apply_changing(c: Callable, order: String) -> Result<String, String> {
+        apply_to(c, order).await
     }
 
     async fn mint() -> Callable {
@@ -441,23 +439,23 @@ impl probe::Guest for Guest {
     async fn lend_routed(
         key: Vec<u8>,
         target: String,
-        args: Vec<u8>,
+        order: String,
         charge_key: Vec<u8>,
     ) -> Result<Vec<String>, String> {
         CHARGE_KEY.with(|k| *k.borrow_mut() = charge_key);
-        lend_this(Callable::new(ROUTED), key, target, args).await
+        lend_this(Callable::new(ROUTED), key, target, order).await
     }
 
     async fn lend_started(
         key: Vec<u8>,
         target: String,
-        args: Vec<u8>,
+        order: String,
     ) -> Result<Vec<String>, String> {
         let started = STARTED.with(|s| s.borrow_mut().take());
         let Some(callable) = started else {
             return Err("start made no callable".into());
         };
-        lend_this(callable, key, target, args).await
+        lend_this(callable, key, target, order).await
     }
 
     async fn keep(tag: String) -> Result<String, String> {
@@ -543,17 +541,17 @@ impl lifecycle::Guest for Guest {
 }
 
 impl callables::Guest for Guest {
-    /// The guest's callables call `charge` with the data they are invoked
-    /// with, which a call that reads may not do.
-    fn invoke(local_id: u64, args: Payload) -> Result<Payload, Error> {
-        match local_id {
-            CHARGER => noxerve::platform0_1_0::peer::call_any("probe.charge", args),
-            ROUTED => {
-                let key = CHARGE_KEY.with(|k| k.borrow().clone());
-                noxerve::platform0_1_0::peer::call_key(&key, 0, "probe.charge", args)
-            }
-            _ => Err(Error::NotFound(format!("no callable {local_id}"))),
-        }
+    /// The guest's callables call `charge` with the arguments they are
+    /// invoked with, which a call that reads may not do. Each waits on its
+    /// call through the async import, so the instance runs other tasks
+    /// meanwhile.
+    async fn invoke(local_id: u64, args: Value) -> Result<Value, Failure> {
+        let route = match local_id {
+            CHARGER => Route::Any,
+            ROUTED => Route::Key(CHARGE_KEY.with(|k| k.borrow().clone())),
+            _ => return Err(Failure::NotFound(format!("no callable {local_id}"))),
+        };
+        call::call(route, "probe.charge".into(), args, None).await
     }
 
     fn drop(_local_id: u64) {}

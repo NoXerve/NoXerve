@@ -13,7 +13,7 @@ impl Greeter {
             let _ = visitors.get(&name);
             let _ = visitors.put(&name, &Value::Int(1));
         }
-        let callable = noxerve::callables::new(Ok);
+        let callable = noxerve::callables::new(async |args| Ok(args));
         if let Ok(args) = noxerve::Payload::encode(&Value::Null) {
             let _ = self.invoke(&callable, args);
         }

@@ -1,7 +1,8 @@
 """The bugs that plants.py plants in the host, which keeps compiled code
 private to its account, one service per process, coarse clocks for its guests, a
 worker's memory and resource table counted in total, canonical NaNs and
-the list of WebAssembly features (docs/security.md). Each entry names the
+the list of WebAssembly features (docs/security.md), and invocations that
+give up the store while they wait. Each entry names the
 file, the text there, and the text that plants the bug, and each check
 ends well only if a test finds it."""
 
@@ -112,6 +113,20 @@ PLANTS = {
             f"if !{on('keeps-partial-pushes')} {{ let _ = table.delete(r); }}",
         )
     ],
+    # Level 2's `call.invoke` holds its worker's store while the callable
+    # runs, as a synchronous import would, so a callable that calls back
+    # into the invoking worker waits for that worker until its deadline.
+    "invoke-holds-the-store": [
+        (
+            RUNTIME + "host/call.rs",
+            "            answer = invocation.run(permit) => answer,\n",
+            f"            answer = async {{ if {on('invoke-holds-the-store')} {{ "
+            "let invoked = invocation.run(permit); "
+            "accessor.with(|_s| tokio::task::block_in_place(|| "
+            "tokio::runtime::Handle::current().block_on(invoked))) "
+            "} else { invocation.run(permit).await } } => answer,\n",
+        )
+    ],
     "resource-table-unbounded": [
         (
             RUNTIME + "host/renew.rs",
@@ -148,6 +163,11 @@ CHECKS = {
     "host::isolation::tests::a_component_using_a_feature_outside_its_level_is_refused -- --exact",
     "keeps-partial-pushes": FAILS + "-p noxerve-runtime --lib "
     "host::isolation::tests::callables_past_the_resource_cap_are_given_all_or_none -- --exact",
+    # Its test needs the calls guest, which calls-guest.sh builds first.
+    "invoke-holds-the-store": "crates/noxerve-check/calls-guest.sh " + FAILS
+    + "-p noxerve-runtime --lib host::tests::calls::laws::"
+    "a_callable_that_calls_back_into_its_invoker_runs_while_its_invoker_waits "
+    "-- --ignored --exact",
     "resource-table-unbounded": FAILS + "-p noxerve-runtime --lib "
     "host::isolation::tests::callables_past_the_resource_cap_are_given_all_or_none -- --exact",
 }

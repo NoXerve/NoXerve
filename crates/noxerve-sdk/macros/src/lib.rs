@@ -289,12 +289,12 @@ impl {two}::lifecycle::Guest for {ty} {{
     }}
 }}
 
-impl {one}::callables::Guest for {ty} {{
-    fn invoke(
+impl {two}::callables::Guest for {ty} {{
+    async fn invoke(
         local_id: u64,
-        args: ::noxerve::Payload,
-    ) -> ::core::result::Result<::noxerve::Payload, ::noxerve::__private::platform::types::Error> {{
-        ::noxerve::callables::invoke(local_id, args).map_err(::core::convert::Into::into)
+        args: ::noxerve::__private::platform::values::Value,
+    ) -> ::core::result::Result<::noxerve::__private::platform::values::Value, ::noxerve::Error> {{
+        ::noxerve::callables::invoke_value(local_id, args).await
     }}
     fn drop(local_id: u64) {{
         ::noxerve::callables::drop(local_id)

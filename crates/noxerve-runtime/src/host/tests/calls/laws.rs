@@ -1,22 +1,14 @@
 //! The host holds every call to its law across workers, callables,
 //! streams and `start`. A callable runs under the law of the call that
-//! made it, `start` included, on whichever worker invokes it. A file
-//! stream kept from a call that changed
-//! something writes nothing in a call that reads, even while that call
-//! waits, and `start` reads.
+//! made it, `start` included, on whichever worker invokes it, and one that
+//! calls back into the worker that invoked it runs while that worker
+//! waits. A file stream kept from a call that changed something writes
+//! nothing in a call that reads, even while that call waits, and `start`
+//! reads.
 //!
 //! The tests run when `NOXERVE_CALLS_GUEST` names the guest.
 
 use super::*;
-
-/// The arguments of `charge`, which the guest's callable calls, as the
-/// data of a payload.
-fn charge_args() -> Vec<u8> {
-    let order = Value::List(vec![Value::Text("closure".into())]);
-    noxerve_datatype::Payload::<()>::encode(&order, Vec::new())
-        .unwrap()
-        .data
-}
 
 /// The answer of the `apply` that `lend` called, as text.
 fn applied(answer: Result<Value, Failure>) -> String {
@@ -42,7 +34,7 @@ async fn a_callable_runs_under_the_law_of_the_call_that_made_it_on_any_worker() 
         let args = vec![
             Value::Bytes(to_b.clone()),
             Value::Text(target.into()),
-            Value::Bytes(charge_args()),
+            Value::Text("closure".into()),
         ];
         let function = function.to_string();
         async move { call(a, &function, args).await }
@@ -80,26 +72,47 @@ async fn a_callable_runs_under_the_law_of_the_call_that_made_it_on_any_worker() 
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the calls guest, named by NOXERVE_CALLS_GUEST"]
-async fn a_callable_made_and_invoked_in_calls_that_change_something_changes_something() {
+async fn a_callable_that_calls_back_into_its_invoker_runs_while_its_invoker_waits() {
     let park = Arc::new(Park::default());
     let dir = tempfile::tempdir().unwrap();
-    let workers = group(&host(&park), dir.path(), 3).await;
-    let (a, b, c) = (&workers[0], &workers[1], &workers[2]);
-    // `a` lends its callable to `b`, which invokes it, and the callable
-    // calls `charge` on `c`. Each of `a` and `b` waits in a call while a
-    // worker after it in that chain runs, so the chain comes back to
-    // neither.
-    let args = vec![
-        Value::Bytes(key_of(&workers, b.id())),
-        Value::Text("probe.apply-changing".into()),
-        Value::Bytes(charge_args()),
-        Value::Bytes(key_of(&workers, c.id())),
-    ];
-    let ran = applied(call(a, "probe.lend-routed", args).await);
-    assert!(ran.contains("text:ran"), "{ran}");
-    let seen = park.seen.lock().unwrap();
-    let on = seen.notes.iter().find(|(_, n)| n == "charge:closure");
-    assert_eq!(on.map(|(w, _)| *w), Some(c.id()), "{:?}", seen.notes);
+    let workers = group(&host(&park), dir.path(), 2).await;
+    let (a, b) = (&workers[0], &workers[1]);
+    let to_b = key_of(&workers, b.id());
+    for (target, case) in [
+        (key_of(&workers, b.id()), "b"),
+        (key_of(&workers, a.id()), "a"),
+    ] {
+        // `a` lends its callable to `target`'s `apply-changing`, and waits.
+        // That invokes the callable, which runs on `a` while `a`'s call
+        // still waits, and calls `charge` on `b`, which waits on the
+        // invocation in the first case. Each wait gives up its worker, so
+        // the chain comes back into both and ends on its answer, long
+        // before any deadline. When the target is `a` itself, its own
+        // callable runs there as another task.
+        let args = vec![
+            Value::Bytes(target),
+            Value::Text("probe.apply-changing".into()),
+            Value::Text(format!("closure-{case}")),
+            Value::Bytes(to_b.clone()),
+        ];
+        let began = tokio::time::Instant::now();
+        let ran = applied(call(a, "probe.lend-routed", args).await);
+        assert!(ran.contains("text:ran"), "{case}: {ran}");
+        assert!(
+            began.elapsed() < crate::mesh::CALL_DEADLINE / 2,
+            "{case}: {:?}",
+            began.elapsed()
+        );
+        let seen = park.seen.lock().unwrap();
+        let note = format!("charge:closure-{case}");
+        let on = seen.notes.iter().find(|(_, n)| *n == note);
+        assert_eq!(
+            on.map(|(w, _)| *w),
+            Some(b.id()),
+            "{case}: {:?}",
+            seen.notes
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
