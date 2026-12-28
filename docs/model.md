@@ -10,9 +10,10 @@ This page owns the words the other documents use for NoXerve's parts, the two bo
 | **Worker** | One running copy of a service, in its own WebAssembly VM instance with NoXerve linked in. It has its own memory, limits, peer key and view. |
 | **Group** | All the workers of one service. Membership, holds and replication live here, run by each worker's own NoXerve. |
 | **Node** | One machine, with one operating system and one shared file tree. Nothing of NoXerve runs per node: what the workers on a node share is files only. |
-| **Host** | The thin part of machine code inside a process: wasmtime, plus the network (QUIC and TLS), files, the clock and secret keys, which it gives NoXerve as capabilities. It holds no policy. |
+| **Host** | The thin part of machine code inside a process: wasmtime, plus the network (QUIC and TLS), files, the clock and secret keys, which it gives NoXerve through its imports. It holds no policy. |
 | **Program** | A process that embeds NoXerve, the WebAssembly VM and the host. NoxSystem's node program is one; any app can be another. |
 | **Client** | NoXerve and the WebAssembly VM, calling workers and serving nothing. Every client language loads the same client component through a WebAssembly runtime of its own. |
+| **Account** | A user, a person with an identity, or a machine account, a program acting as a delegated sub-account of its parent user. Many users share one root cluster, and every installation, group and piece of state belongs to one user's compartment or to the cluster ([users.md](users.md)). |
 
 "NoXerve" names the protocol and the WebAssembly library that implements it, never the host. NoXerve is never a process, and nothing of it runs on its own. "Instance" is not a noun of its own here: a running copy of a service is a worker, and the VM's container for it is its WebAssembly VM instance. The full glossary is [concepts.md](concepts.md).
 
@@ -40,16 +41,17 @@ Each number moves on its own. A NoXerve release may add an API level, and states
 
 | Owner | Mechanisms |
 |---|---|
-| **NoXerve** | calls, retries, deadlines, encoding, membership, holds, replication, placement |
+| **NoXerve** | calls, retries, deadlines, encoding, membership, holds, replication, placement, handles ([handles.md](handles.md)); credits, fair shares, compartments and the checks that keep accounts apart ([users.md](users.md)) |
 | **The host** | sockets and QUIC and TLS, files, the clock, keys, wasmtime |
-| **NoxSystem** | what runs where, updates, how workers are grouped into processes, grants such as kernel mode |
-| **A service** | its own logic and the laws it declares |
+| **NoxSystem** | what runs where, updates, how workers are grouped into processes, grants such as kernel mode; each user's deployment, the cluster record and the audit logs ([users.md](users.md)) |
+| **An identity service** | accounts' credentials and their floors (planned); NoxIdentity is one |
+| **A service** | its own logic, the laws it declares, and whom it gives handles to its own objects |
 
 A mechanism in two rows is a bug. Which peer a link accepts is NoXerve's decision, made in the worker's own NoXerve; the host only carries the handshake. NoxSystem is one service manager; another program that embeds NoXerve takes its row for itself.
 
 ## The node's file tree (design)
 
-One tree per node, in five classes, which the host maps to the operating system's conventions and gives NoXerve as capabilities, so that NoXerve lays the tree out the same way everywhere:
+One tree per node, in five classes, which the host maps to the operating system's conventions and gives NoXerve through its imports, so that NoXerve lays the tree out the same way everywhere:
 
 | Class | Holds | May be deleted |
 |---|---|---|
@@ -60,8 +62,8 @@ One tree per node, in five classes, which the host maps to the operating system'
 | `run` | locks, process ids and control sockets | yes, when no worker runs |
 
 - **The store.** Every package, NoXerve's own included, sits once in `state/store/blake3/<digest>/`, immutable. NoXerve's releases are numbered generations, and `state/platform/current` and `state/platform/previous` name the one to load and the one to fall back to; a node boots from `current` without asking anyone, and from `previous` if that fails.
-- **Each worker's folders.** Everything of one worker sits under `services/<service-id>/<worker-id>/` in each class, except its control socket. Its replicated state is NoXerve's and never seen by the service.
-- **Control sockets.** A worker's control socket is `run/control/<24 hex>`, named by 24 hexadecimal digits of a BLAKE3 hash of its service id and worker id, so that its path fits the 103 bytes a Unix socket allows whatever the ids' lengths. A path that would still be longer is refused.
+- **Each worker's folders.** Everything of one worker sits under `accounts/<account-id>/services/<installation>/<worker-id>/` (planned with [users.md](users.md)) in each class, except its control socket, and under `accounts/_cluster/` or `accounts/_public/` for the reserved compartments, so two users' installations of one service never share a folder; a machine account has no folder of its own ([users.md](users.md#names-carry-the-account)). Its replicated state is NoXerve's and never seen by the service.
+- **Control sockets.** A worker's control socket is `run/control/<24 hex>`, named by 24 hexadecimal digits of a BLAKE3 hash of its compartment, its installation and its worker id, so that its path fits the 103 bytes a Unix socket allows whatever the ids' lengths. A path that would still be longer is refused.
 - **Names in paths.** Every name that becomes part of a path (a service id, a worker id, a digest, a space's name) is one path segment of lowercase letters, digits, `.`, `-` and `_`. It does not end in `.` or a space, and it is no Windows device name such as `nul` or `com1.txt`, so it means one file on every system, including those where case does not count. A space may not be named `data`, in any case, since that folder backs `/data`. A worker id has at most 251 bytes, so that its log, `<worker-id>.log`, is still one segment.
 - **What a worker sees.** Fixed folders only, each when its manifest declares it, through accessors the SDK generates: `/data`, `/cache`, `/tmp`, `/assets` and `/spaces/<name>` ([packages.md](packages.md#storage-fixed-places-not-arbitrary-paths)).
 - **On each operating system.** The host maps the five classes to the system's places for configuration, state, caches, logs and runtime files: on Linux the directories that systemd gives a service (such as `/etc/noxerve`, `/var/lib/noxerve` and `/var/cache/noxerve`) or the XDG directories for a user; on macOS `Application Support`, `Caches` and `Logs` under `org.noxerve`; on Windows folders under `ProgramData`, or under the user's local application data. A root taken from the environment must be an absolute path.
@@ -74,5 +76,5 @@ One tree per node, in five classes, which the host maps to the operating system'
 - **Traffic grows with nodes, not workers.** The host batches the frames that its workers send to the same peer node, without reading them, so the packets between two nodes do not multiply with the workers on them.
 - **A NoXerve update is a rolling restart of workers,** the same cutover as a service update. Mixed NoXerve releases in one group are normal, and the group's API level keeps them in step ([updates.md](updates.md)).
 - **Workers on one node fail together.** Placement spreads the replicas of each key by node and by site, and failure suspicion may count the deaths of workers on one node as one event ([placement.md](placement.md)).
-- **One process per service by default.** A program runs many workers of one service in one process, on many threads; NoxSystem may group them otherwise ([security.md](security.md#process-groupings-the-programs-policy)).
+- **One process per service by default.** A program runs many workers of one service in one process, on many threads; NoxSystem may group them otherwise, but never puts workers of two compartments in one process ([security.md](security.md#process-groupings-the-programs-policy)).
 - **A `.nox` never contains NoXerve.** It imports the platform at its API level, and NoXerve is linked when a worker loads.

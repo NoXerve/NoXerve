@@ -80,12 +80,14 @@ The rest follows from the protocol:
 - A **service** is code that a group of **workers** runs. It ships as a `.nox` package: a thin WebAssembly component plus a manifest that declares its interfaces, its state and what it needs from a node. Each worker is one running copy of that component, sandboxed and sharing nothing with the others, with its own peer ID and its own view.
 - Workers of one service form a **group**: a newcomer joins through any worker, which admits it by its credential. Gossip membership keeps each worker's **view**, and placement computes from it which worker handles each key. Node profiles (capacity, cluster, features such as a GPU) are built into the placement crate, and placement by them is planned in NoXerve.
 - **NoxDataType** values carry callable handles (object capabilities) that stay valid across workers and nodes.
+- **Everything is a handle.** A worker uses a service, a state object, a hold or a package's contents only through a handle it holds, which names what it points to, its rights and the account it acts for. The SDK holds and passes handles, so a service's code never sees one. Holding one is the permission to use it, rights only narrow as handles are passed, and NoXerve checks and revokes each by epoch where its object lives, before the service's code runs (design principle 19, partly built, since callables, sessions and the access check on caller credentials work this way today; see [docs/handles.md](docs/handles.md)).
 - Things that cannot be distributed, such as a GPU, a disk or a device, are wrapped in per-node services that others call like any service.
-- A host can run trusted services in **kernel mode**: it links the kernel interfaces only into them, `dynamic` to describe and call any service by name and `manage` to manage the deployment through its service manager (more, such as starting processes, are planned). The package asks for it; the program that embeds the host grants it. They are still ordinary distributed packages.
+- **Many users** share one root cluster (planned). Every installation and piece of state belongs to one user's compartment, each user signs a deployment of their own, budgets of stored bytes are held as credits by each installation's own workers, a caller pays with credit its call carries for what it makes a service keep, and every worker serves the accounts that call it by fair shares. Service authors write none of it. There is no root account. Administrators manage the cluster, and reading a user's data needs the approval of k of n owners or the user's consent, recorded where the user sees it ([docs/users.md](docs/users.md)).
+- A host can run trusted services in **kernel mode**: it links the kernel interfaces only into them, `dynamic` to describe and call any service by name and `manage` to manage the calling account's deployment through its service manager (more, such as starting processes, are planned). The package asks for it; the program that embeds the host grants it. They are still ordinary distributed packages.
 
 Services reach NoXerve through the SDK: typed stubs generated from the [WIT](wit/noxerve.wit) interfaces, plus law types that the compiler checks. A service can be written in Rust, Go, Python, JavaScript, C#, C or anything else that compiles to a WASI component, and it behaves the same in each, because the logic lives once in NoXerve. The Rust SDK is the first.
 
-What runs as WebAssembly and what stays in the host follows one rule: everything is WebAssembly unless it can't be (the virtual machine and its compiler), it calls the operating system (given out as capabilities), it is the root of trust (checking signatures before code loads), or a benchmark in CI shows that it needs a hardware primitive. Everything inside WebAssembly is deterministic, so the simulator tests the code that ships; untrusted bytes are parsed in WebAssembly or by memory-safe, fuzzed parsers; components share nothing; and NoXerve and the host cross into each other in batches. The rules and their reasons are in [docs/decisions.md](docs/decisions.md#one-method-noxerve-as-a-webassembly-library).
+What runs as WebAssembly and what stays in the host follows one rule: everything is WebAssembly unless it can't be (the virtual machine and its compiler), it calls the operating system (given out as imports), it is the root of trust (checking signatures before code loads), or a benchmark in CI shows that it needs a hardware primitive. Everything inside WebAssembly is deterministic, so the simulator tests the code that ships; untrusted bytes are parsed in WebAssembly or by memory-safe, fuzzed parsers; components share nothing; and NoXerve and the host cross into each other in batches. The rules and their reasons are in [docs/decisions.md](docs/decisions.md#one-method-noxerve-as-a-webassembly-library).
 
 This is NoXerve's architecture, and the code is on its way there. Today NoXerve's logic is still a Rust library that each worker process carries; the steps of the move, and the decisions still pending, are in [docs/roadmap.md](docs/roadmap.md#the-move-to-the-webassembly-library).
 
@@ -164,9 +166,14 @@ Each of these is left out on purpose; [docs/decisions.md](docs/decisions.md#what
 - **No central coordinator.** No scheduler, registry, broker, master or designated entry point, and no leader that correctness needs.
 - **No rule decided by time.** No timeout, grace period, expiry date or authority bounded by a clock decides correctness; counters do. The waits not yet moved to counters are in the [hardening list](docs/security.md#logical-time).
 - **No state machine or simulation framework.** NoXerve's state machines implement its own `Machine` trait, whose laws are tested, and one seed replays a run.
-- **No files service.** Replicated files are a service primitive built from `log` and `blob` (planned).
+- **No shared writable filesystem in the core.** A shared file tells NoXerve nothing of its laws, so it cannot be distributed safely. Files are read-only content or a worker's own local files, and shared data is state or a `map` of blob handles; programs that need shared files go through a planned service that runs existing programs, with its limits ([docs/handles.md](docs/handles.md#files)).
+- **No central handle service, no global registry of handles, no names used as permissions.** Every handle is checked where its object lives, inside NoXerve.
 - **No assumption that any service is installed,** not even a service manager.
 - **No way to name a node or a worker** in a service.
+- **No root account or superuser,** and no role that reads users' data or acts without an audit record.
+- **No shared queue of deployment epochs.** Each user's deployment moves on its own.
+- **No node-wide counter.** Budgets are held as credits by each account's own workers.
+- **No cache or dedup of private data across accounts.**
 
 ## Repository layout
 
@@ -305,8 +312,10 @@ Start with [docs/README.md](docs/README.md), and with [docs/model.md](docs/model
 - [Replication](docs/replication.md): state kinds, from CRDTs to leaderless quorums
 - [Platform](docs/platform.md): what the host gives NoXerve, and link drivers
 - [NoxDataType](docs/datatype.md): passing functions between processes, nodes and languages
+- [Handles](docs/handles.md): everything a worker uses, it uses through handles it holds, checked and revoked by epoch where the object lives
 - [Availability and updates](docs/updates.md): no planned downtime and majority cutover (planned)
 - [Packages](docs/packages.md): the `.nox` format, the manifest, signatures and `cargo noxerve`
+- [Users](docs/users.md): many users on one root cluster, with budgets, fair shares, isolation, administrators, owners and audit
 - [Decisions](docs/decisions.md): the checklist every design decision answers, and what NoXerve does not build
 - [Runbook](docs/runbook.md): operating a group through joins, lost workers, partitions and amnesia
 

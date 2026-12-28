@@ -807,12 +807,15 @@ At the edge, `worker.client::<S>()` gives the same typed stubs. A client is not 
 
 ### Errors
 
-`noxerve::Error` follows the WIT. It keeps `NotFound`, `Unavailable`, `Denied`, `Invalid` and `Remote`, and has four new cases:
+`noxerve::Error` follows the WIT. It keeps `NotFound`, `Unavailable`, `Denied`, `Invalid` and `Remote`, and has five new cases.
 
-- **`Refused(String)`** is a function's own refusal. A function makes it with `bail!("only {left} seats left")`.
+- **`Refused(String)`** is a definite no that names its reason, and the same call may succeed once what the reason names changes. A function makes it with `bail!("only {left} seats left")`, and NoXerve makes it for a limit, before the function runs (planned, [users.md](users.md#what-a-service-author-sees)). One rule says whether it is recorded, as for every case. Only an answer that a run of the function gave is recorded under the call's effect key, so a function's own refusal is recorded like any answer of its run, and NoXerve's refusal of a limit, which no run gave, is not.
 - **`Cancelled`** replaces `Timeout`. The call ended because its caller's deadline passed or it was cancelled, and it may or may not have taken effect.
 - **`Cycle(path)`** is a call that would have waited for itself.
 - **`Fenced(epoch)`** is a write refused for an older epoch. It names the newest epoch.
+- **`Busy`** (planned) is a call that a worker refused before it ran, because its queue or its room for kept resources was full. It is never recorded, and the call may always be sent again.
+
+The refusals of budgets and fair shares (planned, [users.md](users.md#what-a-service-author-sees)) are definite failures, since the call never ran. `Denied` stays for authority, a call not allowed whatever happens. A write past a budget and a call that brings too little credit are limits, and arrive as `Refused`, which may succeed once the account frees credit or carries more. A worker whose queue or room for kept resources is full answers with `Busy`, never with `Unavailable`, whose outcome is unknown. Neither is recorded, since no run gave it, and a call that got either may be sent again. Today's host gives its own refusal for a full share of its resource table as `Refused` (`HostError::failure`), and it moves to `Busy`. A kept resource whose room is taken back ends with the reason `reclaimed`, and a later use of it fails with `NotFound`, which names that reason.
 
 `noxerve::Result<T>` is `Result<T, Error>`, and an exported function that returns it has the WIT result `result<T, error>`.
 
@@ -1105,12 +1108,12 @@ The other ten challenges change in the same ways: typed methods instead of regis
 
 ## Mixing rungs
 
-The nine [mixing rules](foundations.md#mixing-rungs) take this form in the SDK. The SDK enforces mixes through capability values that only a read at the right rung can produce. It does not track every value computed from a read. Rust could check explicit flows through wrapper types, but not values computed from them or branches taken on them, and wrapping every derived value would turn plain code into closures.
+The nine [mixing rules](foundations.md#mixing-rungs) take this form in the SDK. The SDK enforces mixes through proof values, values that only a read at the right rung can produce. It does not track every value computed from a read. Rust could check explicit flows through wrapper types, but not values computed from them or branches taken on them, and wrapping every derived value would turn plain code into closures.
 
 | Rule | In the SDK | Where |
 |---|---|---|
 | M1: reads carry their rung | A merge read returns `Read<T, Merge<..>>` and a linearizable read returns `Versioned<T>`. Both dereference to the value. | types |
-| M2: a sink takes only values at its rung or above | The rung-3 sinks take capabilities, not values. A compare-and-set takes a `Versioned` of its key, and a fenced write takes a `Token` of its hold. A value computed from a merge read cannot reach them, because nothing turns it into a capability. | types |
+| M2: a sink takes only values at its rung or above | The rung-3 sinks take proof values, not plain values. A compare-and-set takes a `Versioned` of its key, and a fenced write takes a `Token` of its hold. A value computed from a merge read cannot be passed to them, because nothing turns it into a proof value. | types |
 | M3: going down the chain carries the read's order | `table.put_after(&versioned, key, value)` writes news of a register value into a merge table, under its tag as the premise. | types; waits on premises in NoXerve |
 | M4: stored values read back at the weaker rung | `Token` and `Versioned` cannot be stored or sent, because they have no `IntoValue`. | types |
 | M5: three ways up | Read again at the stronger rung, or present a token to a fenced sink. The SDK has no third way, since nothing needs to endorse a value that no strong sink accepts. | types |
@@ -1160,7 +1163,7 @@ Results are compared as NoxDataType values, with callables compared by shape. A 
 - the functions checked, and how many values each;
 - the functions checked in part;
 - every `nondeterministic` reason;
-- every secure-random capability;
+- every component that declares secure random;
 - the seed.
 
 The same report is written into the package, so `cargo noxerve inspect` shows it.
@@ -1319,7 +1322,7 @@ Every refusal is a test:
 | `effect_key_type` (new) | `key = p` on a parameter that is not a `String` or `Vec<u8>` | compile and pack |
 | `fence_a_merge_field` (new) | `#[fenced_by]` on merge state | compile and pack |
 | `declared_twice` (new) | a name declared both by an attribute and in `manifest.toml` | pack |
-| `clock_import`, `secure_random_undeclared` (new) | `wasi:clocks`; `wasi:random/random` without the capability | pack |
+| `clock_import`, `secure_random_undeclared` (new) | `wasi:clocks`; `wasi:random/random` without the declaration | pack |
 | `pack_refuses_a_read_only_function_that_writes`, `pack_refuses_an_increment_declared_idempotent`, `pack_refuses_a_late_copy_that_changes_state`, `pack_refuses_a_false_commutative_law`, `pack_refuses_a_merge_that_is_not_a_join` (new) | false laws on the compiled component | pack |
 | `nondeterministic_only_read_only` (new) | `nondeterministic` on a function that writes | pack |
 | `weaker_law_needs_a_major_version` (kept) | `pack --previous` | pack |
@@ -1392,7 +1395,7 @@ Every refusal is a test:
 | SDK forms for service primitives NoXerve does not serve yet, failing with "unsupported" at run time | Wrong code fails before it runs. A form appears in the SDK when it works. |
 | A `spawn`, a thread pool or a scheduler inside the SDK | Concurrency comes from the asynchronous platform interface, which the host owns. Until then, futures are polled to completion in order, which the law allows. |
 | A journal or a replay of service code | The callees' effect records are the journal: a copy of a call derives the same keys and gets the recorded answers. |
-| Tracking of every value derived from a read, and an `endorse!` to escape it | Capabilities cover the sinks that need a rung. Full tracking would turn plain code into closures, for a bug no service has shown yet. |
+| Tracking of every value derived from a read, and an `endorse!` to escape it | Proof values cover the sinks that need a rung. Full tracking would turn plain code into closures, for a bug no service has shown yet. |
 | A fourth public law between `idempotent` and `once` | `idempotent` means that a late copy after other writes changes nothing. A function that is only safe to repeat in sequence declares `once` with an effect key. |
 | A consistency level chosen per call | A name has one kind and one rung (M9). A different rung is a different name. |
 | Read-modify-write on merge state, or a lock of the service's own | A merge loses one of two concurrent writes. Read-modify-write belongs under a hold (keyed objects) or in `modify` on linearizable state. |
@@ -1415,7 +1418,7 @@ These questions were open in review and are now settled.
 7. **`idempotent` means that a late copy after other writes changes nothing** (`f; g; f = f; g`). The packer checks it with other writes in between. A function that only meets `f; f = f` declares an effect key.
 8. **No clocks in components.** The packer refuses `wasi:clocks`; the host stamps log lines, and a service that shows a time to a person takes it as an argument from the edge. Insecure randomness is linked to draws by pedigree, and secure randomness only by declaration. A spike confirms first that a Rust component that uses `std` builds without clock imports.
 9. **The host's clobber check** in `idempotent` calls is built after the pack-time checks, as the floor for components whose code calls the raw imports past the SDK's types. The packer packs only components that carry their SDK's section ([c-and-cpp.md](c-and-cpp.md#laws-without-a-type-system)), so such code is the only way around the types.
-10. **Capabilities, not labels on every derived value** ([Mixing rungs](#mixing-rungs)). This is revisited if review finds a strong sink fed by a merge value in a real service.
+10. **Proof values, not labels on every derived value** ([Mixing rungs](#mixing-rungs)). This is revisited if review finds a strong sink fed by a merge value in a real service.
 11. **Platform 0.1 beside 0.2 for one release.** Then 0.1 is refused at install, and `cargo noxerve pack` warns throughout that release.
 12. **`noxerve::seeded` is SplitMix64** (Steele, Lea and Flood, 2014): short, published and easy to port, with test vectors in the repository.
 13. **The homepage's π page waits for this SDK.** It shows the π of [Hello, world](#hello-world) once the SDK builds it, with the digits from a real run.

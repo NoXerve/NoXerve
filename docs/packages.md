@@ -115,11 +115,11 @@ A service never names a path on the node. Its host mounts each declared space at
 | `/data` | `[storage].data` | this worker on this node, across restarts and upgrades | indexes, local databases, anything rebuildable or replicated elsewhere |
 | `/cache` | `[storage].cache` | until the node needs the space | downloads, temporary files |
 | `/tmp` | (planned) | emptied at every start of the worker | scratch files |
-| `/spaces/<name>` | a named space (planned) | like `/data` | a space of its own size, such as a replicated file space |
+| `/spaces/<name>` | a named space (planned) | like `/data` | a space of its own size, local to the worker like `/data` |
 
 These five are the only folders a service ever sees, and each exists only if its manifest declares it; the SDK reaches them through accessors generated from the manifest ([sdk.md](sdk.md#storage)). Today `/assets`, `/data` and `/cache` are built.
 
-On the node, the host keeps them under its own data directory (`<data-dir>/workers/<service-id>/<worker-id>/{data,cache}` with `worker_home` in today's Rust code), never where a service asks. Each directory is private to the host's account: mode `0700` on Unix, an access list for that account alone on Windows.
+On the node, the host keeps them under its own data directory (`<data-dir>/workers/<service-id>/<worker-id>/{data,cache}` with `worker_home` in today's Rust code), never where a service asks. Each directory is private to the host's operating-system account, with mode `0700` on Unix and an access list for that account alone on Windows.
 
 **The node's tree (planned).** A worker's fixed folders sit in the node's file tree, one tree per node in five classes, which [model.md](model.md#the-nodes-file-tree-design) lays out; a worker's replicated state is NoXerve's there and never visible to the service. Every name that becomes part of a path there, such as a service id, a worker id or a space's name, is one path segment of lowercase letters, digits, `.`, `-` and `_` that means one file on every system, and a space may not be named `data`. [`crates/noxerve-layout`](../crates/noxerve-layout/src/lib.rs) computes the tree's paths.
 
@@ -130,7 +130,7 @@ On the node, the host keeps them under its own data directory (`<data-dir>/worke
 - **Each entry costs 4 KiB.** A file, a directory or a symbolic link counts 4 KiB for its name, besides its contents; the space's own top directory is free. A service cannot fill a node with empty files.
 - **A file counts its length.** Its length, not the blocks the disk happens to use: a hole in a sparse file counts as written, so compression or sparse files never let a space hold more than its size.
 - **Hard links are refused** (`not-permitted`), so no file is ever counted twice or in two spaces.
-- **A removed file that is still open** counts until the last handle to it closes, because its bytes stay on the disk until then.
+- **A removed file that is still open** counts until the last descriptor of it closes, because its bytes stay on the disk until then.
 - **Renaming into another space** moves the whole entry, with everything under it, and must fit there.
 - **What does not fit is refused, and changes nothing.** A write, an append, a size change or a rename past the size fails with `insufficient-space`; a truncation or a removal frees what it took. A space that is over its size, because its manifest shrank it, refuses growth and allows removal.
 - **Restarts.** The host counts each space from its files when the worker starts, so a crash or an upgrade never loses track of what a space holds.
@@ -138,7 +138,7 @@ On the node, the host keeps them under its own data directory (`<data-dir>/worke
 
 Paths never lead out of a space: `..` past its top, an absolute path or an absolute symbolic link fails with `not-permitted`, and a relative symbolic link that leads outside it does too. The host resolves every path itself, one component at a time, under the space's directory. Nothing in these checks reads a clock.
 
-Files are local to one node. When placement moves a worker, its `/data` does not follow, so data that must survive belongs in declared `[state]`, or in a replicated file space (planned): a declared space whose files every worker of the service shares, kept as a tree in a `log` with contents as `blob`s. Uninstalling a service deletes its spaces.
+Files are local to one node. When placement moves a worker, its `/data` does not follow, so data that must survive belongs in declared `[state]`. Files that many workers share are not a space. NoXerve's core has no shared writable filesystem, and a folder of shared data is a `map` from names to blob handles ([handles.md](handles.md#files)). Uninstalling a service deletes its spaces.
 
 ### Interfaces are checked, not trusted
 
@@ -157,7 +157,7 @@ A WebAssembly component carries the WIT of everything it imports and exports. `c
 
 ### Kernel mode
 
-A service such as a shell, a gateway or an AI tool reaches across services: it lists the root cluster's services, reads what each exports, calls any of their functions by name, and manages the deployment through its service manager. Those are the kernel interfaces `dynamic` and `manage`, in the `noxerve:platform/kernel-worker` world. A service that imports them includes that world, and declares it:
+A service such as a shell, a gateway or an AI tool reaches across services: it lists the root cluster's services, reads what each exports, calls any of their functions by name, and manages its user's deployment through its service manager. Those are the kernel interfaces `dynamic` and `manage`, in the `noxerve:platform/kernel-worker` world. A service that imports them includes that world, and declares it:
 
 ```toml
 [service]
@@ -166,11 +166,11 @@ world = "example:console/console@0.1.0"   # includes noxerve:platform/kernel-wor
 mode = "kernel"
 ```
 
-The manifest only asks. The host program that runs the service grants kernel mode, or the service does not start; a service manager grants it to the services root granted it in the deployment. See [architecture.md](architecture.md#kernel-mode-and-user-mode) and [security.md](security.md).
+The manifest only asks. The host program that runs the service grants kernel mode, or the service does not start; a service manager grants it to the installations whose user's deployment granted it, within what the cluster record allows that user ([users.md](users.md#how-it-bounds-the-users-records)). See [architecture.md](architecture.md#kernel-mode-and-user-mode) and [security.md](security.md).
 
-### Capabilities
+### Host grants
 
-Capabilities follow least privilege: declared up front, shown at install, denied when absent. A WebAssembly component cannot open sockets, read files or start processes unless its host hands it the means, so the manifest is enforced, not advisory. Today the host hands no component a socket or a process, whatever `network` and `process` say. Outbound reach and the `process` interface are planned.
+What a manifest asks the host for, in `[capabilities]` and `[storage]`, is the imports the host grants when a worker starts, the outer wall below NoXerve's handles ([handles.md](handles.md#what-a-handle-is)). They follow least privilege: declared up front, shown at install, denied when absent. A WebAssembly component cannot open sockets, read files or start processes unless its host hands it the means, so the manifest is enforced, not advisory. Today the host hands no component a socket or a process, whatever `network` and `process` say. Outbound reach and the `process` interface are planned.
 
 `process` deserves a note. Running commands on a node is impossible inside the sandbox by design. A service that needs it is to declare `process = true`, and the operator to approve it when a service manager installs it (planned: nothing reads `process` yet).
 
@@ -328,7 +328,8 @@ A `.nox` file is an ordinary zstd-compressed tar, so `tar --zstd -xf hello-0.1.0
 
 ## Planned
 
-- **Declarative install**: `deployment.toml` lists the services to run; `deployment.lock` pins each package by its BLAKE3 hash. Every change makes a new **epoch** of the deployment, and rolling back applies an earlier epoch's content under a new epoch. Every node converges on the current epoch by itself; there is no control plane to apply it. Anyone can host packages: sources are plain URLs, folders or other nodes, and the digest and the signature make the source irrelevant to trust. NoXerve defines these files and any service manager applies them, so they work with whichever manager a deployment runs. The service manager itself is installed, upgraded and rolled back this way; only its daemon's first start at boot comes from the operating system.
+- **Declarative install**: `deployment.toml` lists the services to run; `deployment.lock` pins each package by its BLAKE3 hash. Each user has a deployment of their own, signed by that user, and every change makes a new **epoch** of that user's deployment alone, so no user's change waits for or rolls back another's; rolling back applies an earlier epoch's content under a new epoch. The administrators keep a cluster record beside them, for accounts, budgets, nodes and shared services ([users.md](users.md#deployments-one-per-user)). Every node converges on the current epoch by itself; there is no control plane to apply it. Anyone can host packages: sources are plain URLs, folders or other nodes, and the digest and the signature make the source irrelevant to trust. NoXerve defines these files and any service manager applies them, so they work with whichever manager a deployment runs. The service manager itself is installed, upgraded and rolled back this way; only its daemon's first start at boot comes from the operating system.
+- **Interfaces a publisher allows.** A publisher's signature may carry a list of the kernel interfaces that reach beyond a compartment, such as `privilege`, `process`, `exec`, `introspect` and `resources`, which the package may hold, and then covers the package's digest together with that list. A publisher lists one only for code that keeps the interface's power from whoever possesses a handle to it. A host grants such an interface to a package only if its signed list names it or k of n owners allowed it in the account entry, and checks this before the component starts ([users.md](users.md#the-general-rule)).
 - **Revocation lists between nodes**: hosts pass the newest revocation list they hold on to the hosts they share packages with.
 - **Dependencies**: `[interfaces].imports` doubles as the dependency list; the installer will fetch a service that exports each missing interface.
 - **Distribution between nodes**: a node installing a package fetches it from peers that already have it, located by placement on the package digest. Each node keeps a content-addressed package store.

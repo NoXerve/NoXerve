@@ -1119,7 +1119,7 @@ The **access list** of a function says which callers may call it, by the caller 
 [access]
 "*" = ["authenticated"]
 "example:notes/notes@1.0.0#list" = ["anyone"]
-"example:notes/notes@1.0.0#purge" = ["group:admins", "subject:root"]
+"example:notes/notes@1.0.0#purge" = ["group:admins", "subject:ops"]
 ```
 
 ### 8.5 The component
@@ -1136,7 +1136,7 @@ The component MUST be a WebAssembly component whose embedded WIT names its impor
 
 A packer MUST refuse to pack, and a reader MUST refuse to install, a package that breaks these rules.
 
-A host links the kernel interfaces into a component only if two things hold: the component's manifest declares `service.mode = "kernel"`, and the program that embeds the host granted that service kernel mode, through the host's own interface (in the reference implementation, `Wasm::kernel`). The grant comes from the program that embeds the host, for example from what the root user granted in the deployment; never from the package. A host MUST NOT start a component whose manifest declares kernel mode without the grant, nor one granted kernel mode whose manifest does not declare it. Without both, the kernel interfaces have no definition in the host's linker, so a component that imports one cannot be instantiated.
+A host links the kernel interfaces into a component only if two things hold: the component's manifest declares `service.mode = "kernel"`, and the program that embeds the host granted that service kernel mode, through the host's own interface (in the reference implementation, `Wasm::kernel`). The grant comes from the program that embeds the host, for example from what a user's deployment or the cluster record granted; never from the package. A host MUST NOT start a component whose manifest declares kernel mode without the grant, nor one granted kernel mode whose manifest does not declare it. Without both, the kernel interfaces have no definition in the host's linker, so a component that imports one cannot be instantiated.
 
 **API levels and optional imports (planned, step 1 of the [roadmap](roadmap.md#the-move-to-the-webassembly-library)).** NoXerve is to export its interfaces to services by **API level**, and a level is the version of its WIT package: level L is `noxerve:platform@1.L.0`, every item carries `@since(version = 1.L.0)`, and an item still being designed carries `@unstable(feature = …)` ([packages.md](packages.md#api-levels)). A manifest's `[service]` then declares `min-level`, the oldest level the component runs at, which the packer checks against the component's imports and the manifest's declarations, and `target-level`, the level whose behaviour it was built and tested for. Imports above `min-level` are optional imports: the component reaches each only under a guard, the packer writes their list into the package, and the host links each of them as a trap on a node whose NoXerve lacks it. A guard asks the group's level, not the node's: the group runs at one level between `min-level` and `target-level`, held in its serving record and raised by a fenced write once every node that hosts the group can serve it. A level that changes a stored or replicated format is one-way for the group that used it. Until this lands, the rules above are the whole of a component's validity, and a reader refuses an unknown key (rule 6 of section 10).
 
@@ -2483,6 +2483,8 @@ The service management interface, `noxerve:platform/manage`, is a contract betwe
 | `log-part` | `service`, `node`: text; `worker`: integer or null; `text`: text |
 
 The laws are part of the contract: a manager registers each function with the law above, and a caller's host repeats a call by that law (section 9.9). `start`, `stop` and `apply` are idempotent because a change that leaves the deployment as it is makes no new epoch: the manager answers it with the current one. The deployment's **epoch** numbers its successive sets of services (the WIT field `generation`, planned to be named `epoch`); `rollback` applies the set of the previous epoch under a new epoch. A **cursor** is opaque to the caller: `logs` returns the output written since it, and the cursor to pass next; the empty text starts with the latest output.
+
+**Many users** (planned, [users.md](users.md#deployments-one-per-user)). Each user has a deployment of their own, and the administrators keep the cluster record, so there is no one deployment and no one sequence of epochs. Every `manage` function acts on the deployment of the call's calling account, and its epochs are that deployment's, so two users' calls never contend; `status` shows only that account's installations and the shared services it may call. An administrator's call acts on the cluster record's entries, with the epochs of each entry. NoXerve's release and the service manager itself are installed as the cluster record's platform entry, not in any user's deployment.
 
 A host finds the manager as the program that embeds it says when it grants kernel mode (section 9.9): at the addresses it names, or as the service its list shows exporting `noxerve:platform/manage`. With no manager, every `manage` function fails with `unavailable`.
 

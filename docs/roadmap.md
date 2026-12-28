@@ -2,7 +2,7 @@
 
 Terms, boundaries, versions and owners are defined in [model.md](model.md).
 
-Priorities: build the part that is new (callables that cross nodes as capabilities) on mechanisms that are known to work. Checked items exist in the code and are tested; everything else is planned.
+Priorities: build the part that is new (callables that cross nodes as handles) on mechanisms that are known to work. Checked items exist in the code and are tested; everything else is planned.
 
 NoXerve is the protocol and a WebAssembly library that each service links, like a shared library, run by a thin host that a program embeds; the node compiles it once and every service shares the compiled code ([decisions.md](decisions.md#one-method-noxerve-as-a-webassembly-library)). The code today is still the Rust crates that the WebAssembly library is to be made from, so the checked items below describe that Rust code. How it becomes the WebAssembly library is [the move](#the-move-to-the-webassembly-library), the second section below.
 
@@ -27,7 +27,7 @@ NoXerve is the protocol and a WebAssembly library that each service links, like 
 
 ## The move to the WebAssembly library
 
-NoXerve's architecture is one method. The protocol and a WebAssembly library, NoXerve, are packed with a WebAssembly virtual machine. A program embeds them with a thin host, which gives NoXerve the network, files, clock and entropy as capabilities. Services are thin WebAssembly components that link NoXerve like a shared library and reach it through the SDK; every worker runs in its own WebAssembly VM instance with NoXerve linked in and does its own membership, links and replication, and workers on a node share only files: the code cache, the package store and the node's folders. NoXerve is never a process: processes are the host's, and a node runs its workers across many of them, and across many cores. The rules for what is WebAssembly and what is host (W1, H1 to H4, D1, S1, S2, M1, U1 and C1) are in [decisions.md](decisions.md#one-method-noxerve-as-a-webassembly-library).
+NoXerve's architecture is one method. The protocol and a WebAssembly library, NoXerve, are packed with a WebAssembly virtual machine. A program embeds them with a thin host, which gives NoXerve the network, files, clock and entropy through its imports. Services are thin WebAssembly components that link NoXerve like a shared library and use it through the SDK; every worker runs in its own WebAssembly VM instance with NoXerve linked in and does its own membership, links and replication, and workers on a node share only files: the code cache, the package store and the node's folders. NoXerve is never a process: processes are the host's, and a node runs its workers across many of them, and across many cores. The rules for what is WebAssembly and what is host (W1, H1 to H4, D1, S1, S2, M1, U1 and C1) are in [decisions.md](decisions.md#one-method-noxerve-as-a-webassembly-library).
 
 **What is built today.** Of the steps below, only the first, these docs, is done. The code is still today's Rust code (`noxerve-runtime` and the crates it is built from). A host such as [`examples/host-wasm`](../examples/host-wasm) or NoxSystem's `noxsysd` embeds it and runs one service's component in each worker process, so every worker process carries a whole copy of NoXerve's logic in machine code. The examples `pair`, `hold`, `local` and `challenges` are Rust programs on that code. They test its mechanisms, and are not a way to use NoXerve. Every mechanism the milestones below list (membership, admission, holds, replicated state, placement, routing, effect keys) moves into the WebAssembly library unchanged; only where it runs changes.
 
@@ -55,7 +55,7 @@ The move follows fifteen steps, docs first and then code. Each code step ships a
 10. **NoXerve as a signed package:** the package format, a `libraries` signing role, verification in the host, compilation ahead of time, slots and tries, and activation by a rolling restart of workers ([packages.md](packages.md#noxerve-itself-as-a-package), [updates.md](updates.md#updating-noxerve-itself)). Updates work without a live swap.
     - *Today:* signatures, revocation lists and threshold keys are built for services' packages.
 11. **Live swap,** an optimization of step 10: a new release of NoXerve takes over a running worker's state in the same process.
-12. **Rollouts in NoxSystem:** NoXerve's package in the deployment, waves, gates, and levels shown in NoxShell. It uses steps 1 and 10.
+12. **Rollouts in NoxSystem:** NoXerve's package in the cluster record's platform entry, waves, gates, and levels shown in NoxShell. It uses steps 1 and 10.
 13. **Thin services.** The SDK becomes stubs over NoXerve's imports by level plus law types; encoding leaves the guest; level 1 runs beside level 2, so old packages keep running.
     - *Today:* the Rust SDK refuses at compile time a call without a deadline and code that relies on a law it was not given ([sdk.md](sdk.md#what-does-not-compile)), but still compiles retries, gathers, encoding and the callables registry into each component ([sdk.md](sdk.md#how-the-sdk-is-built)).
 14. **NoxSystem's process groupings.** NoxSystem's host groups workers into processes by worker, by service, by publisher, or with declared services isolated, as its policy, and NoXerve works the same under each ([security.md](security.md#process-groupings-the-programs-policy)).
@@ -115,7 +115,7 @@ The mechanisms of one worker and its calls, built in NoXerve's Rust code today; 
 - [ ] Sessions passed on to other workers (today a session is returned only to the peer whose connection opened it, a client or a kernel-mode service)
 - [ ] Callables that outlive the worker that received them, and a second handle made from a held callable
 - [ ] Membership for clients: joins, deaths and departures pushed to a client, also while a call is pending, so that a program learns at once that no member can answer it
-- [ ] The management contract follows a service's logs, and its `status` lists the directories the deployment binds to replicated file spaces
+- [ ] The management contract follows a service's logs, and its `status` lists the folders the deployment mirrors with `sync`
 - [x] Two WIT worlds: `service-worker` (user) and `kernel-worker` (user plus the kernel interfaces `dynamic` and `manage`); `[service] mode = "kernel"` in the manifest asks for kernel mode; `cargo noxerve pack` and `PackageStore::install` refuse a kernel import without it; the host program grants kernel mode (`Wasm::kernel`), and NoXerve links the kernel world only into granted components that declare it
 - [x] The `dynamic` interface: list the root cluster's services, describe any of them (a service description with functions, types and laws, from its package or its workers), call any function by name with callables as handles, and open sessions that stay on their worker; the callee's law decides whether a call is sent again
 - [x] The service management contract (`manage`: `status`, `start`, `stop`, `apply`, `rollback`, `logs`, each with a fixed law), which the root cluster's service manager implements and kernel-mode services call; tested against a test double
@@ -124,6 +124,7 @@ The mechanisms of one worker and its calls, built in NoXerve's Rust code today; 
 - [x] Caller credentials on every call: the call frame carries the caller's credential once per connection, NoXerve checks it locally against the root cluster's trust set, then the function's `[access]` list or the policy, before the function runs, and passes it on with forwarded calls; `Request::caller` and `peer.caller` say who called; the Rust and Python clients present one
 - [x] Admission credentials on links: checked against the trust set for the peer ID the link proved, given to the program's decision, and `admit_credentials` to admit by them alone
 - [x] Floors per subject: a credential names the subject epoch it was issued at, the trust set holds a floor per subject that only grows, and every check refuses a credential below its subject's floor as `revoked`, so a change of an account signs out all of its credentials at once, and closes the links its admission credentials admitted; checkers that predate floors refuse such credentials
+- [ ] Handles ([handles.md](handles.md)): handles of every kind across workers, lent, named in the group or sealed between groups, in the value's table of handles; the check at the hosting worker before the service's code runs; the floor and bounded revoked ids of each target, and forwarders for granted lent handles; access lists scoped to the compartment; caller credentials bound to their possessor at the next envelope version; the law tests of handles for every kind
 - [ ] Trust sets and policies that a host hands NoXerve, such as those an identity service publishes, specified so that every worker of a group holds the same epoch (item 22)
 - [ ] A sequence number of trust sets, so that a stale trust set given again is refused also where the epoch and the revocations cannot tell it, such as an issuer key removed without being revoked and added back (item 22)
 
@@ -157,10 +158,10 @@ The mechanisms of one worker and its calls, built in NoXerve's Rust code today; 
 
 ## M3: declarative install
 
-- [ ] `deployment.toml` listing the services to run, and `deployment.lock` pinning each package by BLAKE3 hash
-- [ ] Epochs of the deployment, with rollback
+- [ ] `deployment.toml` listing the services to run, and `deployment.lock` pinning each package by BLAKE3 hash, one pair for each user ([users.md](users.md#a-users-deployment))
+- [ ] Epochs of each user's deployment, signed by that user, with rollback, committed by compare-and-set on that user's own register
 - [ ] Self-hostable sources: any URL, a folder, or other nodes
-- [ ] Every node converges on the deployment, with no control plane
+- [ ] Every user's deployment, and the cluster record, converges on its own, with no control plane, and no node holds them all ([users.md](users.md#how-the-service-manager-reconciles-many-records))
 - [ ] Revocation lists passed on between hosts, with the packages they share
 - [ ] Limits on publishers: the service ids each publisher of the trust set may sign
 
@@ -212,8 +213,8 @@ The mechanisms of one worker and its calls, built in NoXerve's Rust code today; 
 - [x] Blobs run by NoXerve's Rust code: `[state.<name>] kind = "blob"` with `replicas`, `Worker::builder(..).blob(name)` and `worker.blob(name)` (`put`, `put_reader`, `get` as a streaming reader, `has`, `pin`, `unpin`, `pin_as`, `unpin_as`, `ids`, `replicas`), `blob` frames with deadlines, items sent in 64 KiB pieces on a bulk queue that gives way to every other frame, also over relayed links; writes stored on the writer and pinned on the replica set of the blob's id, pinners that pin newcomers to the set, reads that cache for the grace period, chunks checked on arrival and on every read, garbage collection, and chunks and pins kept in the data directory; tested in one process with three workers, a writer that stops, a late replica, a damaged chunk, pins and collection, a restart and a relay; `spec/vectors/blob.json`
 - [ ] Blobs in the WIT, with streams, for hosted components
 - [ ] `map` replicas kept in the worker's data directory, so that a map survives a restart of every worker that holds it
-- [ ] Replicated file spaces, a service primitive: a `[storage]` space whose files every worker of the service shares, a tree folded from a `log` with contents as `blob`s, both versions kept on a conflict, history and restore by revision
-- [ ] The kernel `sync` interface: a directory of the operating system bound to a replicated file space, as a synced copy or a mount, driven by file events and counted rescans
+- [ ] The kernel `sync` interface, at the edge, which mirrors read-only content, or a `map` of blob handles, out to a folder of the operating system, and takes one node's folder in with that node as its only writer; driven by events, rescanning only when events were lost or at start; never a folder that many workers write ([handles.md](handles.md#files))
+- [ ] Folders of shared data as a `map` from names to blob handles, shown by the SDK as an object store
 - [ ] Serving HTTP from a hosted component
 - [ ] Typed state: a WIT record type as a state declaration's schema, and a validator function run before each write commits
 - [ ] Access labels on records, checked against the caller's credential on every read
@@ -227,6 +228,22 @@ The mechanisms of one worker and its calls, built in NoXerve's Rust code today; 
 - [ ] Clients in every language through the one client component, which client programs load through their own WebAssembly runtime, including clients that reach workers on other nodes (QUIC) (step 6 of [the move](#the-move-to-the-webassembly-library))
 - [ ] The kernel `exec` interface: run executables in an operating-system sandbox (namespaces and cgroups on Linux, the system sandbox on macOS) with declared files, devices, limits and outbound reach
 - [ ] Platforms: a Nix flake for the host, NoXerve and the examples; Linux, Windows, Raspberry Pi and macOS nodes
+
+## M6: many users
+
+The design is [users.md](users.md); none of it is built.
+
+- [ ] Accounts and compartments. Users, and machine accounts as delegated sub-accounts in their parent's compartment, with account ids fixed by their first key and made by compare-and-set, account key chains that only grow, an owning account recorded beside every object's owning service, in membership records and hellos, and group keys, paths and control sockets that carry the compartment; the reserved compartments `cluster` and `public`, with domain separation in every hash that mixes a compartment
+- [ ] One deployment per user and the cluster record. Each user's deployment as a register of the service manager, signed by its account key and moved by its own epochs; the cluster record's entries for accounts, account keys, nodes, shared services, the platform and roles, each with its own epochs; the bound of a deployment by its account entry; reconciliation per record; a worker that checks the signed epoch of its installation before it starts
+- [ ] Calls between accounts. Grants declared in the granting user's deployment and given to the grantee's workers at start; state kept for a caller keyed by the calling account, in every installation; revocation of one grant by its id
+- [ ] Budgets and credits. The credit ledger as the runtime primitive R15 with its law tests, allotments of bytes, reservations recorded ahead on a quorum and at a finer step in the worker's folder, every charge tagged with the ledger that paid it and a tag unique to the charge, and every free returned to that ledger through the returned totals of the group that kept it, gifts on asks, offers on frees, one mint register per installation, claims after a death that close a row and take the rest from the folder, sharded grow-only returned totals in each group for each paying ledger, taken by the payer from committed totals by the highest it has seen, each charge counted once by the current first replica of its key under the stem set's epoch with recent tags and a counted mark, kept credit returned by the serving side with a recorded lower bound for its claimer, and lost credit never minted again; `quota` refusals
+- [ ] The call envelope's calling and originating accounts. The calling account checked against the handle at every worker, the originating account set from the checked calling account wherever the calling account changes
+- [ ] The caller pays. Carried credit in the call envelope, each function's most for one caller worked out by the packer and attached by NoXerve, `insufficient-credit` refusals at entry, credit held with each kept resource and given back when it ends, credit passed on along a chain never above what was received and only while the calling account stays the same, each worker's room for kept resources split by weighted shares, with room that does not persist taken back as `reclaimed` and stored state held by refusal only, and credit lent to clients
+- [ ] Fair shares and admission. Four bands, a fair order by fuel and weight on every worker, nested by calling user, calling account, originating user and originating account, one rule of room for the queue and kept resources, grants from deeper hops sent to the root over its own link, unused grants counted as room, a fixed allowance per link, grants to a bounded number of waiting roots as room frees, `busy` at once for every sender that is not a root, as a definite failure; scenarios in `noxerve-sim` held to their laws
+- [ ] Caches and dedup per compartment. Store ids, effect records, read caches, the package store and the cache of compiled code; refusals that look like absence; `dynamic` listing only the caller's installations and the shared services
+- [ ] Administrators, owners and audit. The owner key as a trust set role, the roles entry, approvals and consents used once through each account's consent register, two suspension flags, the administrators' and the user's, erasure by the owners or the user on a flag's epoch, signed parts of account entries with epochs of their own, kernel interfaces beyond a compartment only for packages whose publisher's signature names them, key rotation by compare-and-set on the chain's tip, consents bounded per user, audit logs per account and for the cluster, declared `byzantine`, chained per writer, never compacted, charged to whoever causes each record except a user's own erasure, and appended before any access or change
+- [ ] Processes of one compartment. No grouping puts workers of two accounts in one process
+- [ ] Erasure that reaches every replica, rejoining nodes, blobs, caches and state kept for the account as a caller, by the erased status of its account entry; and the platform floor, set by k of n owners
 
 ## Later
 

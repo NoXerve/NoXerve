@@ -143,6 +143,10 @@ jobs:
       # it replaced.
       - name: Retired terms kept out of the docs
         run: sh .github/retired-terms.sh
+      # Every relative link of the Markdown files names a file that exists
+      # and, for an anchor, a heading of that file.
+      - name: Links in the docs lead somewhere
+        run: python3 .github/links.py
       # docs/style.md, "Code". The files still over the limit are listed in
       # .github/long-files.txt; the list only gets shorter.
       - name: Code files of at most 1,000 lines
