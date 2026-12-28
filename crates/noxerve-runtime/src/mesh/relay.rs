@@ -649,9 +649,7 @@ impl Mesh {
     /// new one as any frame takes ([`Mesh::member_link`]), one open to `id`
     /// at a time. Each frame is sent by a task of its own, so an open that
     /// hangs holds up the frames to `id` alone, and one that comes while it
-    /// is under way fails at once. A link that opens meanwhile, by the
-    /// peer's dial or a relay, carries the frame at once, and the open is
-    /// dropped: a dial that hangs holds up nothing once another way opened.
+    /// is under way fails at once.
     pub(crate) async fn question_link(
         self: &Arc<Self>,
         id: WorkerId,
@@ -667,10 +665,7 @@ impl Mesh {
         if status.is_some_and(|s| !s.in_view()) {
             return Err(not_in_view(id));
         }
-        tokio::select! {
-            opened = self.dial_once(id) => opened,
-            link = self.usable_link(id) => Ok(link),
-        }
+        self.dial_once(id).await
     }
 
     /// Calls `function` on worker `target` of this service, with no key.
