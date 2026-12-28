@@ -788,8 +788,8 @@ impl OutputStream for Writer {
 
 #[cfg(test)]
 mod tests {
-    use super::super::Mode;
     use super::super::memory::Memory;
+    use super::super::{ENTRY, Mode};
     use super::*;
 
     /// A write stream outlives the call that opened it, and checks at each
@@ -798,7 +798,7 @@ mod tests {
     #[test]
     fn a_stream_kept_from_a_change_writes_nothing_in_a_call_that_reads() {
         let memory = Arc::new(Memory::new(1));
-        let spaces = Arc::new(Spaces::new(Box::new(memory), &[Mode::Sized(1024)]).unwrap());
+        let spaces = Arc::new(Spaces::new(Box::new(memory), &[Mode::Sized(64 * ENTRY)]).unwrap());
         let root = spaces.root(0).unwrap();
         let open = Open {
             write: true,
