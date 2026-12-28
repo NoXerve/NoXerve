@@ -30,6 +30,9 @@ pub enum Growth {
     Log,
     /// With log (n ÷ 3): what begins at three replicas and doubles.
     LogCopies,
+    /// With log (n ÷ 16): the rounds of a fetch over a tree of digests that
+    /// names a range of at most 16 entries whole.
+    LogLeaves,
     /// With n.
     Linear,
     /// With n log n.
@@ -37,10 +40,11 @@ pub enum Growth {
 }
 
 impl Growth {
-    const NAMES: [(Growth, &'static str); 5] = [
+    const NAMES: [(Growth, &'static str); 6] = [
         (Growth::Constant, "constant"),
         (Growth::Log, "log n"),
         (Growth::LogCopies, "log (n ÷ 3)"),
+        (Growth::LogLeaves, "log (n ÷ 16)"),
         (Growth::Linear, "n"),
         (Growth::LinearLog, "n log n"),
     ];
@@ -60,6 +64,7 @@ impl Growth {
             Growth::Constant => 1.0,
             Growth::Log => n.ln(),
             Growth::LogCopies => (n / 3.0).ln(),
+            Growth::LogLeaves => (n / 16.0).ln(),
             Growth::Linear => n,
             Growth::LinearLog => n * n.ln(),
         }

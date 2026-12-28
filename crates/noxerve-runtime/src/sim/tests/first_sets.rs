@@ -221,6 +221,8 @@ fn a_hold_none_of_whose_sets_has_a_majority_ends_on_one_set() {
     }
 }
 
-/// Seeds in which the next worker is shown the holder's certificate while
-/// it asks its own voter's set.
-const SHOWN_ANOTHER_SET: &[u64] = &[];
+/// Seeds in which a later worker is shown the holder's certificate while
+/// it asks its own voter's set: 7 of the first 100, searched December
+/// 2026, with the worker that takes it as one of its own set told it
+/// cannot get the hold.
+const SHOWN_ANOTHER_SET: &[u64] = &[6, 28, 49];
