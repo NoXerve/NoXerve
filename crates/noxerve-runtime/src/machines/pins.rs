@@ -888,10 +888,12 @@ impl Machine for Pins {
                 view,
                 losses,
             } => {
-                let Some(answer) = self.answers.get_mut(&from).filter(|_| id == self.listing)
-                else {
+                // A reply ends the ask it answers, also once the answer
+                // that asked was let go, and the lists it brings count for
+                // every answer whose digests they have.
+                if id != self.listing {
                     return;
-                };
+                }
                 let of = |l: &Option<Vec<WorkerId>>| l.as_ref().map(|l| digest(l.iter().copied()));
                 for (list, now) in [
                     (List::Universe, of(&universe)),
@@ -904,17 +906,17 @@ impl Machine for Pins {
                     self.taken.insert((list, now));
                     self.wanted.retain(|(l, _), w| *l != list || *w != from);
                     // What was in the list its answer gave is in this one.
-                    if list != List::View {
+                    if list != List::View
+                        && let Some(answer) = self.answers.get_mut(&from)
+                    {
                         answer.needs.retain(|(l, _)| *l != list);
                     }
                 }
                 // Its pins were picked by a view it no longer has.
-                if view.is_some()
-                    && answer
-                        .needs
-                        .iter()
-                        .any(|n| !self.taken.contains(n) && n.0 == List::View)
-                {
+                let picked_by_another = |a: &Answer| {
+                    (a.needs.iter()).any(|n| !self.taken.contains(n) && n.0 == List::View)
+                };
+                if view.is_some() && self.answers.get(&from).is_some_and(picked_by_another) {
                     self.answers.remove(&from);
                     self.ask_each([from].iter(), out);
                 }
