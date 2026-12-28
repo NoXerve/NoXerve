@@ -587,18 +587,9 @@ impl Mesh {
     }
 
     /// A link to worker `id` of this service: the pooled one, a direct
-    /// one, or one through relays. Fails at once for a worker that
-    /// membership declared dead or gone: nobody is asked for a way to it.
-    ///
-    /// A direct dial, where the links machine allows one, runs as a task of
-    /// its own, to its own end, and reports to the links machine as ever.
-    /// Alongside it a relayed open starts once a relay path to `id` is
-    /// known, at once or on the step that makes one known: the first link
-    /// to open carries the frame, and a frame never waits on a dial that
-    /// does not end while a relay can take it. A direct link that opens
-    /// after a relayed one replaces it by the pool's usual rule. Dials to
-    /// one address and relayed opens to one member are each shared by
-    /// every caller meanwhile, so there is at most one of each per member.
+    /// one, or one through relays when no direct link can be opened. Fails
+    /// at once for a worker that membership declared dead or gone: nobody
+    /// is asked for a way to it.
     pub(crate) async fn member_link(self: &Arc<Self>, id: WorkerId) -> Result<Arc<Link>, Failure> {
         if let Some(link) = self.pool.lock().expect("pool lock").open(id) {
             return Ok(link);
@@ -611,70 +602,27 @@ impl Mesh {
             self.step_links(links::Input::Direct(id))[..],
             [links::Output::Direct(_, true)]
         );
-        if !tries {
-            let direct = Failure::new(
+        let direct = if !tries {
+            Failure::new(
                 FailureKind::Unavailable,
                 format!("no direct link to worker {id}"),
-            );
-            return self.relayed_link(id, direct).await;
-        }
-        let (tell, dialled) = tokio::sync::oneshot::channel();
-        let mesh = self.clone();
-        self.driver.spawn(async move {
-            let _ = tell.send(mesh.dial_member(id).await);
-        });
-        tokio::pin!(dialled);
-        let relayed = self.relayed_once_known(id);
-        tokio::pin!(relayed);
-        let stopped = || Failure::new(FailureKind::Unavailable, "stopped");
-        tokio::select! {
-            got = &mut dialled => match got.unwrap_or_else(|_| Err(stopped())) {
-                Ok(link) => Ok(link),
-                Err(failure) if failure.kind == FailureKind::NotFound => Err(failure),
-                // The relayed open under way, if one is, or a new one.
-                Err(failure) => self.relayed_link(id, failure).await,
-            },
-            // No relay took it: the dial decides.
-            got = &mut relayed => match got {
-                Ok(link) => Ok(link),
-                Err(_) => dialled.await.unwrap_or_else(|_| Err(stopped())),
-            },
-        }
-    }
-
-    /// A direct dial to member `id`, reported to the links machine.
-    async fn dial_member(self: &Arc<Self>, id: WorkerId) -> Result<Arc<Link>, Failure> {
-        match self.reach_member(id).await {
-            Ok(link) => {
-                self.step_links(links::Input::DirectFailed(id, false));
-                Ok(link)
-            }
-            Err(u) => {
-                if u.unreachable && u.failure.kind != FailureKind::NotFound {
-                    self.unlink(id);
+            )
+        } else {
+            match self.reach_member(id).await {
+                Ok(link) => {
+                    self.step_links(links::Input::DirectFailed(id, false));
+                    return Ok(link);
                 }
-                Err(u.failure)
+                Err(u) if u.failure.kind == FailureKind::NotFound => return Err(u.failure),
+                Err(u) => {
+                    if u.unreachable {
+                        self.unlink(id);
+                    }
+                    u.failure
+                }
             }
-        }
-    }
-
-    /// A relayed open to member `id` beside a direct dial under way: it
-    /// starts once a relay path to `id` is known, looking again on each
-    /// step of this worker, as membership's news and links come.
-    async fn relayed_once_known(self: &Arc<Self>, id: WorkerId) -> Result<Arc<Link>, Failure> {
-        loop {
-            let stepped = self.stepped.notified();
-            tokio::pin!(stepped);
-            stepped.as_mut().enable();
-            if !self.relay_candidates(id, &[], self.hop_limit()).is_empty() {
-                let dialling = Failure::new(
-                    FailureKind::Unavailable,
-                    format!("a direct link to worker {id} is being dialled"),
-                );
-                return self.relayed_link(id, dialling).await;
-            }
-            stepped.await;
-        }
+        };
+        self.relayed_link(id, direct).await
     }
 
     /// A link to member `id` as any frame to it takes one, through at most
