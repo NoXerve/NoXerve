@@ -68,7 +68,7 @@ impl Pins {
 
     /// Asks `workers` again for their pins if it waits for them, and for
     /// the lists it wanted of them.
-    fn ask_again(&mut self, workers: BTreeSet<WorkerId>, out: &mut Vec<Output>) {
+    pub(super) fn ask_again(&mut self, workers: BTreeSet<WorkerId>, out: &mut Vec<Output>) {
         let waited = workers.iter().filter(|&&w| self.waits_for(w));
         self.ask_each(waited, out);
         let before = self.wanted.len();
