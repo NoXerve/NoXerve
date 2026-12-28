@@ -10,9 +10,9 @@ Accounts, compartments, owning accounts, grants between accounts, who a call act
 
 Two rules govern the design. A service's author writes business logic only, so handles never appear in what an author writes; the SDK holds and passes them. And NoXerve takes the complexity at a low cost, keeping only what the laws below make unavoidable.
 
-## Decisions to confirm
+## Decisions
 
-Each item is **proposed, the owner confirms**.
+Each item is **decided**, by the owner, on 2026-12-28.
 
 1. **Interface handles come from the access lists, scoped to the compartment.** A service's `[access]` lists issue its interface handles to accounts of its owning compartment and to accounts that hold a grant of it; a shared service's lists issue them to every account. A call with no credential acts for no account and holds no handle, and may call only functions of shared services open to `anyone` ([below](#interface-handles-and-caller-credentials)).
 2. **Caller credentials become bound to their possessor** at the next envelope version. Until then they are bearer tokens, and that is a stated [known limit](security.md#known-limits).

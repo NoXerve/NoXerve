@@ -409,7 +409,7 @@ Planned, in [users.md](users.md).
 
 **Unfolding.** Each move takes credit from one place before it adds it to the next, and a charge goes back to its payer at most once, since it is counted once into its group's grow-only returned total for the payer, and the payer takes from each shard of that total only by the highest committed value of that shard it has seen, a value being committed when a finished compare-and-set left it on a quorum, so that what is reported is linearizable, so the credit in all places together is T less what was lost, and never more. Recording ahead makes every loss go the safe way, since a dead party can have used only what its row shows reserved. Only party i reserves from row i, and only while r(i) ≤ c(i), so no copy shows a party holding less than nothing. The ledger has one row per party, so its size grows with H and never with H². This is escrow, the runtime primitive [R15](#r15-credits-planned). A credit of a relayed stream is the case of two parties.
 
-**Laws.** own and comp are functions; the injections of N are disjoint; enc is injective and keeps R apart from U; conservation, u ≤ r and r ≤ c on every row. Tests: planned, named in [users.md](users.md#laws-and-tests) and in R15.
+**Laws.** own and comp are functions; the injections of N are disjoint; enc is injective and keeps R apart from U; conservation, u ≤ r and r ≤ c on every row. The tests are planned, and named in [users.md](users.md#laws-and-tests) and in R15.
 
 ## Laws and the freedoms they license
 
