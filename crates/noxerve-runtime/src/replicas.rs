@@ -473,8 +473,8 @@ impl Replicas {
             let mut held = self.losses.lock().expect("losses lock");
             let mut tree = self.loss_tree.lock().expect("loss tree lock");
             for r in losses {
-                if !held.contains_key(&r.worker) {
-                    held.insert(r.worker, r.incarnation);
+                if let std::collections::btree_map::Entry::Vacant(e) = held.entry(r.worker) {
+                    e.insert(r.incarnation);
                     tree.insert((r.worker, r.incarnation));
                 }
             }
