@@ -187,13 +187,15 @@ async fn call_past_a_hung_dial(s: &Member, d: &Member) -> Vec<(u64, u64)> {
 }
 
 /// S's dial to D hangs, and D is in S's reach, as S hears R, which hears
-/// D. The relayed open beside the dial waits for the end of a round of
+/// D. D's streams pass through no relay, so every relayed link between the
+/// two is one S opened, and D's own catch-up waits for it. The relayed open beside the dial waits for the end of a round of
 /// membership after the call, and no longer: a dial that opens within a
 /// round never races, and one that hangs gives way one round later.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hung_dial_to_a_member_in_reach_gives_way_to_a_relay_a_round_after_the_call() {
     let [ks, kr, kd] = keys();
     hang_direct(ks.peer_id(), kd.peer_id());
+    set_hop_limit(kd.peer_id(), 0);
     let r = start(kr, None).await;
     let s = start(ks, Some(&r.worker)).await;
     let d = start(kd, Some(&r.worker)).await;
@@ -221,6 +223,7 @@ async fn a_hung_dial_to_a_member_in_reach_gives_way_to_a_relay_a_round_after_the
 async fn a_hung_dial_to_a_member_out_of_reach_gives_way_to_a_relay_at_once() {
     let [ks, kr, kd] = keys();
     hang_direct(ks.peer_id(), kd.peer_id());
+    set_hop_limit(kd.peer_id(), 0);
     let r = start(kr, None).await;
     let s = start(ks, Some(&r.worker)).await;
     let d = start(kd, Some(&r.worker)).await;
