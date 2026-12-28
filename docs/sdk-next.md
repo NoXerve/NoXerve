@@ -807,14 +807,15 @@ At the edge, `worker.client::<S>()` gives the same typed stubs. A client is not 
 
 ### Errors
 
-`noxerve::Error` follows the WIT. It keeps `NotFound`, `Unavailable`, `Denied`, `Invalid` and `Remote`, and has four new cases:
+`noxerve::Error` follows the WIT. It keeps `NotFound`, `Unavailable`, `Denied`, `Invalid` and `Remote`, and has five new cases.
 
-- **`Refused(String)`** is a function's own refusal. A function makes it with `bail!("only {left} seats left")`.
+- **`Refused(String)`** is a definite no that names its reason, and the same call may succeed once what the reason names changes. A function makes it with `bail!("only {left} seats left")`, and NoXerve makes it for a limit, before the function runs (planned, [users.md](users.md#what-a-service-author-sees)). One rule says whether it is recorded, as for every case. Only an answer that a run of the function gave is recorded under the call's effect key, so a function's own refusal is recorded like any answer of its run, and NoXerve's refusal of a limit, which no run gave, is not.
 - **`Cancelled`** replaces `Timeout`. The call ended because its caller's deadline passed or it was cancelled, and it may or may not have taken effect.
 - **`Cycle(path)`** is a call that would have waited for itself.
 - **`Fenced(epoch)`** is a write refused for an older epoch. It names the newest epoch.
+- **`Busy`** (planned) is a call that a worker refused before it ran, because its queue or its room for kept resources was full. It is never recorded, and the call may always be sent again.
 
-The refusals of budgets and fair shares (planned, [users.md](users.md#what-a-service-author-sees)) are definite failures, since the call never ran. `Denied` stays for authority, a call not allowed whatever happens. A write past a budget and a call that brings too little credit are limits, and arrive as `Refused`, which may succeed once the account frees credit or carries more. A worker whose queue or room for kept resources is full answers with one new case, `Busy`, never with `Unavailable`, whose outcome is unknown. Neither is recorded, and a call that got either may be sent again.
+The refusals of budgets and fair shares (planned, [users.md](users.md#what-a-service-author-sees)) are definite failures, since the call never ran. `Denied` stays for authority, a call not allowed whatever happens. A write past a budget and a call that brings too little credit are limits, and arrive as `Refused`, which may succeed once the account frees credit or carries more. A worker whose queue or room for kept resources is full answers with `Busy`, never with `Unavailable`, whose outcome is unknown. Neither is recorded, since no run gave it, and a call that got either may be sent again. Today's host gives its own refusal for a full share of its resource table as `Refused` (`HostError::failure`), and it moves to `Busy`. A kept resource whose room is taken back ends with the reason `reclaimed`, and a later use of it fails with `NotFound`, which names that reason.
 
 `noxerve::Result<T>` is `Result<T, Error>`, and an exported function that returns it has the WIT result `result<T, error>`.
 

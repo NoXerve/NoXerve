@@ -99,7 +99,7 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **Deployment** (planned). One user's record of the installations, grants, machine accounts and allotments it runs, signed by that user and moved forward by epochs of its own, which the service manager keeps and applies; no user's change waits for another's ([users.md](users.md#deployments-one-per-user)).
 
-**Cluster record** (planned). The administrators' record beside the users' deployments, one signed entry per account, per account's keys, per node and per shared service, the identity service among them, one for the platform with its floor, and one for the roles, each with epochs of its own; a change that reaches beyond its compartment needs k of n owners or the account's signature, or runs only code from a trusted publisher; it bounds what each user's deployment may run ([users.md](users.md#the-cluster-record)).
+**Cluster record** (planned). The administrators' record beside the users' deployments, one signed entry per account, per account's keys, per node and per shared service, the identity service among them, one for the platform with its floor, and one for the roles, each with epochs of its own; a change that reaches beyond its compartment needs k of n owners or the account's signature, or, for a kernel interface, a package whose trusted publisher's signature names it; it bounds what each user's deployment may run ([users.md](users.md#the-cluster-record)).
 
 **Shell.** A client for people, which calls any service by name and shows the results; NoxShell (`noxshell`) is one.
 

@@ -138,7 +138,7 @@ On the node, the host keeps them under its own data directory (`<data-dir>/worke
 
 Paths never lead out of a space: `..` past its top, an absolute path or an absolute symbolic link fails with `not-permitted`, and a relative symbolic link that leads outside it does too. The host resolves every path itself, one component at a time, under the space's directory. Nothing in these checks reads a clock.
 
-Files are local to one node. When placement moves a worker, its `/data` does not follow, so data that must survive belongs in declared `[state]`. Files that many workers share are not a space: NoXerve's core has no shared writable filesystem, and a folder of shared data is a `map` from names to blob handles ([handles.md](handles.md#files)). Uninstalling a service deletes its spaces.
+Files are local to one node. When placement moves a worker, its `/data` does not follow, so data that must survive belongs in declared `[state]`. Files that many workers share are not a space. NoXerve's core has no shared writable filesystem, and a folder of shared data is a `map` from names to blob handles ([handles.md](handles.md#files)). Uninstalling a service deletes its spaces.
 
 ### Interfaces are checked, not trusted
 
