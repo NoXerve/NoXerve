@@ -24,6 +24,14 @@ const RANKS: [&[WorkerId]; 3] = [&[1, 2, 3], &[2, 1, 3], &[2, 3, 1]];
 /// 2 and 3 do the same steps, so either stands for both.
 const RANKS_OF_FOUR: [&[WorkerId]; 2] = [&[4, 2, 3, 1], &[4, 1, 2, 3]];
 
+/// The same of four workers that all join in any order: worker 1 ranks
+/// first, second, third or last. Workers 2, 3 and 4 do the same steps, so
+/// their places are not exchanged. The set placed over four leaves one
+/// out, so a worker may first use the object on a set that leaves out one
+/// that catches up.
+const RANKS_ALL_OF_FOUR: [&[WorkerId]; 4] =
+    [&[1, 2, 3, 4], &[2, 1, 3, 4], &[2, 3, 1, 4], &[2, 3, 4, 1]];
+
 /// None joins before every other worker is up, caught up, and in the view
 /// of every other one, as protocol item 26 asks of an operator. Workers go
 /// down at any step, also while another catches up.
@@ -107,6 +115,53 @@ fn walks_use_one_set() {
     let found = walks(&World::pinner_down(), &[2, 3, 4, 1], LEARN, 6, STATES);
     assert!(found.split.is_none(), "{:#?}", found.split);
     assert!(found.all_used);
+}
+
+/// Whatever the order in which four workers join, each through any member,
+/// and first use the object, walks find them using it on one set.
+#[test]
+fn four_workers_walk_to_one_set() {
+    for (rank, seed) in RANKS_ALL_OF_FOUR.into_iter().zip(11..) {
+        let found = walks(&World::of(4), rank, ANY, seed, STATES);
+        eprintln!("{rank:?}: {} states", found.states);
+        assert!(found.split.is_none(), "{rank:?}: {:#?}", found.split);
+        assert!(found.stuck.is_none(), "{rank:?}: {:#?}", found.stuck);
+        assert!(found.all_used, "{rank:?}");
+    }
+}
+
+/// Every order in which four workers join and first use the object, with
+/// worker 1 ranked `rank`: one set, and every worker uses it in some world.
+fn four_use_one_set_in_every_order(rank: &'static [WorkerId]) {
+    let found = search_from(&World::of(4), rank, ANY, |_| false);
+    eprintln!("four workers, {rank:?}: {} states", found.states);
+    assert!(found.split.is_none(), "two sets: {:#?}", found.split);
+    assert!(found.stuck.is_none(), "stuck: {:#?}", found.stuck);
+    assert!(found.all_used, "{}", found.states);
+}
+
+#[test]
+#[ignore = "millions of states"]
+fn four_use_one_set_in_every_order_if_the_founder_ranks_first() {
+    four_use_one_set_in_every_order(RANKS_ALL_OF_FOUR[0]);
+}
+
+#[test]
+#[ignore = "millions of states"]
+fn four_use_one_set_in_every_order_if_the_founder_ranks_second() {
+    four_use_one_set_in_every_order(RANKS_ALL_OF_FOUR[1]);
+}
+
+#[test]
+#[ignore = "millions of states"]
+fn four_use_one_set_in_every_order_if_the_founder_ranks_third() {
+    four_use_one_set_in_every_order(RANKS_ALL_OF_FOUR[2]);
+}
+
+#[test]
+#[ignore = "millions of states"]
+fn four_use_one_set_in_every_order_if_the_founder_ranks_last() {
+    four_use_one_set_in_every_order(RANKS_ALL_OF_FOUR[3]);
 }
 
 /// A planted bug, or a gap: the steps that lead to two sets.

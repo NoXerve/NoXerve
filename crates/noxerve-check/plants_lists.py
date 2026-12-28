@@ -1,7 +1,8 @@
 """The bugs that plants.py plants in the lists that workers name to each
-other, each with the check that must find it: a digest tree that keeps a
-loss its worker replaced, and a replica that takes the set an epoch
-request names as the key's own.
+other, each with the check that must find it: a catch-up that asks too
+few, or only those placement ranks first, an answer counted before its
+list is taken in, digest trees that keep what is no longer so, and a
+replica that takes the set an epoch request names as the key's own.
 Each check runs through fails.sh, so that a plant that does not build
 fails as itself and not as found.
 """
@@ -9,8 +10,89 @@ fails as itself and not as found.
 from plants_paths import FAILS, RUNTIME, on_runtime
 
 PINS = RUNTIME + "machines/pins.rs"
+LISTS = RUNTIME + "machines/pins/lists.rs"
+CHOICE = RUNTIME + "machines/pins/choice.rs"
+
+# The walks of four workers that join in any order, over the real pins
+# machine (crates/noxerve-runtime/src/machines/first_set.rs).
+FOUR = (
+    FAILS + "-p noxerve-runtime --lib -- --exact "
+    "machines::first_set::tests::four_workers_walk_to_one_set"
+)
 
 PLANTS = {
+    # A worker that catches up asks each worker in a view list it fetched
+    # (docs/protocol.md, section 9.5). Here it takes them as asked, so the
+    # digests agree, and asks none of them.
+    "asks-too-few": [
+        (
+            LISTS,
+            "                p.ask_also(&w, out);\n",
+            f"                if {on_runtime('asks-too-few')} {{\n"
+            "                    for &x in &w {\n"
+            "                        p.mark_asked(x);\n"
+            "                    }\n"
+            "                } else {\n"
+            "                    p.ask_also(&w, out);\n"
+            "                }\n",
+        )
+    ],
+    # An answer counts once its asker has each list it gives the digest
+    # of. Here a view counts unfetched.
+    "counts-a-list-unreconciled": [
+        (
+            LISTS,
+            "        self.taken.contains(need) || self.own_digest(need.0) == need.1\n",
+            "        self.taken.contains(need)\n"
+            "            || self.own_digest(need.0) == need.1\n"
+            f"            || (need.0 == List::View && {on_runtime('counts-a-list-unreconciled')})\n",
+        )
+    ],
+    # The view's digest tree takes in each worker that enters the view.
+    # Here it keeps the digest of the view before, so an asker whose own
+    # list is that one counts the answer without the newcomer.
+    "keeps-a-stale-set-hash": [
+        (
+            LISTS,
+            "        for new in members.difference(&self.view) {\n"
+            "            self.view_tree.insert(*new);\n",
+            "        for new in members.difference(&self.view) {\n"
+            f"            if {on_runtime('keeps-a-stale-set-hash')} {{\n"
+            "                continue;\n"
+            "            }\n"
+            "            self.view_tree.insert(*new);\n",
+        )
+    ],
+    # A worker that catches up asks everyone it hears of: placement over
+    # its own universe cannot tell it who holds a pin. Here it asks only
+    # those a first set would be placed on, ranked by id from the highest,
+    # and takes the others as asked.
+    "asks-only-placement": [
+        (
+            CHOICE,
+            "            .filter(|&to| to != me && !self.asked.contains(&to))\n"
+            "            .collect();\n",
+            "            .filter(|&to| to != me && !self.asked.contains(&to))\n"
+            "            .collect();\n"
+            "        let k = if self.universe.len() < 3 { 1 } else { 3 };\n"
+            "        let placed: BTreeSet<WorkerId> = self.universe.iter().rev().take(k).copied().collect();\n"
+            "        let unasked: BTreeSet<WorkerId> = (new.iter().copied())\n"
+            f"            .filter(|w| {on_runtime('asks-only-placement')} && !placed.contains(w))\n"
+            "            .collect();\n",
+        ),
+        (
+            CHOICE,
+            "            pending.extend(&new);\n"
+            "            self.awaited_grew.0.extend(&new);\n",
+            "            pending.extend(new.difference(&unasked));\n"
+            "            self.awaited_grew.0.extend(new.difference(&unasked));\n",
+        ),
+        (
+            CHOICE,
+            "            self.ask_each(new.iter(), out);\n",
+            "            self.ask_each(new.difference(&unasked), out);\n",
+        ),
+    ],
     # A worker's losses tree holds the newest loss of each worker it knows
     # of. Kept beside it, a replaced loss gives a digest no other worker
     # gives, so every answer looks new to it.
@@ -46,6 +128,10 @@ PLANTS = {
 }
 
 CHECKS = {
+    "asks-too-few": FOUR,
+    "counts-a-list-unreconciled": FOUR,
+    "keeps-a-stale-set-hash": FOUR,
+    "asks-only-placement": FOUR,
     "keeps-a-replaced-loss": FAILS + "-p noxerve-runtime --lib -- --exact "
     "machines::pins::tests::lists::each_list_digest_is_that_of_its_workers",
     "adopts-the-asked-set": FAILS + "-p noxerve-runtime --lib -- --exact "

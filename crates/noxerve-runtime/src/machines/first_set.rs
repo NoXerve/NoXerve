@@ -1,8 +1,8 @@
-//! Every order in which three workers form a group and first use one
-//! object, over the real `pins` state machine: no two of them use it on
+//! Every order in which three workers, or four, form a group and first use
+//! one object, over the real `pins` state machine: no two of them use it on
 //! two sets.
 //!
-//! Worker 1 founds the group; workers 2 and 3 join it, through any member.
+//! Worker 1 founds the group; the others join it, through any member.
 //! A step is one event at one worker: a question or an answer of a
 //! catch-up arrives, a worker enters another's view, a first view is
 //! complete, a worker picks the set it uses the object on, or a member of
@@ -277,15 +277,21 @@ fn object() -> Object {
 /// three of more.
 fn placed(rank: &[WorkerId], base: &BTreeSet<WorkerId>) -> Vec<WorkerId> {
     let k = if base.len() < REPLICAS { 1 } else { REPLICAS };
-    assert!(rank.len() == N as usize || k == REPLICAS, "{base:?}");
+    assert!(base.iter().all(|w| rank.contains(w)), "{base:?}");
     let first = rank.iter().copied().filter(|w| base.contains(w)).take(k);
     first.collect::<BTreeSet<_>>().into_iter().collect()
 }
 
 impl World {
     fn new() -> Self {
+        Self::of(N)
+    }
+
+    /// Worker 1 founds the group, and `workers` take part in all: each of
+    /// the others joins it at any step, through any member.
+    fn of(workers: WorkerId) -> Self {
         let mut w = World {
-            workers: N,
+            workers,
             ..World::default()
         };
         w.start(1, 1, vec![]);
