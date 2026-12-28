@@ -73,6 +73,7 @@ import plants_answers
 import plants_ends
 import plants_host
 import plants_register
+import plants_starts
 from plants_links import PLANTS as LINK_PLANTS
 from plants_replication import PLANTS as REPLICATION_PLANTS
 
@@ -791,11 +792,11 @@ TESTS = {
     "releases-successors-epoch": "hold::tests::a_former_holder_never_releases_its_successors_epoch",
     "asks-a-refuser-once": "hold::tests::an_unconfirmed_holder_asks_again_also_those_that_refused",
     "heeds-older-refusal": "hold::tests::a_holder_ignores_a_refusal_of_its_own_older_confirm",
-    "keeps-a-let-go-epoch-it-is-told-of": "hold::tests::waits::a_candidate_releases_again_its_own_epoch_a_voter_kept",
-    "keeps-a-let-go-epoch-named-to-a-later-one": "hold::tests::waits::a_waiting_candidate_releases_again_its_epoch_named_to_a_later_one",
+    "keeps-a-let-go-epoch-it-is-told-of": "hold::tests::again::a_candidate_releases_again_its_own_epoch_a_voter_kept",
+    "keeps-a-let-go-epoch-named-to-a-later-one": "hold::tests::again::a_waiting_candidate_releases_again_its_epoch_named_to_a_later_one",
     "tells-a-named-holder-once": "hold::tests::waits::a_holder_named_with_a_newer_epoch_is_told_again",
     "asks-before-making-way": "hold::tests::waits::an_idle_candidate_makes_way_for_a_better_claim_before_it_asks",
-    "waits-for-a-better-claim": "hold::tests::waits::a_waiting_candidate_releases_again_an_epoch_a_voter_missed",
+    "waits-for-a-better-claim": "hold::tests::again::a_waiting_candidate_releases_again_an_epoch_a_voter_missed",
     "keeps-a-behind-waiter-silent": "hold::tests::waits::a_better_waiter_that_is_behind_hears_so_while_the_voter_names_another",
     "drops-a-newer-pre-vote-on-a-grant": "hold::tests::waits::a_late_grant_of_an_older_attempt_leaves_a_newer_pre_vote_waiting",
     "drops-any-pre-vote-on-a-close": "hold::tests::waits::the_close_of_an_older_link_leaves_a_pre_vote_of_a_newer_one_waiting",
@@ -838,7 +839,7 @@ TESTS = {
     "waits-for-gone-voters": "hold::tests::votes::an_attempt_ends_once_too_few_voters_are_left",
     "resolves-nothing": "sim::growths::losses::losing_one_state_at_a_time_breaks_no_promise",
     "keeps-claims-after-giving-up": "hold::tests::a_member_handed_the_hold_owes_none_a_claim_it_heard_before_it_gave_up",
-    "releases-once-past-its-quorum": "hold::tests::waits::a_release_lost_after_its_quorum_goes_again_when_the_voter_is_back",
+    "releases-once-past-its-quorum": "hold::tests::again::a_release_lost_after_its_quorum_goes_again_when_the_voter_is_back",
     "tells-every-new-rank": "hold::told::tests::a_member_that_took_a_rank_before_it_needs_no_new_one",
     "keeps-what-it-told-across-a-reopen": "hold::told::tests::a_back_lost_on_a_link_that_closed_is_told_again",
     "dials-no-voter": "sim::tests::voters::a_worker_cut_off_and_back_is_handed_the_hold",
@@ -877,6 +878,7 @@ IN_RUNTIME = {
 }
 
 PLANTS |= plants_register.PLANTS
+PLANTS |= plants_starts.PLANTS
 CHECKS |= plants_register.CHECKS
 TESTS |= plants_register.TESTS
 PLANTS |= plants_ends.PLANTS

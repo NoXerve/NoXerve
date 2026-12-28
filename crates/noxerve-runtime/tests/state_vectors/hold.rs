@@ -529,6 +529,7 @@ pub(super) fn frames() -> Vec<(&'static str, Frame)> {
             "hold peer take-over of a handover that failed, without a certificate",
             hold(HoldMessage::Peer {
                 voters: vec![10, 20, 30],
+                from: Vec::new(),
                 message: HoldPeer::TakeOver {
                     token: grant(6),
                     certificate: None,
