@@ -102,6 +102,25 @@ pub(super) fn search_from(
     rules: Rules,
     known: impl Fn(&World) -> bool,
 ) -> Found {
+    search_in(first, rank, rules, known, false)
+}
+
+/// Every world from `first`, as [`search_from`] visits them, but depth
+/// first: it keeps only the worlds along the way it is on and those beside
+/// it, where breadth first keeps a whole frontier, which for four workers
+/// is more than a runner holds. A split it finds is on some way, not the
+/// shortest.
+pub(super) fn search_deep_from(first: &World, rank: &'static [WorkerId], rules: Rules) -> Found {
+    search_in(first, rank, rules, |_| false, true)
+}
+
+fn search_in(
+    first: &World,
+    rank: &'static [WorkerId],
+    rules: Rules,
+    known: impl Fn(&World) -> bool,
+    deep: bool,
+) -> Found {
     let first = first.clone();
     let print = |w: &World| {
         let mut h = DefaultHasher::new();
@@ -119,7 +138,11 @@ pub(super) fn search_from(
     let mut queue = VecDeque::from([(0, first)]);
     let mut done: Vec<u32> = Vec::new();
     let mut found = Found::default();
-    while let Some((at, w)) = queue.pop_front() {
+    let pop = |queue: &mut VecDeque<(u32, World)>| match deep {
+        true => queue.pop_back(),
+        false => queue.pop_front(),
+    };
+    while let Some((at, w)) = pop(&mut queue) {
         found.states += 1;
         if found.states % 10_000_000 == 0 {
             eprintln!(
