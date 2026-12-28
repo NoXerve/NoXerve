@@ -1,9 +1,12 @@
 """The bugs that plants.py plants in what a worker drops as it stops, each
 with the check that must find it. They are a lending's release or give-up
 whose task is dropped before it ends, and the functions of a worker's
-callables dropped under their own lock, and a run of the simulated world
-that goes on past the bound of its trace. Each check runs through fails.sh,
-so that a plant that does not build fails as itself and not as found.
+callables dropped under their own lock, a run of the simulated world that
+goes on past the bound of its trace, and two waits of a worker that leaves
+that would end on nothing, a link with no member that waits for a verdict
+and a goodbye that outlives its failed dials. Each check runs through
+fails.sh, so that a plant that does not build fails as itself and not as
+found.
 """
 
 from plants_paths import FAILS
@@ -52,6 +55,32 @@ PLANTS = {
             f"        if !{on('release-ends-when-run')} {{ self.0.end(); }}\n",
         ),
     ],
+    "waits-for-no-verdict": [
+        (
+            RUNTIME + "mesh/leave.rs",
+            "                    () = link.hello_ended(), if member.is_none() => {}\n",
+            f"                    () = link.hello_ended(), if member.is_none() && !{on('waits-for-no-verdict')} => {{}}\n",
+        )
+    ],
+    "goodbye-outlives-its-dials": [
+        (
+            RUNTIME + "mesh/gossip.rs",
+            "                        Err(_) => {}\n",
+            f"                        Err(_) if {on('goodbye-outlives-its-dials')} => std::future::pending::<()>().await,\n"
+            "                        Err(_) => {}\n",
+        ),
+        (
+            RUNTIME + "mesh/gossip.rs",
+            "                    if let Ok(link) = mesh.member_link(id).await {\n"
+            "                        let _ = link.post(&frame);\n"
+            "                    }\n",
+            "                    match mesh.member_link(id).await {\n"
+            "                        Ok(link) => { let _ = link.post(&frame); }\n"
+            f"                        Err(_) if {on('goodbye-outlives-its-dials')} => std::future::pending::<()>().await,\n"
+            "                        Err(_) => (),\n"
+            "                    }\n",
+        ),
+    ],
     "runs-past-the-trace-bound": [
         (
             RUNTIME + "sim.rs",
@@ -74,6 +103,12 @@ CHECKS = {
     "release-ends-when-run": FAILS
     + "-p noxerve-runtime --lib "
     "lend::tests::a_release_whose_task_is_dropped_still_gives_the_next_client_its_turn -- --exact",
+    "waits-for-no-verdict": FAILS
+    + "-p noxerve-runtime --lib "
+    "sim::tests::leaves::a_link_with_no_member_that_takes_nothing_holds_no_leave_up -- --exact",
+    "goodbye-outlives-its-dials": FAILS
+    + "-p noxerve-runtime --lib "
+    "sim::tests::leaves::a_worker_cut_off_from_every_other_leaves -- --exact",
     "runs-past-the-trace-bound": FAILS
     + "-p noxerve-runtime --lib "
     "sim::trace::tests::a_run_whose_test_goes_on_fails_at_the_bound_of_its_trace -- --exact",
