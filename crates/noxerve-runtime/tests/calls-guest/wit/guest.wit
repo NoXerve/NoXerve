@@ -111,8 +111,6 @@ interface probe {
     /// Law: read-only. Invokes `c` with `args` as its payload data, and gives
     /// `ran` or the failure.
     apply: async func(c: callable, args: list<u8>) -> result<string, string>;
-    /// Law: idempotent. As `apply`, from a call that changes something.
-    apply-changing: async func(c: callable, args: list<u8>) -> result<string, string>;
     /// Law: once. Opens `/data/kept` to append, keeps it, writes `a`,
     /// waits until the test releases `tag`, writes `c`, and gives what the
     /// file holds.

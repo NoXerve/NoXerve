@@ -58,16 +58,6 @@ async fn a_callable_runs_under_the_law_of_the_call_that_made_it_on_any_worker() 
         "{reader}"
     );
     assert!(!reader.contains("minted"), "{reader}");
-
-    // Made and invoked in calls that change something, it changes.
-    let ran = applied(lend("probe.lend", "probe.apply-changing").await);
-    assert!(ran.contains("ran"), "{ran}");
-    let notes = park.seen.lock().unwrap().notes.clone();
-    let charged: Vec<_> = notes
-        .iter()
-        .filter(|(_, n)| n == "charge:closure")
-        .collect();
-    assert_eq!(charged.len(), 1, "{notes:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

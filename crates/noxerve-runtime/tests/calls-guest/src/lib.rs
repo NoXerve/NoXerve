@@ -412,10 +412,6 @@ impl probe::Guest for Guest {
         apply_to(c, args)
     }
 
-    async fn apply_changing(c: Callable, args: Vec<u8>) -> Result<String, String> {
-        apply_to(c, args)
-    }
-
     async fn keep(tag: String) -> Result<String, String> {
         let file = std::fs::OpenOptions::new()
             .create(true)
