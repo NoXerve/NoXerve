@@ -229,26 +229,35 @@ fn make_all() -> Vec<Made> {
         });
     };
     let block = BlockBuilder::new()
-        .code(r#"subject("root"); group("root"); epoch(0);"#)
+        .code(r#"subject("root"); group("root");"#)
         .unwrap();
     crafted(
         &mut out,
         "alice-forged-facts",
-        "alice, with an attenuation block that states subject(\"root\"), group(\"root\") and epoch(0)",
+        "alice, with an attenuation block that states subject(\"root\") and group(\"root\")",
         alice
             .append_with_key(&next(7), block)
             .unwrap()
             .to_vec()
             .unwrap(),
     );
+    let block = BlockBuilder::new().code("epoch(0);").unwrap();
+    crafted(
+        &mut out,
+        "alice-appended-epoch",
+        "alice, with an attenuation block that states epoch(0)",
+        alice
+            .append_with_key(&next(26), block)
+            .unwrap()
+            .to_vec()
+            .unwrap(),
+    );
     let carol = UnverifiedBiscuit::from(find(&out, "carol").to_bytes()).unwrap();
-    let block = BlockBuilder::new()
-        .code(r#"subject_epoch(99); floor(0);"#)
-        .unwrap();
+    let block = BlockBuilder::new().code("subject_epoch(99);").unwrap();
     crafted(
         &mut out,
         "carol-forged-floor",
-        "carol, with an attenuation block that states subject_epoch(99) and floor(0)",
+        "carol, with an attenuation block that states subject_epoch(99)",
         carol
             .append_with_key(&next(14), block)
             .unwrap()
@@ -256,6 +265,7 @@ fn make_all() -> Vec<Made> {
             .unwrap(),
     );
     out.extend(floors::crafted(&next));
+    out.extend(revoked::crafted(&next));
     let block = BlockBuilder::new().code(r#"check if right("x");"#).unwrap();
     crafted(
         &mut out,
@@ -460,6 +470,15 @@ fn credentials_match() {
 }
 
 #[test]
+fn scopes_match() {
+    let file = load();
+    for c in file["credentials"].as_array().unwrap() {
+        let scope = revoked::scope_json(&unhex(c["bytes"].as_str().unwrap()));
+        assert_eq!(c.get("scope"), scope.as_ref(), "{}", c["name"]);
+    }
+}
+
+#[test]
 fn checks_match() {
     let file = load();
     for case in file["checks"].as_array().unwrap() {
@@ -529,6 +548,9 @@ fn generate_vectors() {
                 entry["key_id"] = json!(c.key_id());
                 entry["chain"] = json!(c.chain().iter().map(|id| hex(&id.0)).collect::<Vec<_>>());
                 entry["blocks"] = json!((0..c.blocks()).map(|i| c.block_source(i).unwrap()).collect::<Vec<_>>());
+            }
+            if let Some(scope) = revoked::scope_json(&m.credential) {
+                entry["scope"] = scope;
             }
             entry
         })
@@ -807,8 +829,17 @@ fn generate_vectors() {
             EPOCH,
         ),
         (
-            "an epoch fact in an attenuation block does not undo a raise",
+            "facts in attenuation blocks do not undo a raise",
             "alice-forged-facts",
+            a(),
+            vec![],
+            vec![],
+            put.clone(),
+            EPOCH + 2,
+        ),
+        (
+            "an attenuation block that states an epoch fact",
+            "alice-appended-epoch",
             a(),
             vec![],
             vec![],
@@ -934,7 +965,7 @@ fn generate_vectors() {
         .collect();
 
     let file = json!({
-        "about": "Caller credentials (docs/protocol.md, section 14). Issuer secrets are RFC 8032 test keys. Each credential is made by `issue` or `attenuate` with the given next key (an Ed25519 secret), or crafted with the token library; `bytes` is the Biscuit token, `chain` the revocation ids of its blocks (the last is the credential's id), `blocks` each block's Datalog as the reference library prints it. No check reads a clock: `issued` is a date for people (seconds since the Unix epoch), and a credential is valid while the trust set's `epoch` is at most its own, and while its `subject_epoch` (0 without one) is at least its subject's floor. Each check gives a trust set (its revocation epoch, public keys, revoked credential ids each with the scope it revokes in, its `subject`, `subject_epoch` and `epoch`, and the floor of each subject that has one), a policy, a request, and the expected result: `allow` with the subject, groups and credential id, or the refusal's name, with the id it names for `revoked`. A check without `credential` presents `zeros` zero bytes. Each lift gives a trust set held and one offered, each with its epoch, floors, revoked ids with their scopes and revoked issuer keys, and the revocation the one offered lifts while nothing else in it refuses what that refused, or null. A revoked id may leave once the set refuses, by its epoch or a floor, every credential its scope covers, and a revoked issuer key never leaves.",
+        "about": "Caller credentials (docs/protocol.md, section 14). Issuer secrets are RFC 8032 test keys. Each credential is made by `issue` or `attenuate` with the given next key (an Ed25519 secret), or crafted with the token library; `bytes` is the Biscuit token, `chain` the revocation ids of its blocks (the last is the credential's id), `blocks` each block's Datalog as the reference library prints it, and `scope`, for a credential that a trust set of both issuers at epoch 0 accepts, the `subject`, `subject_epoch` and `epoch` the checker reads from its issued block's encoding, which a revocation of any id of its chain covers. No check reads a clock: `issued` is a date for people (seconds since the Unix epoch), and a credential is valid while the trust set's `epoch` is at most its own, and while its `subject_epoch` (0 without one) is at least its subject's floor. Each check gives a trust set (its revocation epoch, public keys, revoked credential ids each with the scope it revokes in, its `subject`, `subject_epoch` and `epoch`, and the floor of each subject that has one), a policy, a request, and the expected result: `allow` with the subject, groups and credential id, or the refusal's name, with the id it names for `revoked`. A check without `credential` presents `zeros` zero bytes. Each lift gives a trust set held and one offered, each with its epoch, floors, revoked ids with their scopes and revoked issuer keys, and the revocation the one offered lifts while nothing else in it refuses what that refused, or null. A revoked id may leave once the set refuses, by its epoch or a floor, every credential its scope covers, and a revoked issuer key never leaves.",
         "issuers": issuers,
         "credentials": credentials,
         "checks": checks,

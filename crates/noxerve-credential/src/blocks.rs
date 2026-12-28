@@ -1,7 +1,8 @@
-//! The checks and strings of a credential's blocks, read from Biscuit's
-//! encoding. The text that the token library prints for people writes
-//! strings without escaping them, so a string can hold what reads as a
-//! check there. No decision of the checker reads that text.
+//! A credential's blocks, read from Biscuit's encoding with the token
+//! library's own schema. The text that the token library prints for people
+//! writes strings without escaping them, so a string can hold what reads as
+//! a check there. No decision of the checker reads that text, and no other
+//! part of this crate reads the encoding by hand.
 
 use std::collections::BTreeSet;
 
@@ -12,6 +13,14 @@ use biscuit_auth::format::convert::proto_block_to_token_block;
 use biscuit_auth::format::schema;
 use prost::Message;
 
+/// The predicates that state a request (section 14.6 of the protocol). Only
+/// the checker states them, and a block that holds a fact or a rule of one
+/// of them is malformed, so that every block's checks read them as the
+/// checker states them.
+pub(crate) const REQUEST: [&str; 7] = [
+    "epoch", "floor", "peer", "action", "service", "name", "hint",
+];
+
 /// One block of a credential, as its encoding has it.
 #[derive(Clone, Debug)]
 pub(crate) struct Block {
@@ -20,6 +29,22 @@ pub(crate) struct Block {
     /// The strings it adds to the token's symbols, among them every string
     /// its facts, rules and checks hold that Biscuit does not predefine.
     pub(crate) strings: Vec<String>,
+    /// The names of the predicates its facts and the heads of its rules
+    /// state.
+    pub(crate) stated: BTreeSet<String>,
+}
+
+impl Block {
+    /// The first of its strings that holds a control character or a `"`,
+    /// if one does.
+    pub(crate) fn unplain(&self) -> Option<&String> {
+        self.strings.iter().find(|s| !plain(s))
+    }
+
+    /// Whether it states a predicate of the request, by a fact or a rule.
+    pub(crate) fn states_request(&self) -> bool {
+        REQUEST.iter().any(|p| self.stated.contains(*p))
+    }
 }
 
 /// The blocks of the serialized token `token`, the issued one first, or
@@ -47,9 +72,17 @@ pub(crate) fn read(token: &[u8]) -> Option<Vec<Block>> {
                 .iter()
                 .map(|c| Check::convert_from(c, visible).ok())
                 .collect::<Option<Vec<_>>>()?;
+            let stated = parsed
+                .facts
+                .iter()
+                .map(|f| &f.predicate)
+                .chain(parsed.rules.iter().map(|r| &r.head))
+                .map(|p| visible.get_symbol(p.name).map(str::to_owned))
+                .collect::<Option<BTreeSet<_>>>()?;
             Some(Block {
                 checks,
                 strings: block.symbols,
+                stated,
             })
         })
         .collect()
@@ -59,6 +92,27 @@ pub(crate) fn read(token: &[u8]) -> Option<Vec<Block>> {
 /// read.
 pub(crate) fn strings_of(block: &[u8]) -> Option<Vec<String>> {
     Some(schema::Block::decode(block).ok()?.symbols)
+}
+
+/// Whether block `index` of the serialized token `token` has a trust scope,
+/// on the block or on one of its rules or checks, or `None` if the token
+/// has no such block or its encoding cannot be read.
+pub(crate) fn has_trust_scopes(token: &[u8], index: usize) -> Option<bool> {
+    let proto = schema::Biscuit::decode(token).ok()?;
+    let signed = match index {
+        0 => &proto.authority,
+        i => proto.blocks.get(i - 1)?,
+    };
+    let block = schema::Block::decode(signed.block.as_slice()).ok()?;
+    let queries = block.checks.iter().flat_map(|c| &c.queries);
+    Some(
+        !block.scope.is_empty()
+            || block
+                .rules
+                .iter()
+                .chain(queries)
+                .any(|r| !r.scope.is_empty()),
+    )
 }
 
 /// Whether `text` holds neither a control character nor a `"`, so that the
@@ -130,4 +184,25 @@ fn comparison<'a, const N: usize>(
         return None;
     };
     Some((variables.try_into().ok()?, left, right))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unreadable_encodings_have_no_answer() {
+        for token in [&[0xff; 8][..], &[0x12, 0x05, 0x0a]] {
+            assert_eq!(has_trust_scopes(token, 0), None, "{token:?}");
+            assert!(read(token).is_none(), "{token:?}");
+        }
+        // A scope that is a varint, where the schema has a message, is not
+        // read.
+        let token = [0x12, 0x04, 0x0a, 0x02, 0x38, 0x01];
+        assert_eq!(has_trust_scopes(&token, 0), None);
+        // A block the token does not have has no answer either.
+        let token = [0x12, 0x02, 0x0a, 0x00];
+        assert_eq!(has_trust_scopes(&token, 0), Some(false));
+        assert_eq!(has_trust_scopes(&token, 1), None);
+    }
 }

@@ -46,9 +46,10 @@ fn scope(subject: &str, subject_epoch: u64, epoch: u64) -> Revoked {
     }
 }
 
-/// The scope a revocation of `credential`'s id covers.
+/// The scope a revocation of `credential`'s id covers, read by a checker
+/// at the epoch 0, which every credential's epoch is at least.
 fn scope_of(credential: &Credential) -> Revoked {
-    Revoked::of(&checker().verify(&credential.to_bytes()).unwrap())
+    Revoked::of(&at_epoch(0).verify(&credential.to_bytes()).unwrap())
 }
 
 #[test]
@@ -90,7 +91,7 @@ fn crafted(code: &str, subject: Option<&str>) -> Vec<u8> {
 }
 
 #[test]
-fn an_epoch_is_read_from_the_encoding_not_the_print() {
+fn a_string_that_prints_as_more_is_malformed() {
     // A subject that the token library prints as a check of an earlier
     // epoch, since it prints strings as they are.
     let injected = "x\ncheck if epoch($e), $e <= 0;\n";
@@ -102,7 +103,15 @@ fn an_epoch_is_read_from_the_encoding_not_the_print() {
         let group = Claims::new("alice", 9).groups([name]);
         assert!(Credential::issue(&issuer(), &group).is_err());
     }
-    // An issuer that writes one anyway: the checker refuses it.
+    // A target is a string of the issued block too, and the issuer reads
+    // every string of the block by the same rule.
+    let quoted = Target::parse("org.x\"y").unwrap();
+    let claims = Claims::new("alice", 9).restrictions(Restrictions::none().targets([quoted]));
+    assert_eq!(
+        Credential::issue(&issuer(), &claims).unwrap_err(),
+        Error::InvalidName("org.x\"y".into())
+    );
+    // The checker refuses one that an issuer writes anyway.
     let bytes = crafted(
         r#"group("ops"); check if epoch($e), $e <= 9;"#,
         Some(injected),
@@ -116,6 +125,10 @@ fn an_epoch_is_read_from_the_encoding_not_the_print() {
         "{printed}"
     );
     assert_eq!(checker().verify(&bytes).unwrap_err(), Refusal::Malformed);
+}
+
+#[test]
+fn an_epoch_is_read_from_the_encoding_not_the_print() {
     // The epoch is that of the checks as encoded, whatever their
     // variables are named, which a reading of the print misses.
     let renamed = crafted(
@@ -128,6 +141,54 @@ fn an_epoch_is_read_from_the_encoding_not_the_print() {
         None,
     );
     assert_eq!(checker().verify(&plain).unwrap().epoch(), 4);
+}
+
+/// `checker()` at the trust set epoch `epoch`.
+fn at_epoch(epoch: u64) -> Checker {
+    let mut checker = checker();
+    checker.trust.epoch = epoch;
+    checker
+}
+
+#[test]
+fn only_the_checker_states_a_request_fact() {
+    // An issued block's own facts reach its own checks, so a block that
+    // states the epoch 0 would pass its epoch check at every trust set
+    // epoch, and a revocation of it in the scope read from it could leave
+    // while it is still valid. Every such block is malformed.
+    let own_epoch = crafted(
+        r#"subject("alice"); group("ops"); epoch(0); check if epoch($e), $e <= 3;"#,
+        None,
+    );
+    for epoch in [0, 3, 4, u64::MAX] {
+        assert_eq!(
+            at_epoch(epoch).check(&own_epoch, &get()),
+            Err(Refusal::Malformed),
+            "{epoch}"
+        );
+    }
+    // So is one with a rule that makes a request fact, whatever the
+    // predicate.
+    let rule = crafted(
+        r#"subject("alice"); group("ops"); check if epoch($e), $e <= 9; check if action("read"); action("read") <- subject("alice");"#,
+        None,
+    );
+    assert_eq!(checker().verify(&rule).unwrap_err(), Refusal::Malformed);
+    // The checker refuses a credential past the epoch it reads from it as
+    // soon as it verifies it, by the comparison that lets a revocation of
+    // that scope leave.
+    let alice = crafted(
+        r#"subject("alice"); group("ops"); check if epoch($x), $x <= 3;"#,
+        None,
+    );
+    let verified = at_epoch(3).verify(&alice).unwrap();
+    assert!(at_epoch(3).check(&alice, &get()).is_ok());
+    assert!(at_epoch(4).trust.refuses_all(&Revoked::of(&verified)));
+    assert_eq!(at_epoch(4).verify(&alice).unwrap_err(), Refusal::Epoch);
+    assert_eq!(
+        at_epoch(4).authorize(&verified, &get()),
+        Err(Refusal::Epoch)
+    );
 }
 
 #[test]
@@ -230,7 +291,7 @@ proptest! {
             None => issued.clone(),
         };
         let own = scope_of(&credential);
-        prop_assert!(own.covers(&checker().verify(&credential.to_bytes()).unwrap()));
+        prop_assert!(own.covers(&at_epoch(0).verify(&credential.to_bytes()).unwrap()));
         let mut trust = checker().trust.at_epoch(trust_epoch);
         for (subject, floor) in &floors {
             trust.floors.insert(SUBJECTS[*subject].into(), *floor);

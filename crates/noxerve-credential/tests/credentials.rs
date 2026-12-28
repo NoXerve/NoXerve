@@ -382,16 +382,18 @@ fn attenuation_cannot_widen() {
 
 #[test]
 fn holders_cannot_add_facts() {
-    // A holder appends a block that claims a group and an epoch of its own.
+    // A holder appends a block that claims a subject and a group of its
+    // own.
     let restricted = Checker::new(
         trust(),
         Policy::new(vec![Rule::group("root", Action::Manage, Target::any())]),
     );
-    let token = UnverifiedBiscuit::from(alice().to_bytes()).unwrap();
-    let block = BlockBuilder::new()
-        .code(r#"group("root"); subject("root"); epoch(0);"#)
-        .unwrap();
-    let forged = token.append(block).unwrap().to_vec().unwrap();
+    let appended = |code: &str| {
+        let token = UnverifiedBiscuit::from(alice().to_bytes()).unwrap();
+        let block = BlockBuilder::new().code(code).unwrap();
+        token.append(block).unwrap().to_vec().unwrap()
+    };
+    let forged = appended(r#"group("root"); subject("root");"#);
     let manage = Request::manage("org.x.kv");
     assert_eq!(
         restricted.check(&forged, &manage),
@@ -400,6 +402,19 @@ fn holders_cannot_add_facts() {
     let mut later = restricted.clone();
     later.trust.epoch = EPOCH + 1;
     assert_eq!(later.check(&forged, &manage), Err(Refusal::Epoch));
+    // Only the checker states the request, its epoch among it, so a block
+    // that states a request fact, or a rule that makes one, is malformed.
+    for code in [
+        "epoch(0);",
+        r#"action("manage");"#,
+        "floor($f) <- epoch($f);",
+    ] {
+        assert_eq!(
+            later.check(&appended(code), &manage),
+            Err(Refusal::Malformed),
+            "{code}"
+        );
+    }
 }
 
 #[test]

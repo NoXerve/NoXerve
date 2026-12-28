@@ -3,7 +3,7 @@
 
 use super::*;
 use noxerve_credential::{
-    Action, Claims, Credential, IssuerKey, MAX_SUBJECT_EPOCH, Restrictions, Rule, Target,
+    Action, Claims, Credential, IssuerKey, Lifted, MAX_SUBJECT_EPOCH, Restrictions, Rule, Target,
 };
 
 fn issuer() -> IssuerKey {
@@ -306,7 +306,7 @@ fn a_change_rechecks_only_the_credentials_it_touches() {
 
     // Revoking bob's id touches bob's credential, and what derives
     // from it.
-    creds.revoke(&verify(&bob)).unwrap();
+    creds.revoke(&verify(&bob));
     assert!(checks(&b) && !checks(&a));
     assert!(call(&b).is_err());
     let (touched, then) = creds.touched_since(now);
@@ -334,7 +334,7 @@ fn a_change_rechecks_only_the_credentials_it_touches() {
     // A change that changes nothing tells no one.
     let (same, _) = creds.changes();
     creds.raise_floor("dave", 1).unwrap();
-    creds.revoke(&verify(&bob)).unwrap();
+    creds.revoke(&verify(&bob));
     assert_eq!(creds.version(), same);
     assert!(matches!(
         creds.raise_floor("dave", 0),
@@ -409,8 +409,8 @@ fn a_revoked_id_leaves_once_its_scope_is_refused() {
     let held = |c: &Credential| Some(Arc::new(Held::new(c.to_bytes())));
     let call = |c: &Credential| admit_call(Some(&creds), &access, ask("store.get", held(c), false));
     let stale = creds.trust();
-    creds.revoke(&verify(&alice)).unwrap();
-    creds.revoke(&verify(&carol)).unwrap();
+    creds.revoke(&verify(&alice));
+    creds.revoke(&verify(&carol));
     assert!(call(&alice).is_err() && call(&carol).is_err());
     let unrevokes = |c: &Credential| -> Result<(), RefusedTrust> {
         Err(RefusedTrust::Unrevokes {
@@ -458,7 +458,7 @@ fn a_forged_scope_unrevokes_nothing() {
     let alice = Credential::issue(&issuer(), &Claims::new("alice", 9).groups(["ops"])).unwrap();
     let held = Some(Arc::new(Held::new(alice.to_bytes())));
     let call = || admit_call(Some(&creds), &access, ask("store.get", held.clone(), false));
-    creds.revoke(&verify(&alice)).unwrap();
+    creds.revoke(&verify(&alice));
     assert!(call().is_err());
     // Naming bob as the subject of alice's id, then raising bob's floor,
     // would lift it. The scope held is alice's, which bob's floor does
@@ -491,6 +491,36 @@ fn a_forged_scope_unrevokes_nothing() {
     lifted.revoked.clear();
     fresh.set_trust(lifted).unwrap();
     assert!(call().is_ok());
+}
+
+#[test]
+fn a_revocation_replaces_a_scope_that_misnames_its_credential() {
+    // Alice's id held under bob's name, which refuses nothing of hers.
+    let creds = credentials();
+    let access = access();
+    let alice = Credential::issue(&issuer(), &Claims::new("alice", 9).groups(["ops"])).unwrap();
+    let copy = alice.attenuate(&Restrictions::none().read_only()).unwrap();
+    let mut trust = creds.trust();
+    let bob = Revoked {
+        subject: "bob".into(),
+        ..scope(&alice)
+    };
+    trust.revoked.insert(alice.id(), bob);
+    creds.set_trust(trust).unwrap();
+    let held = |c: &Credential| Some(Arc::new(Held::new(c.to_bytes())));
+    let call = |c: &Credential| admit_call(Some(&creds), &access, ask("store.get", held(c), false));
+    assert!(call(&alice).is_ok() && call(&copy).is_ok());
+    // Revoking her verified credential lists the id in her own scope,
+    // which every credential holding the id has, so it refuses all that
+    // the misnamed scope refused, and more.
+    let (since, _) = creds.changes();
+    creds.revoke(&verify(&alice));
+    assert_eq!(creds.trust().revoked.get(&alice.id()), Some(&scope(&alice)));
+    assert_eq!(
+        creds.touched_since(since).0,
+        Touched::Keys(vec![Key::Id(alice.id())])
+    );
+    assert!(call(&alice).is_err() && call(&copy).is_err());
 }
 
 #[test]

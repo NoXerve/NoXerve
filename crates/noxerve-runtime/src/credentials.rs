@@ -41,7 +41,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock};
 
 use noxerve_credential::{Allowed, CallHint, Checker, CredentialId, Policy, Refusal, Request};
-use noxerve_credential::{Lifted, Revoked, TrustSet, Verified};
+use noxerve_credential::{Revoked, TrustSet, Verified};
 use noxerve_net::PeerId;
 use noxerve_pkg::{Law, Who};
 use tokio::sync::watch;
@@ -235,32 +235,23 @@ impl Credentials {
 
     /// Revokes `verified`, and every credential derived from it, in the
     /// scope the checker reads from it, as a trust set that differs from
-    /// the one held by that entry only would. Its id held in another scope
-    /// keeps that one, and the change is refused, unless the trust set
-    /// already refuses every credential of the scope held.
-    pub fn revoke(&self, verified: &Verified) -> Result<(), RefusedTrust> {
+    /// the one held by that entry only would. Every credential whose chain
+    /// holds its id was derived from the credential the id names, so it has
+    /// that scope, and the entry refuses each of them. So the entry
+    /// refuses all that its id held in any other scope refused, and
+    /// replaces it.
+    pub fn revoke(&self, verified: &Verified) {
         let _one_at_a_time = self.writer.lock().expect("credentials writer lock");
         let mut state = self.write();
-        let trust = &mut state.checker.trust;
         let id = verified.id().clone();
         let revoked = Revoked::of(verified);
-        if let Some(held) = trust.revoked.get(&id) {
-            if *held == revoked {
-                return Ok(());
-            }
-            // The trust set with the new scope has the same epoch and
-            // floors as the one held.
-            if !trust.refuses_all(held) {
-                return Err(RefusedTrust::Unrevokes {
-                    revoked: Lifted::Id(id),
-                });
-            }
+        if state.checker.trust.revoked.get(&id) == Some(&revoked) {
+            return;
         }
-        trust.revoked.insert(id.clone(), revoked);
+        state.checker.trust.revoked.insert(id.clone(), revoked);
         let now = state.next();
         state.stamps.stamp(Key::Id(id), now);
         state.tell(now);
-        Ok(())
     }
 
     /// Replaces the deployment's policy. The links that presented an

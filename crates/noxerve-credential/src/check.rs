@@ -113,18 +113,23 @@ impl TrustSet {
     /// Whether this trust set refuses, by its epoch or by a floor, every
     /// credential that `revoked` covers, so that the entry may leave it.
     /// Neither ever goes down, so every later trust set refuses them too.
-    /// The epoch counts as the checker states it, at most the largest
-    /// Datalog integer, since an epoch beyond it refuses no more.
+    /// The checker refuses a credential by the same two comparisons with
+    /// the scope it reads from it, so a trust set that refuses all of a
+    /// scope refuses every credential it covers.
     pub fn refuses_all(&self, revoked: &Revoked) -> bool {
-        let epoch = crate::credential::epoch_term(self.epoch).unsigned_abs();
-        self.floor(&revoked.subject) > revoked.subject_epoch || epoch > revoked.epoch
+        self.below_floor(&revoked.subject, revoked.subject_epoch) || self.past(revoked.epoch)
     }
 
-    /// Revokes `verified`, and every credential derived from it, in the
-    /// scope the checker reads from it.
-    pub fn revoke(&mut self, verified: &Verified) {
-        self.revoked
-            .insert(verified.id().clone(), Revoked::of(verified));
+    /// Whether the floor of `subject` is above `subject_epoch`.
+    fn below_floor(&self, subject: &str, subject_epoch: u64) -> bool {
+        self.floor(subject) > subject_epoch
+    }
+
+    /// Whether this trust set's epoch is above `epoch`. The epoch counts as
+    /// the checker states it, at most the largest Datalog integer, since an
+    /// epoch beyond it refuses no more.
+    fn past(&self, epoch: u64) -> bool {
+        crate::credential::epoch_term(self.epoch).unsigned_abs() > epoch
     }
 
     /// The first revocation of this trust set that `offered` lifts while
@@ -456,19 +461,19 @@ impl Checker {
         };
         self.keys(&verified)?;
         (verified.subject, verified.subject_epoch, verified.epoch) =
-            holder(&verified.token, &read[0])?;
+            holder(&verified.token, &read)?;
         self.ids(&verified)?;
-        self.floor(&verified)?;
+        self.bounds(&verified)?;
         Ok(verified)
     }
 
     /// Whether the trust set still trusts the issuer of `verified`, revokes
-    /// none of its ids, and holds its subject's floor at or below its
-    /// subject epoch.
+    /// none of its ids, and refuses it neither by its subject's floor nor
+    /// by its epoch.
     fn revocations(&self, verified: &Verified) -> Result<(), Refusal> {
         self.keys(verified)?;
         self.ids(verified)?;
-        self.floor(verified)
+        self.bounds(verified)
     }
 
     /// Whether the trust set still trusts the issuer of `verified`.
@@ -497,12 +502,23 @@ impl Checker {
         Ok(())
     }
 
-    /// Whether the floor of the subject of `verified` is at most its
-    /// subject epoch. A floor above it revokes the issued credential, and
-    /// so every credential derived from it.
-    fn floor(&self, verified: &Verified) -> Result<(), Refusal> {
-        if self.trust.floor(&verified.subject) > verified.subject_epoch() {
+    /// Whether the trust set refuses `verified` neither by its subject's
+    /// floor nor by its epoch, compared with the scope read from it, its
+    /// subject, subject epoch and epoch, as [`TrustSet::refuses_all`]
+    /// compares a revoked id's. A floor above its subject epoch revokes the
+    /// issued credential, and so every credential derived from it. The
+    /// checks of its blocks compare the epoch again, and attenuation may
+    /// lower it, never raise it, since no block states the epoch the
+    /// checks read.
+    fn bounds(&self, verified: &Verified) -> Result<(), Refusal> {
+        if self
+            .trust
+            .below_floor(&verified.subject, verified.subject_epoch())
+        {
             return Err(Refusal::Revoked(verified.chain[0].clone()));
+        }
+        if self.trust.past(verified.epoch) {
+            return Err(Refusal::Epoch);
         }
         Ok(())
     }
@@ -589,19 +605,26 @@ fn query_refusal(e: Token) -> Refusal {
     }
 }
 
-/// Who the issuer of `token` says the holder is, by its subject, exactly
-/// one string, and its subject epoch, at most one integer that is not
-/// negative, 0 if none, and the epoch its issued block `issued` states.
-/// Only the issued block and its rules count, since facts that a holder
-/// writes in a later block are not trusted. An issued block that states a
-/// subject epoch holds the check that compares it with the floor exactly
-/// once, so that checkers that predate floors refuse it, and one that
-/// states none holds no such check. An issued block with a string that
-/// holds a control character or a `"` is malformed too, since the text the
+/// Who the issuer of `token`, whose blocks are `read`, says the holder is,
+/// by its subject, exactly one string, and its subject epoch, at most one
+/// integer that is not negative, 0 if none, and the epoch its issued block
+/// states. A credential is malformed, in this order, if a string of its
+/// issued block holds a control character or a `"`, since the text the
 /// token library prints of it, which signers read, would not read as what
-/// it is. Any other issued block is malformed.
-fn holder(token: &Biscuit, issued: &blocks::Block) -> Result<(String, i64, u64), Refusal> {
-    if !issued.strings.iter().all(|s| blocks::plain(s)) {
+/// it is; if any of its blocks states a request predicate, by a fact or a
+/// rule, since only the checker states those, so that every check reads
+/// them as the checker states them; and unless its issued block states
+/// its holder as above. Only the issued block and its rules count, since
+/// facts that a holder writes in a later block are not trusted. An issued
+/// block that states a subject epoch holds the check that compares it with
+/// the floor exactly once, so that checkers that predate floors refuse it,
+/// and one that states none holds no such check.
+fn holder(token: &Biscuit, read: &[blocks::Block]) -> Result<(String, i64, u64), Refusal> {
+    let issued = &read[0];
+    if issued.unplain().is_some() {
+        return Err(Refusal::Malformed);
+    }
+    if read.iter().any(blocks::Block::states_request) {
         return Err(Refusal::Malformed);
     }
     let mut authorizer = AuthorizerBuilder::new()
@@ -633,9 +656,11 @@ fn holder(token: &Biscuit, issued: &blocks::Block) -> Result<(String, i64, u64),
 
 /// The epoch the issued block `issued` states, by the checks of the form
 /// `check if epoch($e), $e <= N` among its checks, read from its encoding,
-/// the smallest if it states several, and the largest epoch if none. It
-/// bounds the epoch the credential is valid until from above, so a
-/// revocation that covers it covers the credential.
+/// the smallest if it states several, and the largest epoch if none. No
+/// block states an epoch fact, so the trust set's epoch is the only one
+/// these checks read, and the checker refuses the credential once that
+/// passes this one. So it bounds the epoch the credential is valid until
+/// from above, and a revocation that covers it covers the credential.
 fn issued_epoch(issued: &blocks::Block) -> u64 {
     issued
         .checks
@@ -646,7 +671,8 @@ fn issued_epoch(issued: &blocks::Block) -> u64 {
 }
 
 /// The facts that describe a request, under the trust set's revocation
-/// epoch and the floor of the credential's subject.
+/// epoch and the floor of the credential's subject, each of a predicate of
+/// [`blocks::REQUEST`].
 fn request_facts(request: &Request, epoch: u64, floor: i64) -> Code {
     let mut code = Code::default();
     let fact = |code: &mut Code, predicate: &str, term: Term| {
@@ -694,12 +720,7 @@ pub(crate) fn classify(predicates: Option<&BTreeSet<String>>) -> Refusal {
         .into_iter()
         .flatten()
         .map(String::as_str)
-        .filter(|p| {
-            matches!(
-                *p,
-                "epoch" | "floor" | "peer" | "action" | "service" | "name" | "hint"
-            )
-        })
+        .filter(|p| blocks::REQUEST.contains(p))
         .collect();
     let only = |set: &[&str]| !request.is_empty() && request.iter().all(|p| set.contains(p));
     if only(&["epoch"]) {
@@ -766,6 +787,19 @@ mod tests {
         );
         assert_eq!(classify("check if false"), Refusal::Restricted);
         assert_eq!(super::classify(None), Refusal::Restricted);
+    }
+
+    #[test]
+    fn the_checker_states_the_request_predicates_only() {
+        let request =
+            Request::call("org.x.kv", "store.get", crate::CallHint::ReadOnly).with_peer([1; 32]);
+        let facts = request_facts(&request, 7, 0);
+        let stated: BTreeSet<&str> = facts
+            .source
+            .lines()
+            .filter_map(|line| Some(line.split_once('(')?.0))
+            .collect();
+        assert_eq!(stated, BTreeSet::from(blocks::REQUEST));
     }
 
     #[test]

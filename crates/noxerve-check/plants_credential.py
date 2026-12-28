@@ -14,8 +14,8 @@ PLANTS |= {
     "floor-ignored": [
         (
             CREDENTIAL + "check.rs",
-            "if self.trust.floor(&verified.subject) > verified.subject_epoch() {",
-            f"if self.trust.floor(&verified.subject) > verified.subject_epoch() && !{on('floor-ignored')} {{",
+            ".below_floor(&verified.subject, verified.subject_epoch())\n        {",
+            f".below_floor(&verified.subject, verified.subject_epoch()) && !{on('floor-ignored')}\n        {{",
         )
     ],
 }
@@ -87,6 +87,33 @@ PLANTS |= {
     ],
 }
 
+# A string of an issued block that holds a control character or a `"`
+# makes the block malformed, since the text the token library prints of it
+# would not read as what it is (docs/protocol.md, section 14.7).
+PLANTS |= {
+    "unplain-accepted": [
+        (
+            CREDENTIAL + "check.rs",
+            "if issued.unplain().is_some() {",
+            f"if issued.unplain().is_some() && !{on('unplain-accepted')} {{",
+        )
+    ],
+}
+
+# Only the checker states the request, so a block of any kind that states
+# a request predicate, by a fact or a rule, is malformed, and an issued
+# block's own epoch fact cannot pass its epoch check (docs/protocol.md,
+# section 14.7).
+PLANTS |= {
+    "request-facts": [
+        (
+            CREDENTIAL + "check.rs",
+            "if read.iter().any(blocks::Block::states_request) {",
+            f"if read.iter().any(blocks::Block::states_request) && !{on('request-facts')} {{",
+        )
+    ],
+}
+
 CHECKS = {
     "floor-ignored": FAILS + "-p noxerve-credential --test floors "
     "a_credential_below_its_subjects_floor_is_revoked -- --exact",
@@ -100,4 +127,8 @@ CHECKS = {
     "a_scope_of_another_subject_lifts_nothing -- --exact",
     "printed-epoch": FAILS + "-p noxerve-credential --test revoked "
     "an_epoch_is_read_from_the_encoding_not_the_print -- --exact",
+    "unplain-accepted": FAILS + "-p noxerve-credential --test revoked "
+    "a_string_that_prints_as_more_is_malformed -- --exact",
+    "request-facts": FAILS + "-p noxerve-credential --test revoked "
+    "only_the_checker_states_a_request_fact -- --exact",
 }
