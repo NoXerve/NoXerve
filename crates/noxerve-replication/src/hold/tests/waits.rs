@@ -417,6 +417,61 @@ fn a_late_older_pre_vote_changes_nothing() {
     assert_eq!(v.named(), Some(20));
 }
 
+/// A holder that does not know voter 3's key confirms, and 3 has not
+/// answered yet. It sends 3 no probe while the confirm is under way, nor
+/// when its link to 3 closes and the confirm goes again: a probe of a
+/// later round that came first would leave the confirm unkept at 3. Once
+/// the confirm ends, it probes 3.
+#[test]
+fn a_candidate_probes_no_voter_while_a_round_is_under_way() {
+    let mut w = World::new(&[(20, 1)]);
+    w.down.insert(3);
+    w.rounds(3);
+    assert_eq!(w.holders().len(), 1);
+    assert!(!w.cands[&20].voter_keys().contains_key(&3));
+    w.down.remove(&3);
+    w.slow.extend([2, 3]);
+    let probes = |out: &[Output]| {
+        out.iter()
+            .filter(|o| {
+                matches!(
+                    o,
+                    Output::Request(_, HoldRequest::PreVote { probe: true, .. })
+                )
+            })
+            .count()
+    };
+    let c = w.cands.get_mut(&20).unwrap();
+    let out = c.confirm();
+    w.run(20, out);
+    let c = w.cands.get_mut(&20).unwrap();
+    assert_eq!(
+        probes(&c.probe()),
+        0,
+        "a probe while the confirm is under way"
+    );
+    let again = c.link_closed(3);
+    assert!(
+        again
+            .iter()
+            .any(|o| matches!(o, Output::Request(3, HoldRequest::Confirm { .. }))),
+        "{again:?}"
+    );
+    assert_eq!(probes(&again), 0, "{again:?}");
+    assert_eq!(
+        probes(&c.probe()),
+        0,
+        "a probe while the confirm is under way"
+    );
+    w.slow.remove(&2);
+    let out = w.cands.get_mut(&20).unwrap().link_closed(2);
+    w.run(20, out);
+    let c = w.cands.get_mut(&20).unwrap();
+    let out = c.probe();
+    assert_eq!(probes(&out), 1, "{out:?}");
+    assert!(matches!(out[..], [Output::Request(3, _)]), "{out:?}");
+}
+
 /// A worker that only asks for the voters' keys, while another one holds,
 /// leaves no pre-vote waiting, and withdraws none: once the holder lets
 /// go, no voter names the worker, which does not want the hold.

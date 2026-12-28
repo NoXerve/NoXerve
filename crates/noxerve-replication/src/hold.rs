@@ -1075,6 +1075,20 @@ impl HoldCandidate {
         matches!(self.state, State::PreVote { .. } | State::Grant { .. })
     }
 
+    /// Whether a round is under way: an attempt, a confirm or a release.
+    fn in_round(&self) -> bool {
+        matches!(
+            self.state,
+            State::PreVote { .. }
+                | State::Grant { .. }
+                | State::Releasing { .. }
+                | State::Holding {
+                    confirm: Some(_),
+                    ..
+                }
+        )
+    }
+
     /// The pre-vote round under way and the voters at which the candidate
     /// believes its pre-vote of that round waits: each refused it because
     /// another member holds, and answers it again once it can grant.
@@ -1556,13 +1570,16 @@ impl HoldCandidate {
     /// Asks every voter whose key this candidate does not know yet for a
     /// pre-vote, in a round of its own: the signed answers show the keys
     /// ([`voter_keys`](Self::voter_keys)), and count toward nothing else.
-    /// Not while an attempt is under way: its own answers show the keys,
-    /// and a pre-vote of another round would take the place of the
-    /// attempt's at a voter where it waits. The pre-vote says that it
-    /// only asks for the key: it waits nowhere, as a voter would otherwise
-    /// name a worker that may not want the hold, and needs no withdrawal.
+    /// Not while a round is under way, an attempt, a confirm or a
+    /// release: its own answers show the keys, and a pre-vote of a later
+    /// round that reaches a voter before the round's request, as when both
+    /// go again over a new link, would leave that request unkept. The
+    /// candidate probes again once the round ends. The pre-vote says that
+    /// it only asks for the key: it waits nowhere, as a voter would
+    /// otherwise name a worker that may not want the hold, and needs no
+    /// withdrawal.
     pub fn probe(&mut self) -> Vec<Output> {
-        if self.is_attempting() {
+        if self.in_round() {
             return Vec::new();
         }
         let round = self.next_id();

@@ -586,6 +586,8 @@ BUILDS_DEPTH = "cargo test --locked -p noxerve-runtime --lib --no-run || exit 3;
 
 # By name: a check that ends well only if it finds the bug.
 CHECKS = {
+    "probes-during-a-round": FAILS + "-p noxerve-runtime --lib -- --exact "
+    "sim::tests::grown::a_voter_that_awaits_the_moves_decides_what_it_kept_once_it_has_them",
     "refutation-as-news": SIM.format("accusers that keep up and hold the refutation"),
     "every-raise-ahead": SIM.format("dropped by all, slowest"),
     "no-questions": FAILS + "-p noxerve-membership --test laws "

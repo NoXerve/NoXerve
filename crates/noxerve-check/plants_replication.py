@@ -22,6 +22,18 @@ from plants_paths import (
 
 # By name.
 PLANTS = {
+    # A candidate probes for keys while a confirm or a release is under
+    # way, and a probe of a later round that reaches a voter first leaves
+    # the round's request unkept there (docs/protocol.md, section 7.5).
+    "probes-during-a-round": [
+        (
+            HOLD,
+            "        if self.in_round() {\n            return Vec::new();\n        }\n",
+            f"        if self.in_round() && (self.is_attempting() || !{on('probes-during-a-round')}) {{\n"
+            "            return Vec::new();\n"
+            "        }\n",
+        )
+    ],
     "stays-past-holding": [
         (
             HOLD,
