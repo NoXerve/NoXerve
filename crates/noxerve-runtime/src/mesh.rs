@@ -263,10 +263,6 @@ pub(crate) struct Mesh {
     /// Woken when this worker's own join completes or it leaves: joins it
     /// was asked to answer meanwhile wait for it.
     in_group: Notify,
-    /// Woken when a link of a member is greeted. A catch-up question that
-    /// waits for a way to that member takes it, whichever end or path
-    /// opened it.
-    linked: Notify,
     /// What a worker in limbo hears of, until it is in its group.
     limbo: Mutex<Option<mpsc::UnboundedSender<limbo::Heard>>>,
     /// The watches workers in limbo keep here.
@@ -415,7 +411,6 @@ impl Mesh {
             routed: routing::Routed::default(),
             complete: OnceLock::new(),
             in_group: Notify::new(),
-            linked: Notify::new(),
             limbo: Mutex::new(None),
             watches: Mutex::default(),
             pool: Mutex::default(),
@@ -1531,7 +1526,6 @@ impl Mesh {
                     !refused
                 });
                 if member {
-                    self.linked.notify_waiters();
                     for hold in self.holds.values() {
                         hold.back(self, link.worker);
                     }
