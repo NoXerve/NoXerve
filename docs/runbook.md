@@ -168,5 +168,5 @@ Live swap, which moves the running workers' state into the new release with no r
 ### Rolling NoXerve back (planned)
 
 - **On one node.** Each failed start uses one of the staged version's tries; at zero the host starts `previous` again by itself.
-- **On the whole group.** Write a new epoch of the deployment with the previous version. Every node in the waves goes back the same way it came, by a rolling restart of workers, because each release reads the state its predecessor wrote.
+- **On the whole group.** Write a new epoch of the cluster record's platform entry, where NoXerve's release is installed, with the previous version, which may be no older than the platform floor that k of n owners set ([users.md](users.md#the-cluster-record)). Every node in the waves goes back the same way it came, by a rolling restart of workers, because each release reads the state its predecessor wrote.
 - **A bad release.** Revoke its package in the signed revocation list as well, so that no node stages it again.
