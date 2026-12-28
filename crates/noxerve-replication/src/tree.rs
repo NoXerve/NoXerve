@@ -143,7 +143,7 @@ impl Prefix {
 }
 
 /// What a copy says of one range of its set.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Part<K> {
     /// Its keys there, every one of them.
     Keys(Vec<K>),
@@ -322,14 +322,19 @@ impl<K: Key> Tree<K> {
     fn find(&self, range: &Prefix) -> Option<&Node<K>> {
         let mut node = self.root.as_deref()?;
         loop {
-            if !range.holds(node.path()) {
-                return None;
-            }
             match node {
-                Node::Inner { bit, halves, .. } if *bit < range.bits => {
+                // The keys of a node share the bits before its own, and
+                // the range goes on into one half.
+                Node::Inner {
+                    bit, path, halves, ..
+                } if *bit < range.bits => {
+                    if first_difference(path, &range.path).is_some_and(|d| d < *bit) {
+                        return None;
+                    }
                     node = &halves[bit_at(&range.path, *bit)];
                 }
-                _ => return Some(node),
+                // Every key of the rest shares the range's bits, or none.
+                _ => return range.holds(node.path()).then_some(node),
             }
         }
     }
@@ -521,6 +526,11 @@ impl Fetch {
             .collect();
         self.asked.extend(&new);
         new
+    }
+
+    /// Every range still due, asked about or not.
+    pub fn due(&self) -> Vec<Prefix> {
+        self.due.keys().copied().collect()
     }
 
     /// Forgets which ranges were asked about, as the answers will not
