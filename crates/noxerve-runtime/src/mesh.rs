@@ -751,6 +751,13 @@ impl Mesh {
                     let accepted = listener.accept().await;
                     let Some(m) = mesh.upgrade() else { break };
                     match accepted {
+                        // A dial that hangs (tests only) is held open until
+                        // the dialer ends it: ended here first, it could
+                        // fail the dial before it hangs.
+                        Ok(conn) if m.hangs_direct(&conn.peer_id()) => {
+                            m.driver
+                                .spawn(async move { while let Ok(Some(_)) = conn.recv().await {} });
+                        }
                         Ok(conn) if m.refuses_direct(&conn.peer_id()) => {
                             conn.abort();
                         }
