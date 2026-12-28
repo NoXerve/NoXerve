@@ -17,12 +17,14 @@
 
 use std::ops::Bound;
 
-use noxerve_replication::sets::{digest, digest_names};
+use noxerve_replication::sets::digest_names;
 use noxerve_replication::tree::{Part as TreePart, Prefix, Tree};
 
 use super::*;
 use crate::hold::desk::Stored;
-use crate::machines::pins::{Asked, Digest, Digests, List, PinnedSet, Place, Ranges, leaves_out};
+use crate::machines::pins::{
+    Asked, Digest, Digests, List, Loss, PinnedSet, Place, Ranges, leaves_out,
+};
 use crate::wire::{
     KeyPin, Knows, NodeWorkers, ObjectPins, PinPlace, RangePart, RangesAsked, RangesNamed,
     WorkersRange,
@@ -170,13 +172,13 @@ impl Objects {
     }
 }
 
-/// The question whom a worker knows, in ranges of its universe and its
-/// view, and its losses.
+/// The question whom a worker knows, in ranges of its universe, its view
+/// and its losses.
 pub(super) fn workers_query(
     id: u64,
     universe: Option<Asked>,
     view: Option<Asked>,
-    losses: bool,
+    losses: Option<Asked>,
 ) -> PinsMessage {
     let asked = |a: Asked| RangesAsked {
         of: a.of.to_vec(),
@@ -186,7 +188,7 @@ pub(super) fn workers_query(
         id,
         universe: universe.map(asked),
         view: view.map(asked),
-        losses,
+        losses: losses.map(asked),
     }
 }
 
@@ -209,11 +211,13 @@ fn asked_of(a: RangesAsked) -> Option<Asked> {
     })
 }
 
-fn named_wire(r: Ranges) -> RangesNamed {
-    let part = |(range, part): (Prefix, TreePart<WorkerId>)| match part {
-        TreePart::Keys(workers) => RangePart::Workers {
+/// What a list holds in ranges, for the wire, each entry made so by
+/// `entry`.
+fn named_wire<K, T>(r: Ranges<K>, entry: impl Fn(K) -> T) -> RangesNamed<T> {
+    let part = |(range, part): (Prefix, TreePart<K>)| match part {
+        TreePart::Keys(keys) => RangePart::Workers {
             range: range_wire(&range),
-            workers,
+            workers: keys.into_iter().map(&entry).collect(),
         },
         TreePart::Split { common, halves } => RangePart::Split {
             range: range_wire(&range),
@@ -229,10 +233,13 @@ fn named_wire(r: Ranges) -> RangesNamed {
     }
 }
 
-/// The ranges named, if each is one.
-fn ranges_of(r: RangesNamed) -> Option<Ranges> {
-    let part = |p: RangePart| match p {
-        RangePart::Workers { range, workers } => Some((range_of(range)?, TreePart::Keys(workers))),
+/// The ranges named, if each is one, each entry made so by `entry`.
+fn ranges_from_wire<T, K>(r: RangesNamed<T>, entry: impl Fn(T) -> K) -> Option<Ranges<K>> {
+    let part = |p: RangePart<T>| match p {
+        RangePart::Workers { range, workers } => Some((
+            range_of(range)?,
+            TreePart::Keys(workers.into_iter().map(&entry).collect()),
+        )),
         RangePart::Split {
             range,
             common,
@@ -253,14 +260,23 @@ fn ranges_of(r: RangesNamed) -> Option<Ranges> {
     })
 }
 
-/// What a worker that catches up asks.
-#[derive(Clone, Debug)]
-pub(super) struct Question {
-    id: u64,
-    objects: Objects,
-    after: Option<PinPlace>,
-    all: bool,
-    lost: Option<Incarnation>,
+fn loss_wire((worker, incarnation): Loss) -> Recovered {
+    Recovered {
+        worker,
+        incarnation,
+    }
+}
+
+fn loss_of(r: Recovered) -> Loss {
+    (r.worker, r.incarnation)
+}
+
+/// `x`, each part of it as `f` makes it, if each is one.
+fn each<A, B>(x: Option<A>, f: impl FnOnce(A) -> Option<B>) -> Option<Option<B>> {
+    match x {
+        None => Some(None),
+        Some(a) => f(a).map(Some),
+    }
 }
 
 fn place(p: PinPlace) -> Place {
@@ -361,10 +377,6 @@ fn pins_of(pins: Vec<ObjectPins>, after: Option<&Place>) -> Option<Vec<(Place, P
 }
 
 /// The digest of losses of state, sorted by worker.
-fn digest_of(losses: &[Recovered]) -> Digest {
-    digest(losses.iter().flat_map(|r| [r.worker, r.incarnation]))
-}
-
 fn digests(k: Knows) -> Option<Digests> {
     Some(Digests {
         universe: k.universe.try_into().ok()?,
@@ -484,17 +496,21 @@ impl Replicas {
                 view,
                 losses,
             } => {
-                let (Some(universe), Some(view)) = (
-                    universe.map(asked_of).map_or(Some(None), |a| a.map(Some)),
-                    view.map(asked_of).map_or(Some(None), |a| a.map(Some)),
+                let (Some(universe), Some(view), Some(losses)) = (
+                    each(universe, asked_of),
+                    each(view, asked_of),
+                    each(losses, asked_of),
                 ) else {
                     return;
                 };
+                let same = |w| w;
+                let losses = losses.map(|a| named_wire(mesh.state.loss_ranges(&a), loss_wire));
                 let seen = mesh.pins(|p| PinsMessage::Workers {
                     id,
-                    universe: universe.map(|a| named_wire(p.ranges(List::Universe, from, &a))),
-                    view: view.map(|a| named_wire(p.ranges(List::View, from, &a))),
-                    losses: losses.then(|| mesh.state.losses()),
+                    universe: universe
+                        .map(|a| named_wire(p.ranges(List::Universe, from, &a), same)),
+                    view: view.map(|a| named_wire(p.ranges(List::View, from, &a), same)),
+                    losses,
                 });
                 let _ = link.post(&Frame::Pins(seen));
             }
@@ -504,24 +520,32 @@ impl Replicas {
                 view,
                 losses,
             } => {
-                let (Some(universe), Some(view)) = (
-                    universe.map(ranges_of).map_or(Some(None), |r| r.map(Some)),
-                    view.map(ranges_of).map_or(Some(None), |r| r.map(Some)),
+                let same = |w| w;
+                let (Some(universe), Some(view), Some(losses)) = (
+                    each(universe, |r| ranges_from_wire(r, same)),
+                    each(view, |r| ranges_from_wire(r, same)),
+                    each(losses, |r| ranges_from_wire(r, loss_of)),
                 ) else {
                     return;
                 };
-                // The losses are recorded before a pin of the answer
+                // The losses named are recorded before a pin of the answer
                 // counts: a replica made from it names them.
+                let named: Vec<Recovered> = (losses.iter())
+                    .flat_map(|r| &r.parts)
+                    .flat_map(|(_, part)| match part {
+                        TreePart::Keys(keys) => keys.iter().copied().map(loss_wire).collect(),
+                        TreePart::Split { .. } => Vec::new(),
+                    })
+                    .collect();
                 let mesh = mesh.clone();
                 mesh.driver.clone().spawn(async move {
-                    let of = losses.as_deref().unwrap_or_default();
-                    if mesh.state.record_losses(&mesh, of).await {
+                    if mesh.state.record_losses(&mesh, &named).await {
                         mesh.step_pins(pins::Input::Workers {
                             id,
                             from,
                             universe,
                             view,
-                            losses: losses.as_deref().map(digest_of),
+                            losses,
                         });
                     }
                 });
@@ -580,7 +604,7 @@ impl Replicas {
                         return Self::cannot_answer(&mesh, &link, &question);
                     }
                 };
-                let losses = digest_of(&this.losses());
+                let losses = this.losses_digest();
                 let (knows, waits, now) = mesh.pins(|p| {
                     let waits = !p.answers_in_full(asker);
                     (p.digests(asker, losses), waits, p.view_with(asker))
@@ -629,7 +653,7 @@ impl Replicas {
     fn cannot_answer(mesh: &Mesh, link: &Link, question: &Question) {
         let asker = link.worker;
         mesh.state.kept.forget(asker);
-        let losses = digest_of(&mesh.state.losses());
+        let losses = mesh.state.losses_digest();
         let knows = mesh.pins(|p| p.digests(asker, losses));
         let lost = mesh.state.is_amnesic();
         let after = question.after.clone();

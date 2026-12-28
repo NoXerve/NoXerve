@@ -1033,6 +1033,7 @@ impl Mesh {
         if let Some(pins) = core.pins.as_mut() {
             pins.restore(r.universe, r.catching_up);
             pins.restore_unheard(declares, r.unheard);
+            pins.restore_losses(r.losses);
         }
     }
 

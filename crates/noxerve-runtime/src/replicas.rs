@@ -95,7 +95,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::driver::{Deadline, Driver};
 use crate::hold::hex;
-use crate::machines::pins::{self, List, Object, Pins};
+use crate::machines::pins::{self, Object, Pins};
 use crate::mesh::post::{MAP_MOST, REGISTER_MOST, entry_fits};
 use crate::mesh::{Link, Mesh, leave};
 use crate::storage::StoragePath;
@@ -243,6 +243,8 @@ pub(crate) struct Replicas {
     /// counts for nothing. A replica made for a key first used later knows
     /// them from the start, as one that was asked by a recovery does.
     losses: Mutex<BTreeMap<WorkerId, Incarnation>>,
+    /// The same, as a digest tree, changed under the lock of `losses`.
+    loss_tree: Mutex<noxerve_replication::tree::Tree<pins::Loss>>,
     /// Held while they are written.
     recording: tokio::sync::Mutex<()>,
     /// Where register replicas keep their state, if anywhere.
@@ -306,6 +308,8 @@ pub(crate) struct Restored {
     /// The workers that earlier starts, which did not catch up, were
     /// listed or asked.
     pub(crate) asking: Vec<WorkerId>,
+    /// The losses of state recorded, each worker's last.
+    pub(crate) losses: Vec<pins::Loss>,
 }
 
 /// A register operation, as the runtime library runs it.
@@ -408,6 +412,7 @@ impl Replicas {
             restored_now: tokio::sync::watch::Sender::new(false),
             lost_before: AtomicBool::new(false),
             losses: Mutex::new(BTreeMap::new()),
+            loss_tree: Mutex::new(pins::loss_tree_of([])),
             recording: tokio::sync::Mutex::new(()),
             dir: OnceLock::new(),
             restored: Mutex::new(Restored::default()),
@@ -464,8 +469,12 @@ impl Replicas {
         if let Some(bytes) = root.join(LOSSES).read()? {
             let losses = wire::from_cbor::<Vec<Recovered>>(&bytes).map_err(invalid)?;
             let mut held = self.losses.lock().expect("losses lock");
+            let mut tree = self.loss_tree.lock().expect("loss tree lock");
             for r in losses {
-                held.entry(r.worker).or_insert(r.incarnation);
+                if !held.contains_key(&r.worker) {
+                    held.insert(r.worker, r.incarnation);
+                    tree.insert((r.worker, r.incarnation));
+                }
             }
         }
         let mut restored = self.restored.lock().expect("restored lock");
@@ -620,7 +629,11 @@ impl Replicas {
     /// loss is on disk already, and each start under it does this again.
     fn record_own_loss(&self) {
         let mut losses = self.losses.lock().expect("losses lock");
-        losses.insert(self.me, self.incarnation);
+        let mut tree = self.loss_tree.lock().expect("loss tree lock");
+        if let Some(before) = losses.insert(self.me, self.incarnation) {
+            tree.remove(&(self.me, before));
+        }
+        tree.insert((self.me, self.incarnation));
     }
 
     /// The incarnation this worker started in after it last lost its
@@ -655,10 +668,12 @@ impl Replicas {
         let _one = self.recording.lock().await;
         let mut next = self.losses.lock().expect("losses lock").clone();
         let mut new = Vec::new();
+        let mut gone = Vec::new();
         for r in of {
-            let known = next.entry(r.worker).or_default();
-            if r.incarnation > *known {
-                *known = r.incarnation;
+            let before = next.get(&r.worker).copied();
+            if r.incarnation > before.unwrap_or_default() {
+                gone.extend(before.map(|b| (r.worker, b)));
+                next.insert(r.worker, r.incarnation);
                 new.push(pins::Input::Lost(r.worker, r.incarnation));
             }
         }
@@ -674,7 +689,18 @@ impl Replicas {
                 return false;
             }
         }
-        *self.losses.lock().expect("losses lock") = next;
+        let mut losses = self.losses.lock().expect("losses lock");
+        let mut tree = self.loss_tree.lock().expect("loss tree lock");
+        for loss in &gone {
+            tree.remove(loss);
+        }
+        for lost in &new {
+            if let pins::Input::Lost(worker, start) = lost {
+                tree.insert((*worker, *start));
+            }
+        }
+        *losses = next;
+        drop((losses, tree));
         // What such a worker told this one before its loss is void.
         for lost in new {
             mesh.step_pins(lost);
@@ -710,7 +736,20 @@ impl Replicas {
     /// machine: the universe a run before stored, whether this worker
     /// catches up, and whom it has not heard since a loss. Taken once, before the machine's first step.
     pub(crate) fn take_restored(&self) -> Restored {
-        std::mem::take(&mut *self.restored.lock().expect("restored lock"))
+        let mut restored = std::mem::take(&mut *self.restored.lock().expect("restored lock"));
+        let losses = self.losses.lock().expect("losses lock");
+        restored.losses = losses.iter().map(|(&w, &i)| (w, i)).collect();
+        restored
+    }
+
+    /// The digest of the losses this worker recorded.
+    pub(crate) fn losses_digest(&self) -> pins::Digest {
+        self.loss_tree.lock().expect("loss tree lock").digest()
+    }
+
+    /// What this worker's losses hold in the ranges `asked` asks about.
+    pub(crate) fn loss_ranges(&self, asked: &pins::Asked) -> pins::Ranges<pins::Loss> {
+        pins::ranges_of(&self.loss_tree.lock().expect("loss tree lock"), asked)
     }
 
     /// Carries out one output of the `pins` state machine.

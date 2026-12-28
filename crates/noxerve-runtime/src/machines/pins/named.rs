@@ -24,7 +24,7 @@ pub(crate) type Place = (Object, Vec<u8>);
 /// A set of workers, and the worker that named it.
 pub(crate) type NamedSet = (WorkerId, PinnedSet);
 
-/// A digest of a list of workers (`noxerve_replication::sets::digest`).
+/// The digest of a list of workers, or of losses ([`super::tree_of`]).
 pub(crate) type Digest = [u8; 16];
 
 /// One of the lists of workers that a worker keeps.

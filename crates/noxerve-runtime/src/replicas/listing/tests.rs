@@ -110,7 +110,7 @@ fn join(n: usize, objects: usize, keys: usize) -> Cost {
                 send(declared.query(id, false, after, all, None));
                 let mut part = Part {
                     me: to,
-                    named_by: group.iter().copied().collect(),
+                    named_by: Some(crate::machines::pins::tree_of(group.iter().copied())),
                     ..Part::default()
                 };
                 let mut at = 0;
@@ -131,7 +131,7 @@ fn join(n: usize, objects: usize, keys: usize) -> Cost {
                     assert!(part.add_hold(name, PinnedSet::first(set(at))));
                     at += 1;
                 }
-                let knows = other.digests(me, digest([]));
+                let knows = other.digests(me, crate::machines::pins::loss_tree_of([]).digest());
                 match send(part.answer(id, None, knows, false, false, None)) {
                     PinsMessage::Answer {
                         id, pins, knows, ..
@@ -156,14 +156,17 @@ fn join(n: usize, objects: usize, keys: usize) -> Cost {
                 view,
                 losses,
             } => {
+                assert_eq!(losses, None, "nobody lost its state");
                 let PinsMessage::WorkersQuery { universe, view, .. } =
-                    send(workers_query(id, universe, view, losses))
+                    send(workers_query(id, universe, view, None))
                 else {
                     panic!("a workers-query");
                 };
                 let asked = |a: Option<RangesAsked>| a.map(|a| asked_of(a).unwrap());
                 let (universe, view) = (asked(universe), asked(view));
-                let named = |list, a: Option<Asked>| a.map(|a| named_wire(other.ranges(list, me, &a)));
+                let named = |list, a: Option<Asked>| {
+                    a.map(|a| named_wire(other.ranges(list, me, &a), |w| w))
+                };
                 match send(PinsMessage::Workers {
                     id,
                     universe: named(List::Universe, universe),
@@ -175,8 +178,8 @@ fn join(n: usize, objects: usize, keys: usize) -> Cost {
                     } => pins::Input::Workers {
                         id,
                         from: to,
-                        universe: universe.map(|r| ranges_of(r).unwrap()),
-                        view: view.map(|r| ranges_of(r).unwrap()),
+                        universe: universe.map(|r| ranges_from_wire(r, |w| w).unwrap()),
+                        view: view.map(|r| ranges_from_wire(r, |w| w).unwrap()),
                         losses: None,
                     },
                     a => panic!("{a:?}"),

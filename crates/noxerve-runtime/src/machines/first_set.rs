@@ -34,10 +34,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use noxerve_machine::Machine;
 use noxerve_placement::WorkerId;
 
-use noxerve_replication::sets::digest;
-
 use super::pins::{
-    Digests, Input, List, Object, Output, PinnedSet, Pins, Place, Ranges, leaves_out,
+    Digests, Input, List, Object, Output, PinnedSet, Pins, Place, Ranges, leaves_out, loss_tree_of,
 };
 
 mod search;
@@ -593,13 +591,13 @@ impl World {
                     true => Answer::Pins {
                         after,
                         set,
-                        knows: Pins::new(to, 1).digests(from, digest([])),
+                        knows: Pins::new(to, 1).digests(from, loss_tree_of([]).digest()),
                         complete: true,
                     },
                     false => Answer::Pins {
                         after,
                         set,
-                        knows: n.pins.digests(from, digest([])),
+                        knows: n.pins.digests(from, loss_tree_of([]).digest()),
                         complete: n.pins.answers_in_full(from),
                     },
                 };

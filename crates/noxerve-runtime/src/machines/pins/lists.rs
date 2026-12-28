@@ -8,15 +8,16 @@
 //! the workers it lacks by a fetch ([`Fetch`]) from one worker that gave
 //! that digest, range by range: each question names the ranges still due,
 //! and each reply names the workers of a range if they are few, else the
-//! digests of the range's halves. No frame names a whole list. The losses
-//! of state are few, and come whole.
+//! digests of the range's halves. The losses of state are a digest tree
+//! of pairs of a worker and the start after its loss, fetched the same way.
+//! No frame names a whole list.
 //!
 //! A worker asks for no list while its own first view is not complete:
 //! the workers it asks are still growing then, and most answers' lists are
 //! its own once it is. Its first view completing is the event it waits
 //! for.
 
-use noxerve_replication::tree::{Changed, Fetch, Part, Prefix, Tree};
+use noxerve_replication::tree::{Changed, Fetch, Key, Part, Prefix, Tree};
 
 use super::*;
 
@@ -32,6 +33,26 @@ pub(crate) fn tree_of(workers: impl IntoIterator<Item = WorkerId>) -> Tree<Worke
     Tree::of(WORKERS, workers)
 }
 
+/// A loss of state: the worker, and the start after it.
+pub(crate) type Loss = (WorkerId, Incarnation);
+
+/// The digest tree of `losses`, each worker's last.
+pub(crate) fn loss_tree_of(losses: impl IntoIterator<Item = Loss>) -> Tree<Loss> {
+    Tree::of(WORKERS, losses)
+}
+
+/// What a list `tree` holds in the ranges `asked` asks about.
+pub(crate) fn ranges_of<K: Key>(tree: &Tree<K>, asked: &Asked) -> Ranges<K> {
+    let parts = (asked.ranges.iter())
+        .map(|r| (*r, tree.part(r, FEW)))
+        .collect();
+    Ranges {
+        of: asked.of,
+        now: tree.digest(),
+        parts,
+    }
+}
+
 /// A list this worker fetches, and from whom.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Wanted {
@@ -40,11 +61,8 @@ pub(super) struct Wanted {
     /// The digest of the list fetched: the one the answers gave, or, for a
     /// universe that grew since, the one the worker has now.
     target: Digest,
-    /// The ranges still due of a universe or a view; `None` for the
-    /// losses, which come whole.
-    fetch: Option<Fetch>,
-    /// For the losses: whether the question is under way.
-    asked: bool,
+    /// The ranges still due.
+    fetch: Fetch,
 }
 
 /// What a question asks of one list of a worker.
@@ -58,13 +76,13 @@ pub(crate) struct Asked {
 
 /// What a reply names of one list.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct Ranges {
+pub(crate) struct Ranges<K = WorkerId> {
     /// The digest the question named.
     pub(crate) of: Digest,
     /// The digest of the list now.
     pub(crate) now: Digest,
     /// Each range asked about, and what the list holds there.
-    pub(crate) parts: Vec<(Prefix, Part<WorkerId>)>,
+    pub(crate) parts: Vec<(Prefix, Part<K>)>,
 }
 
 /// What this worker asks one worker of its lists.
@@ -72,7 +90,7 @@ pub(crate) struct Ranges {
 struct Asks {
     universe: Option<Asked>,
     view: Option<Asked>,
-    losses: bool,
+    losses: Option<Asked>,
 }
 
 impl Pins {
@@ -113,40 +131,36 @@ impl Pins {
 
     /// What this worker names of its list `list` to `asker`, which asked
     /// `asked`: the view with the asker, or the universe.
+    /// The universe for `List::Universe`, else the view.
     pub(crate) fn ranges(&self, list: List, asker: WorkerId, asked: &Asked) -> Ranges {
-        let tree = match list {
-            List::View => self.view_with(asker),
-            List::Universe | List::Losses => self.universe_tree.clone(),
-        };
-        let parts = (asked.ranges.iter())
-            .map(|r| (*r, tree.part(r, FEW)))
-            .collect();
-        Ranges {
-            of: asked.of,
-            now: tree.digest(),
-            parts,
+        match list {
+            List::View => ranges_of(&self.view_with(asker), asked),
+            List::Universe | List::Losses => ranges_of(&self.universe_tree, asked),
         }
     }
 
-    /// This worker's own list that an answer's list of `list` counts as
-    /// known by, if their digests are equal: its universe, or the workers
-    /// it asked and itself.
-    fn own(&self, list: List) -> Option<&Tree<WorkerId>> {
+    /// This worker's own list of workers that an answer's list `list`
+    /// counts as known by, if their digests are equal: its universe, or
+    /// the workers it asked and itself.
+    fn own(&self, list: List) -> &Tree<WorkerId> {
         match list {
-            List::Universe => Some(&self.universe_tree),
-            List::View => Some(&self.asked_tree),
-            List::Losses => None,
+            List::Universe | List::Losses => &self.universe_tree,
+            List::View => &self.asked_tree,
+        }
+    }
+
+    /// The digest of this worker's own list `list`.
+    fn own_digest(&self, list: List) -> Digest {
+        match list {
+            List::Losses => self.losses_tree.digest(),
+            _ => self.own(list).digest(),
         }
     }
 
     /// Whether this worker has the list `need`: its own has that digest,
     /// or it took one in that does.
     fn knows(&self, need: &(List, Digest)) -> bool {
-        self.taken.contains(need)
-            || match self.own(need.0) {
-                Some(own) => own.digest() == need.1,
-                None => need.1 == digest([]),
-            }
+        self.taken.contains(need) || self.own_digest(need.0) == need.1
     }
 
     /// Counts the whole answers of `workers` whose lists this worker has,
@@ -187,18 +201,17 @@ impl Pins {
         if !self.complete || self.wanted.contains_key(&need) {
             return;
         }
-        let fetch = match self.own(need.0) {
-            Some(own) => match Fetch::new(need.1, own) {
-                Some(fetch) => Some(fetch),
-                None => return,
-            },
-            None => None,
+        let fetch = match need.0 {
+            List::Losses => Fetch::new(need.1, &self.losses_tree),
+            list => Fetch::new(need.1, self.own(list)),
+        };
+        let Some(fetch) = fetch else {
+            return;
         };
         let wanted = Wanted {
             from: worker,
             target: need.1,
             fetch,
-            asked: false,
         };
         self.wanted.insert(need, wanted);
     }
@@ -233,25 +246,20 @@ impl Pins {
             let slot = match list {
                 List::Universe => &mut ask.universe,
                 List::View => &mut ask.view,
-                List::Losses => {
-                    ask.losses |= !std::mem::replace(&mut wanted.asked, true);
-                    continue;
-                }
+                List::Losses => &mut ask.losses,
             };
             if slot.is_some() {
                 continue;
             }
-            if let Some(fetch) = wanted.fetch.as_mut() {
-                let ranges = fetch.asks();
-                if !ranges.is_empty() {
-                    let of = wanted.target;
-                    *slot = Some(Asked { of, ranges });
-                }
+            let ranges = wanted.fetch.asks();
+            if !ranges.is_empty() {
+                let of = wanted.target;
+                *slot = Some(Asked { of, ranges });
             }
         }
         let id = self.listing;
         for (to, ask) in asks {
-            if ask.universe.is_some() || ask.view.is_some() || ask.losses {
+            if ask.universe.is_some() || ask.view.is_some() || ask.losses.is_some() {
                 out.push(Output::AskWorkers {
                     id,
                     to,
@@ -263,36 +271,37 @@ impl Pins {
         }
     }
 
-    /// Takes worker `from`'s reply naming its lists: ranges of its universe
-    /// and its view, and the digest of its losses, which the driver
+    /// Takes worker `from`'s reply naming ranges of its lists: of its
+    /// universe, its view and its losses, those named of which the driver
     /// recorded.
     pub(super) fn take_lists(
         &mut self,
         from: WorkerId,
         universe: Option<Ranges>,
         view: Option<Ranges>,
-        losses: Option<Digest>,
+        losses: Option<Ranges<Loss>>,
         out: &mut Vec<Output>,
     ) {
         let mut known = Vec::new();
         if let Some(r) = universe {
-            self.take_ranges(List::Universe, from, r, &mut known, out);
+            let own = |p: &Pins| &p.universe_tree;
+            let take = |p: &mut Pins, w: Vec<WorkerId>, out: &mut Vec<Output>| {
+                p.step(Input::Seen(w), out);
+            };
+            self.take_ranges(List::Universe, from, r, own, take, &mut known, out);
         }
         if let Some(r) = view {
-            self.take_ranges(List::View, from, r, &mut known, out);
+            let own = |p: &Pins| &p.asked_tree;
+            let take = |p: &mut Pins, w: Vec<WorkerId>, out: &mut Vec<Output>| {
+                p.ask_also(&w, out);
+            };
+            self.take_ranges(List::View, from, r, own, take, &mut known, out);
         }
-        if let Some(now) = losses {
-            // Its losses as they are by then, which only grow: they count
-            // for the digest its answer gave, and for this one.
-            let asked: Vec<(List, Digest)> = (self.wanted.iter())
-                .filter(|((l, _), w)| *l == List::Losses && w.from == from)
-                .map(|(n, _)| *n)
-                .collect();
-            for need in asked.into_iter().chain([(List::Losses, now)]) {
-                self.wanted.remove(&need);
-                self.taken.insert(need);
-                known.push(need);
-            }
+        if let Some(r) = losses {
+            // The driver recorded them, and told this machine of each.
+            let own = |p: &Pins| &p.losses_tree;
+            let take = |_: &mut Pins, _: Vec<Loss>, _: &mut Vec<Output>| {};
+            self.take_ranges(List::Losses, from, r, own, take, &mut known, out);
         }
         let mut workers = BTreeSet::new();
         for need in known {
@@ -302,12 +311,17 @@ impl Pins {
         self.recount(workers, out);
     }
 
-    /// Takes the ranges `r` that `from` named of its list `list`.
-    fn take_ranges(
+    /// Takes the ranges `r` that `from` named of its list `list`, whose
+    /// own copy here is `own`, taking in the keys each part names with
+    /// `take` before the next part.
+    #[allow(clippy::too_many_arguments)]
+    fn take_ranges<K: Key>(
         &mut self,
         list: List,
         from: WorkerId,
-        r: Ranges,
+        r: Ranges<K>,
+        own: impl Fn(&Pins) -> &Tree<K>,
+        take: impl Fn(&mut Pins, Vec<K>, &mut Vec<Output>),
         known: &mut Vec<(List, Digest)>,
         out: &mut Vec<Output>,
     ) {
@@ -318,20 +332,12 @@ impl Pins {
             return;
         };
         let mut wanted = self.wanted.remove(&need).expect("a list fetched");
-        let Some(mut fetch) = wanted.fetch.take() else {
-            self.wanted.insert(need, wanted);
-            return;
-        };
         let mut changed = r.now != r.of;
         if !changed {
             for (range, part) in r.parts {
-                let own = self.own(list).expect("a list of workers");
-                match fetch.take(own, range, part) {
-                    Ok(workers) if workers.is_empty() => {}
-                    Ok(workers) => match list {
-                        List::View => self.ask_also(&workers, out),
-                        List::Universe | List::Losses => self.step(Input::Seen(workers), out),
-                    },
+                match wanted.fetch.take(own(self), range, part) {
+                    Ok(keys) if keys.is_empty() => {}
+                    Ok(keys) => take(self, keys, out),
                     Err(Changed) => {
                         changed = true;
                         break;
@@ -339,23 +345,22 @@ impl Pins {
                 }
             }
         }
-        if !changed && fetch.is_done() {
+        if !changed && wanted.fetch.is_done() {
             self.taken.insert(need);
             known.push(need);
             return;
         }
         if !changed {
-            wanted.fetch = Some(fetch);
             self.wanted.insert(need, wanted);
             return;
         }
         match list {
-            // Its universe grew since, and only grows: the workers it has
-            // now count for its answer.
-            List::Universe | List::Losses => match Fetch::new(r.now, &self.universe_tree) {
+            // Its universe or its losses grew since, and only grow: those
+            // it has now count for its answer.
+            List::Universe | List::Losses => match Fetch::new(r.now, own(self)) {
                 Some(again) => {
                     wanted.target = r.now;
-                    wanted.fetch = Some(again);
+                    wanted.fetch = again;
                     self.wanted.insert(need, wanted);
                 }
                 None => {
@@ -372,8 +377,7 @@ impl Pins {
                     self.answers.remove(&from);
                     self.ask_each([from].iter(), out);
                 }
-                fetch.again();
-                wanted.fetch = Some(fetch);
+                wanted.fetch.again();
                 self.pass_on(need, wanted, from);
             }
         }
@@ -386,7 +390,6 @@ impl Pins {
     fn pass_on(&mut self, need: (List, Digest), mut wanted: Wanted, but: WorkerId) {
         if let Some(other) = self.giver(need, Some(but)) {
             wanted.from = other;
-            wanted.asked = false;
             self.wanted.insert(need, wanted);
         }
     }
@@ -401,9 +404,7 @@ impl Pins {
             .collect();
         for need in of {
             let mut wanted = self.wanted.remove(&need).expect("a list fetched");
-            if let Some(f) = wanted.fetch.as_mut() {
-                f.again();
-            }
+            wanted.fetch.again();
             self.pass_on(need, wanted, worker);
         }
     }
@@ -415,10 +416,7 @@ impl Pins {
         for wanted in self.wanted.values_mut() {
             if workers.contains(&wanted.from) {
                 any = true;
-                wanted.asked = false;
-                if let Some(f) = wanted.fetch.as_mut() {
-                    f.again();
-                }
+                wanted.fetch.again();
             }
         }
         any
@@ -430,12 +428,12 @@ impl Pins {
     }
 
     /// The workers whose answers wait for a list that this worker's own
-    /// universe, or the workers it asked, have become; those lists are
-    /// fetched no more.
+    /// universe, the workers it asked, or its losses, have become; those
+    /// lists are fetched no more.
     pub(super) fn own_grown(&mut self) -> BTreeSet<WorkerId> {
         let mut workers = BTreeSet::new();
-        for list in [List::Universe, List::View] {
-            let need = (list, self.own(list).expect("a list of workers").digest());
+        for list in [List::Universe, List::View, List::Losses] {
+            let need = (list, self.own_digest(list));
             workers.extend(self.waiting.remove(&need).unwrap_or_default());
             self.wanted.remove(&need);
         }
@@ -446,18 +444,22 @@ impl Pins {
     /// every range still due: for a search, which takes questions for
     /// asked as they come.
     #[cfg(test)]
-    pub(crate) fn lists_asked(&self, worker: WorkerId) -> (Option<Asked>, Option<Asked>, bool) {
+    pub(crate) fn lists_asked(
+        &self,
+        worker: WorkerId,
+    ) -> (Option<Asked>, Option<Asked>, Option<Asked>) {
         let mut asks = Asks::default();
         for ((list, _), w) in self.wanted.iter().filter(|(_, w)| w.from == worker) {
-            let asked = w.fetch.as_ref().map(|f| Asked {
+            let asked = Some(Asked {
                 of: w.target,
-                ranges: f.due(),
+                ranges: w.fetch.due(),
             });
-            match list {
-                List::Universe => asks.universe = asks.universe.or(asked),
-                List::View => asks.view = asks.view.or(asked),
-                List::Losses => asks.losses = true,
-            }
+            let slot = match list {
+                List::Universe => &mut asks.universe,
+                List::View => &mut asks.view,
+                List::Losses => &mut asks.losses,
+            };
+            *slot = slot.take().or(asked);
         }
         (asks.universe, asks.view, asks.losses)
     }

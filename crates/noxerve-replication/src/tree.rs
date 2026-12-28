@@ -61,6 +61,12 @@ impl Key for u64 {
     }
 }
 
+impl Key for (u64, u64) {
+    fn bytes(&self) -> Vec<u8> {
+        [self.0.to_be_bytes(), self.1.to_be_bytes()].concat()
+    }
+}
+
 /// The first `bits` bits of a path: the range of every key whose path
 /// begins with them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

@@ -133,11 +133,8 @@ impl Grows {
                     format!("{name}-{m}")
                 }
             };
-            if root
-                .join(&merged)
-                .write(&wire::to_cbor(&self.workers[to]))
-                .is_err()
-            {
+            let workers: &[WorkerId] = &self.workers[to];
+            if root.join(&merged).write(&wire::to_cbor(&workers)).is_err() {
                 break;
             }
             for gone in [a, b].into_iter().filter(|&g| g > 0) {

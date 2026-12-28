@@ -1,6 +1,6 @@
 //! The frames of a catch-up.
 
-use noxerve_runtime::replication::sets::{digest, digest_names};
+use noxerve_runtime::replication::sets::digest_names;
 use noxerve_runtime::replication::tree::Tree;
 use noxerve_runtime::wire::{
     Frame, KeyPin, Knows, NodeWorkers, ObjectPins, PinPlace, PinsMessage, RangePart, RangesAsked,
@@ -20,7 +20,9 @@ fn knows() -> Knows {
     Knows {
         universe: workers(&[10, 20, 30, 40]),
         view: workers(&[10, 20, 30]),
-        losses: digest([20, 4]).to_vec(),
+        losses: Tree::of("noxerve 2026 worker tree", [(20u64, 4u64)])
+            .digest()
+            .to_vec(),
     }
 }
 
@@ -208,7 +210,13 @@ pub fn frames() -> Vec<(&'static str, Frame)> {
                     ],
                 }),
                 view: None,
-                losses: true,
+                losses: Some(RangesAsked {
+                    of: vec![0x5c; 16],
+                    ranges: vec![WorkersRange {
+                        bits: 0,
+                        path: Vec::new(),
+                    }],
+                }),
             },
         ),
         (
@@ -241,10 +249,20 @@ pub fn frames() -> Vec<(&'static str, Frame)> {
                     ],
                 }),
                 view: None,
-                losses: Some(vec![Recovered {
-                    worker: 20,
-                    incarnation: 4,
-                }]),
+                losses: Some(RangesNamed {
+                    of: vec![0x5c; 16],
+                    now: vec![0x5c; 16],
+                    parts: vec![RangePart::Workers {
+                        range: WorkersRange {
+                            bits: 0,
+                            path: Vec::new(),
+                        },
+                        workers: vec![Recovered {
+                            worker: 20,
+                            incarnation: 4,
+                        }],
+                    }],
+                }),
             },
         ),
     ]

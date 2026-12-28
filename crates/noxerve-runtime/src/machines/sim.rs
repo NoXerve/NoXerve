@@ -25,7 +25,6 @@ use noxerve_replication::effect::{self, Claim, Knowledge, Root};
 use super::blobs::Blobs;
 use super::calls::{self, How};
 use super::effects::{self, Attempt, EffectsInput};
-use noxerve_replication::sets::digest;
 
 use super::pins::{self, Object, Pins, Place};
 use super::view::{self, ViewMachine};
@@ -667,7 +666,7 @@ impl Bus {
                         .unwrap_or_default(),
                     ..pins::PinnedSet::first(w.chosen.clone().or(learned).unwrap_or_default())
                 };
-                let (p, none) = (w.pins(), digest([]));
+                let (p, none) = (w.pins(), pins::loss_tree_of([]).digest());
                 let in_view = |v| v != from && p.sees(v);
                 let out = !all && pins::leaves_out(to, &set.set, &[], in_view);
                 let set = Some(set).filter(|s| !s.set.is_empty() && after.is_none() && !out);

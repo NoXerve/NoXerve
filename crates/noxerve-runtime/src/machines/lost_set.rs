@@ -22,9 +22,13 @@ use std::rc::Rc;
 
 use noxerve_machine::Machine;
 use noxerve_placement::WorkerId;
-use noxerve_replication::sets::{self, Basis, Next, Placed, Search, digest};
+use noxerve_replication::sets::{self, Basis, Next, Placed, Search};
 
-use super::pins::{Input, Learned, List, Object, Output, PinnedSet, Pins, Place};
+use noxerve_replication::tree::{Part, Tree};
+
+use super::pins::{
+    Input, Learned, List, Loss, Object, Output, PinnedSet, Pins, Place, loss_tree_of, ranges_of,
+};
 
 mod search;
 mod tests;
@@ -295,19 +299,29 @@ impl World {
                     to,
                     universe,
                     view,
-                    losses: whole,
+                    losses,
                 } => {
                     let from = &self.nodes[&to];
                     let pins = &from.pins;
+                    let losses = losses.map(|a| ranges_of(&loss_tree(from), &a));
+                    // The losses the reply names are recorded first, as
+                    // the driver does.
+                    let named: BTreeMap<WorkerId, u8> = (losses.iter())
+                        .flat_map(|r| &r.parts)
+                        .flat_map(|(_, part)| match part {
+                            Part::Keys(keys) => keys.clone(),
+                            Part::Split { .. } => Vec::new(),
+                        })
+                        .map(|(w, start)| (w, u8::try_from(start).expect("a start of the model")))
+                        .collect();
                     let answer = Input::Workers {
                         id: of,
                         from: to,
                         universe: universe.map(|a| pins.ranges(List::Universe, id, &a)),
                         view: view.map(|a| pins.ranges(List::View, id, &a)),
-                        losses: whole.then(|| losses(from)),
+                        losses,
                     };
-                    let known = from.losses.clone();
-                    self.record(id, &known, rules);
+                    self.record(id, &named, rules);
                     self.input(id, answer, rank, rules);
                 }
                 Output::Learned(listed) => {
@@ -776,7 +790,10 @@ impl World {
     }
 }
 
+fn loss_tree(n: &Node) -> Tree<Loss> {
+    loss_tree_of(n.losses.iter().map(|(&w, &start)| (w, start.into())))
+}
+
 fn losses(n: &Node) -> [u8; 16] {
-    // One loss each at most: who lost its state says when.
-    digest(n.losses.keys().copied())
+    loss_tree(n).digest()
 }

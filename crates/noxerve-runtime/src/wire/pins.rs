@@ -87,9 +87,9 @@ pub enum PinsMessage {
         /// Ranges of the view.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         view: Option<RangesAsked>,
-        /// Asks for the losses.
-        #[serde(default, skip_serializing_if = "is_false")]
-        losses: bool,
+        /// Ranges of the losses.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        losses: Option<RangesAsked>,
     },
     /// The answer: what the sender knows now of what was asked for.
     Workers {
@@ -101,10 +101,10 @@ pub enum PinsMessage {
         /// The ranges of its view and the asker asked about.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         view: Option<RangesNamed>,
-        /// The last loss of state it recorded of each worker, sorted by
-        /// worker.
+        /// The ranges of its losses asked about: the last loss of state it
+        /// recorded of each worker.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        losses: Option<Vec<Recovered>>,
+        losses: Option<RangesNamed<Recovered>>,
     },
 }
 
@@ -237,10 +237,11 @@ pub struct RangesAsked {
     pub ranges: Vec<WorkersRange>,
 }
 
-/// What a worker names of ranges of one of its lists.
+/// What a worker names of ranges of one of its lists, of workers or of
+/// losses.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub struct RangesNamed {
+pub struct RangesNamed<T = WorkerId> {
     /// The digest the question named.
     #[serde(with = "plain_bytes")]
     pub of: Vec<u8>,
@@ -248,21 +249,21 @@ pub struct RangesNamed {
     #[serde(with = "plain_bytes")]
     pub now: Vec<u8>,
     /// What the list holds in each range asked about, in the order asked.
-    pub parts: Vec<RangePart>,
+    pub parts: Vec<RangePart<T>>,
 }
 
 /// What a list holds in one range.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum RangePart {
-    /// Every worker of the range, in the order of their paths.
+pub enum RangePart<T = WorkerId> {
+    /// Every entry of the range, in the order of their paths.
     Workers {
         /// The range.
         range: WorkersRange,
-        /// The workers.
-        workers: Vec<WorkerId>,
+        /// The entries.
+        workers: Vec<T>,
     },
-    /// The workers of the range are many: the node of the tree that holds
+    /// The entries of the range are many: the node of the tree that holds
     /// them.
     Split {
         /// The range.

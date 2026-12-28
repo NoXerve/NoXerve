@@ -115,16 +115,14 @@
 //! of a worker that is down, and what it names is not taken: it stays not
 //! heard (docs/protocol.md, unheard workers). It goes on, and asks again.
 
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use noxerve_machine::Machine;
 use noxerve_placement::WorkerId;
 use noxerve_replication::Incarnation;
-use noxerve_replication::sets::digest;
 use noxerve_replication::tree::Tree;
 
-pub(crate) use lists::{Asked, FEW, Ranges, WORKERS, tree_of};
+pub(crate) use lists::{Asked, Loss, Ranges, loss_tree_of, ranges_of, tree_of};
 pub(crate) use named::{
     Digest, Digests, Key, Learned, List, NamedSet, Object, PinnedSet, Place, leaves_out,
 };
@@ -235,9 +233,9 @@ pub(crate) enum Input {
         universe: Option<Ranges>,
         /// Ranges of its view, with this worker, if asked for.
         view: Option<Ranges>,
-        /// The digest of the losses it recorded, if asked for: the driver
-        /// recorded them before it gives this.
-        losses: Option<Digest>,
+        /// Ranges of the losses it recorded, if asked for. The driver
+        /// recorded those named before it gives this.
+        losses: Option<Ranges<Loss>>,
     },
     /// The driver stored what [`Output::Learned`] gave.
     Stored,
@@ -271,8 +269,8 @@ pub(crate) enum Output {
         universe: Option<Asked>,
         /// Ranges of its view.
         view: Option<Asked>,
-        /// Its losses, whole.
-        losses: bool,
+        /// Ranges of its losses.
+        losses: Option<Asked>,
     },
     /// Every worker answered: for each register key listed, the set it is
     /// pinned to. Store each key's replica, and each hold's voter set
@@ -390,6 +388,9 @@ pub(crate) struct Pins {
     unheard: BTreeSet<WorkerId>,
     /// The losses it heard of as it ran: no answer from before one counts.
     losses: BTreeMap<WorkerId, Incarnation>,
+    /// The losses recorded, as a digest tree: those of the start before and
+    /// those it heard of.
+    losses_tree: Tree<Loss>,
     /// The answers that do not count yet, by worker.
     answers: BTreeMap<WorkerId, Answer>,
     /// The lists of workers it took in, by digest.
@@ -437,6 +438,7 @@ impl Pins {
             all: false,
             unheard: BTreeSet::new(),
             losses: BTreeMap::new(),
+            losses_tree: loss_tree_of([]),
             answers: BTreeMap::new(),
             taken: BTreeSet::new(),
             wanted: BTreeMap::new(),
@@ -462,6 +464,20 @@ impl Pins {
         }
         if catching_up {
             self.catch_up.get_or_insert_with(CatchUp::default);
+        }
+    }
+
+    /// Takes in the losses of state that the driver recorded before the
+    /// machine's first step: part of building it, as
+    /// [`restore`](Self::restore).
+    pub(crate) fn restore_losses(&mut self, losses: impl IntoIterator<Item = Loss>) {
+        for (worker, start) in losses {
+            if self.losses.get(&worker).is_none_or(|&s| s < start) {
+                if let Some(before) = self.losses.insert(worker, start) {
+                    self.losses_tree.remove(&(worker, before));
+                }
+                self.losses_tree.insert((worker, start));
+            }
         }
     }
 
@@ -514,6 +530,7 @@ impl Pins {
             self.asked_tree = tree_of([self.me]);
             self.heard.clear();
             self.losses.clear();
+            self.losses_tree = loss_tree_of([]);
             self.answers.clear();
             self.taken.clear();
             self.wanted.clear();
@@ -825,7 +842,10 @@ impl Machine for Pins {
                 self.learned(out);
             }
             Input::Lost(worker, start) => {
-                self.losses.insert(worker, start);
+                if let Some(before) = self.losses.insert(worker, start) {
+                    self.losses_tree.remove(&(worker, before));
+                }
+                self.losses_tree.insert((worker, start));
                 // A start before that one asks no more: the one that lost
                 // its state asks on links of its own. The push kept for the
                 // start that lost its state is still owed to it.
@@ -847,6 +867,11 @@ impl Machine for Pins {
                     self.lists_gone(worker);
                     self.ask_each([worker].iter(), out);
                     self.ask_lists(out);
+                }
+                // An answer whose losses are now this worker's counts.
+                let waiting = self.own_grown();
+                if !waiting.is_empty() {
+                    self.recount(waiting, out);
                 }
             }
             Input::Seen(workers) => {

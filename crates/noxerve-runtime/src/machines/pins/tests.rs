@@ -27,7 +27,7 @@ fn catch_up(members: Vec<WorkerId>, lost: bool) -> Input {
 fn knows(asker: WorkerId, seen: &[WorkerId]) -> Digests {
     let mut other = Pins::new(seen[0], 7);
     other.step(Input::View(seen.to_vec()), &mut Vec::new());
-    other.digests(asker, digest([]))
+    other.digests(asker, loss_tree_of([]).digest())
 }
 
 /// Worker `from`'s answer to worker 1, which knows `seen`, and names
@@ -374,7 +374,7 @@ fn a_list_of_workers_is_asked_of_one_worker() {
 fn an_answer_waits_for_every_list_it_names() {
     let mut other = Pins::new(2, 7);
     other.step(Input::View(vec![2, 5]), &mut Vec::new());
-    let before = other.digests(1, digest([]));
+    let before = other.digests(1, loss_tree_of([]).digest());
     other.step(Input::View(vec![2]), &mut Vec::new());
     let part = |after: Option<&[u8]>, key: &[u8], more, knows| Input::Listed {
         id: 7,
@@ -394,12 +394,12 @@ fn an_answer_waits_for_every_list_it_names() {
     m.step(catch_up(vec![], false), &mut out);
     m.step(part(None, b"a", true, before), &mut out);
     out.clear();
-    let now = other.digests(1, digest([9]));
+    let now = other.digests(1, loss_tree_of([(9, 1)]).digest());
     m.step(part(Some(b"a"), b"b", false, now), &mut out);
     let lists = out.clone();
     let asks_all = |o: &Output| {
-        matches!(o, Output::AskWorkers { id: 7, to: 2, universe: Some(u), view: Some(v), losses: true }
-            if u.ranges == [Prefix::ALL] && v.ranges == [Prefix::ALL])
+        matches!(o, Output::AskWorkers { id: 7, to: 2, universe: Some(u), view: Some(v), losses: Some(l) }
+            if [u, v, l].iter().all(|a| a.ranges == [Prefix::ALL]))
     };
     assert!(lists.len() == 1 && asks_all(&lists[0]), "{lists:?}");
     out.clear();
