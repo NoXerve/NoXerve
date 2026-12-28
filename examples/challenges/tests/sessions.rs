@@ -2,7 +2,7 @@
 //! calls fail, and a reopened session goes on from its saved state.
 #![cfg(unix)]
 
-use noxerve_example_challenges::cluster::{Cluster, eventually_async};
+use noxerve_example_challenges::cluster::{Cluster, on_watch};
 use noxerve_example_challenges::sessions;
 use noxerve_runtime::client::{Client, Connect, Lent, Options};
 use noxerve_runtime::{Value, WorkerId};
@@ -60,19 +60,17 @@ async fn a_session_sticks_to_its_worker_and_survives_it() {
     // dies. The session's calls fail rather than run somewhere else with
     // an empty session.
     for i in (0..4).filter(|&i| i != home) {
-        let w = c.worker(i).clone();
-        eventually_async("the saved count reaches the other workers", || {
-            let w = w.clone();
-            async move {
-                let saved = w
-                    .map(sessions::SAVED)
-                    .ok()?
-                    .get(id.as_bytes())
-                    .await
-                    .ok()??;
-                (saved.value == Value::Int(10)).then_some(())
-            }
-        })
+        let mut watch = c
+            .worker(i)
+            .map(sessions::SAVED)
+            .unwrap()
+            .watch(id.as_bytes(), None)
+            .unwrap();
+        on_watch(
+            &format!("the saved count to reach worker {i}"),
+            &mut watch,
+            |seen| seen.entries.get(id.as_bytes()) == Some(&Value::Int(10)),
+        )
         .await;
     }
     c.crash(home).await;

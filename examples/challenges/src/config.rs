@@ -31,6 +31,7 @@ use std::sync::{Arc, Mutex};
 
 use noxerve_runtime::watch::Change;
 use noxerve_runtime::{Failure, FailureKind, Swap, Value, Worker, WorkerBuilder};
+use tokio::sync::Notify;
 
 use crate::values::{field, int, record, text};
 
@@ -122,10 +123,12 @@ fn news_key(version: i64) -> Vec<u8> {
 }
 
 /// Applies every newer configuration on `worker` as the news arrives,
-/// recording each version applied in `applied`.
+/// recording each version applied in `applied`, and wakes whoever waits on
+/// `applying` each time it applied one.
 pub fn follow(
     worker: Worker,
     applied: Arc<Mutex<Vec<Config>>>,
+    applying: Arc<Notify>,
 ) -> Result<tokio::task::JoinHandle<()>, Failure> {
     let mut watch = worker.map(NEWS)?.watch(b"", None)?;
     Ok(tokio::spawn(async move {
@@ -146,10 +149,14 @@ pub fn follow(
                 }
             };
             let Some(newest) = newest else { continue };
-            let mut applied = applied.lock().expect("applied lock");
-            if applied.last().is_none_or(|c| c.version < newest.version) {
+            {
+                let mut applied = applied.lock().expect("applied lock");
+                if applied.last().is_some_and(|c| c.version >= newest.version) {
+                    continue;
+                }
                 applied.push(newest);
             }
+            applying.notify_waiters();
         }
     }))
 }

@@ -2,12 +2,10 @@
 //! crash, a restart without data, and a partition.
 #![cfg(unix)]
 
-use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
-use noxerve_example_challenges::cluster::{Cluster, PATIENCE, on_news, say};
+use noxerve_example_challenges::cluster::{Cluster, on_news, on_watch};
 use noxerve_example_challenges::jobs::{self, Sink};
-use noxerve_runtime::watch::Change;
 
 const SERVICE: &str = "org.example.challenges.jobs";
 
@@ -57,8 +55,7 @@ async fn every_job_is_done_once_in_effect() {
     on_news("jobs done on both sides", &news, taken(60)).await;
 
     // Every worker comes to know that every job is done, as its runner
-    // does, through its watch of the map. PATIENCE only keeps a broken
-    // test from hanging.
+    // does, through its watch of the map.
     for i in 0..4 {
         let mut watch = c
             .worker(i)
@@ -66,21 +63,12 @@ async fn every_job_is_done_once_in_effect() {
             .unwrap()
             .watch(b"done/", None)
             .unwrap();
-        let give_up = tokio::time::Instant::now() + PATIENCE;
-        let mut done = BTreeSet::new();
-        say(format_args!("waits until worker {i} sees every job done"));
-        while done.len() < 60 {
-            let batch = tokio::time::timeout_at(give_up, watch.next())
-                .await
-                .unwrap_or_else(|_| panic!("gave up waiting until worker {i} sees every job done"))
-                .expect("the worker is up");
-            for change in batch.changes {
-                if let Change::Put { key, .. } = change {
-                    done.insert(key);
-                }
-            }
-        }
-        say(format_args!("worker {i} sees every job done"));
+        on_watch(
+            &format!("worker {i} to see every job done"),
+            &mut watch,
+            |seen| seen.entries.len() >= 60,
+        )
+        .await;
     }
     let sink = sink.lock().unwrap();
     assert_eq!(sink.taken.len(), 60);

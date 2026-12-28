@@ -90,9 +90,9 @@ jobs:
     runs-on: ubuntu-latest
     # The waits model's nightly searches take up to 15 minutes each. The
     # planted bugs' jobs get 1.5 times what they took, rounded up to 5
-    # minutes: 21 for the unit tests, checks and bus seeds (run
-    # 51647329139), at most 25 for a fourth of the models.
-    timeout-minutes: ${{ matrix.check == 'waits model' && 240 || matrix.check == 'planted bugs' && 35 || startsWith(matrix.check, 'planted models') && 38 || 60 }}
+    # minutes: 31 for the unit tests, checks and bus seeds (run
+    # 52340206501), at most 25 for a fourth of the models.
+    timeout-minutes: ${{ matrix.check == 'waits model' && 240 || matrix.check == 'planted bugs' && 50 || startsWith(matrix.check, 'planted models') && 38 || 60 }}
     strategy:
       fail-fast: false
       matrix:

@@ -3,8 +3,8 @@
 #![cfg(unix)]
 
 use noxerve_example_challenges::aggregate::{self, Monoid, Part, Stats};
-use noxerve_example_challenges::cluster::{Cluster, eventually_async, say};
-use noxerve_runtime::{Value, Worker};
+use noxerve_example_challenges::cluster::{Cluster, on_watch, say};
+use noxerve_runtime::Value;
 
 const SERVICE: &str = "org.example.challenges.aggregate";
 const N: i64 = 200;
@@ -16,16 +16,6 @@ fn truth() -> Stats {
         min: v,
         max: v,
     }))
-}
-
-async fn copy_holds_all(w: Worker) -> Option<()> {
-    let page = w
-        .map(aggregate::READINGS)
-        .ok()?
-        .keys(b"", None, 1000)
-        .await
-        .ok()?;
-    (page.keys.len() == N as usize).then_some(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -40,11 +30,20 @@ async fn answers_are_exact_or_say_what_is_missing() {
             .await
             .unwrap();
     }
+    // Each worker is a replica of every reading, so its watch is served
+    // by its own copy, and tells when that copy holds every reading.
     for i in 0..4 {
-        let w = c.worker(i).clone();
-        eventually_async("every copy holds every reading", || {
-            copy_holds_all(w.clone())
-        })
+        let mut watch = c
+            .worker(i)
+            .map(aggregate::READINGS)
+            .unwrap()
+            .watch(b"", None)
+            .unwrap();
+        on_watch(
+            &format!("worker {i}'s copy to hold every reading"),
+            &mut watch,
+            |seen| seen.entries.len() == N as usize,
+        )
         .await;
     }
     let answer = aggregate::query(c.worker(0)).await.unwrap();

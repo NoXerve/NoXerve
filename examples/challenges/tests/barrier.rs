@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use noxerve_example_challenges::barrier;
-use noxerve_example_challenges::cluster::{Cluster, eventually_async};
+use noxerve_example_challenges::cluster::{Cluster, on_watch};
 use noxerve_runtime::Worker;
 
 const SERVICE: &str = "org.example.challenges.barrier";
@@ -37,18 +37,6 @@ async fn arrive(w: &Worker, round: u64, clock: &Clock) -> u64 {
     let began = clock.now();
     barrier::arrive(w, round).await.unwrap();
     began
-}
-
-/// Whether worker `w`'s copy holds `n` arrivals at `round`.
-async fn arrivals(w: Worker, round: u64, n: usize) -> Option<()> {
-    let prefix = format!("{round:010}/");
-    let page = w
-        .map(barrier::ARRIVALS)
-        .ok()?
-        .keys(prefix.as_bytes(), None, 100)
-        .await
-        .ok()?;
-    (page.keys.len() >= n).then_some(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -88,11 +76,23 @@ async fn nobody_passes_before_everyone_arrived() {
         .map(|&i| wait(c.worker(i), 3, &clock))
         .collect();
     arrive(c.worker(1), 3, &clock).await;
-    let w0 = c.worker(0).clone();
-    eventually_async("the arrival reached another worker", || {
-        arrivals(w0.clone(), 3, 1)
-    })
-    .await;
+    // The others see it through their watches of the round. Each one that
+    // is a replica of the round's arrivals is served by its own copy, so
+    // the arrival reached the copies of at least two of them.
+    for i in [0, 2, 3] {
+        let mut watch = c
+            .worker(i)
+            .map(barrier::ARRIVALS)
+            .unwrap()
+            .watch(format!("{:010}/", 3).as_bytes(), None)
+            .unwrap();
+        on_watch(
+            &format!("the arrival to reach worker {i}"),
+            &mut watch,
+            |seen| !seen.entries.is_empty(),
+        )
+        .await;
+    }
     c.crash(1).await;
     c.restart(1, false).await;
     let again = wait(c.worker(1), 3, &clock);
