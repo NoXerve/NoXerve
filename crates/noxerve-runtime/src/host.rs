@@ -102,17 +102,19 @@ pub(crate) use bindings::platform::call::Failure as CallFailure;
 /// process's other tasks at every tick.
 const EPOCH_TICK: Duration = Duration::from_millis(10);
 
-/// How the host answers a worker that calls one of its own callables
-/// through level 1's `callable.call`, with the error
+/// How the host answers a component of level 1 that calls one of its own
+/// callables through `callable.call`, with the error
 /// `invalid("own-callable:<local-id>")`.
 ///
 /// That import holds the store while it waits, and a component cannot be
 /// entered again while it is running, so the host cannot run the call
-/// itself. The component recognizes this answer and runs its own closure
-/// directly. The host gives it only when the arguments hold no callables,
-/// since those were moved to the host with the call. Level 2's async
-/// `call.invoke` needs no such answer, since it gives up the store while
-/// it waits, and the callable runs as another task of the instance.
+/// itself. A component of level 1 recognizes this answer and runs its own
+/// closure directly. The host gives it only when the arguments hold no
+/// callables, since those were moved to the host with the call. A
+/// component of level 2 never gets it. It invokes its own callables
+/// through `call.invoke`, which gives up the store while it waits, so the
+/// callable runs as another task of the instance, and `callable.call`
+/// refuses it one of its own with another `invalid`.
 pub const OWN_CALLABLE: &str = "own-callable:";
 
 /// How the `invalid` error begins that refuses a component's call with no
@@ -572,6 +574,8 @@ pub(crate) struct Hosted {
     store: Store<WorkerState>,
     instance: Instance,
     component: Component,
+    /// The component's `callables` export, level 2's or level 1's.
+    callables: &'static str,
     manifest: Manifest,
     mesh: Arc<Mesh>,
     inbox: mpsc::UnboundedReceiver<Job>,
@@ -643,6 +647,7 @@ impl Hosted {
             store,
             instance,
             component: component.clone(),
+            callables: calls::callables_of(component),
             manifest,
             mesh: config.mesh,
             inbox: config.inbox,

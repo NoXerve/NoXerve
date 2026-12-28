@@ -2,7 +2,7 @@
 private to its account, one service per process, coarse clocks for its guests, a
 worker's memory and resource table counted in total, canonical NaNs and
 the list of WebAssembly features (docs/security.md), and invocations that
-give up the store while they wait. Each entry names the
+give up the store while they wait and extend the chain in place. Each entry names the
 file, the text there, and the text that plants the bug, and each check
 ends well only if a test finds it."""
 
@@ -127,6 +127,16 @@ PLANTS = {
             "} else { invocation.run(permit).await } } => answer,\n",
         )
     ],
+    # An invocation starts a chain in place of its own, so a chain through
+    # callables escapes the bounds of a chain of calls.
+    "invoke-resets-the-path": [
+        (
+            RUNTIME + "mesh/invoke.rs",
+            "let path = crate::host::in_place_path();",
+            f"let path = if {on('invoke-resets-the-path')} {{ Vec::new() }} "
+            "else { crate::host::in_place_path() };",
+        )
+    ],
     "resource-table-unbounded": [
         (
             RUNTIME + "host/renew.rs",
@@ -167,6 +177,10 @@ CHECKS = {
     "invoke-holds-the-store": "crates/noxerve-check/calls-guest.sh " + FAILS
     + "-p noxerve-runtime --lib host::tests::calls::laws::"
     "a_callable_that_calls_back_into_its_invoker_runs_while_its_invoker_waits "
+    "-- --ignored --exact",
+    "invoke-resets-the-path": "crates/noxerve-check/calls-guest.sh " + FAILS
+    + "-p noxerve-runtime --lib host::tests::calls::laws::"
+    "a_chain_through_invocations_deeper_than_its_bound_is_refused "
     "-- --ignored --exact",
     "resource-table-unbounded": FAILS + "-p noxerve-runtime --lib "
     "host::isolation::tests::callables_past_the_resource_cap_are_given_all_or_none -- --exact",

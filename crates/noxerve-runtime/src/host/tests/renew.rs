@@ -55,6 +55,7 @@ async fn a_callable_of_an_instance_that_ended_reaches_nothing_of_the_next() {
         pedigree,
         deadline: mesh.driver.deadline(std::time::Duration::from_secs(60)),
         reads: true,
+        path: Vec::new(),
         reply,
     };
     w.one(crate::host::Work::Job(invoke)).await.unwrap();

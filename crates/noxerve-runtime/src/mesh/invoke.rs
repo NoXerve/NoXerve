@@ -105,6 +105,9 @@ impl Mesh {
         reads: bool,
     ) -> Answer {
         let _running = self.in_flight.enter();
+        // An invocation from a call in place on this worker is a step of
+        // that call's chain, as a call it makes is.
+        let path = crate::host::in_place_path();
         let (reply, answer) = oneshot::channel();
         self.jobs
             .send(Job::Invoke {
@@ -115,6 +118,7 @@ impl Mesh {
                 pedigree,
                 deadline,
                 reads,
+                path,
                 reply,
             })
             .map_err(|_| Failure::new(FailureKind::Unavailable, "the worker stopped"))?;

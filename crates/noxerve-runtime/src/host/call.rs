@@ -272,6 +272,9 @@ struct Invocation {
     parent: Option<crate::pedigree::Pedigree>,
     deadline: Deadline,
     reads: bool,
+    /// The path of the call that makes it, which the invocation extends
+    /// when the callable runs on this worker.
+    path: Vec<String>,
 }
 
 impl Invocation {
@@ -286,8 +289,10 @@ impl Invocation {
             parent,
             deadline,
             reads,
+            path,
         } = self;
-        let answer = (mesh.invoke(&target, args, handles, parent, deadline, reads)).await;
+        let invoked = mesh.invoke(&target, args, handles, parent, deadline, reads);
+        let answer = with_path(path, invoked).await;
         drop(permit);
         answer
     }
@@ -321,6 +326,7 @@ impl WorkerState {
             parent: context.pedigree,
             deadline,
             reads: context.reads,
+            path: context.path,
         }))
     }
 }

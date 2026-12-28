@@ -12,6 +12,14 @@
 //! parameters and the `.await` after an invocation are new, and no type
 //! needs naming.
 //!
+//! So two runs of one closure, or a closure and the call that invoked it,
+//! may run at the same time in one worker, each going on while the other
+//! waits. A closure that captures an `Rc<RefCell<_>>` and holds a mutable
+//! borrow of it across an `.await` panics when another run borrows it,
+//! and the panic traps the instance. Keep what runs share in NoXerve
+//! state, or borrow it only between awaits, as rule 5 of the SDK's design
+//! for many calls at once in one worker says.
+//!
 //! ```ignore
 //! // Before, a closure that could not wait, and an invocation that held
 //! // the worker until it returned.

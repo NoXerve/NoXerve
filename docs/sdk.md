@@ -406,7 +406,9 @@ fn greeter() -> noxerve::Callable {
 }
 ```
 
-Before, the same closure was written `callables::new(|_args| { ... })` and could not wait, and `self.invoke(&callable, args)` returned at once. Now `callables::new(async |_args| { ... })` registers it, and `self.invoke(&callable, args).await` calls it. Nothing else changes, and no type needs naming.
+Before, the same closure was written `callables::new(|_args| { ... })` and could not wait, and `self.invoke(&callable, args)` returned at once. Now `callables::new(async |_args| { ... })` registers it, and `self.invoke(&callable, args).await` calls it. Nothing else changes in how it is written, and no type needs naming.
+
+What changes is when it runs. Two runs of one closure, or a closure and the call that invoked it, may now run at the same time in one worker, each going on while the other waits. A closure that captures an `Rc<RefCell<_>>` and holds a mutable borrow of it across an `.await` panics when another run borrows it, and the panic traps the instance. Keep what runs share in NoXerve state, or borrow it only between awaits. Rule 5 of [many calls at once in one worker](sdk-next.md#many-calls-at-once-in-one-worker) says why.
 
 A closure may register more callables. A callable lives only as long as the worker that created it.
 

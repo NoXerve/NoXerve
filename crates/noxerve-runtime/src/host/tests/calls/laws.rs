@@ -2,9 +2,10 @@
 //! streams and `start`. A callable runs under the law of the call that
 //! made it, `start` included, on whichever worker invokes it, and one that
 //! calls back into the worker that invoked it runs while that worker
-//! waits. A file stream kept from a call that changed something writes
-//! nothing in a call that reads, even while that call waits, and `start`
-//! reads.
+//! waits. An invocation is a step of the chain of calls in place, which is
+//! refused when it comes back to its path or goes too deep. A file stream
+//! kept from a call that changed something writes nothing in a call that
+//! reads, even while that call waits, and `start` reads.
 //!
 //! The tests run when `NOXERVE_CALLS_GUEST` names the guest.
 
@@ -95,24 +96,75 @@ async fn a_callable_that_calls_back_into_its_invoker_runs_while_its_invoker_wait
             Value::Text(format!("closure-{case}")),
             Value::Bytes(to_b.clone()),
         ];
-        let began = tokio::time::Instant::now();
         let ran = applied(call(a, "probe.lend-routed", args).await);
         assert!(ran.contains("text:ran"), "{case}: {ran}");
-        assert!(
-            began.elapsed() < crate::mesh::CALL_DEADLINE / 2,
-            "{case}: {:?}",
-            began.elapsed()
-        );
+        // `charge` ran on `b` while `apply-changing` waited on the
+        // callable, which the order of the notes shows.
         let seen = park.seen.lock().unwrap();
-        let note = format!("charge:closure-{case}");
-        let on = seen.notes.iter().find(|(_, n)| *n == note);
-        assert_eq!(
-            on.map(|(w, _)| *w),
-            Some(b.id()),
+        let at = |note: String| {
+            let found = seen.notes.iter().position(|(_, n)| *n == note);
+            found.unwrap_or_else(|| panic!("{case}: no {note} in {:?}", seen.notes))
+        };
+        let waiting = at(format!("apply:waiting:closure-{case}"));
+        let charged = at(format!("charge:closure-{case}"));
+        let answered = at(format!("apply:answered:closure-{case}"));
+        assert!(
+            waiting < charged && charged < answered,
             "{case}: {:?}",
             seen.notes
         );
+        assert_eq!(seen.notes[charged].0, b.id(), "{case}: {:?}", seen.notes);
     }
+}
+
+/// The text a guest function of a `result<string, string>` gives.
+fn text_answer(answer: Result<Value, Failure>) -> Result<String, String> {
+    let Value::Map(m) = answer.expect("the guest's function answers") else {
+        panic!("a result is a map");
+    };
+    match (m.get("ok"), m.get("err")) {
+        (Some(Value::Text(t)), None) => Ok(t.clone()),
+        (None, Some(Value::Text(e))) => Err(e.clone()),
+        other => panic!("not a result of text: {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the calls guest, named by NOXERVE_CALLS_GUEST"]
+async fn an_invocation_that_comes_back_to_its_chain_is_a_cycle() {
+    let park = Arc::new(Park::default());
+    let dir = tempfile::tempdir().unwrap();
+    let workers = group(&host(&park), dir.path(), 2).await;
+    let a = &workers[0];
+    // `recur` invokes its own callable, which calls `recur` in place
+    // again. An invocation is a step of the chain of calls in place, so
+    // that call comes back to a function on its path, and is refused.
+    let args = vec![Value::Bytes(key_of(&workers, a.id()))];
+    let refused = text_answer(call(a, "probe.recur", args).await).unwrap_err();
+    assert!(
+        refused.contains("Cycle") && refused.contains("probe.recur"),
+        "{refused}"
+    );
+    assert!(refused.contains("callables.invoke:"), "{refused}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the calls guest, named by NOXERVE_CALLS_GUEST"]
+async fn a_chain_through_invocations_deeper_than_its_bound_is_refused() {
+    let park = Arc::new(Park::default());
+    let dir = tempfile::tempdir().unwrap();
+    let workers = group(&host(&park), dir.path(), 2).await;
+    let a = &workers[0];
+    // `deepen` and the invocations of its callables are steps of one chain
+    // in place: `deepen` itself, then one invocation for each step from 0
+    // to `hops`. Fifteen of them make a chain of 16, the bound.
+    let deepest = text_answer(call(a, "probe.deepen", vec![Value::Int(14)]).await);
+    assert_eq!(deepest.as_deref(), Ok("text:bottom"), "{deepest:?}");
+    let refused = text_answer(call(a, "probe.deepen", vec![Value::Int(15)]).await).unwrap_err();
+    assert!(
+        refused.contains("Refused") && refused.contains("at most 16 deep"),
+        "{refused}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -94,7 +94,7 @@ mod groups;
 mod path;
 
 pub(super) use path::with_path;
-pub(crate) use path::{chain, in_place_path};
+pub(crate) use path::{chain, in_place_path, invocation};
 
 pub(crate) use groups::{Cancel, Context, Groups, Hook, Lends, Lent, Stuck};
 
@@ -179,6 +179,19 @@ fn root_of(job: &Job) -> Option<Root> {
     match job {
         Job::Call { pedigree, .. } => pedigree.map(|p| p.root),
         Job::Invoke { pedigree, .. } => Some(pedigree.root),
+        Job::Count(..) | Job::Closed(_) => None,
+    }
+}
+
+/// The refusal of a call or an invocation that would come back to a
+/// function or a callable on the path of the chain in place that made it,
+/// or make that chain deeper than [`DEPTH`](path::DEPTH). An invocation is
+/// a step of the chain as a call is, so a chain that goes through
+/// callables is bounded as one of calls is.
+fn refusal(job: &Job) -> Option<Failure> {
+    match job {
+        Job::Call { function, path, .. } => chain(path, function).err(),
+        Job::Invoke { local_id, path, .. } => chain(path, &invocation(*local_id)).err(),
         Job::Count(..) | Job::Closed(_) => None,
     }
 }
@@ -534,6 +547,7 @@ impl Hosted {
         let exports = Exports {
             instance: self.instance,
             manifest: &self.manifest,
+            callables: self.callables,
         };
         let inbox = &mut self.inbox;
         let backlog = &mut self.backlog;
@@ -645,9 +659,7 @@ impl Hosted {
                         }
                         Step::Work(Work::Hold(told)) => news.push_back(told),
                         Step::Work(Work::Job(job)) => {
-                            if let Job::Call { function, path, .. } = &job
-                                && let Err(refusal) = chain(path, function)
-                            {
+                            if let Some(refusal) = refusal(&job) {
                                 answer(job, refusal);
                                 continue;
                             }
@@ -679,6 +691,7 @@ impl Hosted {
         let exports = Exports {
             instance: self.instance,
             manifest: &self.manifest,
+            callables: self.callables,
         };
         self.store
             .run_concurrent(async move |acc| {
@@ -703,6 +716,7 @@ impl Hosted {
         let exports = Exports {
             instance: self.instance,
             manifest: &self.manifest,
+            callables: self.callables,
         };
         self.store
             .run_concurrent(async move |acc| exports.work(acc, work).await)
@@ -820,9 +834,12 @@ impl Exports<'_> {
                 pedigree,
                 deadline,
                 reads,
+                path,
                 reply,
             } => {
                 let invoker = super::isolation::account_of(None, peer);
+                let mut path = path;
+                path.push(invocation(local_id));
                 // The closure runs under the law of the call that minted
                 // it, and a call that reads invokes only one minted so.
                 let minted = super::renew::reads_of(local_id);
@@ -839,7 +856,7 @@ impl Exports<'_> {
                     caller: None,
                     pedigree: Some(pedigree),
                     deadline: Some(deadline),
-                    path: Vec::new(),
+                    path,
                     cancel,
                     reads: minted,
                 };
@@ -970,10 +987,8 @@ impl Exports<'_> {
             gone
         });
         if gone {
-            let free = acc.with(|mut a| {
-                let callables = self.callables(&mut a);
-                self.typed::<(u64,), ()>(&mut a, callables, "drop")
-            })?;
+            let free =
+                acc.with(|mut a| self.typed::<(u64,), ()>(&mut a, self.callables, "drop"))?;
             free.call_concurrent(acc, (local_id,)).await?;
         }
         Ok(())

@@ -294,6 +294,13 @@ impl WorkerState {
         self.groups.lock().expect("groups lock").level_two
     }
 
+    /// Serves the component as one of API level 2 if `level_two`, and of
+    /// level 1 otherwise, for a test of the imports of one level.
+    #[cfg(test)]
+    pub(in crate::host) fn set_level_two(&self, level_two: bool) {
+        self.groups.lock().expect("groups lock").level_two = level_two;
+    }
+
     /// Whether the call the component runs now is cancelled, or the worker
     /// told to stop, as [`cancelled`](Self::cancelled) ends then.
     pub(in crate::host) fn is_cancelled(&self) -> bool {

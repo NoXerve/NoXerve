@@ -634,7 +634,7 @@ async fn calls_with_noxdatatype_values() {
 }
 
 #[tokio::test]
-async fn own_callables_are_handed_back_to_the_sdk() {
+async fn own_callables_are_handed_back_to_a_component_of_level_one() {
     if crate::testdata::skip() {
         return;
     }
@@ -648,9 +648,22 @@ async fn own_callables_are_handed_back_to_the_sdk() {
         callables: vec![],
     };
 
-    // The worker calls a handle to its own callable 5 through level 1's
-    // import, which holds the store. The host cannot enter the worker
+    // A component of level 2 invokes its own callables through
+    // `call.invoke`, and level 1's import refuses it one of its own.
+    let own = types::HostCallable::new(state, 5).await.unwrap();
+    let answer = types::HostCallable::call(state, own, empty())
+        .await
+        .unwrap();
+    assert!(
+        matches!(&answer, Err(WitError::Invalid(m))
+            if m.starts_with(super::guest::OWN_AT_LEVEL_TWO) && m.contains("call.invoke")),
+        "{answer:?}"
+    );
+
+    // A component of level 1 calls a handle to its own callable 5 through
+    // that import, which holds the store. The host cannot enter the worker
     // again, so it tells the component to run it.
+    state.set_level_two(false);
     let own = types::HostCallable::new(state, 5).await.unwrap();
     let answer = types::HostCallable::call(state, own, empty())
         .await

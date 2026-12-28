@@ -114,7 +114,9 @@ async fn a_read_only_call_cannot_write() {
     // A callable runs under the law of the call that minted it, which its
     // id carries. One minted in a call that changes something is refused,
     // even the component's own, and one minted here, in a call that reads,
-    // is not, since the host hands it to the SDK, which runs it in place.
+    // is not, since the host hands it to a component of level 1, which
+    // runs it in place.
+    s.set_level_two(false);
     s.set_outside(tasks::Context::default());
     let own = types::HostCallable::new(s, 5).await.unwrap();
     s.set_outside(tasks::Context {
@@ -133,8 +135,8 @@ async fn a_read_only_call_cannot_write() {
         matches!(&r, Err(WitError::Invalid(m)) if m.starts_with(OWN_CALLABLE)),
         "{r:?}"
     );
-    // The SDK would run it in place, under the law of the call that runs
-    // then, so in a call that changes something the host does not hand it
+    // The component would run it in place, under the law of the call that
+    // runs then, so in a call that changes something the host does not hand it
     // over. Another worker would run it as a call that reads.
     s.set_outside(tasks::Context {
         path: vec!["greet.remember".into()],
@@ -149,6 +151,7 @@ async fn a_read_only_call_cannot_write() {
             && m.contains("minted in a call that reads")),
         "{r:?}"
     );
+    s.set_level_two(true);
     s.set_outside(tasks::Context {
         path: vec!["greet.relay".into()],
         reads: true,

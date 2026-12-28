@@ -6,8 +6,8 @@ use noxerve_pkg::{Law, Manifest};
 use wasmtime::AsContextMut;
 use wasmtime::component::types::ComponentItem;
 use wasmtime::component::{
-    Accessor, ComponentNamedList, Func, Instance, Lift, Lower, Resource, ResourceAny, ResourceType,
-    Type, TypedFunc, Val,
+    Accessor, Component, ComponentNamedList, Func, Instance, Lift, Lower, Resource, ResourceAny,
+    ResourceType, Type, TypedFunc, Val,
 };
 
 use super::bindings::platform::values::Value as WitValue;
@@ -18,6 +18,16 @@ use super::{
 use crate::callables::Handle;
 use crate::effects::EffectKey;
 use crate::wire::{Failure, FailureKind};
+
+/// The `callables` export `component` has, level 2's or level 1's. A worker
+/// looks it up once, since every instance of its component has the same.
+pub(super) fn callables_of(component: &Component) -> &'static str {
+    if component.get_export_index(None, CALLABLES[0]).is_some() {
+        CALLABLES[0]
+    } else {
+        CALLABLES[1]
+    }
+}
 
 /// A failure to give the guest a value. A full resource table means a busy
 /// worker, and any other failure stays as it is.
@@ -47,6 +57,8 @@ const CALLABLES: [&str; 2] = [
 pub(super) struct Exports<'a> {
     pub(super) instance: Instance,
     pub(super) manifest: &'a Manifest,
+    /// The `callables` export of the component ([`callables_of`]).
+    pub(super) callables: &'static str,
 }
 
 impl Hosted {
@@ -88,6 +100,7 @@ impl Hosted {
         let exports = Exports {
             instance: self.instance,
             manifest: &self.manifest,
+            callables: self.callables,
         };
         let invoked = self
             .store
@@ -248,6 +261,7 @@ impl Hosted {
         let exports = Exports {
             instance: self.instance,
             manifest: &self.manifest,
+            callables: self.callables,
         };
         let args = args.to_vec();
         self.store
@@ -277,6 +291,7 @@ impl Hosted {
         let exports = Exports {
             instance: self.instance,
             manifest: &self.manifest,
+            callables: self.callables,
         };
         let args = args.to_vec();
         let context = Context {
@@ -337,6 +352,7 @@ impl Hosted {
         let exports = Exports {
             instance: self.instance,
             manifest: &self.manifest,
+            callables: self.callables,
         };
         exports.func(&mut self.store, function)
     }
@@ -345,6 +361,7 @@ impl Hosted {
         let exports = Exports {
             instance: self.instance,
             manifest: &self.manifest,
+            callables: self.callables,
         };
         exports.resolve(function)
     }
@@ -589,18 +606,6 @@ impl Exports<'_> {
         })
     }
 
-    /// The `callables` export the component has, level 2's or level 1's.
-    pub(super) fn callables(self, mut store: impl AsContextMut) -> &'static str {
-        let level_two = (self.instance)
-            .get_export_index(&mut store, None, CALLABLES[0])
-            .is_some();
-        if level_two {
-            CALLABLES[0]
-        } else {
-            CALLABLES[1]
-        }
-    }
-
     /// Invokes the worker's callable `local_id` with `args`, for
     /// `context`. At level 2 the invocation is a task of its own, which
     /// gives up the store whenever it waits.
@@ -623,8 +628,7 @@ impl Exports<'_> {
         let Some(local_id) = super::renew::local_of(generation, local_id) else {
             return Ok(Err(Failure::new(FailureKind::NotFound, super::renew::GONE)));
         };
-        let callables = acc.with(|mut a| self.callables(&mut a));
-        if callables == CALLABLES[0] {
+        if self.callables == CALLABLES[0] {
             self.invoke_async(acc, local_id, args, handles, context)
                 .await
         } else {

@@ -33,6 +33,13 @@ const CHARGER: u64 = 1;
 /// the key `lend-routed` was given.
 const ROUTED: u64 = 2;
 
+/// The id of the guest's callable that calls `recur` again.
+const RECUR: u64 = 3;
+
+/// The id of the guest's callable for step 0 of `deepen`. Step `n` has the
+/// id `DEEP + n`.
+const DEEP: u64 = 100;
+
 thread_local! {
     /// The file `keep` keeps open, for later calls to write to.
     static KEPT: RefCell<Option<std::fs::File>> = const { RefCell::new(None) };
@@ -40,6 +47,10 @@ thread_local! {
     static STARTED: RefCell<Option<Callable>> = const { RefCell::new(None) };
     /// The key `ROUTED` calls `charge` by.
     static CHARGE_KEY: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    /// The key `RECUR` calls `recur` by.
+    static RECUR_KEY: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    /// The step at which `deepen`'s callables answer.
+    static HOPS: RefCell<u64> = const { RefCell::new(0) };
 }
 
 /// Makes the guest's callable in the call that runs now, and calls
@@ -65,7 +76,18 @@ async fn lend_this(
 /// Invokes `c` with the arguments of `charge(order)`, through the async
 /// import, which gives up the instance while the callable runs.
 async fn apply_to(c: Callable, order: String) -> Result<String, String> {
-    call::invoke(&c, args(vec![vec![text(&order)]]), None)
+    park::note(&format!("apply:waiting:{order}"));
+    let answer = call::invoke(&c, args(vec![vec![text(&order)]]), None).await;
+    park::note(&format!("apply:answered:{order}"));
+    answer
+        .map(|_| "ran".to_string())
+        .map_err(|e| format!("{e:?}"))
+}
+
+/// Invokes this guest's callable `id` with no arguments, and gives `ran`
+/// or the failure.
+async fn invoke_own(id: u64) -> Result<String, String> {
+    call::invoke(&Callable::new(id), args(Vec::new()), None)
         .await
         .map(|_| "ran".to_string())
         .map_err(|e| format!("{e:?}"))
@@ -458,6 +480,20 @@ impl probe::Guest for Guest {
         lend_this(callable, key, target, order).await
     }
 
+    async fn recur(key: Vec<u8>) -> Result<String, String> {
+        RECUR_KEY.with(|k| *k.borrow_mut() = key);
+        invoke_own(RECUR).await
+    }
+
+    async fn deepen(hops: u32) -> Result<String, String> {
+        HOPS.with(|h| *h.borrow_mut() = u64::from(hops));
+        let answer = call::invoke(&Callable::new(DEEP), args(Vec::new()), None).await;
+        match answer {
+            Ok(v) => Ok(describe(&v).join(" ")),
+            Err(e) => Err(format!("{e:?}")),
+        }
+    }
+
     async fn keep(tag: String) -> Result<String, String> {
         let file = std::fs::OpenOptions::new()
             .create(true)
@@ -549,6 +585,16 @@ impl callables::Guest for Guest {
         let route = match local_id {
             CHARGER => Route::Any,
             ROUTED => Route::Key(CHARGE_KEY.with(|k| k.borrow().clone())),
+            RECUR => {
+                let key = RECUR_KEY.with(|k| k.borrow().clone());
+                let again = self::args(vec![bytes(&key)]);
+                return call::call(Route::Key(key), "probe.recur".into(), again, None).await;
+            }
+            step if step >= DEEP && step - DEEP < HOPS.with(|h| *h.borrow()) => {
+                let next = Callable::new(step + 1);
+                return call::invoke(&next, args, None).await;
+            }
+            step if step >= DEEP => return Ok(value(vec![text("bottom")])),
             _ => return Err(Failure::NotFound(format!("no callable {local_id}"))),
         };
         call::call(route, "probe.charge".into(), args, None).await

@@ -20,6 +20,11 @@ use crate::spaces::wasi::SpacesView;
 use crate::wire::Stored;
 use crate::wire::{Failure, FailureKind};
 
+/// How the `invalid` error begins that refuses a component of level 2
+/// that calls one of its own callables through level 1's `callable.call`.
+pub(super) const OWN_AT_LEVEL_TWO: &str = "this callable belongs to the calling worker, which \
+                                           level 1's `callable.call` cannot enter again";
+
 impl WasiView for WorkerState {
     fn ctx(&mut self) -> WasiCtxView<'_> {
         WasiCtxView {
@@ -151,10 +156,18 @@ impl types::HostCallable for WorkerState {
                 ));
                 return Ok(Err(refusal.into()));
             }
-            // The SDK runs its own closure in place, under the law of the
-            // call that runs now, so one minted in a call that reads may
-            // not run so inside a call that changes something. Every other
-            // worker runs it as a call that reads.
+            // A component of level 2 invokes its own callables through
+            // `call.invoke`, which gives up the store while it waits, and
+            // this import, which holds it, cannot run them.
+            if self.level_two() {
+                return Ok(Err(WitError::Invalid(format!(
+                    "{OWN_AT_LEVEL_TWO}; invoke it with `call.invoke`"
+                ))));
+            }
+            // A component of level 1 runs its own closure in place, under
+            // the law of the call that runs now, so one minted in a call
+            // that reads may not run so inside a call that changes
+            // something. Every other worker runs it as a call that reads.
             if minted && !reads {
                 let function = self.context().path.last().cloned().unwrap_or_default();
                 return Ok(Err(WitError::Invalid(format!(
@@ -162,7 +175,7 @@ impl types::HostCallable for WorkerState {
                      that reads, so its own worker runs it only in a call that reads"
                 ))));
             }
-            // The SDK runs its own closure when it sees this answer.
+            // The component runs its own closure when it sees this answer.
             return Ok(Err(WitError::Invalid(if handles.is_empty() {
                 format!("{OWN_CALLABLE}{local_id}")
             } else {
@@ -178,8 +191,10 @@ impl types::HostCallable for WorkerState {
             Err(e) => return Ok(Err(e)),
         };
         let cancelled = self.cancelled_at_level_two();
-        let pedigree = self.context().pedigree;
-        let invoked = (self.mesh).invoke(&target, value, handles, pedigree, deadline, reads);
+        let context = self.context();
+        let invoked =
+            (self.mesh).invoke(&target, value, handles, context.pedigree, deadline, reads);
+        let invoked = super::tasks::with_path(context.path, invoked);
         let answer = tokio::select! {
             answer = invoked => answer,
             () = cancelled => Err(cancelled_call()),

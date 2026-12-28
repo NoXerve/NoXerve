@@ -1,11 +1,18 @@
-//! The path of a call in place: the functions of the chain of calls it
-//! ends on this worker, which a call that would come back to one of them,
-//! or go too deep, is refused by.
+//! The path of a call in place: the functions and the callables of the
+//! chain of calls and invocations it ends on this worker, which a call or
+//! an invocation that would come back to one of them, or go too deep, is
+//! refused by. An invocation is one more step of the chain, as a call is.
 
 use crate::wire::Failure;
 
-/// How deep a chain of calls in place may be, in functions.
+/// How deep a chain of calls in place may be, in functions and
+/// invocations.
 pub(crate) const DEPTH: usize = 16;
+
+/// How the path names an invocation of the callable `local_id`.
+pub(crate) fn invocation(local_id: u64) -> String {
+    format!("callables.invoke:{local_id}")
+}
 
 tokio::task_local! {
     /// The path of the call whose calls the current task sends, which a
@@ -35,7 +42,7 @@ pub(crate) fn chain(path: &[String], function: &str) -> Result<Vec<String>, Fail
     }
     if path.len() >= DEPTH {
         return Err(Failure::refused(format!(
-            "a chain of calls in place is at most {DEPTH} deep"
+            "a chain of calls and invocations in place is at most {DEPTH} deep"
         )));
     }
     Ok(next)
@@ -60,6 +67,23 @@ mod tests {
             chain(&path(&["p.f"]), "p.g").unwrap(),
             path(&["p.f", "p.g"])
         );
+    }
+
+    #[test]
+    fn an_invocation_is_a_step_of_the_chain_as_a_call_is() {
+        let refused = chain(&path(&["p.f", &invocation(5)]), "p.f").unwrap_err();
+        assert!(matches!(refused.local, Some(crate::wire::Local::Cycle(_))));
+        let refused = chain(&path(&["p.f", &invocation(5), "p.g"]), &invocation(5));
+        assert!(matches!(
+            refused.unwrap_err().local,
+            Some(crate::wire::Local::Cycle(_))
+        ));
+        let deep: Vec<String> = (0..DEPTH as u64).map(invocation).collect();
+        let refused = chain(&deep, "p.last").unwrap_err();
+        assert!(matches!(
+            refused.local,
+            Some(crate::wire::Local::Refused(_))
+        ));
     }
 
     #[test]

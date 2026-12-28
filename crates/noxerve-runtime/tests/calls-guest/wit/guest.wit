@@ -110,7 +110,8 @@ interface probe {
     lend-reading: async func(key: list<u8>, target: string, order: string) -> result<list<string>, string>;
     /// Law: read-only. Invokes `c` with the arguments of `charge(order)`,
     /// through level 2's async `call.invoke`, and gives `ran` or the
-    /// failure.
+    /// failure. Notes `apply:waiting:<order>` before it invokes `c`, and
+    /// `apply:answered:<order>` once `c` answers.
     apply: async func(c: callable, order: string) -> result<string, string>;
     /// Law: idempotent. As `apply`, from a call that changes something.
     apply-changing: async func(c: callable, order: string) -> result<string, string>;
@@ -123,6 +124,13 @@ interface probe {
     /// Law: idempotent. As `lend`, with the callable `lifecycle.start`
     /// made, which it then no longer keeps.
     lend-started: async func(key: list<u8>, target: string, order: string) -> result<list<string>, string>;
+    /// Law: idempotent. Invokes this guest's callable, which calls
+    /// `recur(key)` on the worker for `key`, and gives `ran` or the failure.
+    recur: async func(key: list<u8>) -> result<string, string>;
+    /// Law: idempotent. Invokes this guest's callable for step 0, whose
+    /// step `n` invokes the one for step `n + 1`, a callable of its own,
+    /// until step `hops`, which answers. Gives `bottom` or the failure.
+    deepen: async func(hops: u32) -> result<string, string>;
     /// Law: once. Opens `/data/kept` to append, keeps it, writes `a`,
     /// waits until the test releases `tag`, writes `c`, and gives what the
     /// file holds.
