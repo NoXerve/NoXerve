@@ -151,19 +151,22 @@ async fn a_dial_that_hangs_holds_up_no_path_a_worker_holds() {
 }
 
 /// Calls S to D, whose dial hangs, with R between them as the relay, and
-/// gives each relayed open S began beside the dial for it, as the round
-/// of membership of the call and that in which the open began. The call
-/// ends by relay within the round after its own: a wait past that panics,
-/// counted in S's rounds, so a relay that never starts fails the test
-/// rather than holding it up. A link S opened for its catch-up counts for
-/// nothing.
-async fn call_past_a_hung_dial(s: &Member, d: &Member) -> Vec<(u64, u64)> {
-    if let Some(early) = pooled(s, d) {
-        early.conn.close().await;
-        early.gone().await;
-    }
+/// gives each relayed open S began beside a dial to D, as the round of
+/// membership of its call and that in which the open began: from the
+/// start, or, if `afresh`, only those after the link S held to D closed.
+/// The call ends by relay within the round after its own: a wait past
+/// that panics, counted in S's rounds, so a relay that never starts fails
+/// the test rather than holding it up.
+async fn call_past_a_hung_dial(s: &Member, d: &Member, afresh: bool) -> Vec<(u64, u64)> {
     let (mesh, to) = (s.worker.mesh(), d.worker.id());
-    let before = mesh.begun_beside(to).len();
+    let mut before = 0;
+    if afresh {
+        if let Some(early) = pooled(s, d) {
+            early.conn.close().await;
+            early.gone().await;
+        }
+        before = mesh.begun_beside(to).len();
+    }
     let mut rounds = mesh.rounds();
     let called = *rounds.borrow_and_update();
     let call = whoami(s, d);
@@ -182,15 +185,18 @@ async fn call_past_a_hung_dial(s: &Member, d: &Member) -> Vec<(u64, u64)> {
     let link = pooled(s, d).expect("a pooled link to d");
     assert!(link.relayed, "the hung dial opened a link");
     let begun = mesh.begun_beside(to).split_off(before);
-    assert!(!begun.is_empty(), "no relayed open began beside the dial");
+    assert!(!begun.is_empty(), "no relayed open began beside a dial");
     begun
 }
 
 /// S's dial to D hangs, and D is in S's reach, as S hears R, which hears
 /// D. D's streams pass through no relay, so every relayed link between the
-/// two is one S opened, and D's own catch-up waits for it. The relayed open beside the dial waits for the end of a round of
-/// membership after the call, and no longer: a dial that opens within a
-/// round never races, and one that hangs gives way one round later.
+/// two is one S opened, and D's own catch-up waits for it. A relayed open
+/// beside a dial waits for the end of a round of membership after its
+/// call, and no longer: a dial that opens within a round never races, and
+/// one that hangs gives way one round later. So every relayed open S
+/// begins beside a dial to D, for its catch-up or for the call, begins in
+/// the round after its call's.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hung_dial_to_a_member_in_reach_gives_way_to_a_relay_a_round_after_the_call() {
     let [ks, kr, kd] = keys();
@@ -200,11 +206,10 @@ async fn a_hung_dial_to_a_member_in_reach_gives_way_to_a_relay_a_round_after_the
     let s = start(ks, Some(&r.worker)).await;
     let d = start(kd, Some(&r.worker)).await;
     all_see(&[&s, &r, &d]).await;
-    settled(&s).await;
     let (mesh, to) = (s.worker.mesh(), d.worker.id());
     assert_eq!(mesh.with_membership(|m| m.is_out_of_reach(to)), Some(false));
 
-    for (called, began) in call_past_a_hung_dial(&s, &d).await {
+    for (called, began) in call_past_a_hung_dial(&s, &d, false).await {
         assert_eq!(
             began,
             called + 1,
@@ -237,7 +242,7 @@ async fn a_hung_dial_to_a_member_out_of_reach_gives_way_to_a_relay_at_once() {
     })
     .await;
 
-    for (called, began) in call_past_a_hung_dial(&s, &d).await {
+    for (called, began) in call_past_a_hung_dial(&s, &d, true).await {
         assert_eq!(
             began, called,
             "a relayed open began in round {began} for a call in {called}"
