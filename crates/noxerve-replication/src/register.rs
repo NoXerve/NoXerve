@@ -1395,14 +1395,15 @@ pub struct Operation<V> {
     /// The workers that a growth adds and that answered its look with a
     /// state: all they answered before is known to them.
     ready: BTreeSet<WorkerId>,
-    /// Those of them that answered that they do not know their state yet.
+    /// Those of them, and of the old set, that answered that they do not
+    /// know their state yet.
     unready: BTreeSet<WorkerId>,
     /// Those of them that the caller said cannot answer: out of its view or
     /// its reach.
     away: BTreeSet<WorkerId>,
-    /// Too few of the new set can be ready for a write quorum: enough of
-    /// the workers it adds said that they do not know their state, or are
-    /// away.
+    /// Too few of the new set can be ready for a write quorum, or of the
+    /// old set for a read quorum: enough of them said that they do not
+    /// know their state, or are away.
     held_up: bool,
     /// The set a growth grows from, once it installs.
     grew_from: Vec<WorkerId>,
@@ -1634,13 +1635,18 @@ impl<V: Clone + PartialEq> Operation<V> {
         self.hold_up_if_short();
     }
 
-    /// Holds a growth up once too few of its new set can be ready.
+    /// Holds a growth up once too few of its new set can be ready, or too
+    /// few of its old set can answer its look: those that said that they
+    /// do not know their state hold nothing yet.
     fn hold_up_if_short(&mut self) {
         if let Kind::Grow { to } = &self.kind {
             let unable = self.unready.union(&self.away).count();
             let able = to.len() - unable;
             let enough = Quorum::majority(to.len()).is_ok_and(|q| able >= q.write());
-            self.held_up |= !enough;
+            let old = &self.config.replicas;
+            let lost = old.iter().filter(|w| self.unready.contains(w)).count();
+            let heard = Quorum::majority(old.len()).is_ok_and(|q| old.len() - lost >= q.read());
+            self.held_up |= !enough || !heard;
         }
     }
 
@@ -2111,7 +2117,9 @@ impl<V: Clone + PartialEq> Operation<V> {
     ) -> Outgoing<V> {
         let grown = !grew_from.is_empty();
         match (self.phase, answer) {
-            (Phase::Look, Answer::Recovering) if self.joins(from) => {
+            (Phase::Look, Answer::Recovering)
+                if self.joins(from) || self.config.replicas.binary_search(&from).is_ok() =>
+            {
                 self.unready.insert(from);
                 self.hold_up_if_short();
                 Vec::new()
