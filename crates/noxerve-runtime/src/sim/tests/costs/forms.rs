@@ -26,6 +26,8 @@ fn per_pairs(kinds: &BTreeMap<String, Sent>, pairs: u64) -> Json {
         "questions per 100 pairs": per("pins.query"),
         "answers per 100 pairs": per("pins.answer"),
         "lists per 100 pairs": per("pins.workers"),
+        "list bytes per pair": kinds.get("pins.workers").map_or(0, |s| s.bytes) as f64
+            / pairs.max(1) as f64,
     })
 }
 
@@ -157,10 +159,11 @@ impl Counted {
         let joiner = &workers.last().expect("the joiner").1;
         let pairs = joiner.mesh().pins(|p| p.asked_count()) as u64;
         let kinds = count.kinds();
-        let lists = kinds.get("pins.workers").map_or(0, |s| s.frames) as f64;
+        let lists = kinds.get("pins.workers").copied().unwrap_or_default();
         json!({
             "catch-up pairs": per_pairs(&kinds, pairs),
-            "lists": lists,
+            "lists": lists.frames as f64,
+            "list bytes": lists.bytes as f64,
         })
     }
 }

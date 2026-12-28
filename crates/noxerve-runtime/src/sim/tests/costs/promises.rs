@@ -28,6 +28,7 @@ const LOG: Bound = Grows("log n");
 /// Of what begins at three copies and doubles.
 const COPIES: Bound = Grows("log (n ÷ 3)");
 const LINEAR: Bound = Grows("n");
+const LEAVES: Bound = Grows("log (n ÷ 16)");
 
 const CRASH: &str = Loss::Crash.cost();
 const POWER: &str = Loss::Power.cost();
@@ -68,7 +69,8 @@ const AFTER: &str = "once the voters know that the holder is lost, each of the v
 const SYNCS: &str = "each write is a file of its own, synced with its directory";
 const ASKED: &str = "a worker that catches up asks each other once, and again only after a link to it closed: an answerer keeps the view its answer named, so a view that changed after is no reason to ask again";
 const ANSWERED: &str = "one answer to each question, and one push more where the answerer was catching up itself, which the asker cannot tell apart from a stall without the first";
-const FETCHED: &str = "about one fetch of lists for each answer whose lists differ from the asker's, one query and one reply, while every worker's lists still grow";
+const FETCHED: &str = "in a mass join views do not converge while the answers come, so about one answer in each pair names a view the asker fetches, and a fetch takes about log₂(n ÷ 16) + 1 exchanges over a tree that names a range of at most 16 workers whole";
+const FETCHED_BYTES: &str = "a fetch names the d workers by which the answerer's view and the asker's list differ, and in a mass join, views in flux, d is about 0.44 n (13 at 30 workers, 131 at 300), nearly all of them workers the answerer has not yet heard of, at about 34 bytes each";
 const VIA: &str = "a worker announces a new record of itself each time a new link ranks above one of the workers that it lists as links to it";
 const ASKS: &str = "a replica asks the other replicas for a blob's items as well as the writer, and each that has none yet answers that it misses them";
 const RECORDS: &str =
@@ -139,11 +141,12 @@ const PROMISES: &[Promise] = &[
     (FORMS, "catch-up pairs/questions per 100 pairs", AtMost(102), ASKED, None),
     (FORMS, "catch-up pairs/answers per 100 pairs", CONSTANT, ANSWERED, None),
     (FORMS, "catch-up pairs/answers per 100 pairs", AtMost(201), ANSWERED, None),
-    (FORMS, "catch-up pairs/lists per 100 pairs", CONSTANT, FETCHED, None),
-    (FORMS, "catch-up pairs/lists per 100 pairs", AtMost(210), FETCHED, None),
+    (FORMS, "catch-up pairs/lists per 100 pairs", LEAVES, FETCHED, None),
+    (FORMS, "catch-up pairs/list bytes per pair", LINEAR, FETCHED_BYTES, None),
     (JOINS, "catch-up pairs/questions per 100 pairs", AtMost(100), "the joiner asks each worker once", None),
     (JOINS, "catch-up pairs/answers per 100 pairs", AtMost(100), "every worker of a formed group answers in full, so none pushes", None),
     (JOINS, "lists", CONSTANT, "the workers of a formed group give one digest of each list, which the joiner fetches once if at all", None),
+    (JOINS, "list bytes", CONSTANT, "the workers of a formed group give one digest of each list, which the joiner fetches once if at all", None),
     (FORMS, "bytes", Grows("n log n"), "every worker learns the record of each other, passed on about log n times", Some(VIA)),
     (EFFECT_KEPT, "frames", CONSTANT, "only the worker that wrote it looks after it", None),
     (IDLE, "frames", AtMost(4), "one probe, one answer, half a digest, and at most one link opening in a round", None),
