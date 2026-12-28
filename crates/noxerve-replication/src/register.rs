@@ -1397,8 +1397,12 @@ pub struct Operation<V> {
     ready: BTreeSet<WorkerId>,
     /// Those of them that answered that they do not know their state yet.
     unready: BTreeSet<WorkerId>,
-    /// A round of looks passed without a write quorum of the new set ready,
-    /// or enough of them said that they are not.
+    /// Those of them that the caller said cannot answer: out of its view or
+    /// its reach.
+    away: BTreeSet<WorkerId>,
+    /// Too few of the new set can be ready for a write quorum: enough of
+    /// the workers it adds said that they do not know their state, or are
+    /// away.
     held_up: bool,
     /// The set a growth grows from, once it installs.
     grew_from: Vec<WorkerId>,
@@ -1451,6 +1455,7 @@ impl<V: Clone + PartialEq> Operation<V> {
             installed: None,
             ready: BTreeSet::new(),
             unready: BTreeSet::new(),
+            away: BTreeSet::new(),
             held_up: false,
             grew_from: Vec::new(),
             seal_to: Vec::new(),
@@ -1607,12 +1612,36 @@ impl<V: Clone + PartialEq> Operation<V> {
         self.phase == Phase::Wait
     }
 
-    /// Whether a growth waits for the workers of the new set: a round of
-    /// looks passed, and too few of them know their state to hold it. It has
-    /// changed nothing yet, so the old set serves the key as before, and the
-    /// growth may be dropped.
+    /// Whether a growth waits for the workers of the new set, too few of
+    /// which know their state or can answer to hold it. It has changed
+    /// nothing yet, so the old set serves the key as before, and the growth
+    /// may be dropped.
     pub fn is_held_up(&self) -> bool {
         self.held_up && self.phase == Phase::Look
+    }
+
+    /// Takes `away` for the workers that cannot answer now, out of the
+    /// caller's view or its reach: a growth that looks counts those it adds
+    /// as unable to hold the new set, as it does those that said that they
+    /// do not know their state. An event of the caller's view, not a round,
+    /// tells it so.
+    pub fn away(&mut self, away: impl IntoIterator<Item = WorkerId>) {
+        let joins: Vec<WorkerId> = away.into_iter().filter(|&w| self.joins(w)).collect();
+        if joins.is_empty() {
+            return;
+        }
+        self.away.extend(joins);
+        self.hold_up_if_short();
+    }
+
+    /// Holds a growth up once too few of its new set can be ready.
+    fn hold_up_if_short(&mut self) {
+        if let Kind::Grow { to } = &self.kind {
+            let unable = self.unready.union(&self.away).count();
+            let able = to.len() - unable;
+            let enough = Quorum::majority(to.len()).is_ok_and(|q| able >= q.write());
+            self.held_up |= !enough;
+        }
     }
 
     /// Ends a growth whose set is not a strict subset of the one it moves
@@ -1743,9 +1772,9 @@ impl<V: Clone + PartialEq> Operation<V> {
     /// an operation that waits for another proposer's round polls again,
     /// and goes on after [`PATIENCE`] polls that found it unresolved. An
     /// operation that replicas sent elsewhere no longer waits for those that
-    /// have not answered.
+    /// have not answered. A round holds no growth up: only answers and
+    /// [`away`](Self::away) do.
     pub fn tick(&mut self) -> Outgoing<V> {
-        self.held_up = self.phase == Phase::Look;
         self.blocked(true);
         if self.phase == Phase::Done {
             return Vec::new();
@@ -2084,11 +2113,7 @@ impl<V: Clone + PartialEq> Operation<V> {
         match (self.phase, answer) {
             (Phase::Look, Answer::Recovering) if self.joins(from) => {
                 self.unready.insert(from);
-                if let Kind::Grow { to } = &self.kind {
-                    let able = to.len() - self.unready.len();
-                    let enough = Quorum::majority(to.len()).is_ok_and(|q| able >= q.write());
-                    self.held_up |= !enough;
-                }
+                self.hold_up_if_short();
                 Vec::new()
             }
             (_, Answer::Recovering) => Vec::new(),

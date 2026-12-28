@@ -19,6 +19,17 @@ enum Held {
     Look,
 }
 
+/// How worker 2 leaves worker 1's view in [`Group::fence_out_of_view`].
+#[derive(Clone, Copy, Debug)]
+enum Gone {
+    /// It crashes, and membership finds it gone in its own time.
+    Crashes,
+    /// Its membership says goodbye at once, and nothing else of the worker
+    /// stops: a scripted change of worker 1's view, at a moment of the
+    /// test's choosing, that waits for no detection.
+    SaysGoodbye,
+}
+
 impl Group {
     /// Workers 1 and 2 use a key, which is then on the two of them, and
     /// worker 3 joins. With [`Held::Increment`], worker 1's last operation
@@ -30,7 +41,7 @@ impl Group {
     /// as it hands its keys over. Gives
     /// how the write failed, worker 2, and how far apart in time the write
     /// failed and worker 1 saw worker 2 leave.
-    async fn fence_out_of_view(self, held_back: Held) -> (Failure, WorkerId, Duration) {
+    async fn fence_out_of_view(self, held_back: Held, gone: Gone) -> (Failure, WorkerId, Duration) {
         let (world, seed) = (&self.world, self.seed);
         self.start_stored(1).await;
         self.start_stored(2).await;
@@ -91,8 +102,13 @@ impl Group {
         });
         self.until("the frame held is sent", || held.load(Ordering::Relaxed))
             .await;
-        drop(two);
-        self.crash(2);
+        match gone {
+            Gone::Crashes => {
+                drop(two);
+                self.crash(2);
+            }
+            Gone::SaysGoodbye => two.mesh().step_view(crate::machines::view::Input::Leave),
+        }
         self.until("the write ended", || put.lock().unwrap().is_some())
             .await;
         let (written, failed) = put.lock().unwrap().take().unwrap();
@@ -118,21 +134,41 @@ fn a_wait_for_a_growth_that_looks_at_a_set_that_left_the_view_ends_naming_who_le
     left_the_view(Held::Look);
 }
 
+/// The wait for a growth that looks ends once worker 1's view drops a
+/// member of the set the look asks, whenever that comes: here worker 2's
+/// membership says goodbye while the look waits for it, and no round of
+/// looks before that held the growth up.
+#[test]
+fn a_wait_for_a_growth_that_looks_ends_once_the_view_drops_a_member_it_asks() {
+    for seed in 0..4 {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        let out = world.run(group.fence_out_of_view(Held::Look, Gone::SaysGoodbye));
+        named_who_left(seed, Held::Look, out);
+    }
+}
+
 fn left_the_view(held: Held) {
     for seed in 0..2 {
         let world = World::new(seed);
         let group = Group::new(seed, &world);
-        let (failure, two, apart) = world.run(group.fence_out_of_view(held));
-        assert_eq!(
-            failure.kind,
-            FailureKind::Unavailable,
-            "seed {seed}, {held:?}: {failure}"
-        );
-        let named = format!("workers {:?} are out of this worker's view", [two]);
-        assert!(failure.message.contains(&named), "seed {seed}: {failure}");
-        assert!(
-            apart < millis(100),
-            "seed {seed}: {apart:?} from when it left"
-        );
+        let out = world.run(group.fence_out_of_view(held, Gone::Crashes));
+        named_who_left(seed, held, out);
     }
+}
+
+/// The write failed as unavailable, naming worker 2 out of the view, as
+/// soon as worker 1 saw it leave.
+fn named_who_left(seed: u64, held: Held, (failure, two, apart): (Failure, WorkerId, Duration)) {
+    assert_eq!(
+        failure.kind,
+        FailureKind::Unavailable,
+        "seed {seed}, {held:?}: {failure}"
+    );
+    let named = format!("workers {:?} are out of this worker's view", [two]);
+    assert!(failure.message.contains(&named), "seed {seed}: {failure}");
+    assert!(
+        apart < millis(100),
+        "seed {seed}: {apart:?} from when it left"
+    );
 }

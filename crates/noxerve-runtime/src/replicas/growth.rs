@@ -206,29 +206,33 @@ impl Replicas {
                 }
                 changed
             });
-            let out = tokio::select! {
-                biased;
-                reply = replies.recv() => {
-                    let Some((from, reply)) = reply else { break None };
-                    op.handle(from, reply)
+            // Before the view is read, so that a change in between is not
+            // missed.
+            let viewed = self.viewed.notified();
+            let mut viewed = std::pin::pin!(viewed);
+            viewed.as_mut().enable();
+            // The workers of the new set that cannot answer now, out of
+            // this worker's view or its reach, count as unable to hold it:
+            // the view's change and membership's verdicts end a look's wait
+            // for them, not a round.
+            let away: Vec<WorkerId> = mesh
+                .with_membership(|m| {
+                    to.iter()
+                        .copied()
+                        .filter(|&w| w != self.me && m.is_out_of_reach(w))
+                        .collect()
+                })
+                .unwrap_or_default();
+            op.away(away);
+            if op.is_held_up() {
+                let other = |next: &Vec<WorkerId>| *next != to;
+                let frozen = told.lock().expect("told lock").take().filter(other);
+                let view = || self.growth(mesh, &k.0, &k.1, &set).filter(other);
+                if let Some(next) = frozen.or_else(view) {
+                    stage.send_replace(Stage::HeldUp);
+                    break Some(Grew::Replaced(next));
                 }
-                on = mesh.ticks(RESEND_TICKS) => {
-                    if !on {
-                        break None;
-                    }
-                    let out = op.tick();
-                    if op.is_held_up() {
-                        let other = |next: &Vec<WorkerId>| *next != to;
-                        let frozen = told.lock().expect("told lock").take().filter(other);
-                        let view = || self.growth(mesh, &k.0, &k.1, &set).filter(other);
-                        if let Some(next) = frozen.or_else(view) {
-                            stage.send_replace(Stage::HeldUp);
-                            break Some(Grew::Replaced(next));
-                        }
-                    }
-                    out
-                }
-            };
+            }
             let now = match op.is_held_up() {
                 true => Stage::HeldUp,
                 false => Stage::Runs,
@@ -240,6 +244,20 @@ impl Replicas {
                 }
                 changed
             });
+            let out = tokio::select! {
+                biased;
+                reply = replies.recv() => {
+                    let Some((from, reply)) = reply else { break None };
+                    op.handle(from, reply)
+                }
+                on = mesh.ticks(RESEND_TICKS) => {
+                    if !on {
+                        break None;
+                    }
+                    op.tick()
+                }
+                () = viewed.as_mut() => Vec::new(),
+            };
             self.send_requests(mesh, k, op.config().replicas(), out, &tx);
         };
         self.operations
