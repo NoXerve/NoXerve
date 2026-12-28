@@ -1505,7 +1505,7 @@ pub struct Failure {
     pub kind: FailureKind,
     /// A message for people.
     pub message: String,
-    /// Whether the outcome is settled: an effect record keeps it, so every
+    /// Whether the outcome is settled. An effect record keeps it, so every
     /// copy of the call, sent anywhere, answers the same, and NoXerve sends
     /// none again whatever its kind.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1591,7 +1591,7 @@ impl Failure {
 
     /// The host's refusal of a change in a call whose law is `read-only`,
     /// for the reason `why`. Every run of the call would be refused alike,
-    /// so it is definite and never sent again: `refused` at level 2, and
+    /// so it is definite and never sent again. It is `refused` at level 2, and
     /// `invalid` with a message that starts with [`READ_ONLY`] at level 1
     /// and on the wire.
     pub(crate) fn read_only(why: impl std::fmt::Display) -> Self {
@@ -1608,7 +1608,7 @@ impl Failure {
         }
     }
 
-    /// This failure, settled: an effect record keeps it.
+    /// This failure, settled, since an effect record keeps it.
     pub(crate) fn settled(mut self) -> Self {
         self.settled = true;
         self

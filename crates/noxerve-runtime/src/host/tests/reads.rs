@@ -21,7 +21,7 @@ fn reading(functions: &[&str]) -> Manifest {
 }
 
 /// Whether `e` is the host's refusal of a change in a read-only call,
-/// which is definite at level 1: `invalid`, never sent again.
+/// which is definite at level 1, `invalid` and never sent again.
 fn refused(e: &WitError) -> bool {
     matches!(e, WitError::Invalid(m) if m.starts_with(crate::wire::READ_ONLY))
 }
@@ -113,7 +113,7 @@ async fn a_read_only_call_cannot_write() {
 
     // A callable runs under the law of the call that minted it. One that
     // no call that reads minted is refused, even the component's own, and
-    // one minted here, in a call that reads, is not: the host hands it to
+    // one minted here, in a call that reads, is not, since the host hands it to
     // the SDK, which runs it in place.
     let own = types::HostCallable::new(s, 5).await.unwrap();
     s.set_outside(tasks::Context::default());
@@ -339,8 +339,8 @@ fn every_import_has_a_class() {
     }
 }
 
-/// The host's refusal of a change in a call that reads is definite: every
-/// run of the call would be refused alike. It is `refused` at level 2 and
+/// The host's refusal of a change in a call that reads is definite,
+/// since every run of the call would be refused alike. It is `refused` at level 2 and
 /// `invalid` at level 1, and a function that passes it up answers
 /// `invalid` on the wire, so no caller sends the call again. A settled
 /// outcome, which an effect record keeps, is not sent again either.

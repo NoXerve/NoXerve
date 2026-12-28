@@ -746,7 +746,7 @@ struct Writer {
     opened: Arc<Opened>,
     /// Where the next write goes; none to append.
     position: Option<u64>,
-    /// Whether what the component runs now reads: a stream kept from a
+    /// Whether what the component runs now reads. A stream kept from a
     /// call that changed something writes nothing in a call that reads.
     reading: Arc<AtomicBool>,
 }
@@ -792,8 +792,8 @@ mod tests {
     use super::super::memory::Memory;
     use super::*;
 
-    /// A write stream outlives the call that opened it, so it checks at
-    /// each write whether what runs now reads: one kept from a call that
+    /// A write stream outlives the call that opened it, and checks at each
+    /// write whether what runs now reads, so one kept from a call that
     /// changed something writes nothing in a call that reads.
     #[test]
     fn a_stream_kept_from_a_change_writes_nothing_in_a_call_that_reads() {

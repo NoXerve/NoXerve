@@ -297,7 +297,7 @@ pub(crate) fn wait_for(mesh: &Arc<Mesh>, from: WorkerId, wait: EffectWait) {
 
 /// Runs a call of `function`, whose effect key has the value `key`, with
 /// `args`, made for `account`, the issuer and subject of its caller's
-/// credential, if any: `body` runs at most once for the key of that
+/// credential, if any. `body` runs at most once for the key of that
 /// account, on whichever worker claims it first, and every other copy of
 /// the call answers with its outcome.
 ///

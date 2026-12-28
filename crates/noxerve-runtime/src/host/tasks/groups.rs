@@ -33,8 +33,8 @@ pub(crate) struct Context {
     pub(crate) path: Vec<String>,
     /// Set when the call is cancelled.
     pub(crate) cancel: Option<Cancel>,
-    /// Whether its law is `read-only`: that of the function it calls, or
-    /// for an invocation that of the call that minted the callable. Such
+    /// Whether its law is `read-only`, the law of the function it calls,
+    /// or for an invocation that of the call that minted the callable. Such
     /// a call changes nothing, so the host refuses every import that would.
     pub(crate) reads: bool,
 }
