@@ -3,9 +3,9 @@
 //! `hits` counts the points of one chunk that fall inside the quarter
 //! circle. It draws them from the chunk's number, so every run of a chunk,
 //! on any worker, counts the same, and it logs the chunk it counts.
-//! `hello` spreads the chunks over the other workers of the group: each
-//! goes to the worker that placement ranks first for its number, the
-//! caller left out. It adds up their counts as integers, and says hello
+//! `hello` spreads the chunks over the workers of the group: each goes to
+//! the worker that placement ranks first for its number, the caller
+//! included, which counts its own chunks in place. It adds up their counts as integers, and says hello
 //! with the estimate: the digits are the same on one worker or on many.
 //!
 //! Each function states its law by its receiver. `hits` and `hello` take

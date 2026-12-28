@@ -47,8 +47,6 @@ async fn calls(args: fn() -> Payload) -> Result<(), Error> {
         .map(|_| Sum(1))
         .reduce();
     let _ = total;
-    let parts = GET.broadcast(args()).await;
-    let _ = parts.all()?.ordered().into_vec();
     Ok(())
 }
 

@@ -178,7 +178,7 @@ async fn start_reads() {
         .collect();
     assert_eq!(charged.len(), 1, "{notes:?}");
     assert!(
-        charged[0].starts_with("start-charge:refused:") && charged[0].contains("read-only: "),
+        charged[0].starts_with("start-charge:read-only:") && charged[0].contains("read-only: "),
         "{charged:?}"
     );
 }

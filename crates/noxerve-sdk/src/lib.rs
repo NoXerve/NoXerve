@@ -127,7 +127,7 @@ pub use bindings::noxerve::platform0_1_0::peer::CallerInfo as Caller;
 /// * A failure that is not unknown is every case but the two below
 ///   ([`Error::is_unknown`] is false). NoXerve refuses a call before it
 ///   runs with `NotFound`, `Denied` (authority), `Invalid`, `Refused` (a
-///   limit) or `Cycle`, and such a refusal took no effect. `Remote` is the
+///   limit), `Cycle` or `ReadOnly`, and such a refusal took no effect. `Remote` is the
 ///   function's own failure, made with [`bail!`]. But a function passes a
 ///   failure up with `?` in the kind it came with, so every one of these
 ///   kinds may also come from a function that changes something, after
@@ -235,12 +235,11 @@ impl From<Error> for platform::types::Error {
             Error::Invalid(m) => One::Invalid(m),
             Error::Remote(m) => One::Remote(m),
             Error::Cancelled => One::Timeout,
-            // The host's refusal of a change in a call that reads is
-            // definite, so it stays `invalid` and is never sent again.
-            Error::Refused(m) if m.starts_with("read-only: ") => One::Invalid(m),
             Error::Refused(m) => One::Unavailable(format!("refused: {m}")),
             Error::Cycle(path) => One::Unavailable(format!("cycle: {}", path.join(" -> "))),
-            Error::Fenced(token) => One::Denied(format!("fenced by token {token}")),
+            // The host's refusal of a change in a call that reads is
+            // definite, so it stays `invalid` and is never sent again.
+            Error::ReadOnly(m) => One::Invalid(m),
         }
     }
 }

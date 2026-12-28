@@ -1,13 +1,12 @@
 //! The answers of several calls, and what may be done with them.
 //!
-//! A [`Gather`] holds the parts that came back and the failures. Its second
-//! type parameter says whether the parts have an order: the replies of a
-//! broadcast are [`Unordered`], because they arrive in any order. Reducing unordered parts therefore needs a
-//! combiner whose result does not depend on the order, a
-//! [`CommutativeMonoid`](crate::algebra::CommutativeMonoid);
-//! [`Gather::ordered`] puts the parts in the order the calls were made, and
-//! then a [`Monoid`](crate::algebra::Monoid) is enough. A plain closure is
-//! not a combiner: it states no laws.
+//! A [`Gather`] holds the parts that came back and the failures. The
+//! replies of a broadcast are [`Unordered`], because they arrive in any
+//! order, and no order of them is the same in every run. Reducing them
+//! therefore needs a combiner whose result does not depend on the order, a
+//! [`CommutativeMonoid`](crate::algebra::CommutativeMonoid), and a gather
+//! of replies has no way to put them in an order. A plain closure is not a
+//! combiner either, since it states no laws.
 //!
 //! ```ignore
 //! let hits: Sum<u64> = functions::index::COUNT
@@ -67,7 +66,8 @@ impl<T> Gather<T, Unordered> {
         }
     }
 
-    /// The answers of calls, in the order the calls were made.
+    /// The answers of calls, in the order they arrived, which no part may
+    /// depend on.
     pub(crate) fn from_results(results: impl IntoIterator<Item = Result<T, Error>>) -> Self {
         let mut gather = Gather::unordered([]);
         for (rank, result) in results.into_iter().enumerate() {
@@ -77,23 +77,6 @@ impl<T> Gather<T, Unordered> {
             }
         }
         gather
-    }
-
-    /// The parts in the order their calls were made.
-    pub fn ordered(mut self) -> Gather<T, Ordered> {
-        self.parts.sort_by_key(|(rank, _)| *rank);
-        Gather {
-            parts: self.parts,
-            failures: self.failures,
-            order: PhantomData,
-        }
-    }
-}
-
-impl<T> Gather<T, Ordered> {
-    /// The parts, in order.
-    pub fn into_vec(self) -> Vec<T> {
-        self.parts.into_iter().map(|(_, part)| part).collect()
     }
 }
 
@@ -226,10 +209,8 @@ mod tests {
         assert!(matches!(g.at_least(2), Err(Error::Denied(_))));
 
         let g = Gather::from_results([Ok("b"), Err(Error::Cancelled), Ok("c")]);
-        assert_eq!(
-            g.map(str::to_uppercase).ordered().into_vec(),
-            vec!["B".to_string(), "C".to_string()]
-        );
+        let g = g.map(str::to_uppercase);
+        assert_eq!((g.len(), g.failures().len()), (2, 1));
 
         let g = Gather::from_results([Ok("1"), Ok("x")]);
         let parsed = g.try_map(|s| {

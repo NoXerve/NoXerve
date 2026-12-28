@@ -254,8 +254,11 @@ fn descriptor_type(kind: Kind) -> DescriptorType {
     }
 }
 
+/// A file's time as a guest reads it, in steps of the guest's clock, so
+/// that writing a byte and reading the file's time back is no finer a
+/// clock than the one the guest has.
 fn datetime(t: Option<SystemTime>) -> Option<Datetime> {
-    let d = t?.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+    let d = crate::host::coarse(t?.duration_since(SystemTime::UNIX_EPOCH).ok()?);
     Some(Datetime {
         seconds: d.as_secs(),
         nanoseconds: d.subsec_nanos(),
@@ -846,5 +849,31 @@ mod tests {
             position: 0,
         };
         assert_eq!(&read.read(16).unwrap()[..], b"abef");
+    }
+
+    /// A file's times reach a guest in steps of its clock, never finer.
+    #[test]
+    fn a_file_time_is_read_in_steps() {
+        let fine = SystemTime::UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789);
+        let stat = descriptor_stat(&Stat {
+            kind: Kind::File,
+            id: super::super::NodeId(1),
+            size: 1,
+            links: 1,
+            accessed: Some(fine),
+            modified: Some(fine),
+            changed: Some(fine),
+        });
+        let step = u32::try_from(crate::host::CLOCK_STEP.as_nanos()).unwrap();
+        for time in [
+            stat.data_access_timestamp,
+            stat.data_modification_timestamp,
+            stat.status_change_timestamp,
+        ] {
+            let time = time.unwrap();
+            assert_eq!(time.seconds, 1_700_000_000);
+            assert_eq!(time.nanoseconds % step, 0, "{}", time.nanoseconds);
+            assert!(123_456_789 - time.nanoseconds < step);
+        }
     }
 }

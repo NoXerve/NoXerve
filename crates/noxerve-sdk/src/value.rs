@@ -457,9 +457,7 @@ impl ToValue for Error {
             Error::Cancelled => Value::Text("cancelled".into()),
             Error::Refused(m) => text("refused", m),
             Error::Cycle(path) => Value::Map(BTreeMap::from([("cycle".into(), path.to_value()?)])),
-            Error::Fenced(token) => {
-                Value::Map(BTreeMap::from([("fenced".into(), token.to_value()?)]))
-            }
+            Error::ReadOnly(m) => text("read-only", m),
         })
     }
 }
@@ -486,7 +484,7 @@ impl FromValue for Error {
             "cancelled" | "timeout" => Error::Cancelled,
             "refused" => Error::Refused(text(payload)?),
             "cycle" => Error::Cycle(payload.map_or(Ok(Vec::new()), Vec::from_value)?),
-            "fenced" => Error::Fenced(payload.map_or(Ok(0), u64::from_value)?),
+            "read-only" => Error::ReadOnly(text(payload)?),
             other => return Err(Error::Invalid(format!("no error case `{other}`"))),
         })
     }
@@ -532,7 +530,7 @@ mod tests {
             Error::Cancelled,
             Error::Remote("busy".into()),
             Error::Cycle(vec!["a.f".into(), "a.g".into()]),
-            Error::Fenced(9),
+            Error::ReadOnly("read-only: `p.f` reads".into()),
         ] {
             let back = Error::from_value(e.to_value().unwrap()).unwrap();
             assert_eq!(format!("{back:?}"), format!("{e:?}"));
@@ -571,7 +569,7 @@ mod tests {
     #[test]
     fn a_read_only_refusal_passed_up_stays_definite() {
         use crate::platform::types::Error as One;
-        let passed = One::from(Error::Refused("read-only: `p.f` reads".into()));
+        let passed = One::from(Error::ReadOnly("read-only: `p.f` reads".into()));
         assert!(matches!(passed, One::Invalid(m) if m.starts_with("read-only: ")));
         let busy = One::from(Error::Refused("worker at its limit".into()));
         assert!(matches!(busy, One::Unavailable(m) if m.starts_with("refused: ")));

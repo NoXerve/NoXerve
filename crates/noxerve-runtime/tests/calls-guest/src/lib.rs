@@ -183,7 +183,7 @@ fn kind(e: &Failure) -> &'static str {
         Failure::Cancelled => "cancelled",
         Failure::Refused(_) => "refused",
         Failure::Cycle(_) => "cycle",
-        Failure::Fenced(_) => "fenced",
+        Failure::ReadOnly(_) => "read-only",
     }
 }
 

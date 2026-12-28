@@ -1,0 +1,5 @@
+error[E0599]: no method named `ordered` found for struct `Gather<Payload>` in the current scope
+  --> tests/ui/broadcast_in_order.rs:10:19
+   |
+10 |     let _ = parts.ordered();
+   |                   ^^^^^^^ method not found in `Gather<Payload>`

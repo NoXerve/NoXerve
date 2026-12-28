@@ -1524,8 +1524,8 @@ pub struct Failure {
 pub(crate) const READ_ONLY: &str = "read-only: ";
 
 /// What a [`Failure`] says beyond its kind, inside the process it arose
-/// in. On the wire a refusal is `unavailable` and a cycle is `invalid`,
-/// with the same message.
+/// in. On the wire a refusal is `unavailable`, and a cycle and a refusal
+/// of a change in a call that reads are `invalid`, with the same message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Local {
     /// The worker refused to start the call, which never ran, for this
@@ -1534,6 +1534,9 @@ pub(crate) enum Local {
     /// The call would come back to a function still waiting on its chain:
     /// the chain's functions, the first one called first.
     Cycle(Vec<String>),
+    /// The host refused a change in a call whose law reads, with this
+    /// message, which starts with [`READ_ONLY`].
+    ReadOnly(String),
 }
 
 /// The kinds of [`Failure`].
@@ -1593,9 +1596,9 @@ impl Failure {
 
     /// The host's refusal of a change in a call whose law is `read-only`,
     /// for the reason `why`. Every run of the call would be refused alike,
-    /// so it is definite and never sent again. It is `refused` at level 2, and
-    /// `invalid` with a message that starts with [`READ_ONLY`] at level 1
-    /// and on the wire.
+    /// so it is definite and never sent again. It is `read-only` at level 2,
+    /// and `invalid` with a message that starts with [`READ_ONLY`] at level
+    /// 1 and on the wire.
     pub(crate) fn read_only(why: impl std::fmt::Display) -> Self {
         Failure::read_only_message(format!("{READ_ONLY}{why}"))
     }
@@ -1606,7 +1609,7 @@ impl Failure {
             kind: FailureKind::Invalid,
             message: message.clone(),
             settled: false,
-            local: Some(Local::Refused(message)),
+            local: Some(Local::ReadOnly(message)),
         }
     }
 

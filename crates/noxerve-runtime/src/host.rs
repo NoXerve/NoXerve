@@ -56,7 +56,7 @@ mod tasks;
 pub(crate) use guest::MAX_WITHIN;
 pub use holds::{HoldingRef, TokenRef};
 pub use isolation::CLOCK_STEP;
-pub(crate) use isolation::push_all;
+pub(crate) use isolation::{coarse, push_all};
 pub use kernel::SessionRef;
 pub(crate) use tasks::in_place_path;
 
@@ -295,6 +295,7 @@ impl From<Failure> for CallFailure {
         match f.local {
             Some(crate::wire::Local::Refused(why)) => return CallFailure::Refused(why),
             Some(crate::wire::Local::Cycle(path)) => return CallFailure::Cycle(path),
+            Some(crate::wire::Local::ReadOnly(m)) => return CallFailure::ReadOnly(m),
             None => {}
         }
         match f.kind {
@@ -317,16 +318,10 @@ impl From<CallFailure> for Failure {
             CallFailure::Invalid(m) => Failure::new(FailureKind::Invalid, m),
             CallFailure::Remote(m) => Failure::new(FailureKind::Failed, m),
             CallFailure::Cancelled => Failure::new(FailureKind::Timeout, "cancelled"),
-            // A refusal of a change in a call that reads is definite.
-            CallFailure::Refused(m) if m.starts_with(crate::wire::READ_ONLY) => {
-                Failure::read_only_message(m)
-            }
             CallFailure::Refused(m) => Failure::refused(m),
             CallFailure::Cycle(path) => Failure::cycle(path),
-            CallFailure::Fenced(token) => Failure::new(
-                FailureKind::Invalid,
-                format!("fenced: a newer token, {token}, is held"),
-            ),
+            // A refusal of a change in a call that reads is definite.
+            CallFailure::ReadOnly(m) => Failure::read_only_message(m),
         }
     }
 }

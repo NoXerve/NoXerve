@@ -192,7 +192,7 @@ async fn a_read_only_call_cannot_write() {
     .await
     .unwrap();
     assert!(
-        matches!(&added, Err(CallFailure::Refused(why)) if why.starts_with(crate::wire::READ_ONLY)),
+        matches!(&added, Err(CallFailure::ReadOnly(why)) if why.starts_with(crate::wire::READ_ONLY)),
         "{added:?}"
     );
 
@@ -366,7 +366,7 @@ fn every_import_has_a_class() {
 }
 
 /// The host's refusal of a change in a call that reads is definite,
-/// since every run of the call would be refused alike. It is `refused` at level 2 and
+/// since every run of the call would be refused alike. It is `read-only` at level 2 and
 /// `invalid` at level 1, and a function that passes it up answers
 /// `invalid` on the wire, so no caller sends the call again. A settled
 /// outcome, which an effect record keeps, is not sent again either.
@@ -380,7 +380,7 @@ fn a_read_only_refusal_is_not_sent_again() {
     );
     assert!(matches!(
         CallFailure::from(f.clone()),
-        CallFailure::Refused(_)
+        CallFailure::ReadOnly(_)
     ));
     let passed = Failure::from(CallFailure::from(f));
     assert_eq!(passed.kind, FailureKind::Invalid);

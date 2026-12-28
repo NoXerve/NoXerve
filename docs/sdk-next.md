@@ -528,7 +528,7 @@ Each combiner declared with `#[noxerve::laws]`, and each lattice a field's type 
 
 Status: planned, steps 9 to 11.
 
-The platform package becomes `noxerve:platform@0.2.0`, linked beside 0.1 for one release. `types.error` loses `timeout` and gains `refused`, `cancelled`, `cycle` and `fenced`, and `duration` goes. `peer` becomes `call`, whose target is a key, any worker or all, and which has no `-within` forms and no attempt number. `group.peers` leaves the user world. `state` gains tags on reads, `compare-and-set`, fenced writes, `log` and `blobs`. A new `laws` export holds `combine`, `empty`, `merge` and `sample`. `the_user_world_names_no_worker` and `the_user_world_takes_no_duration` check the user world.
+The platform package becomes `noxerve:platform@0.2.0`, linked beside 0.1 for one release. `types.error` loses `timeout` and gains `refused`, `cancelled`, `cycle` and `read-only`, and `duration` goes. `peer` becomes `call`, whose target is a key, any worker or all, and which has no `-within` forms and no attempt number. `group.peers` leaves the user world. `state` gains tags on reads, `compare-and-set`, fenced writes, `log` and `blobs`. A new `laws` export holds `combine`, `empty`, `merge` and `sample`. `the_user_world_names_no_worker` and `the_user_world_takes_no_duration` check the user world.
 
 The host carries each running call's deadline into everything the component does, runs a component's calls and waits concurrently, keeps each call's path for the cycle refusal, refuses imports a call's law does not allow (the grade monitor, of which [the host rule](#the-host-rule-a-call-that-reads-changes-nothing) for calls that read is built), and repeats a call only as its callee's law allows.
 
