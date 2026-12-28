@@ -62,6 +62,7 @@ from plants_paths import (
     VERDICT,
     RUNTIME,
     PLACEMENT,
+    NET,
     TOOL,
     FAILS,
     FAILS_ON_SEED_1,
@@ -638,6 +639,8 @@ CHECKS = {
     "tests::a_member_not_in_the_group_yet_gives_no_list",
     "client-unread-refusal": FAILS + "-p noxerve-runtime --lib "
     "client::tests::a_call_after_a_refusal_fails_with_the_refusal -- --exact",
+    "quic-abort-closes-nothing": FAILS + "-p noxerve-net --test links "
+    "quic::abort_cuts_a_waiting_send -- --exact",
     "dial-before-held": RELAYS.format("dials made while a held link that can still lead to the end was untried"),
     "no-mark": FAILS + "-p noxerve-placement --lib "
     "relays::tests::a_relay_that_answered_it_has_no_path_comes_last -- --exact",
@@ -988,7 +991,7 @@ def main():
             if text.count(old) != 1:
                 sys.exit(f"{name}: {file} has its place {text.count(old)} times: {old!r}")
             texts[file] = text.replace(old, new)
-    roots = (REPLICATION, MEMBERSHIP, RUNTIME, PLACEMENT, CREDENTIAL)
+    roots = (REPLICATION, MEMBERSHIP, RUNTIME, PLACEMENT, CREDENTIAL, NET)
     for root in tuple(crate + "lib.rs" for crate in roots) + (TOOL + "main.rs",):
         texts[root] = (texts.get(root) or (ROOT / root).read_text()) + SWITCH
     for file, text in texts.items():

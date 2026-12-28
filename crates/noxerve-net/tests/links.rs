@@ -133,11 +133,27 @@ async fn oversized_frames(a: &dyn Link, b: &dyn Link, addr: &LinkAddr) {
 
 /// A peer that takes no frame fills the link until a send waits for room.
 /// `abort` ends that send with an error, and the peer's `recv` ends once it
-/// has read what arrived: nothing waits for the peer.
+/// has read what arrived, so nothing waits for the peer.
+///
+/// The accepting end fills the link and aborts, and the connecting end is
+/// the peer that must learn of it. Over QUIC the abort tells the peer in
+/// one datagram, its `CONNECTION_CLOSE`, which may be lost, as on macOS
+/// when the burst has filled a socket. The peer then learns of the abort
+/// only from the answer to a packet of its own, and a peer that sends
+/// nothing sends its first at its keep-alive (protocol.md, section 4.2.1),
+/// as late as the guard of [`within`]. So once the send is cut the peer
+/// sends a frame, and its stack sends that frame until it is acknowledged.
+/// The aborted end answers each copy with its close while it keeps the
+/// connection, and with a stateless reset once it has forgotten it (RFC
+/// 9000, section 10.3). The connecting end holds the token that proves
+/// such a reset, which the accepting end gave it in its transport
+/// parameters; the accepting end holds none for the connecting end's
+/// first connection ID, which is why the end that aborts here is the
+/// accepting one. The end of `recv` comes on one of those answers.
 async fn abort_cuts_a_waiting_send(a: &dyn Link, b: &dyn Link, addr: &LinkAddr) {
     let (_listener, a_end, b_end) = pair(a, b, addr, None).await;
-    let b_end: Arc<dyn Connection> = Arc::from(b_end);
-    let sender = b_end.clone();
+    let a_end: Arc<dyn Connection> = Arc::from(a_end);
+    let sender = a_end.clone();
     // More than any socket buffer, ring or flow-control window holds.
     let sending = tokio::spawn(async move {
         let frame = Bytes::from(vec![5u8; 512 * 1024]);
@@ -146,15 +162,21 @@ async fn abort_cuts_a_waiting_send(a: &dyn Link, b: &dyn Link, addr: &LinkAddr) 
         }
         Ok::<(), LinkError>(())
     });
-    // Let the sends fill what they can; the test holds whenever it aborts.
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    b_end.abort();
+    // The sends are under way once the first frame is in; the peer reads
+    // no more, so the sends that follow fill the link until one waits for
+    // room. The test holds whenever it aborts.
+    within(async { assert!(b_end.recv().await.unwrap().is_some()) }).await;
+    a_end.abort();
     let sent = within(sending).await.unwrap();
     assert!(
         sent.is_err(),
         "every send went out to a peer that took none"
     );
-    within(async { while let Ok(Some(_)) = a_end.recv().await {} }).await;
+    within(async {
+        let _ = b_end.send(Bytes::from_static(b"after the abort")).await;
+        while let Ok(Some(_)) = b_end.recv().await {}
+    })
+    .await;
 }
 
 mod quic {

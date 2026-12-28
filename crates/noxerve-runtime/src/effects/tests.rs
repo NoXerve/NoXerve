@@ -1,24 +1,45 @@
-//! Effect keys (protocol.md, section 9.11): a `once` function that names an
-//! effect key runs at most once for each key across the workers of its
-//! service. Copies of a call reach several workers at once, a call that
-//! failed is retried, a caller repeats a call it already made, and a worker
-//! stops in the middle of a run and starts again; the function runs once
-//! per key all the same, and every copy answers with that run's outcome.
+//! Effect keys over real QUIC (protocol.md, section 9.11): a `once`
+//! function that names an effect key runs at most once for each key
+//! across the workers of its service. Copies of a call reach several
+//! workers at once, a call that failed is retried, a caller repeats a call
+//! it already made, and a worker stops in the middle of a run and starts
+//! again; the function runs once per key all the same, and every copy
+//! answers with that run's outcome.
+//!
+//! Every wait ends on an event. A copy that must wait for a run is seen
+//! waiting when the run's worker keeps its `effect-wait`, and such a copy
+//! has a deadline far past the guard of [`within`], so that a copy the end
+//! of the run does not wake hangs, and fails there.
 
-// The tests act as programs do: they wait on the clock.
+// The tests act as programs do: they start tasks, and QUIC runs on the
+// real clock, which the guard of `within` reads.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use noxerve_runtime::{FailureKind, Functions, Reply, Value, Worker};
 use tokio::sync::Notify;
+use tokio::sync::broadcast::error::RecvError;
+
+use crate::mesh::Origin;
+use crate::{Failure, FailureKind, Functions, Reply, Value, Worker};
+
+/// Fails a test instead of hanging it, before QUIC's idle limit of 30
+/// seconds could end a wait.
+async fn within<T>(future: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(10), future)
+        .await
+        .expect("timed out")
+}
 
 /// How many times each order was charged, across all workers.
 #[derive(Default)]
 struct Ledger {
     runs: Mutex<BTreeMap<String, u32>>,
+    /// Told each time a run begins.
+    begun: Notify,
     /// Orders whose run waits until it is woken.
     held: Mutex<Vec<String>>,
     wake: Notify,
@@ -27,6 +48,26 @@ struct Ledger {
 impl Ledger {
     fn runs(&self, order: &str) -> u32 {
         self.runs.lock().unwrap().get(order).copied().unwrap_or(0)
+    }
+
+    /// Waits until a run of `order` has begun.
+    async fn begun(&self, order: &str) {
+        within(async {
+            loop {
+                let begun = self.begun.notified();
+                if self.runs(order) > 0 {
+                    return;
+                }
+                begun.await;
+            }
+        })
+        .await;
+    }
+
+    /// Lets the held runs go on.
+    fn release(&self) {
+        self.held.lock().unwrap().clear();
+        self.wake.notify_waiters();
     }
 }
 
@@ -46,11 +87,18 @@ fn functions(ledger: &Arc<Ledger>) -> Functions {
                 *n += 1;
                 *n
             };
-            while ledger.held.lock().unwrap().contains(&order) {
-                ledger.wake.notified().await;
+            ledger.begun.notify_waiters();
+            // The wake is taken before the look at `held`, so that a
+            // release between the two is not lost.
+            loop {
+                let woken = ledger.wake.notified();
+                if !ledger.held.lock().unwrap().contains(&order) {
+                    break;
+                }
+                woken.await;
             }
             if order.starts_with("fail") && n == 1 {
-                return Err(noxerve_runtime::Failure::new(
+                return Err(Failure::new(
                     FailureKind::Unavailable,
                     "the first run fails",
                 ));
@@ -82,15 +130,55 @@ async fn group(ledger: &Arc<Ledger>, dirs: Option<&std::path::Path>) -> Vec<Work
     let b = start(ledger, Some(&at), dir(1).as_deref()).await;
     let c = start(ledger, Some(&at), dir(2).as_deref()).await;
     for w in [&a, &b, &c] {
-        w.view_complete().await;
-    }
-    for _ in 0..200 {
-        if [&a, &b, &c].iter().all(|w| w.peers().len() == 3) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        within(sees_all(w)).await;
     }
     vec![a, b, c]
+}
+
+/// Waits until `w`'s first view is complete and holds the three workers.
+/// It subscribes before it looks at the view, so that no change of it is
+/// missed.
+async fn sees_all(w: &Worker) {
+    let mut events = w.events();
+    w.view_complete().await;
+    while w.peers().len() < 3 {
+        match events.recv().await {
+            Ok(_) | Err(RecvError::Lagged(_)) => {}
+            Err(RecvError::Closed) => panic!("the worker stopped"),
+        }
+    }
+}
+
+/// Waits until `w` keeps an `effect-wait` of another worker: a copy of a
+/// call there waits for a run of `w`.
+async fn asked(w: &Worker) {
+    let effects = &w.mesh().effects;
+    within(async {
+        loop {
+            let asked = effects.asked.notified();
+            if effects.waiters() > 0 {
+                return;
+            }
+            asked.await;
+        }
+    })
+    .await;
+}
+
+/// Calls `pay.charge` with `args` on `w` itself, as [`Worker::call`] does,
+/// but with a deadline far past the guard of [`within`]: a copy that waits
+/// ends on the event the test is about, never on its deadline.
+async fn call_far(w: &Worker, args: Vec<Value>) -> Result<Value, Failure> {
+    let mesh = w.mesh();
+    let deadline = mesh.driver.deadline(Duration::from_secs(120));
+    let answer = mesh.call_local(
+        "pay.charge".into(),
+        args,
+        vec![],
+        Origin::default(),
+        deadline,
+    );
+    answer.await.map(|(value, _)| value)
 }
 
 fn args(order: &str, amount: i64) -> Vec<Value> {
@@ -138,7 +226,8 @@ async fn a_key_runs_once_across_workers_and_every_copy_replays() {
 
 /// A copy of a call on another worker waits for the run without reading
 /// its record on a timer: the run's end wakes it, through an
-/// `effect-done`, long before the call's deadline.
+/// `effect-done`. The copy's deadline is far past the guard, so only that
+/// wake ends its call in time.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_copy_on_another_worker_is_woken_by_the_end_of_the_run() {
     let ledger = Arc::new(Ledger::default());
@@ -152,35 +241,21 @@ async fn a_copy_on_another_worker_is_woken_by_the_end_of_the_run() {
                 .await
         })
     };
-    for _ in 0..200 {
-        if ledger.runs("o-held") == 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    ledger.begun("o-held").await;
     assert_eq!(ledger.runs("o-held"), 1);
     let copy = {
         let b = b.clone();
-        tokio::spawn(async move {
-            b.call(b.id(), "pay.charge", args("o-held", 5), vec![])
-                .await
-        })
+        tokio::spawn(async move { call_far(&b, args("o-held", 5)).await })
     };
-    // The copy reads the record, finds the run on A, and waits.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The copy reads the record, finds the run on A, and asks A to tell it
+    // when the run ends.
+    asked(&a).await;
     assert!(!copy.is_finished());
-    let released = std::time::Instant::now();
-    ledger.held.lock().unwrap().clear();
-    ledger.wake.notify_waiters();
-    let first = first.await.unwrap().unwrap();
-    let copy = copy.await.unwrap().unwrap();
-    assert_eq!(copy.value, first.value);
+    ledger.release();
+    let first = within(first).await.unwrap().unwrap();
+    let copy = within(copy).await.unwrap().unwrap();
+    assert_eq!(copy, first.value);
     assert_eq!(ledger.runs("o-held"), 1);
-    assert!(
-        released.elapsed() < Duration::from_secs(3),
-        "the copy waited {:?}",
-        released.elapsed()
-    );
     for w in workers {
         w.shutdown().await;
     }
@@ -231,21 +306,12 @@ async fn a_run_cut_short_by_a_restart_never_runs_again() {
             .call(runner, "pay.charge", args("o-9", 5), vec![])
             .await
     });
-    for _ in 0..200 {
-        if ledger.runs("o-9") == 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    ledger.begun("o-9").await;
     assert_eq!(ledger.runs("o-9"), 1);
     // A copy elsewhere waits for that run.
-    let (caller, other) = (workers[2].clone(), workers[2].id());
-    let waiting = tokio::spawn(async move {
-        caller
-            .call(other, "pay.charge", args("o-9", 5), vec![])
-            .await
-    });
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let caller = workers[2].clone();
+    let waiting = tokio::spawn(async move { call_far(&caller, args("o-9", 5)).await });
+    asked(&workers[1]).await;
     assert!(!waiting.is_finished(), "the copy did not wait");
     // Worker 1 stops in the middle of the run and starts again: a new
     // start, whose hello the others see. The run's effect may or may not
@@ -257,9 +323,8 @@ async fn a_run_cut_short_by_a_restart_never_runs_again() {
     for w in &workers {
         w.view_complete().await;
     }
-    ledger.held.lock().unwrap().clear();
-    ledger.wake.notify_waiters();
-    let copy = waiting.await.unwrap().unwrap_err();
+    ledger.release();
+    let copy = within(waiting).await.unwrap().unwrap_err();
     assert_eq!(copy.kind, FailureKind::Failed, "{copy}");
     let later = workers[0]
         .call_any("pay.charge", args("o-9", 5), vec![])
