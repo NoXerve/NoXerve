@@ -50,15 +50,14 @@ impl WorkerState {
             .collect()
     }
 
-    /// Hands callables to the guest as new handles.
+    /// Hands callables to the guest as new handles, all of them or none.
+    /// If its resource table cannot take them all, none stays in it and
+    /// the references they hold are let go.
     pub(super) fn give_callables(
         &mut self,
         handles: Vec<Handle>,
     ) -> wasmtime::Result<Vec<Resource<Handle>>> {
-        handles
-            .into_iter()
-            .map(|h| Ok(self.table.push(h)?))
-            .collect()
+        Ok(super::isolation::push_all(&mut self.table, handles)?)
     }
 
     /// A payload from the guest: its value and its callables.

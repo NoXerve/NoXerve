@@ -753,7 +753,14 @@ async fn two_workers_route_calls_lend_callables_and_replicate_state() {
     let deadline = a.driver.deadline(CALL_DEADLINE);
     let (pedigree, _root) = a.begin(None, "", &[]);
     let freed = a
-        .invoke_local(lent.name.local_id, Value::Null, vec![], deadline, pedigree)
+        .invoke_local(
+            lent.name.local_id,
+            Value::Null,
+            vec![],
+            None,
+            deadline,
+            pedigree,
+        )
         .await;
     assert!(
         matches!(&freed, Err(f) if f.kind == FailureKind::NotFound),

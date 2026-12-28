@@ -1812,21 +1812,22 @@ impl Mesh {
         }
         // Sessions stay with the clients that open them directly, and so
         // does what the kernel says about a client's process.
+        let from_group = link.is_member();
+        let peer = match presented.caller_peer {
+            Some(p) if from_group => p,
+            _ => link.peer,
+        };
         let mut from = Origin {
             sessions: (!link.is_member()).then_some(link.id),
             local: link.local.filter(|_| !link.is_member()),
             caller: None,
+            peer: Some(peer),
             pedigree: Some(pedigree),
         };
         if function != DROP_SESSION {
             // Who called, and whether the function may run for it: checked
             // where the call enters the group, and the credential again
             // wherever it runs.
-            let from_group = link.is_member();
-            let peer = match presented.caller_peer {
-                Some(p) if from_group => p,
-                _ => link.peer,
-            };
             // Until the worker knows who may call its functions, nobody
             // may: access fails closed.
             let Some(access) = self.access.get() else {
@@ -2053,6 +2054,9 @@ pub(crate) struct Origin {
     pub local: Option<LocalPeer>,
     /// Who made the call, as its credential says.
     pub caller: Option<Arc<Caller>>,
+    /// The peer that the link the call came on proved, or that another
+    /// member named for it, for a call from a link.
+    pub peer: Option<PeerId>,
     /// Its request id, root and mark.
     pub pedigree: Option<Pedigree>,
 }

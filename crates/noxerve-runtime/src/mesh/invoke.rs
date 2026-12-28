@@ -28,6 +28,7 @@ impl Mesh {
                 sessions: from.sessions,
                 local: from.local,
                 caller: from.caller,
+                peer: from.peer,
                 pedigree: from.pedigree,
                 deadline,
                 path: crate::host::in_place_path(),
@@ -58,7 +59,7 @@ impl Mesh {
         let (link, target) = match &handle.route {
             Route::Own(_) => {
                 return self
-                    .invoke_local(name.local_id, args, handles, deadline, pedigree)
+                    .invoke_local(name.local_id, args, handles, None, deadline, pedigree)
                     .await;
             }
             Route::Import(import) => (import.link.clone(), Target::Export(import.export)),
@@ -77,12 +78,13 @@ impl Mesh {
     }
 
     /// Runs one of this worker's own callables, as the invocation that
-    /// `pedigree` names.
+    /// `pedigree` names, for `peer` if it came on a link.
     pub(crate) async fn invoke_local(
         &self,
         local_id: u64,
         args: Value,
         handles: Vec<Handle>,
+        peer: Option<PeerId>,
         deadline: Deadline,
         pedigree: Pedigree,
     ) -> Answer {
@@ -93,6 +95,7 @@ impl Mesh {
                 local_id,
                 args,
                 handles,
+                peer,
                 pedigree,
                 deadline,
                 reply,
@@ -123,6 +126,7 @@ impl Mesh {
             )),
         };
         let mesh = self.clone();
+        let peer = link.peer;
         let owed = super::post::Owed::new(link, invoke.id);
         self.driver.spawn(async move {
             let waits = Duration::from_millis(invoke.deadline_ms);
@@ -130,7 +134,7 @@ impl Mesh {
             let answer = match target {
                 Err(f) => Err(f),
                 Ok(ExportTarget::Own(local)) => {
-                    mesh.invoke_local(local, invoke.args, handles, deadline, pedigree)
+                    mesh.invoke_local(local, invoke.args, handles, Some(peer), deadline, pedigree)
                         .await
                 }
                 Ok(ExportTarget::Proxy(import)) => {

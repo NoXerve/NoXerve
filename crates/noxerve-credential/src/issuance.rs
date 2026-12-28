@@ -263,11 +263,11 @@ impl std::fmt::Debug for UnsignedCredential {
 /// One field of a Protocol Buffers message: its number, its wire type (0, a
 /// varint, or 2, length-delimited) and its value.
 #[derive(Clone)]
-struct Field {
-    number: u32,
-    wire: u8,
-    varint: u64,
-    value: Range<usize>,
+pub(crate) struct Field {
+    pub(crate) number: u32,
+    pub(crate) wire: u8,
+    pub(crate) varint: u64,
+    pub(crate) value: Range<usize>,
 }
 
 fn read_varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
@@ -285,7 +285,7 @@ fn read_varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
 
 /// The fields of the message `bytes[range]`, with absolute ranges; `None`
 /// for anything but varint and length-delimited fields.
-fn fields_in(bytes: &[u8], range: Range<usize>) -> Option<Vec<Field>> {
+pub(crate) fn fields_in(bytes: &[u8], range: Range<usize>) -> Option<Vec<Field>> {
     let mut out = Vec::new();
     let mut at = range.start;
     while at < range.end {

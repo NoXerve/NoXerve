@@ -51,6 +51,19 @@ impl Hosted {
         args: &Value,
         handles: Vec<Handle>,
     ) -> Result<Result<Reply, CallError>, HostError> {
+        let worker = super::isolation::Account::Worker;
+        self.invoke_as(local_id, args, handles, worker).await
+    }
+
+    /// [`Hosted::invoke_with`], as an invocation of `invoker`.
+    #[cfg(test)]
+    pub(super) async fn invoke_as(
+        &mut self,
+        local_id: u64,
+        args: &Value,
+        handles: Vec<Handle>,
+        invoker: super::isolation::Account,
+    ) -> Result<Result<Reply, CallError>, HostError> {
         let exports = Exports {
             instance: self.instance,
             manifest: &self.manifest,
@@ -58,7 +71,7 @@ impl Hosted {
         self.store
             .run_concurrent(async move |acc| {
                 exports
-                    .invoke(acc, local_id, args, handles, Context::default())
+                    .invoke(acc, local_id, args, handles, Context::default(), invoker)
                     .await
             })
             .await?
@@ -195,6 +208,20 @@ impl Hosted {
     /// the worker drops them and the call fails with [`HostError::Types`].
     #[cfg(test)]
     pub async fn call_value(&mut self, function: &str, args: &[Value]) -> Result<Reply, HostError> {
+        let worker = super::isolation::Account::Worker;
+        self.call_with(function, args, Vec::new(), worker).await
+    }
+
+    /// [`Hosted::call_value`] with the callables that `args` names by
+    /// index, as a call of `account`.
+    #[cfg(test)]
+    pub(super) async fn call_with(
+        &mut self,
+        function: &str,
+        args: &[Value],
+        handles: Vec<Handle>,
+        account: super::isolation::Account,
+    ) -> Result<Reply, HostError> {
         let exports = Exports {
             instance: self.instance,
             manifest: &self.manifest,
@@ -203,7 +230,15 @@ impl Hosted {
         self.store
             .run_concurrent(async move |acc| {
                 exports
-                    .call(acc, function, args, Vec::new(), None, Context::default())
+                    .call(
+                        acc,
+                        function,
+                        args,
+                        handles,
+                        None,
+                        Context::default(),
+                        account,
+                    )
                     .await
             })
             .await?
@@ -264,6 +299,9 @@ struct Staged {
     /// The callables offered with the arguments that the guest does not
     /// take, which come back after the call.
     unused: Vec<ResourceAny>,
+    /// Every callable offered with the arguments, owned or borrowed, which
+    /// all come back if the call does not start.
+    offered: Vec<ResourceAny>,
     /// One slot per result.
     results: Vec<Val>,
     /// The numbers of the sessions the call borrows.
@@ -288,6 +326,7 @@ impl Exports<'_> {
     /// `sessions`, the number of a client's connection, sessions in the
     /// result are kept for that connection and written `session:<n>`, and
     /// arguments may name them.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn call(
         self,
         acc: &Accessor<WorkerState>,
@@ -296,15 +335,22 @@ impl Exports<'_> {
         handles: Vec<Handle>,
         sessions: Option<u64>,
         context: Context,
+        account: super::isolation::Account,
     ) -> Result<Reply, HostError> {
         let mismatch = |reason: String| HostError::Types {
             function: function.to_string(),
             reason,
         };
+        // The room its handles take among the callers' handles, until it
+        // ends. A call past it is refused before anything is staged.
+        let _room = acc.with(|mut a| {
+            super::isolation::StagedRoom::take(&a.get().staging, account, handles.len())
+        })?;
         let Staged {
             func,
             params,
             unused,
+            offered,
             mut results,
             lent,
         } = acc.with(|mut a| self.stage(&mut a, function, &args, handles, sessions))?;
@@ -321,7 +367,8 @@ impl Exports<'_> {
         let call = match started {
             Ok(call) => call,
             Err(e) => {
-                acc.with(|mut a| forget_offered(&mut a, unused));
+                // The call never started, so the guest took none of them.
+                acc.with(|mut a| forget_offered(&mut a, offered));
                 return Err(e);
             }
         };
@@ -376,15 +423,36 @@ impl Exports<'_> {
 
         // The callables in the arguments, as handles the guest can take.
         let callable_type = ResourceType::host::<Handle>();
-        let mut offered: Vec<Option<ResourceAny>> = Vec::new();
-        for handle in handles {
-            let r = store
-                .data_mut()
-                .table
-                .push(handle)
-                .map_err(|e| HostError::Wasm(e.into()))?;
-            offered.push(Some(ResourceAny::try_from_resource(r, &mut store)?));
+        // All of them go into the guest's resource table, or none.
+        let pushed = super::isolation::push_all(&mut store.data_mut().table, handles)
+            .map_err(|_| HostError::Busy("the worker's resource table is full".into()))?;
+        let mut offered: Vec<Option<ResourceAny>> = Vec::with_capacity(pushed.len());
+        let mut failed: Option<wasmtime::Error> = None;
+        for r in pushed {
+            if failed.is_some() {
+                let _ = store.data_mut().table.delete(r);
+                continue;
+            }
+            let rep = r.rep();
+            match ResourceAny::try_from_resource(r, &mut store) {
+                Ok(any) => offered.push(Some(any)),
+                Err(e) => {
+                    failed = Some(e);
+                    let _ = store
+                        .data_mut()
+                        .table
+                        .delete(Resource::<Handle>::new_own(rep));
+                }
+            }
         }
+        if let Some(e) = failed {
+            forget_offered(&mut store, offered.into_iter().flatten().collect());
+            return Err(e.into());
+        }
+        // Every callable offered. An owned one leaves its slot when its
+        // argument takes it, so this is what comes back if a later argument
+        // does not convert or the call does not start.
+        let all: Vec<ResourceAny> = offered.iter().flatten().copied().collect();
         let mut moved_sessions: Vec<u64> = Vec::new();
         let mut lent_sessions: Vec<u64> = Vec::new();
         let table = sessions.and_then(|c| store.data().sessions.get(&c));
@@ -441,7 +509,7 @@ impl Exports<'_> {
         let params = match converted {
             Ok(p) => p,
             Err(e) => {
-                forget_offered(&mut store, unused);
+                forget_offered(&mut store, all);
                 return Err(e);
             }
         };
@@ -457,6 +525,7 @@ impl Exports<'_> {
             func,
             params,
             unused,
+            offered: all,
             results,
             lent: lent_sessions,
         })
@@ -471,9 +540,15 @@ impl Exports<'_> {
         args: &Value,
         handles: Vec<Handle>,
         context: Context,
+        invoker: super::isolation::Account,
     ) -> Result<Result<Reply, CallError>, HostError> {
         type Invoke = (u64, WitPayload);
         type Invoked = (Result<WitPayload, CallError>,);
+        // The room its handles take among the callers' handles, until it
+        // ends, as for a call.
+        let _room = acc.with(|mut a| {
+            super::isolation::StagedRoom::take(&a.get().staging, invoker, handles.len())
+        })?;
         // A callable of an instance that ended is gone.
         let generation = acc.with(|mut a| a.get().generation);
         let Some(local_id) = super::renew::local_of(generation, local_id) else {
@@ -481,7 +556,15 @@ impl Exports<'_> {
         };
         let (func, call) = acc.with(|mut a| -> Result<_, HostError> {
             let func = self.typed::<Invoke, Invoked>(&mut a, CALLABLES, "invoke")?;
-            let args = a.get().give(args, handles)?;
+            let args = a.get().give(args, handles).map_err(|e| {
+                if e.downcast_ref::<wasmtime::component::ResourceTableError>()
+                    .is_some()
+                {
+                    HostError::Busy("the worker's resource table is full".into())
+                } else {
+                    HostError::Wasm(e)
+                }
+            })?;
             let call = func.start_call_concurrent(&mut a, (local_id, args))?;
             a.get().enter(call.group(), context);
             Ok((func, call))
