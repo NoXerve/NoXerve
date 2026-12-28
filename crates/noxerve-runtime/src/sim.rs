@@ -82,15 +82,12 @@ impl Rng {
 }
 
 /// What happened, for comparing two runs.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
     /// Task `.1` of home `.2` went on, at this time.
     Ran(Duration, u64, u64),
     /// A frame went out on this pipe: see [`trace_of`].
     Sent(Duration, u64, [u8; 8]),
-    /// The steps a long trace no longer keeps: how many, and their digest
-    /// (see [`trace::Trace`]).
-    Gone(u64, u64),
 }
 
 /// Whether what goes from the first machine to the second waits from this
@@ -195,6 +192,7 @@ struct State {
     noise: Vec<String>,
     /// The calls and invocations sent without their request, root or mark.
     rootless: Vec<String>,
+    /// What happened, up to the bound of a run ([`trace::Trace`]).
     steps: trace::Trace,
     /// What ran in the last [`STILL_FOR`].
     still: Still,
@@ -441,7 +439,9 @@ impl World {
         drop(ended);
     }
 
-    /// Runs `test` until it ends, with everything it starts.
+    /// Runs `test` until it ends, with everything it starts. It fails if
+    /// the test has not ended when the trace reaches its bound
+    /// ([`trace::BOUND`]), and shows the last steps.
     pub(crate) fn run<T: Send + 'static>(
         &self,
         test: impl Future<Output = T> + Send + 'static,
@@ -453,6 +453,13 @@ impl World {
         loop {
             if let Ok(result) = result.try_recv() {
                 return result;
+            }
+            let full = {
+                let s = self.lock();
+                s.steps.full(s.now)
+            };
+            if let Some(told) = full {
+                panic!("{told}");
             }
             assert!(self.step(), "nothing is left to do, and the test waits");
         }
