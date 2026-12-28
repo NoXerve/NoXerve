@@ -770,6 +770,8 @@ impl Replicas {
                 // A catch-up asks every worker it hears of
                 // (`Mesh::question_link`).
                 let query = self.pins_query(mesh, id, after, all);
+                #[cfg(test)]
+                (mesh.pins_asked.lock().expect("asked lock")).push((crate::sim::order(), to));
                 mesh.send_question(to, Frame::Pins(query), unsent(mesh, to));
             }
             pins::Output::AskWorkers {

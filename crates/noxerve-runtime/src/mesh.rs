@@ -251,6 +251,10 @@ pub(crate) struct Mesh {
     /// only).
     #[cfg(test)]
     views_changed: Mutex<Vec<u64>>,
+    /// Each question of the catch-up this worker sent, as it sent it, in
+    /// the same order, with the worker it asks (tests only).
+    #[cfg(test)]
+    pub(crate) pins_asked: Mutex<Vec<(u64, WorkerId)>>,
     rankings: ranking::Rankings,
     /// The core: the state machines built so far.
     core: Mutex<machines::Core>,
@@ -410,6 +414,8 @@ impl Mesh {
             changes: AtomicU64::new(0),
             #[cfg(test)]
             views_changed: Mutex::default(),
+            #[cfg(test)]
+            pins_asked: Mutex::default(),
             stepped: Notify::new(),
             rankings: ranking::Rankings::default(),
             core: Mutex::new(core),

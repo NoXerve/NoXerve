@@ -240,6 +240,13 @@ impl Mesh {
         self.views_changed.lock().expect("views lock").clone()
     }
 
+    /// When this worker's catch-up asked `id` for its pins, in the order of
+    /// the world's events (tests only).
+    pub(crate) fn pins_asked_of(&self, id: WorkerId) -> Vec<u64> {
+        let asked = self.pins_asked.lock().expect("asked lock");
+        (asked.iter()).filter(|a| a.1 == id).map(|a| a.0).collect()
+    }
+
     /// Whether a next hop refused an open of this worker with `busy`, and
     /// no place came free there since (tests only).
     pub(crate) fn waits_for_a_place(&self) -> bool {

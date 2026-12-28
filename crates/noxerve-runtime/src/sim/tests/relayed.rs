@@ -400,15 +400,15 @@ fn a_question_every_relay_refused_busy_goes_again_once_a_place_frees() {
                 .until("4's other question waits for a place at 1", waits)
                 .await;
             let awaited = mesh.pins(|p| p.awaited())[0];
-            let machine = if awaited == two { 2 } else { 3 };
-            let peer = group.worker(machine).unwrap().mesh().peer_id();
-            let (opens, cut) = (mesh.posted_to(peer).len(), crate::sim::order());
+            let cut = crate::sim::order();
             mesh.abort_pooled(other(awaited));
-            let asked = || mesh.posted_to(peer).len() > opens;
+            // The question itself, not any frame to that worker: one for
+            // lists, or a stream another layer opens, goes there too.
+            let again = || (mesh.pins_asked_of(awaited).into_iter()).find(|&a| a > cut);
             group
-                .until("4 asks the waiting question again", asked)
+                .until("4 asks the waiting question again", || again().is_some())
                 .await;
-            let again = mesh.posted_to(peer)[opens];
+            let again = again().unwrap();
             let views = mesh.views_changed();
             let between: Vec<&u64> = views.iter().filter(|&&v| v > cut && v < again).collect();
             assert!(between.is_empty(), "seed {seed}: asked after a view change");
