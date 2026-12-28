@@ -2040,6 +2040,7 @@ dependencies = [
  "noxerve-credential",
  "noxerve-datatype",
  "noxerve-layout",
+ "noxerve-machine",
  "noxerve-version",
  "proptest",
  "rand_chacha",
@@ -2061,6 +2062,7 @@ name = "noxerve-placement"
 version = "0.1.0-dev"
 dependencies = [
  "blake3",
+ "noxerve-machine",
  "proptest",
  "serde_json",
 ]
@@ -2124,6 +2126,7 @@ name = "noxerve-sim"
 version = "0.1.0-dev"
 dependencies = [
  "clap",
+ "noxerve-machine",
  "noxerve-membership",
  "noxerve-placement",
 ]

@@ -365,15 +365,6 @@ mod tests {
         ]));
     }
 
-    /// SplitMix64.
-    fn rand(s: &mut u64) -> u64 {
-        *s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = *s;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
     /// Agrees with Stateright's tester on small random histories: three
     /// clients, each with operations one after another, reads of random
     /// values, some never returning.
@@ -381,7 +372,7 @@ mod tests {
     fn agrees_with_stateright() {
         let (mut agree_yes, mut agree_no) = (0, 0);
         for seed in 0..3_000u64 {
-            let mut s = seed;
+            let mut rng = noxerve_machine::Rng::new(seed);
             let mut time = 0;
             let mut ops = Vec::new();
             let mut tester = LinearizabilityTester::new(Register(None::<u64>));
@@ -390,9 +381,9 @@ mod tests {
             let mut written = 0;
             for _ in 0..12 {
                 time += 1;
-                let c = (rand(&mut s) % 3) as usize;
+                let c = (rng.next_u64() % 3) as usize;
                 match open[c] {
-                    Some((i, _)) if !rand(&mut s).is_multiple_of(3) => {
+                    Some((i, _)) if !rng.next_u64().is_multiple_of(3) => {
                         // Returns now.
                         open[c] = None;
                         let o: &mut Op = &mut ops[i];
@@ -406,11 +397,11 @@ mod tests {
                     }
                     Some(_) => {}
                     None => {
-                        let o = if rand(&mut s).is_multiple_of(2) {
+                        let o = if rng.next_u64().is_multiple_of(2) {
                             written += 1;
                             RegisterOp::Write(written)
                         } else {
-                            let v = rand(&mut s) % (written + 2);
+                            let v = rng.next_u64() % (written + 2);
                             RegisterOp::Read((v > 0).then_some(v))
                         };
                         let sop = match o {
