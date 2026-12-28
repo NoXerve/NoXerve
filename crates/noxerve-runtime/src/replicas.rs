@@ -1594,12 +1594,10 @@ impl Replicas {
     }
 
     /// Drives `op`, which sent `out`, on its set until it ends, and
-    /// raises the largest epoch known for the key to the operation's. It
-    /// fails at `deadline`, or before once the view shows that the set
-    /// cannot answer ([`Self::out_of_reach`]). With no `deadline`, it is the
-    /// handover of a worker that leaves: it asks every replica but this
-    /// worker's own, and fails once its view and reach show that the others
-    /// cannot form a majority of the set.
+    /// raises the largest epoch known for the key to the operation's. With
+    /// no `deadline`, it is the handover of a worker that leaves: it asks
+    /// every replica but this worker's own, and fails once the view shows
+    /// that the others cannot form a majority of the set.
     async fn drive(
         &self,
         mesh: &Arc<Mesh>,
@@ -1635,9 +1633,9 @@ impl Replicas {
                     None => std::future::pending().await,
                 }
             };
-            let unable = async {
+            let without_me = async {
                 match deadline {
-                    Some(_) => self.out_of_reach(mesh, name, &set).await,
+                    Some(_) => std::future::pending().await,
                     None => self.out_of_reach_of(mesh, name, &set, true).await,
                 }
             };
@@ -1661,7 +1659,7 @@ impl Replicas {
                 () = reach => {
                     break Err(self.unanswered(mesh, name, op));
                 }
-                failure = unable => break Err(failure),
+                failure = without_me => break Err(failure),
             }
         };
         {

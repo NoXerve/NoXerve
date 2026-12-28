@@ -1,9 +1,8 @@
 //! A growth whose old set cannot answer: in the increment of the key's
 //! epoch counter that it needs first, the growth ends once the view shows
 //! that the set cannot answer; in its looks, the operations that wait for
-//! it stop waiting then, and the growth goes on; once a round of looks
-//! held it up, they run on the set as it is, and end the same way. Either
-//! way they are told whom it waited for. No time ends either.
+//! it stop waiting then, and the growth goes on. Either way they are told
+//! whom it waited for. No time ends either.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -113,8 +112,7 @@ fn a_growth_whose_set_left_the_view_ends_naming_who_left() {
 }
 
 /// So does the wait for a growth that needs no increment, as it looks:
-/// the write that waits for it, or that runs on the set as it is once a
-/// round of looks held the growth up, ends on the view, not at a deadline.
+/// the write that waits for it ends on the view, not at a deadline.
 #[test]
 fn a_wait_for_a_growth_that_looks_at_a_set_that_left_the_view_ends_naming_who_left() {
     left_the_view(Held::Look);
