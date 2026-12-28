@@ -101,6 +101,7 @@ MODELS = {
     "releases-where-made-way-on-a-back": "waits_model",
     "tells-waiters-no-holder": "waits_model",
     "asks-past-a-kept-epoch": "hold_model",
+    "asks-again-on-no-handover": "hold_model",
     "stays-past-holding": "waits_model",
     "forgets-a-release-lost-in-its-round": "waits_model",
     "sends-no-pre-vote-again-on-a-close": "waits_model",

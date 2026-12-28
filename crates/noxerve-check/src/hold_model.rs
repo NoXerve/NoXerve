@@ -14,10 +14,11 @@
 //!   under an epoch nobody granted, with a certificate it made up
 //!   ([`HoldModel::forge`]).
 //! - **Rounds.** The model advances in rounds. In each round, the messages
-//!   in flight are handled one at a time in a fixed order, then every
-//!   candidate takes membership's heartbeat ([`HoldCandidate::heartbeat`])
-//!   and is told to go on ([`HoldCandidate::resume`]), in order. No member
-//!   sees the model's round count, and none counts rounds.
+//!   in flight are handled one at a time in the order they were sent
+//!   ([`Flight`]), then every candidate takes membership's heartbeat
+//!   ([`HoldCandidate::heartbeat`]) and is told to go on
+//!   ([`HoldCandidate::resume`]), in order. No member sees the model's round
+//!   count, and none counts rounds.
 //! - **Waits.** A voter keeps a pre-vote it refused because another holds,
 //!   and answers it later ([`HoldVoter::due`]) after anything that changed
 //!   it: a request, a withdrawal, a verdict, a closed link. Those answers
@@ -83,6 +84,24 @@
 //!   explores every placement of up to that many faults, of any kind, at
 //!   any point (at most one of them a crash). Without faults, a run has one
 //!   schedule.
+//!
+//! # What a search covers
+//!
+//! Every schedule that up to [`HoldModel::faults`] faults make of the order
+//! of sending. Each message is handled in its turn, or postponed to the
+//! next round, where it keeps its place, or lost or copied, at any of its
+//! turns, with each placement of the other faults among them. The order of
+//! sending follows from the members' outputs and the model's steps alone,
+//! so a change in a message's encoding that changes no member's outputs
+//! changes no schedule the search covers (see [`crate::flight`]).
+//!
+//! A postponement moves a message past the round's ticks, heartbeats and
+//! resumes, to the next round. So a message overtakes another only across
+//! a round, and only by a fault; within a round the messages are handled
+//! in one order, the order of sending, at any budget, as the order of a
+//! hash of each message was one order too. Orders inside a round that
+//! differ from it are not explored. A schedule in which `k` messages come
+//! a round after others sent later spends `k` postponements of the budget.
 //! - **Calm.** Faults are allowed until some round, at the latest
 //!   [`HoldModel::calm_by`]; the `Calm` action ends them. Crashed voters
 //!   come back, every voter learns the truth about every candidate (alive,
@@ -118,7 +137,6 @@
 //! the sink's fence is what stops its effects.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::hash::{DefaultHasher, Hash, Hasher};
 
 use noxerve_placement::WorkerId;
 use noxerve_replication::Stamp;
@@ -129,6 +147,7 @@ use noxerve_replication::hold::{
 };
 use stateright::{Fairness, Model, Property};
 
+use crate::flight::Flight;
 use crate::waits_model::per_attempt;
 use crate::{MODEL, ModelKey, Mutant, TRUSTING, answer, lie};
 
@@ -170,31 +189,17 @@ pub struct Envelope {
     pub msg: Msg,
 }
 
-/// The messages in flight: a set in one fixed order (by a hash that is the
-/// same in every run), each marked if postponed to the next round. A peer
-/// message also has its place on its link, from the oldest: only the
-/// oldest of a link is handled next, as a link delivers in order.
+/// The messages in flight, in the order they were sent ([`Flight`]), each
+/// marked if postponed to the next round. A peer message also has its
+/// place on its link, from the oldest, and only the oldest of a link is
+/// handled next, as a link delivers in order.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) struct Net(Vec<(u64, Envelope, bool, u8)>);
+pub(crate) struct Net(Flight<(Envelope, bool, u8)>);
 
 impl Net {
-    fn key(e: &Envelope) -> u64 {
-        let mut h = DefaultHasher::new();
-        e.hash(&mut h);
-        h.finish()
-    }
-
-    fn find(&self, e: &Envelope) -> Result<usize, usize> {
-        let key = Self::key(e);
-        self.0.binary_search_by(|(k, x, _, _)| {
-            k.cmp(&key).then_with(|| {
-                if x == e {
-                    std::cmp::Ordering::Equal
-                } else {
-                    format!("{x:?}").cmp(&format!("{e:?}"))
-                }
-            })
-        })
+    /// The place of the oldest copy of `e` in flight.
+    fn find(&self, e: &Envelope) -> Option<usize> {
+        self.0.position(|(x, _, _)| x == e)
     }
 
     /// Whether `a` and `b` are peer messages on one link.
@@ -202,39 +207,31 @@ impl Net {
         matches!((&a.msg, &b.msg), (Msg::Peer(_), Msg::Peer(_))) && a.from == b.from && a.to == b.to
     }
 
-    /// Puts `e` in flight. A message like one already in flight is one
-    /// with it, but on a peer link, which carries each message it is given:
-    /// a second `back` like the first rides behind it, as its own message,
-    /// after the first's place. Copies sit next to each other, by place.
+    /// Puts `e` in flight, after every message in flight. A message like
+    /// one already in flight is one with it, but on a peer link, which
+    /// carries each message it is given, so a second `back` like the first
+    /// rides behind it, as its own message, after the first's place.
     pub(crate) fn insert(&mut self, e: Envelope) {
-        let peer = matches!(e.msg, Msg::Peer(_));
-        let at = match self.find(&e) {
-            Err(i) => i,
-            Ok(_) if !peer => return,
-            Ok(i) => {
-                let mut i = i;
-                while self.0.get(i).is_some_and(|(_, x, _, _)| x == &e) {
-                    i += 1;
-                }
-                i
-            }
-        };
         let place = (self.0.iter())
-            .filter(|(_, x, _, _)| Self::same_link(x, &e))
+            .filter(|(x, _, _)| Self::same_link(x, &e))
             .count();
         let place = u8::try_from(place).unwrap_or(u8::MAX);
-        self.0.insert(at, (Self::key(&e), e, false, place));
+        match e.msg {
+            Msg::Peer(_) => self.0.send((e, false, place)),
+            _ => {
+                let same = |(x, _, _): &(Envelope, bool, u8)| *x == e;
+                if self.0.first(same).is_none() {
+                    self.0.send((e, false, place));
+                }
+            }
+        }
     }
 
     /// Takes `e` out of flight: of copies on a peer link, the oldest.
     pub(crate) fn remove(&mut self, e: &Envelope) {
-        if let Ok(i) = self.find(e) {
-            let mut i = i;
-            while i > 0 && self.0[i - 1].1 == *e {
-                i -= 1;
-            }
-            let (_, gone, _, place) = self.0.remove(i);
-            for (_, x, _, p) in &mut self.0 {
+        if let Some(i) = self.find(e) {
+            let (gone, _, place) = self.0.take(i);
+            for (x, _, p) in self.0.iter_mut() {
                 if Self::same_link(x, &gone) && *p > place {
                     *p -= 1;
                 }
@@ -252,36 +249,38 @@ impl Net {
         let cut =
             |e: &Envelope| (e.from == member || e.to == member) && matches!(e.msg, Msg::Peer(_));
         let gone: Vec<Envelope> = (self.0.iter())
-            .filter(|(_, e, _, _)| cut(e))
-            .map(|(_, e, _, _)| e.clone())
+            .filter(|(e, _, _)| cut(e))
+            .map(|(e, _, _)| e.clone())
             .collect();
         // No link of `member` is left, so no place on one changes.
-        self.0.retain(|(_, e, _, _)| !cut(e));
+        self.0.retain(|(e, _, _)| !cut(e));
         gone
     }
 
     fn postpone(&mut self, e: &Envelope) {
-        if let Ok(i) = self.find(e) {
-            self.0[i].2 = true;
+        if let Some(i) = self.find(e)
+            && let Some(entry) = self.0.get_mut(i)
+        {
+            entry.1 = true;
         }
     }
 
-    /// The next message to handle in this round.
+    /// The next message to handle in this round, the first sent that is
+    /// not postponed and is the oldest on its link.
     fn next(&self) -> Option<&Envelope> {
         self.0
-            .iter()
-            .find(|(_, _, later, place)| !later && *place == 0)
-            .map(|(_, e, _, _)| e)
+            .first(|(_, later, place)| !later && *place == 0)
+            .map(|(e, _, _)| e)
     }
 
     /// Every message in flight.
     pub(crate) fn all(&self) -> impl Iterator<Item = &Envelope> {
-        self.0.iter().map(|(_, e, _, _)| e)
+        self.0.iter().map(|(e, _, _)| e)
     }
 
     fn new_round(&mut self) {
-        for entry in &mut self.0 {
-            entry.2 = false;
+        for entry in self.0.iter_mut() {
+            entry.1 = false;
         }
     }
 }
@@ -557,7 +556,7 @@ impl HoldModel {
         for (&id, voter) in self.voters().iter().zip(&mut w.voters) {
             if let Voter::Up(voter) = voter {
                 voter.forget_withdrawn_unless(|from, withdrawn| {
-                    net.0.iter().any(|(_, e, _, _)| {
+                    net.all().any(|e| {
                         e.from == from
                             && e.to == id
                             && matches!(

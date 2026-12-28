@@ -66,6 +66,19 @@ const TOLD: &str = "a waiter that ranks before a voter's holder heard last that 
 const UNRELEASED: &str =
     "a voter counts out of reach on a report only until the candidate hears from it otherwise";
 
+/// The most memory the test process has held so far, as Linux reports it
+/// (`VmHWM`), or that it cannot say.
+fn peak_memory() -> String {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    match status.lines().find_map(|l| l.strip_prefix("VmHWM:")) {
+        Some(kb) => {
+            let kb: u64 = kb.trim().trim_end_matches("kB").trim().parse().unwrap_or(0);
+            format!("peak memory {} MB", kb / 1024)
+        }
+        None => "peak memory unknown".into(),
+    }
+}
+
 fn threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
 }
@@ -134,6 +147,9 @@ fn walk_for(m: &WaitsModel, seed: u64, states: usize) {
     let start = Instant::now();
     let mut m = m.clone();
     m.seen = Arc::default();
+    // A walk merges few states, so it keeps the counts by kind, which show
+    // the attempts per event.
+    m.counts = true;
     // `WAITS_CUT=<n>` lets runs go on past the bound, up to n messages, to
     // measure how far they go; the bound still fails such a run.
     if let Some(cut) = std::env::var("WAITS_CUT").ok().filter(|v| !v.is_empty()) {
@@ -179,7 +195,7 @@ fn walk_for(m: &WaitsModel, seed: u64, states: usize) {
     eprintln!(
         "{:?}: a sample, not a search: random walks from seed {seed} visited {} states, \
          {over} past the bound, at most {most} messages, {to_holder} before a holder, \
-         {}.{:02} per event, {}.{:02} attempts per event, {:.1?}",
+         {}.{:02} per event, {}.{:02} attempts per event, {:.1?}, {}",
         m.links,
         c.state_count(),
         per_event / 100,
@@ -187,6 +203,7 @@ fn walk_for(m: &WaitsModel, seed: u64, states: usize) {
         attempts / 100,
         attempts % 100,
         start.elapsed(),
+        peak_memory(),
     );
     if m.cut > 0 {
         eprintln!("measured only: runs went up to {most} messages");
@@ -255,8 +272,8 @@ fn failures_of(m: &WaitsModel, c: &impl Checker<WaitsModel>, names: &[&'static s
 fn search(m: &WaitsModel, sometimes: &[&'static str], limit: Option<Duration>) -> Option<u32> {
     let start = Instant::now();
     let mut m = m.clone();
-    if std::env::var("WAITS_COUNTS").as_deref() == Ok("0") {
-        m.counts = false;
+    if std::env::var("WAITS_COUNTS").as_deref() == Ok("1") {
+        m.counts = true;
     }
     let mut checker = m.clone().checker().threads(threads());
     // The path of the run that sent the most, at the cost of a path for
@@ -301,11 +318,12 @@ fn search(m: &WaitsModel, sometimes: &[&'static str], limit: Option<Duration>) -
     let most = seen.sent.load(Ordering::Relaxed);
     let over = seen.over.load(Ordering::Relaxed);
     eprintln!(
-        "{:?}: {} states ({} unique), {over} past the bound, at most {most} messages, {:.1?}; per candidate {seen:?}",
+        "{:?}: {} states ({} unique), {over} past the bound, at most {most} messages, {:.1?}, {}; per candidate {seen:?}",
         m.links,
         c.state_count(),
         c.unique_state_count(),
         start.elapsed(),
+        peak_memory(),
     );
     failures(&m, &c);
     assert_eq!(
@@ -615,6 +633,56 @@ fn one_pattern() {
     }
 }
 
+/// One model by its links, to measure how large a configuration is:
+/// `WAITS_LINKS` lists them as pairs of members, such as `10-1 10-2 1-2`,
+/// with the budgets of `WAITS_PATTERN_BUDGETS` and two voters more, dead
+/// from the start, with `WAITS_DEAD_VOTERS`. It is searched in full, or
+/// for `WAITS_SEARCH_LIMIT` minutes when set, and says "incomplete" with
+/// its count of states when it stops there.
+#[test]
+fn one_configuration() {
+    let Some(links) = std::env::var("WAITS_LINKS").ok().filter(|v| !v.is_empty()) else {
+        return;
+    };
+    let mut m = WaitsModel::new(&[]);
+    for link in links.split_whitespace() {
+        let (a, b) = link.split_once('-').expect("a link is a-b");
+        let (a, b): (u64, u64) = (a.parse().expect("a member"), b.parse().expect("a member"));
+        m.links.insert((a.min(b), a.max(b)));
+    }
+    let m = with_budgets(m);
+    let limit = std::env::var("WAITS_SEARCH_LIMIT")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .map(|v| Duration::from_secs_f64(v.parse::<f64>().expect("minutes") * 60.0));
+    search(&m, &[], limit);
+}
+
+/// `m` with the budgets of faults of `WAITS_PATTERN_BUDGETS`, such as
+/// `misses=1,delays=1`, and with two voters more, dead from the start,
+/// when `WAITS_DEAD_VOTERS` is set.
+fn with_budgets(mut m: WaitsModel) -> WaitsModel {
+    let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    m.dead_voters = env("WAITS_DEAD_VOTERS").is_some();
+    for budget in
+        (env("WAITS_PATTERN_BUDGETS").unwrap_or_default().split(',')).filter(|b| !b.is_empty())
+    {
+        let (name, n) = budget.split_once('=').expect("name=count");
+        let n: u8 = n.parse().expect("a count");
+        match name {
+            "misses" => m.misses = n,
+            "delays" => m.delays = n,
+            "lates" => m.lates = n,
+            "probes" => m.probes = n,
+            "reranks" => m.reranks = n,
+            "reopens" => m.reopens = n,
+            "revives" => m.revives = n,
+            other => panic!("no budget {other}"),
+        }
+    }
+    m
+}
+
 /// Every graph of links among three candidates and three voters, with
 /// `NOXERVE_WAITS=all` (the protocol checks): one of each set of graphs in
 /// which the same members reach the same members, through relays, up to
@@ -642,27 +710,9 @@ fn every_reach_pattern() {
         ),
     };
     let states = env("WAITS_PATTERN_WALK").map_or(2_000_000, |v| v.parse().expect("states"));
-    let budgets = env("WAITS_PATTERN_BUDGETS").unwrap_or_default();
     // Two voters more, dead from the start: the quorum is every voter
     // that lives.
     let dead_voters = env("WAITS_DEAD_VOTERS").is_some();
-    let with_budgets = |mut m: WaitsModel| {
-        m.dead_voters = dead_voters;
-        for budget in budgets.split(',').filter(|b| !b.is_empty()) {
-            let (name, n) = budget.split_once('=').expect("name=count");
-            let n: u8 = n.parse().expect("a count");
-            match name {
-                "misses" => m.misses = n,
-                "delays" => m.delays = n,
-                "lates" => m.lates = n,
-                "probes" => m.probes = n,
-                "reranks" => m.reranks = n,
-                "reopens" => m.reopens = n,
-                other => panic!("no budget {other}"),
-            }
-        }
-        m
-    };
     // One graph of each class, one whose `via` records list every link
     // where the class has one.
     let mut reaches = BTreeMap::<u16, u16>::new();

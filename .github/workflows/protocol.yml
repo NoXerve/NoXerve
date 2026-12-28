@@ -27,6 +27,9 @@ on:
       only:
         description: 'Only run these checks of the matrix, as a JSON list, such as: ["model", "waits model"]'
         default: ""
+      hold_checks:
+        description: The checks of the hold model to run, if not all
+        default: ""
       waits_limit:
         description: How long each check of the waits model may take
         default: 30m
@@ -37,7 +40,7 @@ on:
         description: Print each run of the waits model longer than this many messages
         default: ""
       waits_counts:
-        description: "0: the waits model keeps no counts by kind in its states"
+        description: "1: the waits model keeps counts by kind in its states, to measure which messages make a run long"
         default: ""
       waits_plants:
         description: Run the waits checks once with each of these plants, to see which rule makes their searches large
@@ -56,6 +59,9 @@ on:
         default: ""
       waits_budgets:
         description: "Budgets of faults for every graph of every_reach_pattern, such as: misses=1,delays=1"
+        default: ""
+      waits_links:
+        description: "The links of one model of the waits checks to measure, as pairs such as 10-1 10-2 1-2; run as waits_checks=one_configuration, with waits_budgets and waits_search"
         default: ""
       waits_commits:
         description: Run the waits checks on the crates of each of these commits instead, to see which change made their searches large
@@ -107,6 +113,7 @@ jobs:
           # Each night the largest check is searched depth first for 15
           # minutes; every run samples it by random walks.
           HOLD_SEARCH_LIMIT: ${{ github.event_name == 'schedule' && '15' || '' }}
+          HOLD_CHECKS: ${{ inputs.hold_checks }}
         # One check at a time, each under a memory and a time limit, as
         # the waits model's below.
         run: |
@@ -116,6 +123,7 @@ jobs:
           ulimit -v 15000000
           failed=0
           for check in $(cargo test --release --locked -p noxerve-check --test hold_model -- --list --format terse 2>/dev/null | sed -n 's/: test$//p'); do
+            [[ -z ${HOLD_CHECKS:-} || " $HOLD_CHECKS " == *" $check "* ]] || continue
             echo "::group::$check"
             start=$(date +%s)
             timeout 20m cargo test --release --locked -p noxerve-check --test hold_model -- \
@@ -153,6 +161,7 @@ jobs:
           WAITS_TRACE: ${{ inputs.waits_trace }}
           WAITS_CUT: ${{ inputs.waits_cut }}
           WAITS_PATTERN_BUDGETS: ${{ inputs.waits_budgets }}
+          WAITS_LINKS: ${{ inputs.waits_links }}
         # One check at a time: each takes the runner's cores and much of its
         # memory. Each runs under a memory limit and a time limit, so that
         # one that grows too large ends alone and its log stays: a runner
@@ -198,7 +207,7 @@ jobs:
                 a_late_grant_leaves_no_stall a_missed_release_is_released_again a_missed_release_with_no_path \
                 a_holder_alive_again_after_a_false_accusation \
                 a_missed_release_through_a_relay a_late_grant_through_relays \
-                waiting_candidates_make_way_within_the_bound \
+                waiting_candidates_make_way_within_the_bound one_configuration \
                 every_reach_pattern; do
               [[ -z ${WAITS_CHECKS:-} || " $WAITS_CHECKS " == *" $check "* ]] || continue
               # A shard job checks its graphs alone; the other job all else,
