@@ -478,6 +478,8 @@ fn a_forged_scope_unrevokes_nothing() {
     let mut trust = fresh.trust();
     trust.revoked.insert(alice.id(), bob);
     fresh.set_trust(trust).unwrap();
+    // A credential held on one worker's connection is checked there only.
+    let held = Some(Arc::new(Held::new(alice.to_bytes())));
     let call = || admit_call(Some(&fresh), &access, ask("store.get", held.clone(), false));
     assert!(call().is_ok());
     fresh.set_trust(fresh.trust().with_floor("bob", 1)).unwrap();
