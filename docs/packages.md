@@ -2,7 +2,7 @@
 
 Terms, boundaries, versions and owners are defined in [model.md](model.md).
 
-A NoXerve service ships as one file: `<id>-<version>.nox`, a zstd-compressed tar archive. Code: [`crates/noxerve-pkg`](../crates/noxerve-pkg/src/lib.rs). NoXerve itself ships as a signed package too, under the same rules ([NoXerve itself as a package](#noxerve-itself-as-a-package)), and so does content that services read, such as skills, asset packs and firmware, as a package with no component ([content.md](content.md), planned).
+A NoXerve service ships as one file, `<id>-<version>.nox`, a zstd-compressed tar archive. Code: [`crates/noxerve-pkg`](../crates/noxerve-pkg/src/lib.rs). NoXerve itself ships as a signed package too, under the same rules ([NoXerve itself as a package](#noxerve-itself-as-a-package)), and so does content that services read, such as skills, asset packs and firmware, as a package with no component ([content.md](content.md), planned).
 
 ## Layout
 
@@ -116,6 +116,7 @@ A service never names a path on the node. Its host mounts each declared space at
 | `/cache` | `[storage].cache` | until the node needs the space | downloads, temporary files |
 | `/tmp` | (planned) | emptied at every start of the worker | scratch files |
 | `/spaces/<name>` | a named space (planned) | like `/data` | a space of its own size, local to the worker like `/data` |
+| `/content/<kind>/<id>` | `[accepts.<kind>]` (planned) | the content package's version in the deployment; read-only | skills, asset packs, firmware, installed apart from the service ([content.md](content.md)) |
 
 These are the only folders a service ever sees, and each exists only if its manifest declares it; the SDK reaches them through accessors generated from the manifest ([sdk.md](sdk.md#storage)). Today `/assets`, `/data` and `/cache` are built.
 
@@ -184,7 +185,7 @@ A host knows who published a package, not only what it contains: a publisher sig
 
 **Install policy.** A host with a package trust set installs and starts only packages that a trusted publisher signed and that are not revoked, and refuses everything else: it fails closed. A development host chooses to allow unsigned packages explicitly; a signature that a package does carry must still be valid. `PackageStore`, in today's Rust code, takes the policy (`InstallPolicy::Signed` with a `PackageTrust`, or `InstallPolicy::AllowUnsigned`), and checks it on `install` and again whenever it hands out an installed package (`get`, `find`, `list`), so a revocation or a change to the trust set also covers packages installed before it.
 
-**Revocation.** A revocation key signs a list of revoked package digests and revoked keys. Lists are ordered by an **epoch**, a counter that grows with every list, never by dates: a host accepts a list only if its epoch is larger than the newest list it holds, stores it before it uses it, and refuses older lists, so it never goes back. Each list is complete and replaces the one before. A host that cannot get a newer list keeps checking against the newest one it has; running and restarting what is installed never waits for a list, and no list expires. Installing content in a cluster that names witnesses waits for their co-signature of the user's deployment epoch instead (planned, [content.md](content.md#witnesses-and-the-authority-head)). `PackageStore::accept_revocations` takes a list from wherever the host got it, and returns the installed packages it revokes, for the host to stop.
+**Revocation.** A revocation key signs a list of revoked package digests and revoked keys. Lists are ordered by an **epoch**, a counter that grows with every list, never by dates. A host accepts a list only if its epoch is larger than the newest list it holds, stores it before it uses it, and refuses older lists, so it never goes back. Each list is complete and replaces the one before. A host that cannot get a newer list keeps checking against the newest one it has; running and restarting what is installed never waits for a list, and no list expires. Installing content in a cluster that names witnesses waits for their co-signature of the user's deployment epoch instead (planned, [content.md](content.md#witnesses-and-the-authority-head)). `PackageStore::accept_revocations` takes a list from wherever the host got it, and returns the installed packages it revokes, for the host to stop.
 
 **Keys.** A key file is a PKCS#8 Ed25519 key in PEM form, as `cargo noxerve keygen` writes it; the trust set names keys by their 32-byte public keys, in hex. A leaked publisher key is revoked, and its packages signed again with a new one. A leaked revocation key is removed from the trust set, which also sets aside the lists it signed.
 
