@@ -12,7 +12,8 @@ use std::task::{Context, Poll, Waker};
 use super::*;
 use crate::hold::{Certificate, Fence, HoldError, HoldEvent, HoldRt, Token};
 use crate::wire::{
-    Frame, HoldFrame, HoldMessage, HoldMoveRequest, HoldPeer, HoldRequest, HoldToken, PinsMessage,
+    Frame, HoldFrame, HoldMessage, HoldMoveRequest, HoldPeer, HoldRefusal, HoldReply, HoldRequest,
+    HoldToken, PinsMessage,
 };
 
 /// Whether the frame installs a move.
@@ -304,7 +305,10 @@ fn a_worker_that_awaits_moves_as_its_catch_up_waits_is_told() {
 
 /// What worker 1 sent worker 3 while 3 was behind the move: requests of the
 /// hold, how often each round asked, and installs; and whether 3 kept a
-/// request to decide later.
+/// request to decide later. A confirm that shows the certificate to 3,
+/// once 3 asked to see it in that round, answers 3 and asks nothing again:
+/// it counts among the requests but not in its round's asks, and a show
+/// that 3 did not ask for is listed in `unasked`.
 #[derive(Default)]
 struct Sent {
     watching: bool,
@@ -312,6 +316,45 @@ struct Sent {
     rounds: std::collections::BTreeMap<(u64, u64), usize>,
     installs: usize,
     kept: bool,
+    asked_to_show: std::collections::BTreeSet<(u64, u64)>,
+    shown: usize,
+    unasked: Vec<(u64, u64)>,
+}
+
+/// The round of a confirm that carries the certificate, if the frame is
+/// one.
+fn shows(f: &Frame) -> Option<(u64, u64)> {
+    let Frame::Hold(h) = f else { return None };
+    match &h.message {
+        HoldMessage::Request {
+            request:
+                HoldRequest::Confirm {
+                    round,
+                    certificate: Some(_),
+                    ..
+                },
+            ..
+        } => Some((round.incarnation, round.seq)),
+        _ => None,
+    }
+}
+
+/// The round in which a voter asks to see the certificate, if the frame is
+/// such a refusal.
+fn asks_to_see(f: &Frame) -> Option<(u64, u64)> {
+    let Frame::Hold(h) = f else { return None };
+    match &h.message {
+        HoldMessage::Reply {
+            reply:
+                HoldReply::Refused {
+                    round,
+                    refusal: HoldRefusal::Unproven,
+                    ..
+                },
+            ..
+        } => Some((round.incarnation, round.seq)),
+        _ => None,
+    }
 }
 
 /// The round of a request to take a release or confirm a hold, if the
@@ -333,8 +376,11 @@ fn asks_to_release_or_confirm(f: &Frame) -> Option<(u64, u64)> {
 /// waits: only 3 can make the majority. 3 cannot vote yet: it answers
 /// nothing and keeps the request. Once it has the moves, it decides it,
 /// and the release or the confirm ends without 2, with one request to 3:
-/// no round asks 3 twice. (A confirm of the acquire that the lost frames
-/// took is asked again once the link to 3 is back, in its own round.)
+/// no round asks 3 twice. A confirm that 3 decides by asking to see the
+/// certificate gets it once, in the same round, which answers 3 and asks
+/// nothing again; no round shows it unasked. (A confirm of the acquire
+/// that the lost frames took is asked again once the link to 3 is back, in
+/// its own round.)
 #[test]
 fn a_voter_that_awaits_the_moves_decides_what_it_kept_once_it_has_them() {
     for confirms in [false, true] {
@@ -347,6 +393,11 @@ fn a_voter_that_awaits_the_moves_decides_what_it_kept_once_it_has_them() {
             assert!(
                 twice.is_empty(),
                 "seed {seed}, confirms {confirms}: {twice:?}"
+            );
+            assert!(
+                sent.unasked.is_empty(),
+                "seed {seed}, confirms {confirms}: shown unasked in {:?}",
+                sent.unasked
             );
             kept += usize::from(sent.kept);
         }
@@ -405,8 +456,20 @@ impl Group {
             if !s.watching {
                 return to == 3 && installs(f);
             }
+            if from == 3
+                && to == 1
+                && let Some(round) = asks_to_see(f)
+            {
+                s.asked_to_show.insert(round);
+            }
             if from == 1 && to == 3 {
-                if let Some(round) = asks_to_release_or_confirm(f) {
+                if let Some(round) = shows(f) {
+                    s.requests += 1;
+                    match s.asked_to_show.remove(&round) {
+                        true => s.shown += 1,
+                        false => s.unasked.push(round),
+                    }
+                } else if let Some(round) = asks_to_release_or_confirm(f) {
                     s.requests += 1;
                     *s.rounds.entry(round).or_default() += 1;
                 }

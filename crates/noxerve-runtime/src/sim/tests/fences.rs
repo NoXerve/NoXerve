@@ -97,7 +97,8 @@ impl Group {
             .await;
         let (written, failed) = put.lock().unwrap().take().unwrap();
         let failure = written.expect_err("a write without a majority of the key's set");
-        let left = left.lock().unwrap().expect("worker 2 left the view");
+        let left = left.lock().unwrap();
+        let left = left.unwrap_or_else(|| panic!("seed {seed}: worker 2 left the view: {failure}"));
         (failure, two_id, failed.abs_diff(left))
     }
 }
