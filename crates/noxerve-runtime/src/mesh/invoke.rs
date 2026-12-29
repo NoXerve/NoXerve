@@ -53,6 +53,9 @@ impl Mesh {
         reads: bool,
     ) -> Answer {
         let name = handle.name();
+        if let Some(refused) = crate::callables::law_refusal(reads, name.local_id) {
+            return Err(refused);
+        }
         // Worker ids fit a signed integer. A local id uses all 64 bits, its
         // top bit the law it was minted with, so it goes as 8 bytes, big
         // endian.
@@ -62,7 +65,20 @@ impl Mesh {
         let (pedigree, _root) = self.begin(parent, INVOKE, &named);
         let [_, _, args] = named;
         let (link, target) = match &handle.route {
-            Route::Own(_) => {
+            Route::Import(import) => (import.link.clone(), Target::Export(import.export)),
+            Route::Named if name.owner != self.me() => {
+                let link = self.member_link(name.owner).await.map_err(|f| {
+                    Failure::new(
+                        FailureKind::Unavailable,
+                        format!("the owner of {name} is gone: {}", f.message),
+                    )
+                })?;
+                (link, Target::Named(name.local_id))
+            }
+            // This worker's own callable runs here, whether its handle is
+            // its own or names it, so that its invocation is a step of the
+            // chain in place.
+            Route::Own(_) | Route::Named => {
                 return self
                     .invoke_local(
                         name.local_id,
@@ -74,16 +90,6 @@ impl Mesh {
                         reads,
                     )
                     .await;
-            }
-            Route::Import(import) => (import.link.clone(), Target::Export(import.export)),
-            Route::Named => {
-                let link = self.member_link(name.owner).await.map_err(|f| {
-                    Failure::new(
-                        FailureKind::Unavailable,
-                        format!("the owner of {name} is gone: {}", f.message),
-                    )
-                })?;
-                (link, Target::Named(name.local_id))
             }
         };
         link.invoke(target, args, handles, deadline, &pedigree, reads)

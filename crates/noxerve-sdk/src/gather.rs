@@ -20,10 +20,8 @@
 //!     .reduce(); // Sum<u64> is a commutative monoid
 //! ```
 
-use std::marker::PhantomData;
-
 use crate::Error;
-use crate::algebra::{CommutativeMonoid, Monoid};
+use crate::algebra::CommutativeMonoid;
 
 /// Parts that arrive in any order.
 #[derive(Clone, Copy, Debug)]
@@ -33,54 +31,56 @@ pub struct Unordered;
 #[derive(Clone, Copy, Debug)]
 pub struct Ordered;
 
-/// What a reduction over parts in order `O` needs of the parts' type:
-/// a [`CommutativeMonoid`] for [`Unordered`] parts, a [`Monoid`] for
-/// [`Ordered`] ones.
+/// What a reduction of a gather needs of the parts' type, a
+/// [`CommutativeMonoid`], since the parts arrive in any order.
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` cannot reduce parts in order `{O}`",
-    label = "unordered parts need a `CommutativeMonoid`; ordered parts need a `Monoid`",
+    message = "`{Self}` cannot reduce parts that arrive in any order",
+    label = "parts that arrive in any order need a `CommutativeMonoid`",
     note = "declare the combiner's laws with `#[noxerve::laws(...)]`, or build it from `Max`, `Min`, `Sum`, `SetUnion` and `MapUnion`"
 )]
-pub trait Reduce<O>: Monoid {}
+pub trait Reduce: CommutativeMonoid {}
 
-impl<T: CommutativeMonoid> Reduce<Unordered> for T {}
-impl<T: Monoid> Reduce<Ordered> for T {}
+impl<T: CommutativeMonoid> Reduce for T {}
 
-/// The answers of several calls: the parts that came back, each with the
-/// rank of its call, and the failures.
+/// The answers of several calls, which are the parts that came back and
+/// the failures. Nothing in it depends on the order the answers arrived in,
+/// which differs from run to run. The parts have no order, and the
+/// failures are kept in a fixed order, by their text, so that the failure
+/// a gather gives is the same in every run that had the same failures.
 #[derive(Debug)]
 #[must_use]
-pub struct Gather<T, O = Unordered> {
-    parts: Vec<(usize, T)>,
+pub struct Gather<T> {
+    parts: Vec<T>,
     failures: Vec<Error>,
-    order: PhantomData<O>,
 }
 
-impl<T> Gather<T, Unordered> {
+impl<T> Gather<T> {
     /// Values taken as parts that may arrive in any order.
     pub fn unordered(parts: impl IntoIterator<Item = T>) -> Self {
         Gather {
-            parts: parts.into_iter().enumerate().collect(),
+            parts: parts.into_iter().collect(),
             failures: Vec::new(),
-            order: PhantomData,
         }
     }
 
-    /// The answers of calls, in the order they arrived, which no part may
-    /// depend on.
+    /// The answers of calls, in any order.
     pub(crate) fn from_results(results: impl IntoIterator<Item = Result<T, Error>>) -> Self {
         let mut gather = Gather::unordered([]);
-        for (rank, result) in results.into_iter().enumerate() {
+        for result in results {
             match result {
-                Ok(part) => gather.parts.push((rank, part)),
+                Ok(part) => gather.parts.push(part),
                 Err(e) => gather.failures.push(e),
             }
         }
+        gather.settle();
         gather
     }
-}
 
-impl<T, O> Gather<T, O> {
+    /// Puts the failures in their fixed order.
+    fn settle(&mut self) {
+        self.failures.sort_by_cached_key(|e| format!("{e:?}"));
+    }
+
     /// How many parts came back.
     pub fn len(&self) -> usize {
         self.parts.len()
@@ -91,7 +91,7 @@ impl<T, O> Gather<T, O> {
         self.parts.is_empty()
     }
 
-    /// The failures.
+    /// The failures, in their fixed order.
     pub fn failures(&self) -> &[Error] {
         &self.failures
     }
@@ -102,8 +102,8 @@ impl<T, O> Gather<T, O> {
         self.at_least(calls)
     }
 
-    /// The gather, if at least `k` calls answered; otherwise the first
-    /// failure, or `unavailable` if there was none.
+    /// The gather, if at least `k` calls answered. Otherwise the first
+    /// failure in their fixed order, or `unavailable` if there was none.
     pub fn at_least(mut self, k: usize) -> Result<Self, Error> {
         if self.parts.len() >= k {
             Ok(self)
@@ -113,68 +113,59 @@ impl<T, O> Gather<T, O> {
                 self.parts.len()
             )))
         } else {
-            Err(self.failures.swap_remove(0))
+            Err(self.failures.remove(0))
         }
     }
 
-    /// The first part that came back.
+    /// Any one part. Which one is not fixed, so it suits parts that are
+    /// all alike, such as the answers of a function that every worker
+    /// answers the same. Fails with the first failure in their fixed
+    /// order, or `unavailable`, when no part came back.
     pub fn first(self) -> Result<T, Error> {
-        let Gather {
-            parts,
-            mut failures,
-            ..
-        } = self;
-        parts
-            .into_iter()
-            .next()
-            .map(|(_, part)| part)
-            .ok_or_else(|| {
-                failures
-                    .drain(..)
-                    .next()
-                    .unwrap_or_else(|| Error::Unavailable("no part to gather".into()))
-            })
+        let Gather { parts, failures } = self;
+        parts.into_iter().next().ok_or_else(|| {
+            failures
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| Error::Unavailable("no part to gather".into()))
+        })
     }
 
-    /// Each part through `f`. The order stays what it was.
-    pub fn map<U>(self, mut f: impl FnMut(T) -> U) -> Gather<U, O> {
+    /// Each part through `f`. `f` is a `Fn`, as it sees the parts in an
+    /// order no run repeats, so it may keep nothing from one to the next.
+    pub fn map<U>(self, f: impl Fn(T) -> U) -> Gather<U> {
         Gather {
-            parts: self.parts.into_iter().map(|(r, p)| (r, f(p))).collect(),
+            parts: self.parts.into_iter().map(f).collect(),
             failures: self.failures,
-            order: PhantomData,
         }
     }
 
-    /// Each part through `f`; a part for which `f` fails becomes a
-    /// failure.
-    pub fn try_map<U>(self, mut f: impl FnMut(T) -> Result<U, Error>) -> Gather<U, O> {
-        let mut failures = self.failures;
-        let mut parts = Vec::with_capacity(self.parts.len());
-        for (rank, part) in self.parts {
+    /// Each part through `f`, a `Fn` as for [`Gather::map`]. A part for
+    /// which `f` fails becomes a failure.
+    pub fn try_map<U>(self, f: impl Fn(T) -> Result<U, Error>) -> Gather<U> {
+        let mut gather = Gather {
+            parts: Vec::with_capacity(self.parts.len()),
+            failures: self.failures,
+        };
+        for part in self.parts {
             match f(part) {
-                Ok(p) => parts.push((rank, p)),
-                Err(e) => failures.push(e),
+                Ok(p) => gather.parts.push(p),
+                Err(e) => gather.failures.push(e),
             }
         }
-        Gather {
-            parts,
-            failures,
-            order: PhantomData,
-        }
+        gather.settle();
+        gather
     }
 
     /// Combines the parts into one, the identity if there are none. The
-    /// combiner's laws must allow the parts' order: unordered parts need a
-    /// [`CommutativeMonoid`], ordered ones a [`Monoid`]. Failures are left
-    /// out; check them first with [`Gather::all`] or [`Gather::at_least`].
+    /// parts arrive in any order, so the combiner must be a
+    /// [`CommutativeMonoid`]. Failures are left out. Check them first with
+    /// [`Gather::all`] or [`Gather::at_least`].
     pub fn reduce(self) -> T
     where
-        T: Reduce<O>,
+        T: Reduce,
     {
-        self.parts
-            .into_iter()
-            .map(|(_, part)| part)
-            .fold(T::identity(), T::combine)
+        self.parts.into_iter().fold(T::identity(), T::combine)
     }
 }
 
@@ -194,7 +185,7 @@ mod tests {
     }
 
     #[test]
-    fn keeps_ranks_and_failures() {
+    fn keeps_parts_and_failures() {
         let g = Gather::from_results([
             Ok(1),
             Err(Error::Cancelled),
@@ -211,6 +202,13 @@ mod tests {
         let g = Gather::from_results([Ok("b"), Err(Error::Cancelled), Ok("c")]);
         let g = g.map(str::to_uppercase);
         assert_eq!((g.len(), g.failures().len()), (2, 1));
+
+        // The failure given is the same whatever order the answers came in.
+        let fails = |e: [Error; 2]| Gather::<u8>::from_results(e.map(Err)).first().unwrap_err();
+        let denied = || Error::Denied("no".into());
+        let invalid = || Error::Invalid("bad".into());
+        assert!(matches!(fails([denied(), invalid()]), Error::Denied(_)));
+        assert!(matches!(fails([invalid(), denied()]), Error::Denied(_)));
 
         let g = Gather::from_results([Ok("1"), Ok("x")]);
         let parsed = g.try_map(|s| {

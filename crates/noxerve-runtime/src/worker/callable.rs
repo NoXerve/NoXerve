@@ -109,4 +109,23 @@ mod tests {
         assert!(changed.is_ok(), "{changed:?}");
         worker.shutdown().await;
     }
+
+    /// A handle that names one of this worker's own callables, as one lent
+    /// to another worker of the group and given back does, runs here, as a
+    /// handle of its own does, and never goes out on a link.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_named_handle_to_its_own_callable_runs_here() {
+        let worker = Worker::builder("org.example.functions")
+            .admit_any()
+            .start()
+            .await
+            .unwrap();
+        let callable = worker
+            .callable(|_| async { Ok(Reply::new(Value::Text("here".into()))) })
+            .unwrap();
+        let named = Callable(Handle::named(callable.name()));
+        let answer = worker.invoke(&named, Value::Null, Vec::new()).await;
+        assert_eq!(answer.unwrap().value, Value::Text("here".into()));
+        worker.shutdown().await;
+    }
 }

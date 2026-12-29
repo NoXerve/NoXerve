@@ -21,17 +21,12 @@ use wasmtime::Store;
 use wasmtime::component::{Component, Instance};
 
 use super::{Host, HostError, Hosted, WorkerState, holds, kernel, sandbox, tasks};
+use crate::callables::READER;
 use crate::mesh::Mesh;
 
 /// The bits of a callable's id that the instance chose. The bits above
 /// them hold its generation, and the top bit its law.
-const LOCAL_BITS: u32 = 40;
-
-/// The bit of a callable's id that says it was minted in a call that
-/// reads. A callable runs under the law of the call that minted it, and
-/// its id carries that law wherever its handles go, so the host keeps no
-/// table of laws.
-const READER: u64 = 1 << 63;
+pub(super) const LOCAL_BITS: u32 = 40;
 
 /// How many instances a worker makes at most, as many as the bits
 /// between [`LOCAL_BITS`] and [`READER`] number. It leaves its group

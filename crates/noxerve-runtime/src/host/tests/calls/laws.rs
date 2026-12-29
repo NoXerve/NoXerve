@@ -87,9 +87,10 @@ async fn a_callable_that_calls_back_into_its_invoker_runs_while_its_invoker_wait
         // That invokes the callable, which runs on `a` while `a`'s call
         // still waits, and calls `charge` on `b`, which waits on the
         // invocation in the first case. Each wait gives up its worker, so
-        // the chain comes back into both and ends on its answer, long
-        // before any deadline. When the target is `a` itself, its own
-        // callable runs there as another task.
+        // the chain comes back into both. That it ends with its answer is
+        // the proof, as a wait that held its worker would never be
+        // answered. When the target is `a` itself, its own callable runs
+        // there as another task.
         let args = vec![
             Value::Bytes(target),
             Value::Text("probe.apply-changing".into()),
@@ -141,11 +142,55 @@ async fn an_invocation_that_comes_back_to_its_chain_is_a_cycle() {
     // that call comes back to a function on its path, and is refused.
     let args = vec![Value::Bytes(key_of(&workers, a.id()))];
     let refused = text_answer(call(a, "probe.recur", args).await).unwrap_err();
-    assert!(
-        refused.contains("Cycle") && refused.contains("probe.recur"),
+    assert_eq!(
+        cycle(&refused),
+        [
+            "probe.recur".to_string(),
+            invoked(RECUR),
+            "probe.recur".to_string()
+        ],
         "{refused}"
     );
-    assert!(refused.contains("callables.invoke:"), "{refused}");
+    // `reinvoke` invokes its own callable, which invokes itself again in
+    // place, so the step that comes back is the invocation.
+    let refused = text_answer(call(a, "probe.reinvoke", Vec::new()).await).unwrap_err();
+    assert_eq!(
+        cycle(&refused),
+        ["probe.reinvoke".to_string(), invoked(AGAIN), invoked(AGAIN)],
+        "{refused}"
+    );
+}
+
+/// The ids the calls guest gives its callables for `recur` and
+/// `reinvoke`.
+const RECUR: u64 = 3;
+const AGAIN: u64 = 4;
+
+/// The path of a `cycle` failure as the calls guest writes it, with each
+/// invocation's id put back to the one the guest chose, as the host adds
+/// the instance's generation to it.
+fn cycle(refused: &str) -> Vec<String> {
+    let list = match (refused.find("Cycle(["), refused.rfind(']')) {
+        (Some(at), Some(end)) => &refused[at + "Cycle([".len()..end],
+        _ => panic!("not a cycle: {refused}"),
+    };
+    list.split(", ")
+        .map(|step| {
+            let step = step.trim_matches('"');
+            match step.strip_prefix("callables.invoke:") {
+                Some(id) => {
+                    let id: u64 = id.parse().unwrap();
+                    invoked(id & ((1 << crate::host::renew::LOCAL_BITS) - 1))
+                }
+                None => step.to_string(),
+            }
+        })
+        .collect()
+}
+
+/// The step of a path that an invocation of the guest's callable `id` is.
+fn invoked(id: u64) -> String {
+    crate::host::tasks::invocation(id)
 }
 
 #[tokio::test(flavor = "multi_thread")]

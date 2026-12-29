@@ -72,6 +72,7 @@ imports = []
 "test:calls/probe@0.1.0#lend-started" = "idempotent"
 "test:calls/probe@0.1.0#recur" = "idempotent"
 "test:calls/probe@0.1.0#deepen" = "idempotent"
+"test:calls/probe@0.1.0#reinvoke" = "idempotent"
 "test:calls/probe@0.1.0#keep" = "once"
 "test:calls/probe@0.1.0#scribble" = "read-only"
 "#;

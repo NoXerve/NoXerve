@@ -127,21 +127,30 @@ pub use bindings::noxerve::platform0_1_0::peer::CallerInfo as Caller;
 /// * A failure that is not unknown is every case but the two below
 ///   ([`Error::is_unknown`] is false). NoXerve refuses a call before it
 ///   runs with `NotFound`, `Denied` (authority), `Invalid`, `Refused` (a
-///   limit), `Cycle` or `ReadOnly`, and such a refusal took no effect. `Remote` is the
-///   function's own failure, made with [`bail!`]. But a function passes a
-///   failure up with `?` in the kind it came with, so every one of these
-///   kinds may also come from a function that changes something, after
-///   changes it made, and the caller cannot tell the two apart. Today, then,
-///   only a failure of a function that reads says that nothing happened.
-///   That a failure that is not unknown always means nothing changed, with
-///   a run that attempted a change and then failed reported as unknown,
-///   is planned.
+///   limit), `Cycle` or `ReadOnly`, and such a refusal took no effect.
+///   `Remote` is the function's own failure, made with [`bail!`]. But a
+///   function passes a failure up with `?` in the kind it came with, so
+///   every one of these kinds may also come from a function that changes
+///   something, after changes it made, and the caller cannot tell the two
+///   apart. Today, then, only a failure of a function that reads says that
+///   nothing happened. That a failure that is not unknown always means
+///   nothing changed, with a run that attempted a change and then failed
+///   reported as unknown, is planned.
 /// * An unknown outcome is `Unavailable` or `Cancelled`
 ///   ([`Error::is_unknown`] is true). The call may or may not have taken
 ///   effect. NoXerve has already sent it again as far as its law allows.
 ///   A call that changes something is not sent again today, and must not
 ///   be sent again blindly; once NoXerve derives effect keys, every copy
 ///   carries the same key and the same call sent again is safe.
+///
+/// `ReadOnly` is the refusal, by this worker's host, of a call, an
+/// invocation or a gather that would change something from a call that
+/// reads. Every run would meet it, so it is never sent again. The same
+/// refusal made on another worker, and passed up by a function there, comes
+/// back as `Invalid` with a text that starts `read-only:`, and so do the
+/// refusals of level 1's `state` and `hold`, which a level-2 service still
+/// imports. A file written in a call that reads fails with the file
+/// system's own `read-only` error.
 pub use bindings::noxerve::platform1_2_0::call::Failure as Error;
 pub use call::{Broadcast, Call, Function};
 pub use draws::{Draws, seeded};

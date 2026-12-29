@@ -105,10 +105,10 @@ interface call {
         /// chain in this worker: the chain's functions, the first one
         /// called first.
         cycle(list<string>),
-        /// The call reads, and something in it asked to change something:
-        /// the host refused that change. Every run of the call would be
-        /// refused alike, so it is never sent again. The text says what
-        /// was refused.
+        /// The call reads, and something in it asked to change something,
+        /// which the host refused. Every run of the call would be refused
+        /// alike, so it is never sent again. The text says what was
+        /// refused.
         read-only(string),
     }
 

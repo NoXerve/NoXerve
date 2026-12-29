@@ -30,7 +30,7 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use crate::__private::platform::call::{self as host, Route};
-use crate::gather::{Gather, Unordered};
+use crate::gather::Gather;
 use crate::law::{Law, ToEveryWorker};
 use crate::payload::{payload_from_wit, payload_to_wit};
 use crate::{Error, Payload};
@@ -193,8 +193,8 @@ impl Broadcast {
 /// has not answered by the deadline counts as a [`Error::Cancelled`]
 /// failure.
 impl IntoFuture for Broadcast {
-    type Output = Gather<Payload, Unordered>;
-    type IntoFuture = Pin<Box<dyn Future<Output = Gather<Payload, Unordered>>>>;
+    type Output = Gather<Payload>;
+    type IntoFuture = Pin<Box<dyn Future<Output = Gather<Payload>>>>;
 
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(async move {

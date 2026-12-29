@@ -842,16 +842,13 @@ impl Exports<'_> {
                 path.push(invocation(local_id));
                 // The closure runs under the law of the call that minted
                 // it, and a call that reads invokes only one minted so.
-                let minted = super::renew::reads_of(local_id);
-                let generation = acc.with(|mut a| a.get().generation);
-                let ended = super::renew::local_of(generation, local_id).is_none();
-                if reads && !minted && !ended {
-                    let _ = reply.send(Err(Failure::read_only(
-                        "the invoking call reads, and this callable was minted in a call that \
-                         changes something",
-                    )));
+                // The invoker checked that, and an invocation that came on
+                // a link is checked again.
+                if let Some(refused) = crate::callables::law_refusal(reads, local_id) {
+                    let _ = reply.send(Err(refused));
                     return Ok(());
                 }
+                let minted = super::renew::reads_of(local_id);
                 let context = Context {
                     caller: None,
                     pedigree: Some(pedigree),

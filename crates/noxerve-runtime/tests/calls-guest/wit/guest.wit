@@ -131,6 +131,9 @@ interface probe {
     /// step `n` invokes the one for step `n + 1`, a callable of its own,
     /// until step `hops`, which answers. Gives `bottom` or the failure.
     deepen: async func(hops: u32) -> result<string, string>;
+    /// Law: idempotent. Invokes this guest's callable, which invokes
+    /// itself again, and gives `ran` or the failure.
+    reinvoke: async func() -> result<string, string>;
     /// Law: once. Opens `/data/kept` to append, keeps it, writes `a`,
     /// waits until the test releases `tag`, writes `c`, and gives what the
     /// file holds.

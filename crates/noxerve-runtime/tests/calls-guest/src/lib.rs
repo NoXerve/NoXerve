@@ -36,6 +36,9 @@ const ROUTED: u64 = 2;
 /// The id of the guest's callable that calls `recur` again.
 const RECUR: u64 = 3;
 
+/// The id of the guest's callable that invokes itself again.
+const AGAIN: u64 = 4;
+
 /// The id of the guest's callable for step 0 of `deepen`. Step `n` has the
 /// id `DEEP + n`.
 const DEEP: u64 = 100;
@@ -485,6 +488,10 @@ impl probe::Guest for Guest {
         invoke_own(RECUR).await
     }
 
+    async fn reinvoke() -> Result<String, String> {
+        invoke_own(AGAIN).await
+    }
+
     async fn deepen(hops: u32) -> Result<String, String> {
         HOPS.with(|h| *h.borrow_mut() = u64::from(hops));
         let answer = call::invoke(&Callable::new(DEEP), args(Vec::new()), None).await;
@@ -590,6 +597,7 @@ impl callables::Guest for Guest {
                 let again = self::args(vec![bytes(&key)]);
                 return call::call(Route::Key(key), "probe.recur".into(), again, None).await;
             }
+            AGAIN => return call::invoke(&Callable::new(AGAIN), args, None).await,
             step if step >= DEEP && step - DEEP < HOPS.with(|h| *h.borrow()) => {
                 let next = Callable::new(step + 1);
                 return call::invoke(&next, args, None).await;

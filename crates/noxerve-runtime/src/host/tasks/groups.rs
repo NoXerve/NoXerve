@@ -208,7 +208,7 @@ impl WorkerState {
             .then(|| function.unwrap_or_else(|| "the callable".into()))
     }
 
-    /// Refuses `what`, an import that changes something, with `refused`
+    /// Refuses `what`, an import that changes something, with `read-only`
     /// in a call whose law is `read-only`.
     pub(in crate::host) fn may_change(&self, what: &str) -> Result<(), crate::wire::Failure> {
         match self.reads() {

@@ -254,11 +254,18 @@ fn descriptor_type(kind: Kind) -> DescriptorType {
     }
 }
 
-/// A file's time as a guest reads it, in steps of the guest's clock, so
-/// that writing a byte and reading the file's time back is no finer a
-/// clock than the one the guest has.
+/// A file's time as a guest learns it, in steps of the guest's clock, so
+/// that writing a byte and reading the file's time back, or a hash of it,
+/// is no finer a clock than the one the guest has.
+fn coarse_time(t: Option<SystemTime>) -> Option<Duration> {
+    Some(crate::host::coarse(
+        t?.duration_since(SystemTime::UNIX_EPOCH).ok()?,
+    ))
+}
+
+/// A file's time as a guest reads it, through [`coarse_time`].
 fn datetime(t: Option<SystemTime>) -> Option<Datetime> {
-    let d = crate::host::coarse(t?.duration_since(SystemTime::UNIX_EPOCH).ok()?);
+    let d = coarse_time(t)?;
     Some(Datetime {
         seconds: d.as_secs(),
         nanoseconds: d.subsec_nanos(),
@@ -295,11 +302,12 @@ fn set_time(t: NewTimestamp) -> FsResult<SetTime> {
 }
 
 /// A hash of an entry's identity, length and modification time, the same
-/// on every run: the hasher has fixed keys.
+/// on every run, since the hasher has fixed keys. The time goes in through
+/// [`coarse_time`], as a guest could otherwise search the hash for it.
 fn metadata_hash(s: &Stat) -> MetadataHashValue {
     let half = |salt: u8| {
         let mut h = DefaultHasher::new();
-        (salt, s.id, s.size, s.modified).hash(&mut h);
+        (salt, s.id, s.size, coarse_time(s.modified)).hash(&mut h);
         h.finish()
     };
     MetadataHashValue {
@@ -851,19 +859,31 @@ mod tests {
         assert_eq!(&read.read(16).unwrap()[..], b"abef");
     }
 
-    /// A file's times reach a guest in steps of its clock, never finer.
+    /// A file's times reach a guest in steps of its clock, never finer,
+    /// whether it reads them or a hash of them.
     #[test]
     fn a_file_time_is_read_in_steps() {
-        let fine = SystemTime::UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789);
-        let stat = descriptor_stat(&Stat {
-            kind: Kind::File,
-            id: super::super::NodeId(1),
-            size: 1,
-            links: 1,
-            accessed: Some(fine),
-            modified: Some(fine),
-            changed: Some(fine),
-        });
+        let at = |nanos| {
+            let t = SystemTime::UNIX_EPOCH + Duration::new(1_700_000_000, nanos);
+            Stat {
+                kind: Kind::File,
+                id: super::super::NodeId(1),
+                size: 1,
+                links: 1,
+                accessed: Some(t),
+                modified: Some(t),
+                changed: Some(t),
+            }
+        };
+        let fine = at(123_456_789);
+        let hash = |s: &Stat| {
+            let h = metadata_hash(s);
+            (h.lower, h.upper)
+        };
+        // Two times within one step hash alike, and two steps apart do not.
+        assert_eq!(hash(&fine), hash(&at(123_000_001)));
+        assert_ne!(hash(&fine), hash(&at(125_000_000)));
+        let stat = descriptor_stat(&fine);
         let step = u32::try_from(crate::host::CLOCK_STEP.as_nanos()).unwrap();
         for time in [
             stat.data_access_timestamp,

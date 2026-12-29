@@ -1,7 +1,7 @@
-//! The path of a call in place: the functions and the callables of the
-//! chain of calls and invocations it ends on this worker, which a call or
-//! an invocation that would come back to one of them, or go too deep, is
-//! refused by. An invocation is one more step of the chain, as a call is.
+//! The path of a call in place, which names the functions and the
+//! callables of the chain of calls and invocations it ends on this worker.
+//! A call or an invocation that would come back to one of them, or go too
+//! deep, is refused by it. An invocation is one more step of the chain, as a call is.
 
 use crate::wire::Failure;
 

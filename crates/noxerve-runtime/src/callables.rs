@@ -37,6 +37,27 @@ pub struct CallableRef {
     pub local_id: u64,
 }
 
+/// The bit of a callable's local id that says it was minted in a call
+/// that reads. A callable runs under the law of the call that minted it,
+/// and its id carries that law wherever its handles go, so no table of
+/// laws is kept.
+pub(crate) const READER: u64 = 1 << 63;
+
+/// The refusal of an invocation of the callable `local_id` from a call
+/// that reads, if `reads`, when the callable was minted in a call that
+/// changes something. Every run of such an invocation is refused alike,
+/// so the invoker checks it before the invocation goes anywhere, and the
+/// refusal is always `read-only` at level 2. The owner checks it again
+/// for an invocation that comes on a link.
+pub(crate) fn law_refusal(reads: bool, local_id: u64) -> Option<Failure> {
+    (reads && local_id & READER == 0).then(|| {
+        Failure::read_only(
+            "the invoking call reads, and this callable was minted in a call that changes \
+             something",
+        )
+    })
+}
+
 impl std::fmt::Display for CallableRef {
     /// An opaque name for the handle: `callable:<owner>/<local-id>`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
