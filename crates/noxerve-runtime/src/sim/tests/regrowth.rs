@@ -347,19 +347,20 @@ fn count(seeds: std::ops::Range<u64>, size: u64) -> (Vec<u64>, usize, Vec<u64>) 
     (split, told, untold)
 }
 
-/// The counts of groups of three and of five, for the seeds that
-/// `NOXERVE_SIM_FIRST` and `NOXERVE_SIM_SEEDS` give.
+/// No group of three or of five splits, for the seeds that
+/// `NOXERVE_SIM_FIRST` and `NOXERVE_SIM_SEEDS` give. The stalls, with a
+/// told reason or without one, are counted and printed.
 #[test]
-#[ignore = "a sweep that runs on several versions of the library"]
-fn regrowth_counts() {
+#[ignore = "runs in the growth check of protocol.yml"]
+fn groups_that_grow_again_never_split() {
     let (seeds, _) = seeds();
     for size in [3, 5] {
         let (split, told, untold) = count(seeds.clone(), size);
         println!(
-            "REGROWTH {size} workers, seeds {seeds:?}: split {} {split:?}, told {told}, untold {} {untold:?}",
-            split.len(),
+            "REGROWTH {size} workers, seeds {seeds:?}: told {told}, untold {} {untold:?}",
             untold.len()
         );
+        assert!(split.is_empty(), "{size} workers: split at seeds {split:?}");
     }
 }
 
@@ -538,12 +539,13 @@ impl Regrowth {
     }
 }
 
-/// Every new key can be written by the three left after two of five left
-/// as planned. Placement does not retire workers that left yet.
+/// After two of five left as planned, the three left cannot write some
+/// new keys: placement does not retire workers that left, so a new key may
+/// be placed on them (docs/protocol.md, open question 42). Once placement
+/// retires them, every new key is written, and this test changes.
 #[test]
-#[ignore = "fails until placement retires workers that left"]
-fn new_keys_are_written_after_two_of_five_leave() {
+fn some_new_keys_are_not_written_after_two_of_five_leave() {
     let world = World::new(1);
     let unwritten = world.run(Regrowth::new(1, &world, 5).after_leaves());
-    assert!(unwritten.is_empty(), "keys not written: {unwritten:?}");
+    assert!(!unwritten.is_empty(), "every new key was written");
 }

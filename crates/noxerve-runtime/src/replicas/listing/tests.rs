@@ -243,14 +243,26 @@ fn the_bytes_of_an_object_do_not_grow_with_the_members() {
     }
 }
 
-/// What one join costs, for the table in replication.md.
+/// What one join costs is what the table "What a join costs" in
+/// replication.md says, within its rounding: two frames for each worker,
+/// and the bytes within a tenth of the table's.
 #[test]
-#[ignore = "prints the table"]
-fn the_cost_of_a_join() {
-    for n in [3, 30, 300, 3_000] {
-        for (objects, keys) in [(2, 1), (20, 100)] {
+fn the_cost_of_a_join_is_as_the_table_says() {
+    let table = [
+        (3, 900, 148_000),
+        (30, 5_000, 161_000),
+        (300, 46_000, 230_000),
+    ];
+    for (n, few, many) in table {
+        for ((objects, keys), bytes) in [((2, 1), few), ((20, 100), many)] {
             let cost = join(n, objects, keys);
-            println!("{n} members, {objects} objects, {keys} keys: {cost:?}");
+            assert_eq!(cost.frames, 2 * n as u64, "{n} members");
+            let (least, most) = (bytes * 9 / 10, bytes * 11 / 10);
+            let within = (least..=most).contains(&cost.bytes);
+            assert!(
+                within,
+                "{n} members, {objects} objects, {keys} keys: {cost:?}"
+            );
         }
     }
 }

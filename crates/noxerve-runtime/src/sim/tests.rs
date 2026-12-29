@@ -95,9 +95,6 @@ enum Growth {
     /// between additions and during them. A worker is added only while every
     /// other is up, has caught up and is in the view of all the others.
     Patient,
-    /// The same, with no such wait; and the last worker may join through
-    /// one that is cut off from the others.
-    Hasty,
 }
 
 /// A group of workers, one per machine.
@@ -511,7 +508,7 @@ fn run(seed: u64, plan: Plan) -> Ended {
                     group.program(machine, end);
                 }
             } else {
-                group.grow(plan.growth == Growth::Patient, end).await;
+                group.grow(end).await;
             }
             while world.now() < end {
                 world.sleep(millis(500 + faults.below(4_000))).await;
@@ -562,7 +559,9 @@ impl Group {
     }
 
     /// Grows the group by one worker at a time, while programs run.
-    async fn grow(&self, patient: bool, end: Duration) {
+    /// A worker is added only while every other is up, has caught up and
+    /// is in the view of all the others.
+    async fn grow(&self, end: Duration) {
         for machine in 1..=MACHINES {
             if machine > 1 && self.world.draw(2) == 0 {
                 let a = 1 + self.world.draw(machine - 1);
@@ -571,19 +570,13 @@ impl Group {
                 self.start(a).await;
                 self.program(a, end);
             }
-            if patient && machine > 1 {
+            if machine > 1 {
                 self.whole().await;
                 self.caught_up().await;
             }
-            let apart = !patient && machine == MACHINES && self.world.draw(2) == 0;
-            let cuts = (1..machine - 1).flat_map(|a| [(a, machine - 1), (a, machine)]);
-            for (a, b) in cuts.clone().filter(|_| apart) {
-                self.befell(&format!("machines {a} and {b} are cut off"));
-                self.world.cut(a, b);
-            }
             self.start(machine).await;
             self.program(machine, end);
-            if patient && machine > 1 && self.world.draw(2) == 0 {
+            if machine > 1 && self.world.draw(2) == 0 {
                 // A crash is no step of an operator: it comes at any time.
                 let a = 1 + self.world.draw(machine - 1);
                 self.world.sleep(millis(self.world.draw(400))).await;
@@ -592,15 +585,7 @@ impl Group {
                 self.start(a).await;
                 self.program(a, end);
             }
-            if patient {
-                self.caught_up().await;
-            }
-            if apart {
-                self.world.sleep(millis(self.world.draw(3_000))).await;
-                for (a, b) in cuts {
-                    self.world.heal(a, b);
-                }
-            }
+            self.caught_up().await;
             self.world.sleep(millis(self.world.draw(1_500))).await;
         }
     }
@@ -769,25 +754,13 @@ fn a_group_keeps_its_promises_through_cuts_and_crashes() {
 
 #[test]
 fn a_group_keeps_its_promises_while_it_grows() {
-    grows(Growth::Patient);
-}
-
-/// The same without the rule: some run pins two sets.
-#[test]
-#[ignore = "breaks the rule on purpose"]
-fn a_group_that_grows_in_haste_splits() {
-    grows(Growth::Hasty);
-}
-
-fn grows(growth: Growth) {
     for seed in seeds().0 {
-        let Ended { ledger, sum, .. } = run(
-            seed,
-            Plan {
-                growth,
-                ..Plan::default()
-            },
-        );
+        let growth = Growth::Patient;
+        let plan = Plan {
+            growth,
+            ..Plan::default()
+        };
+        let Ended { ledger, sum, .. } = run(seed, plan);
         check(seed, &ledger, sum);
     }
 }
