@@ -2073,9 +2073,17 @@ async fn run_native(
                 args,
                 handles,
                 pedigree,
+                reads,
                 reply,
                 ..
             } => {
+                // A callable of Rust code has no law of its own, so its id
+                // says that it may change something, and a call that reads
+                // invokes none.
+                if let Some(refused) = crate::callables::law_refusal(reads, local_id) {
+                    let _ = reply.send(Err(refused));
+                    continue;
+                }
                 let f = worker
                     .inner
                     .native

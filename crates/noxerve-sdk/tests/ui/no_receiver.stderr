@@ -1,0 +1,5 @@
+error: `hello` takes `&self` first if it reads, or `&mut self` if it changes something
+ --> tests/ui/no_receiver.rs:8:12
+  |
+8 |     pub fn hello() -> String {
+  |            ^^^^^

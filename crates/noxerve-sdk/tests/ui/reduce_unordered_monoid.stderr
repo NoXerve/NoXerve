@@ -1,8 +1,8 @@
-error[E0277]: `Concat` cannot reduce parts in order `Unordered`
+error[E0277]: `Concat` cannot reduce parts that arrive in any order
   --> tests/ui/reduce_unordered_monoid.rs:22:19
    |
 22 |     let _ = parts.reduce();
-   |                   ^^^^^^ unordered parts need a `CommutativeMonoid`; ordered parts need a `Monoid`
+   |                   ^^^^^^ parts that arrive in any order need a `CommutativeMonoid`
    |
 help: the trait `Commutative` is not implemented for `Concat`
   --> tests/ui/reduce_unordered_monoid.rs:8:1
@@ -20,13 +20,13 @@ help: the trait `Commutative` is not implemented for `Concat`
              SetUnion<T>
              noxerve::algebra::Sum<T>
    = note: required for `Concat` to implement `CommutativeMonoid`
-   = note: required for `Concat` to implement `Reduce<Unordered>`
-note: required by a bound in `noxerve::Gather::<T, O>::reduce`
+   = note: required for `Concat` to implement `Reduce`
+note: required by a bound in `noxerve::Gather::<T>::reduce`
   --> src/gather.rs
    |
-   | impl<T, O> Gather<T, O> {
+   | impl<T> Gather<T> {
 ...
    |     pub fn reduce(self) -> T
    |     where
-   |         T: Reduce<O>,
-   |            ^^^^^^^^^ required by this bound in `Gather::<T, O>::reduce`
+   |         T: Reduce,
+   |            ^^^^^^ required by this bound in `Gather::<T>::reduce`

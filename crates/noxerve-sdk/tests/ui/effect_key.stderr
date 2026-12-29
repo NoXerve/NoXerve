@@ -1,0 +1,17 @@
+error: `#[once(key = ..)]` names the effect key of an exported function that changes something, so `price` would be `pub` and take `&mut self`
+ --> tests/ui/effect_key.rs:9:18
+  |
+9 |     #[once(key = order)]
+  |                  ^^^^^
+
+error: the effect key `id` is not a parameter of `charge`
+  --> tests/ui/effect_key.rs:14:18
+   |
+14 |     #[once(key = id)]
+   |                  ^^
+
+error: `#[once(key = ..)]` names the effect key of an exported function that changes something, so `note` would be `pub` and take `&mut self`
+  --> tests/ui/effect_key.rs:19:18
+   |
+19 |     #[once(key = what)]
+   |                  ^^^^

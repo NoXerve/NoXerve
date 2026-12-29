@@ -4,7 +4,6 @@ struct Greeter;
 
 #[noxerve::service]
 impl Greeter {
-    #[read_only]
     pub fn greet(&self, name: String, times: u32) -> String {
         format!("Hello, {name}.").repeat(times as usize)
     }

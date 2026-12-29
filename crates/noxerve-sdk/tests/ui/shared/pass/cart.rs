@@ -7,8 +7,7 @@ struct Cart;
 
 #[noxerve::service(wit = "example:shared/cart@0.1.0")]
 impl Cart {
-    #[once]
-    pub async fn add(&self, item: ShopItem) -> u32 {
+    pub async fn add(&mut self, item: ShopItem) -> u32 {
         let changed = self
             .apply(Change::Added(item.clone()), Size::Small, Tags::GIFT | Tags::RUSH)
             .on_all()
@@ -19,7 +18,6 @@ impl Cart {
         item.count + changed + total as u32
     }
 
-    #[read_only]
     pub fn apply(&self, change: Change, size: Size, tags: Tags) -> Vec<ShopItem> {
         let mut items = Vec::new();
         if let Change::Added(item) = change {
@@ -30,7 +28,6 @@ impl Cart {
         items
     }
 
-    #[read_only]
     pub fn total(&self, counts: (u8, u8, u8, u8, u8)) -> u64 {
         let (a, b, c, d, e) = counts;
         [a, b, c, d, e].into_iter().map(u64::from).sum()

@@ -1,23 +1,23 @@
 error[E0277]: declared state has no read-modify-write `update`
-  --> tests/ui/state_update.rs:7:36
+  --> tests/ui/state_update.rs:12:44
    |
- 7 |       let _ = visitors.update("ada", |seen: Option<Value>| match seen {
-   |  ______________________------________^
-   | |                      |
-   | |                      required by a bound introduced by this call
- 8 | |         Some(Value::Int(n)) => Value::Int(n + 1),
- 9 | |         _ => Value::Int(1),
-10 | |     });
-   | |_____^ a value read, changed and written back loses concurrent writes, and a retry applies the change twice
+12 |               let _ = visitors.update(&name, |seen: Option<Value>| match seen {
+   |  ______________________________------________^
+   | |                              |
+   | |                              required by a bound introduced by this call
+13 | |                 Some(Value::Int(n)) => Value::Int(n + 1),
+14 | |                 _ => Value::Int(1),
+15 | |             });
+   | |_____________^ a value read, changed and written back loses concurrent writes, and a retry applies the change twice
    |
-   = help: the trait `noxerve::__private::ReadModifyWrite` is not implemented for closure `{closure@$DIR/tests/ui/state_update.rs:7:36: 7:57}`
+   = help: the trait `noxerve::__private::ReadModifyWrite` is not implemented for closure `{closure@$DIR/tests/ui/state_update.rs:12:44: 12:65}`
    = note: rule S2: `put` a whole value, or keep parts under separate keys; compare-and-set on a `register` is planned
-note: required by a bound in `State::update`
+note: required by a bound in `State::<G>::update`
   --> src/state.rs
    |
-   | impl State {
+   | impl<G: Law> State<G> {
 ...
    |     pub fn update<F>(&self, _key: impl AsRef<[u8]>, _f: F) -> Result<(), Error>
    |     where
    |         F: crate::__private::ReadModifyWrite,
-   |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `State::update`
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `State::<G>::update`
