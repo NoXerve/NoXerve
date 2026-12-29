@@ -8,7 +8,7 @@ use noxerve_credential::{Target, TrustSet};
 
 use super::*;
 use crate::mesh::pool::tests::{closes, on};
-use crate::mesh::tests::{Fed, alone_checking, hello_of, link_with};
+use crate::mesh::tests::{Fed, alone_checking, hello_of, link_adopted};
 
 const SERVICE: &str = "org.example.starts";
 /// The trust set's revocation epoch.
@@ -72,11 +72,8 @@ fn peer(
         .restrictions(restrictions);
     let mut hello = if member { hello_of(1) } else { Hello::client() };
     hello.credential = Credential::issue(&issuer(), &claims).unwrap().to_bytes();
-    let (fed, tx) = link_with(mesh, id, hello);
-    let link = (mesh.links.lock().unwrap().values())
-        .find(|l| l.peer == id)
-        .cloned()
-        .expect("the link is adopted at once");
+    // A refused hello may take the link out of the mesh's links at once.
+    let (fed, tx, link) = link_adopted(mesh, id, hello, (true, None));
     Peer { fed, link, _tx: tx }
 }
 

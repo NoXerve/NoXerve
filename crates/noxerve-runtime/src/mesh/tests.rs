@@ -337,8 +337,20 @@ pub(super) fn link_via(
     mesh: &Arc<Mesh>,
     peer: PeerId,
     hello: Hello,
-    (opened, hop): (bool, Option<relay::Hop>),
+    opening: (bool, Option<relay::Hop>),
 ) -> (Arc<Fed>, mpsc::UnboundedSender<Bytes>) {
+    let (fed, tx, _) = link_adopted(mesh, peer, hello, opening);
+    (fed, tx)
+}
+
+/// [`link_via`], and the link `mesh` adopted, which a refusal of the hello
+/// may take out of its links before the caller looks there.
+pub(super) fn link_adopted(
+    mesh: &Arc<Mesh>,
+    peer: PeerId,
+    hello: Hello,
+    (opened, hop): (bool, Option<relay::Hop>),
+) -> (Arc<Fed>, mpsc::UnboundedSender<Bytes>, Arc<Link>) {
     let (tx, rx) = mpsc::unbounded_channel();
     let fed = Arc::new(Fed {
         peer,
@@ -371,10 +383,10 @@ pub(super) fn link_via(
             self.0.export(label)
         }
     }
-    mesh.adopt_with(Box::new(Shared(fed.clone())), opened, hop);
+    let link = mesh.adopt_with(Box::new(Shared(fed.clone())), opened, hop);
     tx.send(wire::encode(&Frame::Hello(hello)).unwrap())
         .unwrap();
-    (fed, tx)
+    (fed, tx, link)
 }
 
 /// A worker that restarts under its key is admitted at once, and the
