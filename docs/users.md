@@ -131,7 +131,7 @@ Stored data is charged by its pins. A pin is what keeps an object stored, such a
 - **Storing once is the cluster's saving.** An object that several ledgers pin is stored once. What that saves is shown only as one figure for the whole cluster, never per object.
 - **Pins are named records.** A pin is a record named by its payer, its pinner and its number, so replaying it changes nothing. No pin is a message that increments or decrements a count.
 - **Collection needs no time margin.** Whether an object may be collected follows from its pins alone, never from how long ago its last pin ended.
-- **Open.** What becomes of a pin whose pinning worker died, who keeps sending it and who ends it, is not yet said here or in [replication.md](replication.md#blob-coordination-free).
+- **Open.** What becomes of a pin whose pinning worker died, who keeps sending it and who ends it, is not yet said here or in [replication.md](replication.md#blob-coordination-free), where `pin_as` names are also each worker's own, while a pin here is named by its payer and its pinner whatever worker sends it.
 
 **Why.** A ledger's charge depends only on what its own pins keep, so it never changes because another holder pins or unpins, and it tells the payer nothing about what other users keep. No count of an object's pins across ledgers is needed, so none is kept, and no charge waits on a global one. Each identity pays the full size of what it keeps, so splitting one identity into many can only raise what they pay together, never lower it.
 
