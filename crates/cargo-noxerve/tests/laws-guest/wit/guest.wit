@@ -1,0 +1,53 @@
+package test:laws@0.1.0;
+
+/// Counts by name in the declared map `tallies`, and combiners of numbers,
+/// texts and floats.
+interface tally {
+    /// The count under `name`, 0 if there is none.
+    count: func(name: string) -> s64;
+    /// Sets the count under `name` to `value`.
+    set: func(name: string, value: s64);
+    /// Adds one to the count under `name`.
+    bump: func(name: string);
+    /// A number that each call draws anew.
+    roll: func() -> u32;
+    /// The larger of `a` and `b`.
+    most: func(a: s64, b: s64) -> s64;
+    /// `a`, then `b`.
+    join: func(a: string, b: string) -> string;
+    /// `a` less `b`, wrapping.
+    less: func(a: s64, b: s64) -> s64;
+    /// `a` plus `b`, wrapping.
+    plus: func(a: s64, b: s64) -> s64;
+    /// `a` plus `b`, as floats.
+    fsum: func(a: f64, b: f64) -> f64;
+    /// `a` if it is greater than `b`, else `b`, as floats: which zero and
+    /// whether a NaN comes back depend on the order.
+    fmost: func(a: f64, b: f64) -> f64;
+    /// `a` times `n`, which is no combiner, since its two parameters have
+    /// two types.
+    scale: func(a: f64, n: s64) -> f64;
+    /// Adds one to the count under `name`, and gives the new count.
+    next: func(name: string) -> s64;
+    /// How many writes there had been when it was last called: the same
+    /// twice in a row, and another answer after a write than before it.
+    stale: func() -> s64;
+    /// Never ends.
+    spin: func() -> s64;
+    /// Adds one to the mark under `name` in the declared register `marks`.
+    mark: func(name: string);
+    /// Appends `text` to the file `/data/notes`.
+    note: func(text: string);
+
+    /// A tab, which counts nothing.
+    resource tab {
+        constructor();
+        /// What the tab holds, always 0.
+        peek: func() -> s64;
+    }
+}
+
+world guest {
+    include noxerve:platform/service-worker@0.1.0;
+    export tally;
+}

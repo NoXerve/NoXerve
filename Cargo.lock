@@ -376,8 +376,10 @@ dependencies = [
  "noxerve-credential",
  "noxerve-pkg",
  "noxerve-placement",
+ "noxerve-runtime",
  "rand_core 0.6.4",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]
