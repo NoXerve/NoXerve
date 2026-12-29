@@ -139,12 +139,12 @@ def test_a_call_credential_crosses_the_connection_once():
         if credential is not None:
             client.present(credential)
         with pytest.raises(CallFailed) as failed:
-            client._call("jobs.whoami")
+            client.call("org.example.jobs", "jobs.whoami")
         assert failed.value.kind == "denied"
         calls.append(link.sent[-1]["call"])
     client.present(None)
     with pytest.raises(CallFailed):
-        client._call("jobs.whoami")
+        client.call("org.example.jobs", "jobs.whoami")
     calls.append(link.sent[-1]["call"])
     client.close()
     assert [(c.get("credential"), c.get("credential-ref")) for c in calls] == [
@@ -200,7 +200,7 @@ def test_a_client_sends_nothing_but_its_hello_until_the_worker_said_hello():
     link = _RefusingLink()
     client = Client(link)
     with pytest.raises(Refused) as refused:
-        client._call("jobs.whoami")
+        client.call("org.example.jobs", "jobs.whoami")
     assert refused.value.reason == "denied"
     assert [list(f) for f in link.sent] == [["hello"]]
     client.close()
@@ -313,21 +313,52 @@ class _LateHello:
         return start
 
 
+class _Waits:
+    """Stands in for the client's one wait. It keeps the seconds each wait
+    was given, as the client's clock reads them, and then waits."""
+
+    def __init__(self, monkeypatch):
+        from noxerve import client as client_module
+
+        self.module = client_module
+        self.real = client_module._wait
+        self.given: list[float | None] = []
+        monkeypatch.setattr(client_module, "_wait", self)
+
+    def __call__(self, event, end) -> bool:
+        self.given.append(None if end is None else end - self.module._clock())
+        return self.real(event, end)
+
+
 def test_a_late_hello_takes_its_time_out_of_the_calls_deadline(monkeypatch):
     # The hello came 3 s into a deadline of 4. The call tells the worker the
-    # second that is left, and gives up when that has passed, not a whole
-    # deadline later.
+    # second that is left, and waits for the answer that second and no
+    # longer.
     from noxerve import CallFailed
     from noxerve import client as client_module
 
     link = _SilentLink()
-    monkeypatch.setattr(client_module, "_clock", _LateHello(link, 3.0), raising=False)
+    monkeypatch.setattr(client_module, "_clock", _LateHello(link, 3.0))
+    waits = _Waits(monkeypatch)
     client = Client(link)
     with pytest.raises(CallFailed) as failed:
         client.call("org.example.jobs", "jobs.whoami", deadline=4.0)
     assert failed.value.kind == "timeout"
     assert [list(f) for f in link.sent] == [["hello"], ["call"]]
     assert link.sent[1]["call"]["deadline-ms"] == 1000
+    # The last wait is the answer's; none is longer than what is left.
+    assert waits.given[-1] == 1.0
+    assert max(waits.given) == 1.0
+    client.close()
+
+
+def test_a_call_without_a_deadline_is_refused():
+    link = _SilentLink()
+    link.say_hello()
+    client = Client(link)
+    with pytest.raises(ValueError):
+        client.call("org.example.jobs", "jobs.whoami", deadline=None)
+    assert [list(f) for f in link.sent] == [["hello"]]
     client.close()
 
 
@@ -361,13 +392,104 @@ def test_a_hold_that_gives_up_after_a_late_hello_releases_and_waits_no_more(monk
     from noxerve import client as client_module
 
     link = _SilentLink()
-    monkeypatch.setattr(client_module, "_clock", _LateHello(link, 3.0), raising=False)
+    monkeypatch.setattr(client_module, "_clock", _LateHello(link, 3.0))
+    waits = _Waits(monkeypatch)
     client = Client(link)
     with pytest.raises(HoldTimeout):
         client.hold("leader", wait=4.0)
     ops = [(list(f), f.get("local-hold", {}).get("op")) for f in link.sent]
     assert ops == [(["hello"], None), (["local-hold"], "acquire"), (["local-hold"], "release")]
+    assert waits.given[-1] == 1.0
+    assert max(waits.given) == 1.0
     client.close()
+
+
+class _LateRelease(_SilentLink):
+    """A worker that says hello at once and answers no acquire. It answers
+    a release only when told to, with the acquire it ends, and from then on
+    answers an acquire ``not-held``. It keeps each request about a hold,
+    and whether the release was answered when it came."""
+
+    def __init__(self):
+        import threading
+
+        super().__init__()
+        self.requests: list[tuple[str, bool]] = []
+        self.released = threading.Event()
+        # Set when a request about a hold comes after the release.
+        self.came = threading.Event()
+        self.ids: dict[str, int] = {}
+
+    def send(self, payload: bytes) -> None:
+        super().send(payload)
+        frame = self.sent[-1]
+        if "hello" in frame:
+            self.say_hello()
+            return
+        body = frame["local-hold"]
+        self.requests.append((body["op"], self.released.is_set()))
+        self.ids.setdefault(body["op"], body["id"])
+        if len(self.requests) > 2:
+            self.came.set()
+        if body["op"] == "acquire" and self.released.is_set():
+            self.answer(body["id"], "not-held")
+
+    def answer(self, id: int, answer) -> None:
+        from noxerve import datatype
+
+        self.inbox.put(datatype.dumps({"local-hold-reply": {"id": id, "result": {"Ok": answer}}}))
+
+    def answer_release(self) -> None:
+        self.released.set()
+        self.answer(self.ids["acquire"], "not-held")
+        self.answer(self.ids["release"], "done")
+
+
+def test_a_hold_given_up_sends_nothing_more_about_it_until_the_release_is_answered(monkeypatch):
+    # A worker need not apply two requests of a connection in the order it
+    # read them. So the client's next hold goes out only once the release
+    # that ended its last one is answered, however late that answer comes.
+    import threading
+
+    from noxerve import HoldTimeout, NotHeld
+
+    link = _LateRelease()
+    client = Client(link)
+    try:
+        with pytest.raises(HoldTimeout):
+            client.hold("leader", wait=0.2)
+        assert link.requests == [("acquire", False), ("release", False)]
+
+        # The next hold's wait for the release's answer, or its acquire
+        # reaching the worker, whichever comes first.
+        from noxerve import client as client_module
+
+        real = client_module._wait
+
+        def wait(event, end):
+            if not event.is_set():
+                link.came.set()
+            return real(event, end)
+
+        monkeypatch.setattr(client_module, "_wait", wait)
+        outcome: list = []
+
+        def hold_again():
+            try:
+                client.hold("leader")
+            except NotHeld:
+                outcome.append("not held")
+
+        again = threading.Thread(target=hold_again, daemon=True)
+        again.start()
+        link.came.wait()
+        assert link.requests == [("acquire", False), ("release", False)]
+        link.answer_release()
+        again.join()
+        assert link.requests == [("acquire", False), ("release", False), ("acquire", True)]
+        assert outcome == ["not held"]
+    finally:
+        client.close()
 
 
 def test_the_asyncio_client_takes_deadlines_as_the_client_does():
