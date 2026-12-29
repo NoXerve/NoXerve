@@ -14,6 +14,9 @@
 //! cargo run -p noxerve-bench --bin bench-costs -- --instructions bench-baseline.json
 //! ```
 //!
+//! A committed value that the runs given did not measure is kept as stale:
+//! the tables and graphs show it so, and no promise is judged on it.
+//!
 //! Exits with status 1 if a cost breaks a promise that it is not known to
 //! break, if a known excess is gone, if a new count differs from the
 //! committed one by more than its tolerance, or if a table or graph is not
@@ -95,7 +98,9 @@ fn check(
             faults.extend(drift(&counts, &new, &seeds));
             faults.extend(seed_counts(&counts, &new));
         }
-        counts.update(new);
+        // What these runs did not measure is stale from now on, and judged
+        // no more.
+        counts.renew(new);
     }
     let counted = baseline(counted)?;
     let now = with_instructions(counts.clone(), &counted);

@@ -5,6 +5,7 @@
 //! plot, so no text can meet a line or another text. The colours are those
 //! of docs/style.md, and read on light and on dark pages.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use crate::growth::{Excess, FROM, Growth, Series};
@@ -25,8 +26,11 @@ const BOTTOM: f64 = 258.0;
 pub struct Graph<'a> {
     /// What was measured, for people.
     pub title: &'a str,
-    /// The cost by size.
+    /// The cost by size, of the sizes that it is judged on.
     pub series: &'a Series,
+    /// The cost at sizes that the last runs did not count: not drawn, and
+    /// named stale in words.
+    pub stale: &'a Series,
     /// The growth it declares.
     pub growth: Growth,
     /// Where it is above.
@@ -168,8 +172,11 @@ impl Graph<'_> {
 
     /// What the graph says, in words.
     pub fn alt(&self) -> String {
-        let costs: Vec<String> = (self.series.iter())
-            .map(|(&n, &c)| format!("{} at {}", short(c), short(n as f64)))
+        let fresh = (self.series.iter()).map(|(&n, &c)| (n, (c, "")));
+        let stale = (self.stale.iter()).map(|(&n, &c)| (n, (c, " (stale)")));
+        let all: BTreeMap<u64, (f64, &str)> = fresh.chain(stale).collect();
+        let costs: Vec<String> = (all.iter())
+            .map(|(&n, &(c, mark))| format!("{} at {}{mark}", short(c), short(n as f64)))
             .collect();
         let above: Vec<String> = (self.excesses.iter())
             .map(|e| short(e.size as f64))
@@ -319,6 +326,7 @@ mod tests {
             let graph = Graph {
                 title: "A <cost>",
                 series: &series,
+                stale: &Series::new(),
                 growth: Growth::Constant,
                 excesses,
             };
@@ -328,5 +336,24 @@ mod tests {
         assert!(!kept.contains(ABOVE) && above.contains(ABOVE));
         assert!(above.contains("A &lt;cost>: 1 at 3, 10 at 30, 100 at 300 workers."));
         assert!(above.contains("Declared growth: constant, broken at 300."));
+    }
+
+    #[test]
+    fn a_stale_size_is_named_and_not_drawn() {
+        let series: Series = [(30, 10.0), (300, 10.0)].into();
+        let stale: Series = [(1000, 50.0)].into();
+        let graph = Graph {
+            title: "A cost",
+            series: &series,
+            stale: &stale,
+            growth: Growth::Constant,
+            excesses: &[],
+        };
+        let alt = "A cost: 10 at 30, 10 at 300, 50 at 1,000 (stale) workers.";
+        assert!(graph.alt().starts_with(alt), "{}", graph.alt());
+        let svg = graph.svg();
+        assert!(svg.contains(alt));
+        // Only the sizes judged are drawn and stand below the axis.
+        assert!(!svg.contains(">1,000<"));
     }
 }

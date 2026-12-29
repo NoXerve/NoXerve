@@ -137,7 +137,7 @@ mod tests {
         let metrics: BTreeMap<String, f64> = metrics.map(|(m, v)| (m.into(), v)).into();
         Counts {
             costs: [("a call".into(), [(30, metrics)].into())].into(),
-            declared: Vec::new(),
+            ..Counts::default()
         }
     }
 

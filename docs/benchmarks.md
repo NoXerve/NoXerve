@@ -498,6 +498,8 @@ CI does not choose the curve by fitting: several curves fit a few points about e
 
 A promise that is known to be broken is listed with [what has to change](#what-breaks-its-promise-today). CI expects it to be broken, and fails once it is kept, so that the list only names what is true. A cost that moves by more than its tolerance from the committed count, up or down, fails too. So a known excess cannot get worse unseen, and the tables and graphs of this page, which a command writes from the committed counts, stay true.
 
+A committed value that the last runs did not measure is **stale**. It is kept, and the tables and graphs show it marked so, but no promise is judged on it, so a size that is not counted for a while neither breaks a promise nor keeps one. The graphs draw only the sizes judged.
+
 ### Declared growths
 
 <!-- counted: growths -->

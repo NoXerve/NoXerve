@@ -7,8 +7,13 @@
 //! of numbers; here it is flat, with the path as the metric's name, such as
 //! `busiest bytes` or `kinds/hold.holder/frames`. What each cost promises is
 //! declared next to its scenario, and comes with the runs.
+//!
+//! A committed value that the last runs taken in did not measure is
+//! **stale**: it is kept and shown as such, and no promise is judged on it,
+//! so that a size that is not counted for a while neither breaks a promise
+//! nor keeps one.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
 
@@ -56,9 +61,29 @@ pub struct Counts {
     pub costs: BTreeMap<String, BTreeMap<u64, Metrics>>,
     /// What they promise, in the order it is declared.
     pub declared: Vec<Declared>,
+    /// The sizes of each cost that the last runs taken in did not measure.
+    pub stale: BTreeMap<String, BTreeSet<u64>>,
 }
 
 impl Counts {
+    /// Whether the value of `cost` at size `n` is stale.
+    pub fn is_stale(&self, cost: &str, n: u64) -> bool {
+        self.stale.get(cost).is_some_and(|sizes| sizes.contains(&n))
+    }
+
+    /// The metric `metric` of `cost` by size, of the sizes that the last
+    /// runs measured: what a promise is judged on.
+    pub fn fresh(&self, cost: &str, metric: &str) -> Series {
+        let series = self.series(cost, metric).into_iter();
+        series.filter(|&(n, _)| !self.is_stale(cost, n)).collect()
+    }
+
+    /// The metric `metric` of `cost` by size, of the stale sizes.
+    pub fn stale_series(&self, cost: &str, metric: &str) -> Series {
+        let series = self.series(cost, metric).into_iter();
+        series.filter(|&(n, _)| self.is_stale(cost, n)).collect()
+    }
+
     /// The metric `metric` of `cost` by size.
     pub fn series(&self, cost: &str, metric: &str) -> Series {
         let sizes = self.costs.get(cost).into_iter().flatten();
@@ -114,7 +139,11 @@ impl Counts {
             medians.insert(SEEDS.into(), runs as f64);
             costs.entry(cost).or_default().insert(n, medians);
         }
-        Ok(Self { costs, declared })
+        Ok(Self {
+            costs,
+            declared,
+            stale: BTreeMap::new(),
+        })
     }
 
     /// The counts in a file that [`Counts::json`] wrote.
@@ -132,7 +161,26 @@ impl Counts {
             }
         }
         let declared = declarations(&file["declared"])?;
-        Ok(Self { costs, declared })
+        let mut stale: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+        if let Some(of) = file.get("stale").and_then(Value::as_object) {
+            for (cost, sizes) in of {
+                let sizes = sizes
+                    .as_array()
+                    .ok_or_else(|| format!("{cost}: no stale sizes"))?;
+                let sizes = (sizes.iter())
+                    .map(|n| {
+                        n.as_u64()
+                            .ok_or_else(|| format!("{cost}: a stale size {n}"))
+                    })
+                    .collect::<Result<_, _>>()?;
+                stale.insert(cost.clone(), sizes);
+            }
+        }
+        Ok(Self {
+            costs,
+            declared,
+            stale,
+        })
     }
 
     /// The file that keeps these counts.
@@ -166,8 +214,29 @@ impl Counts {
                 entry
             })
             .collect();
-        let file = json!({"costs": costs, "declared": declared});
+        let mut file = json!({"costs": costs, "declared": declared});
+        if !self.stale.is_empty() {
+            file["stale"] = json!(self.stale);
+        }
         serde_json::to_string_pretty(&file).expect("JSON") + "\n"
+    }
+
+    /// Takes in the counts of new runs, `other`, as [`Counts::update`]
+    /// does: a size of a cost that `other` measured is fresh, and one that
+    /// only these counts have is stale from now on.
+    pub fn renew(&mut self, other: Self) {
+        for (cost, sizes) in &self.costs {
+            let measured = other.costs.get(cost);
+            let stale = self.stale.entry(cost.clone()).or_default();
+            for &n in sizes.keys() {
+                match measured.is_some_and(|m| m.contains_key(&n)) {
+                    true => stale.remove(&n),
+                    false => stale.insert(n),
+                };
+            }
+        }
+        self.stale.retain(|_, sizes| !sizes.is_empty());
+        self.update(other);
     }
 
     /// Adds the sizes that only `other` has, and takes its values and
@@ -450,5 +519,24 @@ mod tests {
         counts.update(newer);
         let frames = counts.series("a call", "frames");
         assert_eq!(frames, [(3, 9.0), (30, 7.0)].into());
+        assert!(counts.stale.is_empty());
+    }
+
+    #[test]
+    fn a_size_the_new_runs_did_not_measure_is_stale() {
+        let mut counts = Counts::of_runs(&[file()]).unwrap();
+        let mut newer = counts.clone();
+        newer.costs.get_mut("a call").unwrap().remove(&30);
+        counts.renew(newer.clone());
+        assert!(counts.is_stale("a call", 30) && !counts.is_stale("a call", 3));
+        assert_eq!(counts.fresh("a call", "frames"), [(3, 2.0)].into());
+        assert_eq!(counts.stale_series("a call", "frames"), [(30, 7.0)].into());
+        // Kept in the file.
+        assert_eq!(Counts::read(&counts.json()).unwrap(), counts);
+        // Fresh again once a run measures it.
+        let all = Counts::of_runs(&[file()]).unwrap();
+        counts.renew(all);
+        assert!(counts.stale.is_empty());
+        assert!(!counts.json().contains("stale"));
     }
 }
