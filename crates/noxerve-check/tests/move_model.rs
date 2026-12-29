@@ -498,7 +498,7 @@ fn a_release_refused_as_recovering_is_answered_once_the_voter_recovered() {
     }
 }
 
-/// Seed 193980 of the world with two movers. Voter 1 votes for 11 in epoch
+/// Seed 240219 of the world with two movers. Voter 1 votes for 11 in epoch
 /// 2, which no quorum takes, then loses its state and recovers below epoch
 /// 2. In its next incarnation it votes for 10 in epoch 2. Voter 1 kept its
 /// rules, and no law reads the second vote as a lie, as a vote counted is
@@ -508,7 +508,7 @@ fn a_release_refused_as_recovering_is_answered_once_the_voter_recovered() {
 #[test]
 fn a_vote_signed_again_after_a_recovery_may_be_counted() {
     let [_, of_two, _] = joining();
-    let seed = 193_980;
+    let seed = 240_219;
     if let Some((seed, broken, at)) = walks(&of_two, [seed]) {
         panic!("seed {seed}: {broken}\n{at}");
     }
