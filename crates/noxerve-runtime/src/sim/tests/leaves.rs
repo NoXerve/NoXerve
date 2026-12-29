@@ -223,6 +223,58 @@ fn a_leave_says_goodbye_only_once_an_answer_under_way_is_posted() {
     }
 }
 
+/// Worker 2's answer to worker 4 waits for a newcomer, and the push that
+/// completes it is under way, slow to read, as worker 2 begins to leave.
+/// The question is owed until that push is posted, so worker 2 says
+/// goodbye only then.
+#[test]
+fn a_leave_says_goodbye_only_once_a_push_under_way_is_posted() {
+    let (seeds, usual) = seeds();
+    let seeds = if usual { 0..8 } else { seeds };
+    for seed in seeds {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            for machine in 1..=3 {
+                group.start(machine).await;
+            }
+            group.see_each_other(&[1, 2, 3]).await;
+            let leaver = group.worker(2).unwrap();
+            let mesh = leaver.mesh();
+            group.newcomer(mesh, NEWCOMER);
+            group.start(4).await;
+            let asker = group.worker(4).unwrap().id();
+            group
+                .until("worker 2 owes worker 4 a push", || {
+                    mesh.pins(|p| p.owed().waits.contains(&asker))
+                })
+                .await;
+            let slow = mesh.state.slow_answers.clone();
+            slow.send_replace(true);
+            mesh.step_pins(crate::machines::pins::Input::Gone(NEWCOMER));
+            assert_eq!(
+                mesh.pins(|p| p.owed().reading),
+                [asker],
+                "seed {}",
+                group.seed
+            );
+            let mut events = group.worker(1).unwrap().events();
+            let left = group.leave_in_turn(2);
+            group.world.sleep(millis(3_000)).await;
+            let gone = leaver.id();
+            assert!(
+                !said_goodbye(&mut events, gone),
+                "seed {}: a goodbye before the push",
+                group.seed
+            );
+            assert!(left.lock().unwrap().is_none(), "seed {}", group.seed);
+            slow.send_replace(false);
+            let how = group.goodbye(&mut events, gone).await;
+            assert_eq!(how, Gone::Left, "seed {}", group.seed);
+        });
+    }
+}
+
 /// Worker 4 joins, and its first view never completes, as when a member
 /// buried before its join holds it back. Worker 5 joins and asks worker 4,
 /// whose answer is not complete. Worker 4 leaves: it does not wait for its
@@ -283,17 +335,7 @@ fn a_leave_does_not_wait_for_a_newcomer_that_never_enters_its_view() {
                     !leaver.peers().contains(&stuck)
                 })
                 .await;
-            // What the runtime steps for a question of 3 and its whole
-            // answer, had 3 asked before it entered the view.
-            let mesh = leaver.mesh();
-            mesh.step_pins(crate::machines::pins::Input::Asked(stuck));
-            let view = mesh.pins(|p| p.digests(stuck, mesh.state.losses_digest()).view);
-            mesh.step_pins(crate::machines::pins::Input::Answered {
-                asker: stuck,
-                view,
-                fresh: true,
-                whole: true,
-            });
+            group.newcomer(leaver.mesh(), stuck);
             group.start(4).await;
             let asker = group.worker(4).unwrap().id();
             group
@@ -326,7 +368,24 @@ fn said_goodbye(
     said
 }
 
+/// A worker that asked and was answered, and never enters the view.
+const NEWCOMER: WorkerId = 99;
+
 impl Group {
+    /// What the runtime steps for a question of `newcomer` and its whole
+    /// answer, had it asked before it entered the view.
+    fn newcomer(&self, mesh: &Arc<crate::mesh::Mesh>, newcomer: WorkerId) {
+        use crate::machines::pins::Input;
+        mesh.step_pins(Input::Asked(newcomer));
+        let view = mesh.pins(|p| p.digests(newcomer, mesh.state.losses_digest()).view);
+        mesh.step_pins(Input::Answered {
+            asker: newcomer,
+            view,
+            fresh: true,
+            whole: true,
+        });
+    }
+
     /// How worker `gone` left, once it did, within a minute of the world.
     async fn goodbye(
         &self,
