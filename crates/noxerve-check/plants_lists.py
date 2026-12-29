@@ -1,8 +1,9 @@
 """The bugs that plants.py plants in the lists that workers name to each
-other, each with the check that must find it: a catch-up that asks too
-few, or only those placement ranks first, an answer counted before its
-list is taken in, digest trees that keep what is no longer so, a view
-served as it is now instead of as an answer named it, and a replica that takes the set an epoch request names as the key's own.
+other, each with the check that must find it. They are a catch-up that
+asks too few, or only those placement ranks first, an answer counted
+before its list is taken in, digest trees that keep what is no longer
+so, a view served as it is now instead of as an answer named it, and a
+replica that takes the set an epoch request names as the key's own.
 Each check runs through fails.sh, so that a plant that does not build
 fails as itself and not as found.
 """
@@ -63,8 +64,8 @@ PLANTS = {
             "            self.view_tree.insert(*new);\n",
         )
     ],
-    # A worker that catches up asks everyone it hears of: placement over
-    # its own universe cannot tell it who holds a pin. Here it asks only
+    # A worker that catches up asks everyone it hears of, since placement
+    # over its own universe cannot tell it who holds a pin. Here it asks only
     # those a first set would be placed on, ranked by id from the highest,
     # and takes the others as asked.
     "asks-only-placement": [

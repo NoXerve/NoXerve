@@ -41,8 +41,8 @@ PLANTS = {
         )
     ],
     # A certificate that checks against this worker's voter set, shown by a
-    # holder that names another set, certifies nothing of it: a quorum of
-    # the holder's set may be one of this set too (docs/protocol.md, voter
+    # holder that names another set, certifies nothing of it, since a quorum
+    # of the holder's set may be one of this set too (docs/protocol.md, voter
     # set, rule 4). Taken as certified, this set is a second first set in
     # use, and the worker is told it cannot get the hold while its voter
     # still pins the set.

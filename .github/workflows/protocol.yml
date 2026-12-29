@@ -85,7 +85,7 @@ permissions:
   contents: read
 
 env:
-  # The day the seeds of this run are drawn from: the input, or today.
+  # The day the seeds of this run are drawn from, the input or today.
   DAY: ${{ inputs.day }}
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
@@ -93,8 +93,8 @@ env:
   RUST_BACKTRACE: short
 
 jobs:
-  # The checks to run: all, or those that `only` names. A name that no
-  # check has fails the run.
+  # The checks to run, all of them or those that `only` names. A name
+  # that no check has fails the run.
   pick:
     if: ${{ !inputs.repeat }}
     runs-on: ubuntu-latest
@@ -132,7 +132,7 @@ jobs:
     name: Protocol checks (${{ matrix.check }})
     runs-on: ubuntu-latest
     # The deep decree check is a bounded search of worlds too large to
-    # finish: it fails on a counterexample, and gates nothing. The waits
+    # finish. It fails on a counterexample, and gates nothing. The waits
     # model's nightly searches take up to 15 minutes each. The planted
     # bugs' jobs get 1.5 times what they took, rounded up to 5 minutes: 21
     # for the unit tests, checks and bus seeds (run 51647329139), at most
@@ -174,8 +174,8 @@ jobs:
             timeout 20m cargo test --release --locked -p noxerve-check --test hold_model -- \
               --exact "$check" --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/check" \
               || { echo "$check failed: $?"; failed=1; }
-            # A check that takes four faults leaves itself out with fewer:
-            # here, the one run with four, none may.
+            # A check that takes four faults leaves itself out with fewer.
+            # Here, the one run with four, none may.
             if grep -q "left out" "$RUNNER_TEMP/check"; then
               echo "$check was left out"
               failed=1
@@ -198,8 +198,8 @@ jobs:
         run: |
           cargo test --release --locked -p noxerve-check --test move_model -- --exact \
             a_hold_moves_while_its_workers_join_and_start_again --nocapture
-      # The checks that take two faults leave themselves out with one, above:
-      # here, run with two, none may. The set of three voters that moves
+      # The checks that take two faults leave themselves out with one, above.
+      # Here, run with two, none may. The set of three voters that moves
       # takes 16 GB with two, and stays at one.
       - name: Moves of a hold, two faults
         if: ${{ matrix.check == 'move model' }}
@@ -402,8 +402,8 @@ jobs:
         # About 1.5 times the longest run, 19.2 minutes, build included.
         timeout-minutes: 29
         # A seed of this night, and the states of each walk. One walk at a
-        # time: several of ten million states at once take more memory than
-        # the runner has.
+        # time, since several of ten million states at once take more
+        # memory than the runner has.
         run: |
           NOXERVE_SIM_FIRST=$(( ${DAY:-$(( $(date -u +%s) / 86400 ))} )) NOXERVE_WALK_STATES=10000000 \
             cargo test --release --locked -p noxerve-runtime --lib first_set:: -- \
@@ -419,8 +419,8 @@ jobs:
             --nocapture --ignored --test-threads 1
       - name: First sets, every order with workers that go down
         if: ${{ matrix.check == 'first set downs' }}
-        # About 1.5 times the longest run, 10.6 minutes, build included:
-        # without a warm cache, the build takes most of it.
+        # About 1.5 times the longest run, 10.6 minutes, build included.
+        # Without a warm cache, the build takes most of it.
         timeout-minutes: 16
         # A seed of this night, and the states of each walk, one at a time.
         run: |
@@ -436,9 +436,9 @@ jobs:
             --skip no_loss_during_a_join --skip no_loss_misses_a_write_while_another_worker_is_down
       - name: Groups that grow, 10,000 seeds of their cores, and 40 of whole workers that lose state
         if: ${{ matrix.check == 'growth' }}
-        # Seeds of this night: day number × 10,000, and × 1,000. With the
+        # Seeds of this night are day number × 10,000, and × 1,000. With the
         # peak memory and time of each run, and the memory in use every 30
-        # seconds: a run that outgrows the runner ends it without a message.
+        # seconds, as a run that outgrows the runner ends it without a message.
         # The two cores of groups run together, as one; the tests of whole
         # workers one at a time.
         run: |
@@ -598,8 +598,8 @@ jobs:
           retention-days: 90
 
   # Every order of one key with a loss of state as a worker joins, with
-  # worker 1 or 3 ranked last, in two shares each: the losses of workers 2
-  # and 4, and those of workers 1 and 3.
+  # worker 1 or 3 ranked last, in two shares each, one for the losses of
+  # workers 2 and 4 and one for those of workers 1 and 3.
   lost-set-shares:
     needs: pick
     if: ${{ !inputs.repeat && needs.pick.outputs.lost == 'true' }}
@@ -633,12 +633,12 @@ jobs:
       - run: test "${{ needs.lost-set-shares.result }}" = success
 
   # Every order of one key with a loss of state while another worker is
-  # down, in eight shares: the losses of workers 4, 2 and 3, and those of
-  # worker 1, which are the most, through worker 4, 2 and 3 (the shares of
-  # the search say how); those through 4 and 3 in two parts each, as each
-  # ran past 27 minutes whole. About 1.5 times the longest share; it ran
-  # 30 minutes with the second part of worker 1's losses through 4, build
-  # included, on a cold cache.
+  # down, in eight shares. They are the losses of workers 4, 2 and 3, and
+  # those of worker 1, which are the most, through worker 4, 2 and 3 (the
+  # shares of the search say how); those through 4 and 3 in two parts
+  # each, as each ran past 27 minutes whole. About 1.5 times the longest
+  # share; it ran 30 minutes with the second part of worker 1's losses
+  # through 4, build included, on a cold cache.
   lost-set-down-shares:
     needs: pick
     if: ${{ !inputs.repeat && needs.pick.outputs.down == 'true' }}
@@ -670,11 +670,11 @@ jobs:
     steps:
       - run: test "${{ needs.lost-set-down-shares.result }}" = success
 
-  # The growth model's sweep: per size and planted bug, the runs that split
-  # and those where a worker waits, with a told reason, without one in a
-  # known shape, and without one, each with its seeds. Without a planted
-  # bug, none may split or wait untold. Seeds of this night and shard: day
-  # number × 10,000 + shard × 250.
+  # The growth model's sweep gives, per size and planted bug, the runs
+  # that split and those where a worker waits, with a told reason, without
+  # one in a known shape, and without one, each with its seeds. Without a
+  # planted bug, none may split or wait untold. Seeds of this night and
+  # shard are day number × 10,000 + shard × 250.
   growth-sweep:
     needs: pick
     if: ${{ !inputs.repeat && needs.pick.outputs.sweep == 'true' }}
@@ -709,7 +709,7 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  # The bound of item 26, case 1, over every shard of the sweep: per size,
+  # The bound of item 26, case 1, over every shard of the sweep. Per size,
   # no more runs end in it than its bound per 10,000 seeds allows for the
   # seeds of all shards together. A shard alone would round the bound up
   # to one run of 250 seeds.
