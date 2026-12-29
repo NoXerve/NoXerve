@@ -481,9 +481,11 @@ async fn a_kernel_call_acts_as_its_caller_with_a_narrowed_credential() {
 
     // Revoking ada's credential revokes the copy.
     let mut trust = credentials.trust();
+    let checker = noxerve_credential::Checker::new(trust.clone(), Default::default());
+    let scope = noxerve_credential::Revoked::of(&checker.verify(&ada).unwrap());
     trust
         .revoked
-        .insert(Credential::from_bytes(&ada).unwrap().id());
+        .insert(Credential::from_bytes(&ada).unwrap().id(), scope);
     credentials.set_trust(trust).unwrap();
     let r = call(s).await;
     assert!(

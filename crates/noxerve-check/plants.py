@@ -72,6 +72,7 @@ from plants_paths import (
 )
 import plants_admission
 import plants_answers
+import plants_credential
 import plants_ends
 import plants_host
 import plants_lists
@@ -488,44 +489,6 @@ PLANTS |= {
     ],
 }
 
-# A credential whose subject epoch is below its subject's floor is
-# revoked, also one without a subject epoch, whose issued block
-# holds no check that a floor fails (docs/protocol.md, section 14.7).
-PLANTS |= {
-    "floor-ignored": [
-        (
-            CREDENTIAL + "check.rs",
-            "if self.trust.floor(&verified.subject) > verified.subject_epoch() {",
-            f"if self.trust.floor(&verified.subject) > verified.subject_epoch() && !{on('floor-ignored')} {{",
-        )
-    ],
-}
-
-# A worker checks again, at its next use, a credential it checked before
-# once a raised floor or a revoked id touches it (docs/protocol.md, section
-# 14.10).
-PLANTS |= {
-    "stale-results": [
-        (
-            RUNTIME + "credentials/change.rs",
-            "        after(self.floors.get(verified.subject()))\n            || verified",
-            f"        !{on('stale-results')} && after(self.floors.get(verified.subject()))\n            || !{on('stale-results')} && verified",
-        )
-    ],
-}
-
-# Within an epoch, revocations only grow, so a trust set that lifts one
-# at the epoch held is refused (docs/protocol.md, section 14.5).
-PLANTS |= {
-    "unrevoke-allowed": [
-        (
-            RUNTIME + "credentials/change.rs",
-            "if *epoch == held.epoch && lifts {",
-            f"if *epoch == held.epoch && lifts && !{on('unrevoke-allowed')} {{",
-        )
-    ],
-}
-
 # The build of the sim before its run, so that a check whose planted build
 # does not compile ends with 3, as fails.sh does, and not as blind.
 BUILDS_SIM = "cargo build --release --locked -p noxerve-sim || exit 3; "
@@ -713,12 +676,6 @@ CHECKS = {
     "tests::a_call_that_waits_for_news_that_never_comes_ends_at_its_deadline -- --exact",
     "nonce-reuse": FAILS + "-p cargo-noxerve --test nonces "
     "nonces_that_come_back_are_refused_after_a_restart -- --exact",
-    "floor-ignored": FAILS + "-p noxerve-credential --test floors "
-    "a_credential_below_its_subjects_floor_is_revoked -- --exact",
-    "stale-results": FAILS + "-p noxerve-runtime --lib "
-    "credentials::tests::a_raised_floor_revokes_its_subject_at_the_next_use -- --exact",
-    "unrevoke-allowed": FAILS + "-p noxerve-runtime --lib "
-    "credentials::tests::revocations_are_lifted_only_with_a_higher_epoch -- --exact",
 }
 
 # By name: the test that finds the bug, a library test of
@@ -862,6 +819,8 @@ PLANTS |= plants_host.PLANTS
 CHECKS |= plants_host.CHECKS
 PLANTS |= plants_lists.PLANTS
 CHECKS |= plants_lists.CHECKS
+PLANTS |= plants_credential.PLANTS
+CHECKS |= plants_credential.CHECKS
 TESTS |= plants_ends.TESTS
 
 SEEDED = [
