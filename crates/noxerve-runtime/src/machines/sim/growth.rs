@@ -915,17 +915,14 @@ fn plants_are_found_as_the_nightly_sweep_counts() {
     }
 }
 
-/// Plants that only `growth_counts` ran, which asserts nothing: a worker
-/// that advertises its voter's pin before a majority granted it leaves a
-/// worker of seed 49355 of five asking that set untold, where without the
-/// bug it is told (2 of the first 110,000 seeds, searched December 2026,
-/// since a refusal for an epoch names the set; the scripted tests
-/// of `votes` show it directly, and a move into the set of another
-/// lineage, which the sweep no longer reaches). A voter that keeps a first
-/// pin a majority of its set refused leaves a worker of seed 1114 of four
-/// waiting untold, where without the bug every program is told (8 of the
-/// first 8,820 seeds, searched December 2026).
-/// A start that has not caught up and asks only whom its own admission
+/// Plants that only `growth_counts` ran, which asserts nothing. A worker
+/// that advertises its voter's pin before a majority granted it, and a
+/// voter that keeps a first pin a majority of its set refused, are shown
+/// by scripted worlds of `votes` on every run
+/// (`a_pin_no_majority_granted_is_not_advertised` and
+/// `a_first_pin_a_majority_of_its_set_refused_is_dropped`), as the seeds
+/// that reached them are rare and move with every change of the order of
+/// events. A start that has not caught up and asks only whom its own admission
 /// lists, not whom its earlier start asked, splits seed 94005 of four (1
 /// of the first 245,000 seeds, searched December 2026);
 /// and joins while a worker is down end seed 9400 of four as item 26 (2
@@ -939,12 +936,4 @@ fn plants_only_counted_are_found() {
     assert_eq!(ended(9_400, 4, true, Plant::None).end(), End::Whole);
     let end = ended(9_400, 4, true, Plant::BreakRule).end();
     assert!(matches!(end, End::Item26(_)), "{end:?}");
-    let end = ended(49_355, 5, true, Plant::None).end();
-    assert!(matches!(end, End::Told(_)), "{end:?}");
-    let end = ended(49_355, 5, true, Plant::AdvertiseUncertified).end();
-    assert!(matches!(end, End::Untold(_)), "{end:?}");
-    let end = ended(1_114, 4, true, Plant::None).end();
-    assert!(matches!(end, End::Told(_)), "{end:?}");
-    let end = ended(1_114, 4, true, Plant::KeepDeadPin).end();
-    assert!(matches!(end, End::Untold(_)), "{end:?}");
 }

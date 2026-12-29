@@ -282,3 +282,35 @@ fn a_worker_that_counts_refusals_as_pins_extends_no_side_of_a_split() {
         }
     }
 }
+
+/// Worker 1's voter is pinned to [1, 2, 3], its own first set, and worker
+/// 1 asks it in a group of four. Voters 2 and 3 answer that they are
+/// pinned to [2] and [3], first sets of their own that never pin [1, 2,
+/// 3]: no majority of it ever granted, nor ever will, and the voter drops
+/// it (rule 7), so that its worker places again. Planted, it keeps the pin,
+/// and its worker waits on a set that never answers, as seed 1114 of four
+/// showed before.
+#[test]
+fn a_first_pin_a_majority_of_its_set_refused_is_dropped() {
+    for plant in [Plant::None, Plant::KeepDeadPin] {
+        let own = vec![1, 2, 3];
+        let mut bus = set_up_of(4, plant, &own, &own, None);
+        for id in [2, 3] {
+            bus.workers.get_mut(&id).unwrap().chosen = Some(vec![id]);
+        }
+        let w = bus.workers.get_mut(&1).unwrap();
+        w.asking.0 = own.clone();
+        let epoch = w.vote.epoch;
+        for id in [2, 3] {
+            let pinned = VoterAnswer::Voters {
+                set: vec![id],
+                pinned: true,
+                placed: Vec::new(),
+            };
+            bus.proposed(id, 1, own.clone(), epoch, pinned);
+        }
+        let w = &bus.workers[&1];
+        let dropped = w.chosen.is_none() && w.vote.refused.contains(&own);
+        assert_eq!(dropped, plant == Plant::None, "{plant:?}: {:?}", w.chosen);
+    }
+}
