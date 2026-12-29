@@ -2,7 +2,7 @@
 
 | Document | What it covers |
 |---|---|
-| [model.md](model.md) | The model in one page: one meaning for service, worker, group, node, host, program and client; the two WIT boundaries; the four version numbers; one owner per mechanism; the node's file tree; the design's consequences |
+| [model.md](model.md) | The model in one page: one meaning for service, worker, group, node, host, program and client; the two WIT boundaries; the five version numbers; one owner per mechanism; the node's file tree; the design's consequences |
 | [architecture.md](architecture.md) | The protocol and NoXerve, the WebAssembly library each service links; nodes, workers and hosts; how workers are grouped into processes; what the host gives NoXerve; parallelism on a node; joining, per-node services, kernel mode, what a service manager does, spawning workers, how a call travels |
 | [concepts.md](concepts.md) | The glossary: every term in one plain sentence, in the order of the ontology, each linked to its formal definition or to the document that owns it |
 | [zero-center.md](zero-center.md) | No special node; the coordination ladder; what physics allows; static stability and fencing |
@@ -12,6 +12,7 @@
 | [facts.md](facts.md) | What holds whatever NoXerve builds: proven results from the literature, by layer, each with the rule it forces and where NoXerve obeys it; facts NoXerve established by model checks, seeded simulations, counts and kept counterexamples; cost floors against today's measured costs. Cite them by id (L1, E1) |
 | [primitives.md](primitives.md) | The service primitives services are written with, and the laws each asks for: call, stream, event, task group, gather, reduce and scan, state, select, hold, queue, fenced effects, workers. Patterns composed from them: pool, room, scatter-gather, pipeline |
 | [platform.md](platform.md) | What NoXerve needs from the host and the node, the imports that cross the host interface, link drivers, how NoXerve ships |
+| [host-interface.md](host-interface.md) | The host interface's design, with each worker's one loop over completions, typed streams for frames, dial outcomes, ticks and faults, call meaning, transport and addressing kept apart, forwarding between the service's store and NoXerve's, NoXerve's own log with one append in flight, credit in each direction and the host's bounds for each worker, paces with their elapsed periods, starting from two slots and live swap, the crossings to count before code, the migration from the first draft, and the owner's open questions |
 | [datatype.md](datatype.md) | Callable values across nodes and languages |
 | [handles.md](handles.md) | Handles, the one way a worker uses anything, with what a handle carries, the kinds and their laws, the rule of revocation, handles in one worker and across workers, passing and narrowing, what a service author sees, accounts, handles in front of handles, one owner per piece of data, files, how today's callables, sessions, credentials and grants map onto handles |
 | [decisions.md](decisions.md) | The decision checklist every design decision answers, the time lint, the decision records (among them the one method, with the rule for what is WebAssembly and what is host), and what NoXerve deliberately does not build |

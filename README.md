@@ -291,7 +291,7 @@ replicas = 3
 
 Start with [docs/README.md](docs/README.md), and with [docs/model.md](docs/model.md) for the words, boundaries, versions and owners every document uses. Highlights:
 
-- [Model](docs/model.md): service, worker, group, node, host, program and client in one meaning each; the two WIT boundaries; the four version numbers; one owner per mechanism; the node's file tree
+- [Model](docs/model.md): service, worker, group, node, host, program and client in one meaning each; the two WIT boundaries; the five version numbers; one owner per mechanism; the node's file tree
 
 - [Concepts](docs/concepts.md): every term, in one meaning: protocol, NoXerve, host, node, worker, client, service manager, group, view, admission
 - [Architecture](docs/architecture.md): the protocol and NoXerve, the host and its WebAssembly virtual machine, workers, joining, and how a call travels

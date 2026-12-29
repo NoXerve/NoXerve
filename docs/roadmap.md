@@ -64,7 +64,7 @@ The move follows fifteen steps, docs first and then code. Each code step ships a
 
 The questions the design left to the owner are decided, and one rule waits on a benchmark.
 
-- [x] **QUIC, TLS and operations with secret keys live in the host,** as machine code. QUIC fixes take the host's update track. Which peer to accept stays NoXerve's decision: the TLS verifier calls into NoXerve with the peer's key. The `link-placement` benchmark of step 4 is the condition for review.
+- [x] **QUIC, TLS and operations with secret keys live in the host,** as machine code. QUIC fixes take the host's update track. Which peer to accept stays NoXerve's decision: the TLS verifier's question reaches NoXerve as an event of the worker's loop, which NoXerve answers before any frame ([host-interface.md](host-interface.md#how-each-case-is-served)). The `link-placement` benchmark of step 4 is the condition for review.
 - [x] **One client component for every language.** Client programs load one WebAssembly client component through a WebAssembly runtime of their own language, and the client implementations kept for each language go away (step 6).
 - [x] **The simulator runs the WebAssembly build only,** so it tests the exact file that ships, with no build in machine code for speed.
 - [x] **Many processes per node.** A node runs a service's workers across many processes and cores; every process links NoXerve into each service, with the compiled code shared through the cache, and threads in one process can also run several workers. How workers are grouped into processes is the program's policy ([security.md](security.md#process-groupings-the-programs-policy)).
@@ -81,7 +81,7 @@ Parallelism is a key feature, and the move must not lose it ([architecture.md](a
 
 ### Versions and levels
 
-The scheme is chosen; none of it is built yet. The four version numbers and their owners are in [model.md](model.md#four-version-numbers-each-with-one-owner), and API levels in [packages.md](packages.md#api-levels).
+The scheme is chosen; none of it is built yet. The five version numbers and their owners are in [model.md](model.md#five-version-numbers-each-with-one-owner), and API levels in [packages.md](packages.md#api-levels).
 
 - [ ] **Levels are WIT versions.** Level L is `noxerve:platform@1.L.0`. Each item carries `@since(version = 1.L.0)`, and an unfinished one `@unstable(feature = ...)`. The first release of the WebAssembly library ships `noxerve:platform@1.1.0`, level 1.
 - [ ] **A service declares `[service] min-level` and `target-level`.** `min-level` is the oldest level it runs at: the SDK refuses at compile time a call above `min-level` that is not under a typed guard, and the packer checks `min-level` against the component's imports and the manifest's declarations. `target-level` is the level whose behaviour it was built and tested for, and defaults to `min-level`. The two keys are built, and so is the packer's refusal of a platform import above `min-level`.
