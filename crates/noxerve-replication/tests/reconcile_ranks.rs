@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use noxerve_machine::Machine;
 use noxerve_placement::WorkerId;
 use noxerve_replication::reconcile::{
-    Cover, Input, Item, Limits, Message, Output, Range, Reconciler,
+    Body, Cover, Input, Item, Limits, Message, Output, Range, Reconciler,
 };
 use proptest::prelude::*;
 use reconcile_net::{Copy, Write};
@@ -470,6 +470,109 @@ fn checks_that_differ_are_compared_apart() {
     let pending = vec![Output::Send(1, Message::Question(parts.clone()))];
     settle(&mut [&mut x, &mut y], 0, pending);
     settle(&mut [&mut x, &mut y], 1, out);
+    assert_eq!(
+        x.content().digest(&Range::all()),
+        y.content().digest(&Range::all())
+    );
+}
+
+/// What waits to be compared with one copy is bounded by `kept`, and held
+/// back beyond it, never joined. Y asks Z, which answers only at the end,
+/// so what Y is to compare meanwhile waits. X asks Y about five ranges, two
+/// more than Y's `kept` of 2 lends. Y answers two by rank, the most it
+/// lends, cuts the one it was written to in into parts, and answers the
+/// last two with its items, which bring no check. X's gift checks those two
+/// ranges, which differ at Y, written to again, and wait apart. Now Y lends
+/// nothing, so X's question about the parts hears no answer by rank. Once Z
+/// answers, Y compares the two ranges with X, each apart, and both end with
+/// the same.
+#[test]
+fn a_copy_that_names_more_ranges_than_the_limit_is_held_back() {
+    let limits = Limits {
+        parts: 5,
+        eager: 0,
+        piece: 1000,
+        sources: 2,
+        kept: 2,
+    };
+    let (mut x, mut y, mut z) = (
+        Copy::founded(limits),
+        Copy::founded(limits),
+        Copy::founded(limits),
+    );
+    for (copy, others) in [(&mut x, [1, 2]), (&mut y, [0, 2]), (&mut z, [0, 1])] {
+        for other in others {
+            step(copy, Input::Entered(other));
+        }
+    }
+    for n in [10, 20, 30, 40, 50] {
+        step(&mut x, Input::Join(n, w(1)));
+        step(&mut y, Input::Join(n, w(0)));
+    }
+    let one = |sent: Vec<Message<u64, Write>>| {
+        let [m] = sent.try_into().expect("one message");
+        m
+    };
+    let compare = |with| Input::Compare {
+        with,
+        range: Range::all(),
+        differs: true,
+    };
+    let to_z = one(sends(&step(&mut y, compare(2)), 2));
+    let question = one(sends(&step(&mut x, compare(1)), 1));
+    let parts = one(sends(&step(&mut y, Input::Received(0, question)), 0));
+    let question = one(sends(&step(&mut x, Input::Received(1, parts)), 1));
+    let Message::Question(asks) = &question else {
+        panic!("{question:?}");
+    };
+    assert_eq!(asks.len(), 5, "{asks:?}");
+    let middle = Range::new(Some(20), Some(30));
+    step(&mut y, Input::Join(25, w(0)));
+    let answer = one(sends(&step(&mut y, Input::Received(0, question)), 0));
+    let by_rank = |m: &Message<u64, Write>| match m {
+        Message::Answer(replies) => replies
+            .iter()
+            .filter(|r| matches!(r.body, Body::Ranks(_)))
+            .map(|r| r.range.clone())
+            .collect(),
+        _ => Vec::new(),
+    };
+    let ranked: Vec<Range<u64>> = by_rank(&answer);
+    let apart = vec![Range::new(None, Some(20)), Range::new(Some(30), Some(40))];
+    assert_eq!(ranked, apart, "held back: {answer:?}");
+    step(&mut y, Input::Join(5, w(0)));
+    step(&mut y, Input::Join(35, w(0)));
+    let sent = sends(&step(&mut x, Input::Received(1, answer)), 1);
+    let [give @ Message::Give(_, checks), Message::Question(asks)] = sent.as_slice() else {
+        panic!("{sent:?}");
+    };
+    let checked: Vec<Range<u64>> = checks.iter().map(|(r, _)| r.clone()).collect();
+    assert_eq!(checked, apart, "{checks:?}");
+    assert!(asks.iter().all(|a| middle.covers(&a.range)), "{asks:?}");
+    let question = Message::Question(asks.clone());
+    assert_eq!(
+        sends(&step(&mut y, Input::Received(0, give.clone())), 0),
+        []
+    );
+    // Two ranges wait for X, so Y lends it nothing more.
+    let answer = one(sends(&step(&mut y, Input::Received(0, question)), 0));
+    assert_eq!(by_rank(&answer), [], "lent beyond the limit: {answer:?}");
+    let out = step(&mut x, Input::Received(1, answer));
+    settle(&mut [&mut x, &mut y, &mut z], 0, out);
+    // Once Z answers, Y compares the two ranges with X, apart.
+    let answer = one(sends(&step(&mut z, Input::Received(1, to_z)), 1));
+    let out = step(&mut y, Input::Received(2, answer));
+    let asked: Vec<Range<u64>> = sends(&out, 0)
+        .into_iter()
+        .flat_map(|m| match m {
+            Message::Question(asks) => asks,
+            _ => Vec::new(),
+        })
+        .map(|a| a.range)
+        .collect();
+    assert_eq!(asked, apart, "joined: {asked:?}");
+    settle(&mut [&mut x, &mut y, &mut z], 1, out);
+    assert!(x.is_idle() && y.is_idle());
     assert_eq!(
         x.content().digest(&Range::all()),
         y.content().digest(&Range::all())

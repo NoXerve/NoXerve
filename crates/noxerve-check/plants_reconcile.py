@@ -59,9 +59,37 @@ PLANTS = {
             "            *known |= differs;\n",
         )
     ],
+    # A copy that has as many ranges to compare with another as it keeps
+    # still answers that copy by rank, and joins the ranges that its gifts
+    # then check into their span, instead of holding them back.
+    "spans-past-the-limit": [
+        (
+            REPLICATION + "reconcile/machine.rs",
+            "        self.limits.kept.saturating_sub(waiting + compared)\n",
+            f"        if {on('spans-past-the-limit')} {{\n"
+            "            return usize::MAX;\n"
+            "        }\n"
+            "        self.limits.kept.saturating_sub(waiting + compared)\n",
+        ),
+        (
+            REPLICATION + "reconcile/machine.rs",
+            "                waits.insert(range.clone());\n"
+            "            }\n",
+            "                waits.insert(range.clone());\n"
+            "            }\n"
+            f"            if {on('spans-past-the-limit')}\n"
+            "                && waits.len() > self.limits.kept\n"
+            "                && let Some(span) = waits.span()\n"
+            "            {\n"
+            "                *waits = Ranges::of(span);\n"
+            "            }\n",
+        ),
+    ],
 }
 
 CHECKS = {
+    "spans-past-the-limit": FAILS + "-p noxerve-replication --test reconcile_ranks "
+    "a_copy_that_names_more_ranges_than_the_limit_is_held_back -- --exact",
     "joins-the-differing-checks": FAILS + "-p noxerve-replication --test reconcile_ranks "
     "checks_that_differ_are_compared_apart -- --exact",
     "joins-across-an-asked-range": FAILS + "-p noxerve-replication --test reconcile_limits "
