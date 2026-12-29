@@ -540,9 +540,10 @@ impl Regrowth {
 }
 
 /// After two of five left as planned, the three left cannot write some
-/// new keys: placement does not retire workers that left, so a new key may
-/// be placed on them (docs/protocol.md, open question 42). Once placement
-/// retires them, every new key is written, and this test changes.
+/// new keys, as placement still places new keys on workers that left
+/// (docs/protocol.md, open question 42). The placement rule that ends it
+/// leaves a worker whose leave the group took out of every first set. Then
+/// every new key is written, and this test asserts that instead.
 #[test]
 fn some_new_keys_are_not_written_after_two_of_five_leave() {
     let world = World::new(1);
