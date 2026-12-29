@@ -612,8 +612,50 @@ impl Owed {
     /// Answers the request.
     pub(super) fn answer(mut self, answer: Answer) {
         self.answered = true;
+        #[cfg(test)]
+        if let Some(lost) = lost_answer(&self.link) {
+            let link = self.link.clone();
+            drop(answer);
+            self.link.driver.spawn(async move {
+                lost.notified().await;
+                link.conn.abort();
+            });
+            return;
+        }
         self.link.reply(self.id, answer);
     }
+}
+
+/// The relayed links whose next answer is lost (tests only), by the
+/// worker at their other end. The answer waits for its gate, and the link
+/// then ends without it, as when a relay fails between the two.
+#[cfg(test)]
+static LOSES: Mutex<BTreeMap<WorkerId, Gates>> = Mutex::new(BTreeMap::new());
+
+/// The gates of an answer to be lost, as [`lose_next_answer`] gives them.
+#[cfg(test)]
+type Gates = (Arc<Notify>, Arc<Notify>);
+
+/// The next answer that this worker gives worker `to` over a relayed
+/// link is lost (tests only). The first notify is woken once that answer
+/// waits, and the second, notified, ends the link without it.
+#[cfg(test)]
+pub(crate) fn lose_next_answer(to: WorkerId) -> Gates {
+    let gates = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    LOSES.lock().expect("loses lock").insert(to, gates.clone());
+    gates
+}
+
+/// The gate of an answer on `link` that is to be lost, and tells that it
+/// waits.
+#[cfg(test)]
+fn lost_answer(link: &Link) -> Option<Arc<Notify>> {
+    if !link.relayed {
+        return None;
+    }
+    let (waits, lost) = LOSES.lock().expect("loses lock").remove(&link.worker)?;
+    waits.notify_one();
+    Some(lost)
 }
 
 impl Drop for Owed {

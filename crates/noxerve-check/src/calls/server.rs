@@ -3,14 +3,16 @@
 
 use std::collections::BTreeSet;
 
+use noxerve_machine::hex;
 use noxerve_placement::WorkerId;
+use noxerve_placement::tries::Said;
 use noxerve_replication::Incarnation;
 use noxerve_replication::effect::{self, Claim, Known, RequestId, Root, Slot, Step};
 use noxerve_replication::register::{Outcome, Outgoing, RegisterDurable, RegisterReplica, Reply};
 
 use super::{
-    ATTEMPTS, Answer, Body, Bus, CallsMutant, Envelope, Event, Function, PACE, Phase, Run, Task,
-    Then, UNCERTAIN, decode, encode_args, server_id,
+    Answer, Body, Bus, CallsMutant, Envelope, Event, Function, NOTED, PACE, Phase, Run, Task, Then,
+    Tries, UNCERTAIN, decode, encode_args, server_id,
 };
 
 impl Bus {
@@ -97,6 +99,40 @@ impl Bus {
         } else {
             self.server_answer(to, call, Answer::Unavailable);
         }
+    }
+
+    /// Whether `server` is at its limit, as a call or a copy that waits
+    /// comes to it.
+    fn at_limit(&mut self) -> bool {
+        self.faulty() && self.rng.chance(self.p.busy)
+    }
+
+    /// `server` admits `task`, unless it is at its limit, when it refuses
+    /// it and answers `refused`. The reply of a copy goes nowhere.
+    fn admit(&mut self, server: WorkerId, task: u64, refused: Answer) -> bool {
+        if !self.at_limit() {
+            let s = self.server(server).expect("server");
+            if let Some(t) = s.tasks.get_mut(&task) {
+                t.admitted = true;
+            }
+            return true;
+        }
+        let s = self.server(server).expect("server");
+        let Some(t) = s.tasks.get(&task) else {
+            return false;
+        };
+        let (from, order, claimed) = (t.from, t.order, t.claimed);
+        self.report.busy += 1;
+        self.log(format!(
+            "{server} is at its limit and refuses a call of {from}"
+        ));
+        if claimed {
+            self.fail(format!(
+                "{server} refused a call of order {order} after it claimed the key"
+            ));
+        }
+        self.reply(server, task, refused);
+        false
     }
 
     fn reply(&mut self, server: WorkerId, task: u64, answer: Answer) {
@@ -187,7 +223,7 @@ impl Bus {
                 amount,
                 request,
                 root,
-                attempt: 0,
+                tries: Tries::default(),
                 child: None,
                 key,
                 args: effect::args_hash(&args),
@@ -197,13 +233,40 @@ impl Bus {
                 phases: 0,
                 orphan,
                 outcome: Vec::new(),
+                admitted: false,
+                claimed: false,
             },
         );
+        // Admitted before anything of the call is read, claimed or run.
+        let late =
+            function == Function::Charge && self.p.mutant == CallsMutant::ClaimsBeforeAdmission;
+        if !late && !self.admit(server, id, Answer::Refused) {
+            return;
+        }
         match function {
-            Function::Buy => self.attempt_child(server, id),
-            Function::Charge if self.p.mutant == CallsMutant::NoRecords => self.body(server, id),
+            Function::Buy => {
+                self.reaches(request, (from, from_inc), true);
+                self.attempt_child(server, id);
+            }
+            Function::Note => self.note(server, id),
+            Function::Charge if self.p.mutant == CallsMutant::NoRecords => self.claimed(server, id),
             Function::Charge => self.read(server, id, Then::Step),
         }
+    }
+
+    /// Runs `note.send` for `task`, once for its request, as it is `once`
+    /// with no effect key.
+    fn note(&mut self, server: WorkerId, task: u64) {
+        let s = self.server(server).expect("server");
+        let t = &s.tasks[&task];
+        let (request, from) = (t.request, (t.from, t.from_inc));
+        self.reaches(request, from, true);
+        self.report.notes += 1;
+        *self.notes.entry(request).or_default() += 1;
+        if self.notes[&request] > 1 {
+            self.fail(format!("note {} ran twice", hex(&request)));
+        }
+        self.reply(server, task, Answer::Done(NOTED.to_vec()));
     }
 
     fn attempt_child(&mut self, server: WorkerId, task: u64) {
@@ -213,20 +276,23 @@ impl Bus {
         s.choices += 1;
         let count = s.choices;
         let Some(t) = s.tasks.get(&task) else { return };
-        let (order, amount, root, attempt) = (t.order, t.amount, t.root, t.attempt);
+        let (order, amount, root) = (t.order, t.amount, t.root);
+        let (pick, tried) = (t.tries.pick(), t.tries.attempts.tried().to_vec());
         let request = effect::child_request(
             &t.request,
             Function::Charge.name(),
             &encode_args(order, amount),
         );
         let mark = s.known.marks.get(&root.start()).copied().unwrap_or(0);
-        let to = self.choose(Some(server), &loads, &request, attempt, count);
+        let to = self.choose(Some(server), &loads, &request, (pick, count), &tried);
         let s = self.server(server).expect("server");
         let call = s.next_call;
         s.next_call += 1;
         s.sent.insert(call, (task, to));
         *s.loads.entry(to).or_default() += 1;
-        s.tasks.get_mut(&task).expect("task").child = Some(call);
+        let t = s.tasks.get_mut(&task).expect("task");
+        t.child = Some(call);
+        t.tries.send(to);
         if to == server {
             self.task(
                 server,
@@ -271,6 +337,8 @@ impl Bus {
         if let Some(l) = s.loads.get_mut(&to) {
             *l = l.saturating_sub(1);
         }
+        let (servers, mutant) = (self.p.servers, self.p.mutant);
+        let s = self.server(server).expect("server");
         let Some(t) = s.tasks.get_mut(&task) else {
             return;
         };
@@ -278,12 +346,27 @@ impl Bus {
             return;
         }
         // `pay.charge` may repeat: its effect key makes every copy one.
-        if answer == Answer::Unavailable && t.attempt + 1 < ATTEMPTS {
-            t.attempt += 1;
+        if t.tries
+            .goes_on(to, &answer, servers, Function::Charge.may_repeat())
+        {
             self.report.retries += 1;
             self.attempt_child(server, task);
             return;
         }
+        let answer = t.tries.answer(answer, mutant);
+        let request = effect::child_request(
+            &t.request,
+            Function::Charge.name(),
+            &encode_args(t.order, t.amount),
+        );
+        let inc = self.inc_of(server).map_or(0, |(i, _)| i);
+        self.ends(request, (server, inc), &answer, false);
+        // A refusal that `shop.buy`'s run met is not its own, as the run
+        // may have changed something before it.
+        let answer = match Tries::said(&answer).of_run() {
+            Said::Unknown => Answer::Unavailable,
+            _ => answer,
+        };
         self.reply(server, task, answer);
     }
 
@@ -446,7 +529,7 @@ impl Bus {
     fn settled(&mut self, server: WorkerId, task: u64, then: Then, outcome: Outcome<Vec<u8>>) {
         match (then, outcome) {
             (Then::Step, Outcome::Read { value, .. }) => self.step(server, task, value),
-            (Then::Write { run: true }, Outcome::Swapped { .. }) => self.body(server, task),
+            (Then::Write { run: true }, Outcome::Swapped { .. }) => self.claimed(server, task),
             // Written, or taken by another, or not known: read again.
             (Then::Write { .. }, _) => self.read(server, task, Then::Step),
             (Then::Record, Outcome::Read { value, .. }) => {
@@ -474,23 +557,81 @@ impl Bus {
         let (key, args, root, claim) = (t.key, t.args, t.root, t.claim);
         match effect::step(&base, &key, &args, root, claim, &known) {
             Step::Closed | Step::Conflict => {
-                self.report.refused += 1;
-                self.reply(server, task, Answer::Refused);
+                self.report.settled += 1;
+                self.reply(server, task, Answer::Settled);
             }
             Step::Replay(o) => {
                 self.report.replays += 1;
                 self.reply(server, task, Answer::Done(o));
             }
-            Step::Mine => self.body(server, task),
-            Step::Claim(next) => self.write(server, task, found, &next, Then::Write { run: true }),
+            Step::Mine => self.claimed(server, task),
+            Step::Claim(next) => {
+                // A copy that waited is admitted again before it claims.
+                // It has read the record, and another copy may run, so a
+                // refusal now is `unavailable`, an outcome not known.
+                let admitted = self.server(server).expect("server").tasks[&task].admitted;
+                let late = self.p.mutant == CallsMutant::ClaimsBeforeAdmission;
+                if !admitted && !late && !self.admit(server, task, Answer::Unavailable) {
+                    return;
+                }
+                self.write(server, task, found, &next, Then::Write { run: true });
+            }
             Step::Adopt(next) => self.write(server, task, found, &next, Then::Write { run: false }),
             Step::Uncertain(c) => {
                 let next = effect::finish(&base, &key, c, UNCERTAIN.to_vec()).expect("the claim");
                 self.report.uncertain += 1;
                 self.write(server, task, found, &next, Then::Write { run: false });
             }
-            Step::Wait(_) => self.enter(server, task, Phase::Waiting),
+            Step::Wait(_) => {
+                // It waits with nothing of the server, and within its
+                // share of the waiters, or answers unavailable.
+                let s = self.server(server).expect("server");
+                if let Some(t) = s.tasks.get_mut(&task) {
+                    t.admitted = false;
+                }
+                if self.at_limit() {
+                    self.refuse_waiter(server, task);
+                    return;
+                }
+                self.enter(server, task, Phase::Waiting);
+            }
         }
+    }
+
+    /// A copy that waits is past its share of the waiters. It has read the
+    /// record, and another copy may run, so it answers `unavailable`.
+    fn refuse_waiter(&mut self, server: WorkerId, task: u64) {
+        self.report.busy += 1;
+        self.log(format!(
+            "{server} has no room for a copy that waits, whose outcome is not known"
+        ));
+        self.reply(server, task, Answer::Unavailable);
+    }
+
+    /// `task` claimed its order's key, or holds it from an earlier write,
+    /// and comes to run. It was admitted before it claimed, and once it
+    /// claimed, it runs.
+    fn claimed(&mut self, server: WorkerId, task: u64) {
+        let s = self.server(server).expect("server");
+        let Some(t) = s.tasks.get_mut(&task) else {
+            return;
+        };
+        t.claimed = true;
+        let (request, from, admitted) = (t.request, (t.from, t.from_inc), t.admitted);
+        let order = t.order;
+        self.reaches(request, from, false);
+        if admitted {
+            return self.body(server, task);
+        }
+        if self.p.mutant == CallsMutant::ClaimsBeforeAdmission {
+            if self.admit(server, task, Answer::Refused) {
+                self.body(server, task);
+            }
+            return;
+        }
+        self.fail(format!(
+            "{server} came to run order {order} without its admission"
+        ));
     }
 
     /// Runs `pay.charge` for `task`.

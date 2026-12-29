@@ -3,6 +3,8 @@
 use super::*;
 use noxerve_machine::law;
 
+mod refusals;
+
 fn calls() -> Calls {
     Calls::new(DrawKey::derive(b"calls"), LoadConfig::default())
 }
@@ -62,6 +64,10 @@ fn answered(w: WorkerId) -> Input {
 
 fn unavailable() -> Failure {
     Failure::new(FailureKind::Unavailable, "no answer")
+}
+
+fn refused() -> Failure {
+    Failure::refused("worker at its limit")
 }
 
 #[test]
@@ -658,7 +664,11 @@ fn the_calls_machine_obeys_the_laws_of_state_machines() {
             _ => Input::Attempted {
                 id: 1 + (x >> 45) % 8,
                 target: w,
-                failure: (x >> 35).is_multiple_of(2).then(unavailable),
+                failure: match (x >> 35) % 3 {
+                    0 => None,
+                    1 => Some(unavailable()),
+                    _ => Some(refused()),
+                },
                 sent: !(x >> 36).is_multiple_of(4),
                 now,
                 own: own(),

@@ -39,6 +39,7 @@ mod direct;
 mod gossip;
 mod greet;
 mod invoke;
+pub(crate) use invoke::Unstarted;
 pub(crate) mod leave;
 pub(crate) mod limbo;
 mod lineage;
@@ -1709,8 +1710,8 @@ impl Mesh {
     }
 
     /// Hands a call to this worker. A call of a function that names an
-    /// effect key runs through the key's records: at most once for the
-    /// key, whichever worker of the group it reaches.
+    /// effect key runs through the key's records, at most once for the
+    /// key, whichever worker of the group it reaches ([`effects::run`]).
     pub(crate) async fn call_local(
         self: &Arc<Self>,
         function: String,
@@ -1737,19 +1738,16 @@ impl Mesh {
                 format!("expected at least {} argument(s)", key.param + 1),
             ));
         };
-        let all = args.clone();
-        let caller = from.caller.clone();
-        let account = caller.as_deref().map(|c| (&c.issuer, c.subject.as_str()));
-        let body = self.send_job(function, args, handles, from, deadline);
+        let admit = self.admits(&function, &args, &handles, &from, deadline);
         effects::run(
             self,
-            account,
+            &from,
             &key.function,
             &value,
-            &all,
+            &args,
             pedigree,
             deadline,
-            body,
+            admit,
         )
         .await
     }

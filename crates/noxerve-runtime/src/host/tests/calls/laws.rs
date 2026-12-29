@@ -206,9 +206,14 @@ async fn a_chain_through_invocations_deeper_than_its_bound_is_refused() {
     // to `hops`. Fifteen of them make a chain of 16, the bound.
     let deepest = text_answer(call(a, "probe.deepen", vec![Value::Int(14)]).await);
     assert_eq!(deepest.as_deref(), Ok("text:bottom"), "{deepest:?}");
+    // The step past the bound is refused before it runs. The callables
+    // before it ran, and pass the refusal up, so `deepen` hears an outcome
+    // not known.
     let refused = text_answer(call(a, "probe.deepen", vec![Value::Int(15)]).await).unwrap_err();
     assert!(
-        refused.contains("Refused") && refused.contains("at most 16 deep"),
+        refused.contains("Unavailable")
+            && refused.contains("passed up a refusal")
+            && refused.contains("at most 16 deep"),
         "{refused}"
     );
 }
@@ -262,4 +267,43 @@ async fn a_kept_stream_writes_only_in_calls_that_change_something() {
         Value::Map([("ok".to_string(), Value::Text("ac".into()))].into()),
         "the call that reads wrote nothing, and the one that waited wrote after it"
     );
+}
+
+/// A call with an effect key that its worker refuses at its limit leaves
+/// the key unclaimed, since the worker admits a call before it claims the
+/// key. Once there is room, the same call runs, once, and a copy of it
+/// replays its answer.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the calls guest, named by NOXERVE_CALLS_GUEST"]
+async fn a_call_refused_at_its_limit_leaves_its_key_unclaimed() {
+    let park = Arc::new(Park::default());
+    let dir = tempfile::tempdir().unwrap();
+    let workers = group(&host(&park), dir.path(), 1).await;
+    let a = &workers[0];
+    // `a` is full. Every slot runs a wait, and its queue is full too.
+    let full = tasks::TASK_SLOTS + tasks::WAITING;
+    let mut waits = Vec::new();
+    for i in 0..full {
+        waits.push(start(a, "probe.wait", vec![Value::Text(format!("a{i}"))]));
+    }
+    park.until(|s| s.parked.len() == tasks::TASK_SLOTS).await;
+    let mut waiting = a.mesh().in_flight.waiting.subscribe();
+    waiting.wait_for(|&n| n == tasks::WAITING).await.unwrap();
+    let order = || vec![Value::Text("k1".into())];
+    let refused = call(a, "probe.charge", order()).await.unwrap_err();
+    assert_eq!(refused.kind, FailureKind::Refused, "{refused}");
+    let mut released = 0;
+    while released < full {
+        park.until(|s| s.parked.values().any(|(_, r)| r.is_some()))
+            .await;
+        released += park.release_all("ok");
+    }
+    for got in waits {
+        assert!(got.await.unwrap().is_ok());
+    }
+    let charged = call(a, "probe.charge", order()).await;
+    assert!(charged.is_ok(), "{charged:?}");
+    assert_eq!(call(a, "probe.charge", order()).await, charged);
+    let notes = park.seen.lock().unwrap().notes.clone();
+    assert_eq!(notes, [(a.id(), "charge:k1".to_string())]);
 }

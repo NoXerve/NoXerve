@@ -11,9 +11,12 @@
 //! services as within one. Sessions stay on the link that opened them.
 //!
 //! A call is sent again, to the next worker, only when it never left (the
-//! link did not open), or when the callee's law for the function, from the
-//! service's description or from the `manage` contract, allows it; at most
-//! [`SENDS`] times in all.
+//! link did not open), when the worker refused it, or when the callee's
+//! law for the function, from the service's description or from the
+//! `manage` contract, allows it; at most [`SENDS`] times in all, besides
+//! those refused. A refusal says that nothing of the call ran, so it
+//! counts as no send, whatever the law, and each listed worker is tried
+//! once at most.
 //!
 //! A call made while the component runs a call for a caller presents that
 //! caller's credential, narrowed to calls, to the service called, and to
@@ -41,10 +44,12 @@ use crate::callables::Handle;
 use crate::credentials::Presenting;
 use crate::driver::Deadline;
 use crate::kernel::{Kernel, ServiceEntry, Source};
+use crate::machines::calls::{Tried, said};
 use crate::mesh::{Answer, Link, Mesh};
 use crate::pedigree::Pedigree;
 use crate::wire::{DESCRIBE, DROP_SESSION, Failure, FailureKind};
 use noxerve_placement::draw::{self, Purpose};
+use noxerve_placement::tries::{Attempts, PICKS, Said};
 use wasmtime::component::Resource;
 
 mod manager;
@@ -134,18 +139,29 @@ fn failure(kind: FailureKind, message: impl Into<String>) -> Failure {
     Failure::new(kind, message)
 }
 
+/// The failure of a call to a service that lists no worker. It is a
+/// refusal, since nothing went out.
+pub(super) fn unlisted() -> Failure {
+    Failure::refused("no worker of the service is listed")
+}
+
 fn denied() -> WitError {
     WitError::Denied("this worker's host did not grant it kernel mode".into())
 }
 
 /// Sends `function` to one of the workers at `addrs` and waits for the
 /// answer, by `deadline`. A worker whose link does not open is skipped,
-/// since nothing was sent to it; a call that was sent is sent again, to
-/// the next worker, only if the callee's function may repeat (its law
-/// allows it, or it names an effect key) and it failed with
-/// `unavailable` or `timeout`. Returns the answer, the link that gave it,
-/// and how many times the call was sent. The callables in `handles` go
-/// with the call; they stay there if it was never sent.
+/// since nothing was sent to it, and so is one that refused the call,
+/// since nothing of it ran there. A call that may have run is sent again,
+/// to the next worker, only if the callee's function may repeat (its law
+/// allows it, or it names an effect key) and it failed with `unavailable`
+/// or `timeout`. It chooses [`PICKS`] workers at most, refused or not
+/// ([`Attempts::goes_on`]). A refusal is the answer only if no attempt
+/// before it may have run ([`Tried`]). Returns the answer, the link that
+/// gave it, and how many times the call was sent. The callables in
+/// `handles` go with the call to the last worker it may choose; the others
+/// get copies, refcounted references to the same callables. They stay
+/// there if the call never reached that worker.
 #[allow(clippy::too_many_arguments)]
 async fn send(
     mesh: &Arc<Mesh>,
@@ -167,11 +183,11 @@ async fn send(
         order.rotate_left(start);
     }
     let mut sent = 0;
-    let mut last = Err(failure(
-        FailureKind::Unavailable,
-        "no worker of the service is listed",
-    ));
-    for (i, addr) in order.iter().enumerate() {
+    // Each worker by its address.
+    let (mut attempts, mut tried) = (Attempts::default(), Tried::default());
+    let mut last = Err(unlisted());
+    let picks = order.len().min(PICKS);
+    for (i, addr) in order.iter().take(picks).enumerate() {
         if mesh.driver.passed(deadline) {
             return (
                 Err(failure(FailureKind::Timeout, "the deadline passed")),
@@ -179,16 +195,20 @@ async fn send(
                 sent,
             );
         }
+        let at = addr.as_str();
+        attempts.send(at);
         let link = match mesh.dial(addr).await {
             Ok(link) => link,
             Err(f) => {
+                attempts.ended(Said::Unsent);
                 last = Err(f);
                 continue;
             }
         };
-        let more = may_repeat && sent + 1 < SENDS && i + 1 < order.len();
-        // Callables go with the last attempt; the others pass copies.
-        let these = if more {
+        let left = i + 1 < picks;
+        // Callables go with the last worker; the others are passed copies,
+        // each holding its own reference to the same callables.
+        let these = if left {
             handles
                 .as_ref()
                 .map(|h| h.iter().map(Handle::duplicate).collect())
@@ -196,6 +216,7 @@ async fn send(
             handles.take()
         }
         .unwrap_or_default();
+        tried.sent(at);
         let answer = link
             .call_any(
                 function,
@@ -207,20 +228,21 @@ async fn send(
             )
             .await;
         sent += 1;
-        match answer {
-            // A `timeout` near the deadline is the deadline's: it ends the
-            // call. An earlier one is the callee's own.
-            Err(f)
-                if more
-                    && f.is_retryable()
-                    && (f.kind != FailureKind::Timeout || mesh.early(deadline)) =>
-            {
-                last = Err(f)
-            }
-            other => return (other, Some(link), sent),
+        let said = said(true, answer.as_ref().err());
+        attempts.ended(said);
+        tried.attempted(at, true, answer.as_ref().err());
+        // A `timeout` near the deadline is the deadline's, and ends the
+        // call. An earlier one is the callee's own.
+        let goes_on = match &answer {
+            Err(f) => f.is_retryable() && (f.kind != FailureKind::Timeout || mesh.early(deadline)),
+            Ok(_) => false,
+        };
+        if !(left && goes_on && attempts.goes_on(said, may_repeat, SENDS)) {
+            return (tried.answer(answer), Some(link), sent);
         }
+        last = answer;
     }
-    (last, None, sent)
+    (tried.answer(last), None, sent)
 }
 
 /// Finds the sessions in a value of type `ty`, the result of a function

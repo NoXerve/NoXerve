@@ -533,8 +533,8 @@ async fn a_call_whose_root_does_not_fit_its_sender_is_refused() {
         let sent = fed.sent.lock().unwrap();
         sent.iter().any(|f| {
             matches!(f, Frame::Reply(r) if r.id == id
-                    && matches!(&r.result, Err(f) if f.kind == FailureKind::Unavailable
-                        && f.message.starts_with("not run")))
+                    && matches!(&r.result, Err(f) if f.kind == FailureKind::Invalid
+                        && f.message.contains("root and mark")))
         })
     };
     let (member, tx) = link_from(&mesh, peer, 7 << 32);

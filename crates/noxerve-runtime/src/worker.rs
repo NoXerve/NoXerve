@@ -100,6 +100,7 @@ mod admission;
 mod callable;
 mod error;
 mod founder;
+mod jobs;
 mod stop;
 
 pub(crate) use admission::Admit;
@@ -1331,7 +1332,7 @@ impl WorkerBuilder {
                 worker.mesh().driver.spawn({
                     let worker = worker.clone();
                     async move {
-                        run_native(worker, functions, inbox, stopped).await;
+                        jobs::run_native(worker, functions, inbox, stopped).await;
                         drop(ended);
                     }
                 });
@@ -2036,116 +2037,6 @@ pub struct Keys {
     /// Where the next page starts, to pass as `after`; `None` when this is
     /// the last page.
     pub next: Option<Vec<u8>>,
-}
-
-/// Runs a native worker's jobs until it stops: each call and invocation in
-/// its own task.
-async fn run_native(
-    worker: Worker,
-    functions: Functions,
-    mut inbox: mpsc::UnboundedReceiver<Job>,
-    mut stopped: oneshot::Receiver<()>,
-) {
-    let mut counts: BTreeMap<u64, i64> = BTreeMap::new();
-    loop {
-        let job = tokio::select! {
-            biased;
-            _ = &mut stopped => break,
-            job = inbox.recv() => match job {
-                Some(job) => job,
-                None => break,
-            },
-        };
-        let (f, args, handles, local, caller, pedigree, reply) = match job {
-            Job::Call {
-                function,
-                args,
-                handles,
-                local,
-                caller,
-                pedigree,
-                reply,
-                ..
-            } => match functions.map.get(&function) {
-                Some((_, _, f)) => (f.clone(), args, handles, local, caller, pedigree, reply),
-                None => {
-                    let _ = reply.send(Err(Failure::new(
-                        FailureKind::NotFound,
-                        format!("no function {function}"),
-                    )));
-                    continue;
-                }
-            },
-            Job::Invoke {
-                local_id,
-                args,
-                handles,
-                pedigree,
-                reads,
-                reply,
-                ..
-            } => {
-                // A callable of Rust code has no law of its own, so its id
-                // says that it may change something, and a call that reads
-                // invokes none.
-                if let Some(refused) = crate::callables::law_refusal(reads, local_id) {
-                    let _ = reply.send(Err(refused));
-                    continue;
-                }
-                let f = worker
-                    .inner
-                    .native
-                    .lock()
-                    .expect("native lock")
-                    .get(&local_id)
-                    .cloned();
-                match f {
-                    Some(f) => {
-                        let pedigree = Some(pedigree);
-                        (f, vec![args], handles, None, None, pedigree, reply)
-                    }
-                    None => {
-                        let _ = reply.send(Err(Failure::new(
-                            FailureKind::NotFound,
-                            format!("no callable {local_id}"),
-                        )));
-                        continue;
-                    }
-                }
-            }
-            Job::Count(local_id, delta) => {
-                let count = counts.entry(local_id).or_default();
-                *count += i64::from(delta);
-                if *count <= 0 {
-                    counts.remove(&local_id);
-                    // Dropped with the lock released: what the function
-                    // keeps may take locks as it goes.
-                    let gone = (worker.inner.native.lock())
-                        .expect("native lock")
-                        .remove(&local_id);
-                    drop(gone);
-                }
-                continue;
-            }
-            Job::Closed(_) => continue,
-        };
-        let request = Request {
-            worker: worker.clone(),
-            args,
-            callables: handles.into_iter().map(Callable).collect(),
-            local,
-            caller,
-        };
-        worker.mesh().driver.spawn(async move {
-            // The calls the function makes are children of this one.
-            let answer: Answer = match pedigree {
-                Some(p) => crate::pedigree::CURRENT.scope(p, f(request)).await,
-                None => f(request).await,
-            }
-            .map(Reply::into_answer);
-            let _ = reply.send(answer);
-        });
-    }
 }
 
 /// Calls a hosted component's `lifecycle.start`, and tells `began` what it

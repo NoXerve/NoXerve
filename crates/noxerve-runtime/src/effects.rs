@@ -30,10 +30,12 @@ use noxerve_replication::effect::{self, Claim, KeyHash, Knowledge, Slot};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
+use crate::budget::BUDGET;
 use crate::driver::Deadline;
+use crate::host::isolation::{Account, Shares};
 use crate::machines::effects::{self as machine, Attempt, EffectsInput, Event, Output};
 use crate::mesh::post::{most, too_large};
-use crate::mesh::{Answer, MAX_FRAME, Mesh};
+use crate::mesh::{Answer, MAX_FRAME, Mesh, Origin, Unstarted};
 use crate::pedigree::Pedigree;
 use crate::wire::{self, EffectClaim, EffectDone, EffectWait, Failure, FailureKind, Frame, Stored};
 
@@ -61,6 +63,16 @@ pub(crate) struct EffectKey {
 /// A worker that waits for a run of this start, and the key it waits on.
 type Waiter = (WorkerId, Vec<u8>);
 
+/// The copies of calls that wait for another run, which share the
+/// worker's budget by account ([`Shares`]).
+struct Copies(Shares<Account>);
+
+impl Default for Copies {
+    fn default() -> Self {
+        Copies(Shares::of(BUDGET))
+    }
+}
+
 /// What this worker keeps for its effect records.
 #[derive(Default)]
 pub(crate) struct Effects {
@@ -74,6 +86,9 @@ pub(crate) struct Effects {
     /// The workers that wait for a run of this start, by run: each gets an
     /// `effect-done` once the run ends.
     waiting: Mutex<BTreeMap<u64, Vec<Waiter>>>,
+    /// The copies of calls on this worker that wait for another run, by
+    /// the account they count against.
+    copies: Mutex<Copies>,
     /// A sweep is under way.
     sweeping: AtomicBool,
     /// Told each time a worker's `effect-wait` is kept (tests only).
@@ -83,6 +98,10 @@ pub(crate) struct Effects {
     /// whose wait was kept (tests only).
     #[cfg(test)]
     pub(crate) told: Notify,
+    /// Told each time a copy of a call here begins to wait for another run
+    /// (tests only).
+    #[cfg(test)]
+    pub(crate) waits: Notify,
 }
 
 #[cfg(test)]
@@ -91,6 +110,22 @@ impl Effects {
     pub(crate) fn waiters(&self) -> usize {
         let waiting = self.waiting.lock().expect("waiting lock");
         waiting.values().map(Vec::len).sum()
+    }
+
+    /// How many copies of calls here wait for another run.
+    pub(crate) fn copies(&self) -> usize {
+        self.copies.lock().expect("copies lock").0.total()
+    }
+
+    /// Takes all that `account` may hold of the budget for copies that
+    /// wait, as if that many waited, and says how many.
+    pub(crate) fn fill_copies(&self, account: &Account) -> usize {
+        let mut copies = self.copies.lock().expect("copies lock");
+        let mut n = 0;
+        while copies.0.take(account, 1).is_ok() {
+            n += 1;
+        }
+        n
     }
 }
 
@@ -140,7 +175,9 @@ fn decode(bytes: &[u8]) -> Answer {
 }
 
 /// A failure of the function itself: it ran, so another worker must not
-/// run it again, and the failure is final.
+/// run it again, and the failure is final. No refusal comes here, since
+/// the worker admits the call before its claim, and a refusal that the
+/// run passed up is `unavailable` already.
 fn settled(answer: Answer) -> Answer {
     answer.map_err(|f| {
         if f.is_retryable() {
@@ -295,14 +332,47 @@ pub(crate) fn wait_for(mesh: &Arc<Mesh>, from: WorkerId, wait: EffectWait) {
     );
 }
 
+/// The worker's admission of a call that an attempt may run. It gives the
+/// call, admitted and not started, or the failure that ended it before,
+/// such as a refusal at the worker's limit.
+pub(crate) trait Admit {
+    /// Admits the call once more.
+    fn admit(&mut self) -> impl Future<Output = Result<Unstarted, Failure>> + Send;
+}
+
+impl<F, Fut> Admit for F
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Unstarted, Failure>> + Send,
+{
+    fn admit(&mut self) -> impl Future<Output = Result<Unstarted, Failure>> + Send {
+        self()
+    }
+}
+
 /// Runs a call of `function`, whose effect key has the value `key`, with
-/// `args`, made for `account`, the issuer and subject of its caller's
-/// credential, if any. `body` runs at most once for the key of that
-/// account, on whichever worker claims it first, and every other copy of
-/// the call answers with its outcome.
+/// `args`, from `from`. It is made for the account of its caller's
+/// credential, its issuer and subject, if any. The call runs at most once
+/// for the key of that account, on whichever worker claims it first, and
+/// every other copy of the call answers with its outcome. While it waits
+/// for another run, it counts against the account of its caller or the
+/// peer it came from ([`Account`]).
+///
+/// The worker admits the call before the attempt reads the key's records,
+/// so that a refusal leaves them as they were. Once the attempt has read
+/// them, no failure of it is `refused`, as another copy of the call may
+/// run meanwhile, and its outcome is not known. The call holds what its
+/// worker gave it, a slot, a permit and its staged arguments, only while
+/// it may claim the key and run. A copy that waits for another run gives
+/// them back, and waits within its account's share of the worker's
+/// budget, by the rule of a resource table's callers' part ([`Shares`]).
+/// It admits the call again before it claims the key, and tells the
+/// attempt, which alone decides before it claims. Past the deadline it
+/// answers `timeout` and leaves the key unclaimed, so that a later copy
+/// runs. Once it claimed, it runs.
 ///
 /// The `effects` state machine decides (an [`Attempt`]); this is its
-/// driver: it reads and writes the slot, runs `body`, waits, and gives
+/// driver: it reads and writes the slot, runs the call, waits, and gives
 /// back what came of each. A claim is never left unrecorded while its
 /// start lives: past the caller's deadline, the answer goes out and the
 /// outcome is recorded in the background, the claim still held, until it
@@ -310,17 +380,22 @@ pub(crate) fn wait_for(mesh: &Arc<Mesh>, from: WorkerId, wait: EffectWait) {
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
     mesh: &Arc<Mesh>,
-    account: Option<(&[u8; 32], &str)>,
+    from: &Origin,
     function: &str,
     key: &Value,
     args: &[Value],
     pedigree: Pedigree,
     deadline: Deadline,
-    body: impl Future<Output = Answer>,
+    mut call: impl Admit,
 ) -> Answer {
+    let caller = from.caller.as_deref();
+    let account = caller.map(|c| (&c.issuer, c.subject.as_str()));
+    let waits_as = crate::host::isolation::account_of(caller, from.peer);
     let hash = effect::key_hash_of(account, function, &wire::to_cbor(key));
     let args = effect::args_hash(&wire::to_cbor(&args));
     let slot_key = effect::slot_key(function, effect::slot_of(&hash));
+    // Admitted before anything of the key is read.
+    let mut held = Some(call.admit().await?);
     let claim = mesh.roots.claim();
     let running = Running {
         mesh: mesh.clone(),
@@ -329,8 +404,9 @@ pub(crate) async fn run(
     let attempt = Attempt::new(hash, args, pedigree.root, claim, deadline.tick());
     let mut out = mesh.step_effects(EffectsInput::Begin(attempt, mesh.driver.now()));
     let id = out.first().map_or(0, |(id, _)| *id);
-    let mut body = Some(body);
     let mut ran: Option<Answer> = None;
+    // Whether the attempt was told of the admission its next claim holds.
+    let mut admitted = false;
     let attempt = Driving {
         mesh: mesh.clone(),
         id,
@@ -365,15 +441,69 @@ pub(crate) async fn run(
         }
         let event = match action {
             Some(Action::Run) => {
-                let answer = settled(body.take().expect("one run").await);
-                let (answer, outcome) = recorded(mesh, function, answer);
+                let call = held
+                    .take()
+                    .expect("a run holds the admission it claimed with");
+                let (answer, outcome) = recorded(mesh, function, settled(call.run().await));
                 ran = Some(answer);
                 Event::Ran(outcome)
             }
-            Some(Action::Other(o)) => attempt.act(o).await,
+            Some(Action::Other(Output::Wait(other))) => {
+                // It waits for another run, and holds none of the worker.
+                held = None;
+                let Some(_waiting) = Waiting::take(mesh, &waits_as) else {
+                    return Err(Failure::new(
+                        FailureKind::Unavailable,
+                        "this caller has as many calls waiting for other runs on the worker as its share, and another copy of the call may run",
+                    ));
+                };
+                attempt.act(Output::Wait(other)).await
+            }
+            // A claim waits for the call's admission, and the attempt
+            // decides again once it has it, before it claims.
+            Some(Action::Other(o)) if !admitted && attempt.claims(&o, claim) => {
+                if held.is_none() {
+                    let why = "refused after the call read its key's records";
+                    held = Some(call.admit().await.map_err(|f| f.past_start(why))?);
+                }
+                admitted = true;
+                Event::Admitted
+            }
+            Some(Action::Other(o)) => {
+                admitted = false;
+                attempt.act(o).await
+            }
             None => return Err(attempt.last_failure()),
         };
         out = attempt.feed(event);
+    }
+}
+
+/// A copy that waits for another run, counted against its account's share
+/// of the worker's budget while it waits.
+struct Waiting {
+    mesh: Arc<Mesh>,
+    account: Account,
+}
+
+impl Waiting {
+    /// Counts a wait of `account`, if its share has room.
+    fn take(mesh: &Arc<Mesh>, account: &Account) -> Option<Self> {
+        let mut copies = mesh.effects.copies.lock().expect("copies lock");
+        copies.0.take(account, 1).ok()?;
+        #[cfg(test)]
+        mesh.effects.waits.notify_waiters();
+        Some(Waiting {
+            mesh: mesh.clone(),
+            account: account.clone(),
+        })
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let mut copies = self.mesh.effects.copies.lock().expect("copies lock");
+        copies.0.give_back(&self.account, 1);
     }
 }
 
@@ -414,6 +544,16 @@ impl Driving {
                 event,
             },
         ))
+    }
+
+    /// Whether `o` writes `claim`, the attempt's own, to the key's record
+    /// as running, before the attempt ran.
+    fn claims(&self, o: &Output, claim: Claim) -> bool {
+        let Output::Write { next, .. } = o else {
+            return false;
+        };
+        let state = next.records.get(&self.hash).map(|r| &r.state);
+        matches!(state, Some(effect::State::Running(c)) if *c == claim)
     }
 
     /// The failure of an attempt that ended without an answer, which the

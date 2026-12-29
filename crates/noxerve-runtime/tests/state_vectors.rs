@@ -2,8 +2,9 @@
 //! frames, hold frames, between workers and lent to local clients, the
 //! frames of effect records' waits, `invoke` frames and the frames of a
 //! worker in limbo's watch, the hellos of links opened to ask, the echo
-//! that gives a replaced link its place back, and a client's calls and the
-//! refusal of a hello, against `spec/vectors/state.json` (see `spec/vectors/README.md`).
+//! that gives a replaced link its place back, and a client's calls, the
+//! replies that refuse one or give an unknown outcome, and the refusal of
+//! a hello, against `spec/vectors/state.json` (see `spec/vectors/README.md`).
 //!
 //! `cargo test -p noxerve-runtime --test state_vectors -- --ignored generate_vectors`
 //! writes the file again from the current code.
@@ -679,6 +680,30 @@ fn frames() -> Vec<(&'static str, Frame)> {
             }),
         ),
         (
+            "reply refused by a worker at its limit, which did not start the call",
+            Frame::Reply(wire::Reply {
+                id: 9,
+                result: Err(wire::Failure::new(
+                    wire::FailureKind::Refused,
+                    "worker at its limit",
+                )),
+            }),
+        ),
+        (
+            "reply unavailable and settled, an outcome that is not known",
+            Frame::Reply(wire::Reply {
+                id: 8,
+                result: Err({
+                    let mut unknown = wire::Failure::new(
+                        wire::FailureKind::Unavailable,
+                        "an attempt took this effect key and stopped before it finished: its effect may or may not have taken place",
+                    );
+                    unknown.settled = true;
+                    unknown
+                }),
+            }),
+        ),
+        (
             "refused, the answer to a hello that the worker does not admit",
             Frame::Refused(Refused {
                 id: 0,
@@ -759,7 +784,7 @@ fn unknown() -> Vec<Json> {
 
 fn generated() -> Json {
     json!({
-        "about": "Frames between workers, and hold, `invoke`, `call` and `refused` frames between a worker and a local client (docs/protocol.md, sections 2.5, 7.5, 9.1, 9.3, 9.4, 9.5, 9.5.1, 9.7 and 9.11). `frames`: frames and their encoding, as sent on a link. `unknown`: frames of a later version, which a worker reads and refuses: a `hello` whose `asks` this version does not know, read as an unknown question. `proof`: the proof of a shared secret in a hello, HMAC-SHA256(secret, exporter || side || prover's peer ID), by the side that opened a link that exports `exporter` under `label`; `side_accepted` is the label of the other side. `map`: the entries of the `map-delta` frame and the digest of a map that holds them, as the non-zero buckets [index, 128-bit value in hex]. Entry tags are (counter, writer, incarnation); worker ids and incarnations use the full 64-bit range.",
+        "about": "Frames between workers, and hold, `invoke`, `call`, `reply` and `refused` frames between a worker and a local client (docs/protocol.md, sections 2.5, 7.5, 9.1, 9.3, 9.4, 9.5, 9.5.1, 9.7 and 9.11). `frames`: frames and their encoding, as sent on a link. `unknown`: frames of a later version, which a worker reads and refuses: a `hello` whose `asks` this version does not know, read as an unknown question. `proof`: the proof of a shared secret in a hello, HMAC-SHA256(secret, exporter || side || prover's peer ID), by the side that opened a link that exports `exporter` under `label`; `side_accepted` is the label of the other side. `map`: the entries of the `map-delta` frame and the digest of a map that holds them, as the non-zero buckets [index, 128-bit value in hex]. Entry tags are (counter, writer, incarnation); worker ids and incarnations use the full 64-bit range.",
         "frames": frames()
             .into_iter()
             .map(|(name, f)| json!({ "name": name, "cbor": hex(&wire::encode(&f).unwrap()) }))

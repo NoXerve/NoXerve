@@ -17,6 +17,7 @@ use super::{
 };
 use crate::callables::Handle;
 use crate::effects::EffectKey;
+use crate::serve::Told;
 use crate::wire::{Failure, FailureKind};
 
 /// The `callables` export `component` has, level 2's or level 1's. A worker
@@ -248,6 +249,41 @@ impl Hosted {
         self.call_with(function, args, Vec::new(), worker).await
     }
 
+    /// Calls `function` with `args` for the client connection `connection`,
+    /// whose sessions the arguments may name and the result keeps, to
+    /// start when `told` says so, if given (tests only).
+    #[cfg(test)]
+    pub(super) async fn call_for(
+        &mut self,
+        function: &str,
+        args: &[Value],
+        connection: u64,
+        told: Option<Told>,
+    ) -> Result<Option<Reply>, HostError> {
+        let exports = Exports {
+            instance: self.instance,
+            manifest: &self.manifest,
+            callables: self.callables,
+        };
+        let args = args.to_vec();
+        let worker = super::isolation::Account::Worker;
+        self.store
+            .run_concurrent(async move |acc| {
+                let called = exports.call(
+                    acc,
+                    function,
+                    args,
+                    Vec::new(),
+                    Some(connection),
+                    Context::default(),
+                    worker,
+                    told,
+                );
+                called.await
+            })
+            .await?
+    }
+
     /// [`Hosted::call_value`] with the callables that `args` names by
     /// index, as a call of `account`.
     #[cfg(test)]
@@ -266,17 +302,19 @@ impl Hosted {
         let args = args.to_vec();
         self.store
             .run_concurrent(async move |acc| {
-                exports
-                    .call(
-                        acc,
-                        function,
-                        args,
-                        handles,
-                        None,
-                        Context::default(),
-                        account,
-                    )
+                let called = exports.call(
+                    acc,
+                    function,
+                    args,
+                    handles,
+                    None,
+                    Context::default(),
+                    account,
+                    None,
+                );
+                called
                     .await
+                    .map(|r| r.expect("a call not told to wait runs"))
             })
             .await?
     }
@@ -302,9 +340,11 @@ impl Hosted {
         self.store
             .run_concurrent(async move |acc| {
                 let worker = super::isolation::Account::Worker;
-                exports
-                    .call(acc, function, args, Vec::new(), None, context, worker)
+                let called =
+                    exports.call(acc, function, args, Vec::new(), None, context, worker, None);
+                called
                     .await
+                    .map(|r| r.expect("a call not told to wait runs"))
             })
             .await?
     }
@@ -381,6 +421,9 @@ struct Staged {
     results: Vec<Val>,
     /// The numbers of the sessions the call borrows.
     lent: Vec<u64>,
+    /// The numbers of the sessions the call takes, which leave their
+    /// connection only once the call is admitted.
+    moved: Vec<u64>,
 }
 
 /// The results of a call, converted.
@@ -401,6 +444,10 @@ impl Exports<'_> {
     /// `sessions`, the number of a client's connection, sessions in the
     /// result are kept for that connection and written `session:<n>`, and
     /// arguments may name them.
+    ///
+    /// With `told`, the call is admitted once everything that could refuse
+    /// it has passed, and starts only when its caller says so. `None` if
+    /// its caller dropped it instead, and then it ends unstarted.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn call(
         self,
@@ -411,7 +458,8 @@ impl Exports<'_> {
         sessions: Option<u64>,
         context: Context,
         account: super::isolation::Account,
-    ) -> Result<Reply, HostError> {
+        told: Option<Told>,
+    ) -> Result<Option<Reply>, HostError> {
         let mismatch = |reason: String| HostError::Types {
             function: function.to_string(),
             reason,
@@ -428,10 +476,33 @@ impl Exports<'_> {
             offered,
             mut results,
             lent,
+            moved,
         } = acc.with(|mut a| self.stage(&mut a, function, &args, handles, sessions))?;
         // The sessions the call borrows stay until it ends, or its task is
         // dropped, even if their connection closes meanwhile.
         let _lent = sessions.map(|c| acc.with(|mut a| Lent::new(&a.get().lends, c, &lent)));
+        // Admitted, as nothing is left that could refuse it.
+        let go = match told {
+            Some(told) => told.admit().await,
+            None => true,
+        };
+        if !go {
+            // It never starts, so the guest took none of them, and the
+            // sessions it would take stay with their connection.
+            acc.with(|mut a| forget_offered(&mut a, offered));
+            return Ok(None);
+        }
+        // The sessions it takes leave their connection now, all of them, or
+        // none if one is gone already, as its connection closed or another
+        // call took it.
+        if let Some(c) = sessions
+            && !acc.with(|mut a| take_sessions(&mut a.get().sessions, c, &moved))
+        {
+            acc.with(|mut a| forget_offered(&mut a, offered));
+            return Err(mismatch(
+                "a session it takes is no longer on its connection".into(),
+            ));
+        }
         let inputs: &[Val] = &params;
         let outputs: &mut [Val] = &mut results;
         let started = acc.with(move |mut a| -> Result<_, HostError> {
@@ -467,7 +538,7 @@ impl Exports<'_> {
         if let Some(reason) = failed {
             return Err(mismatch(reason));
         }
-        Ok(Reply { value, callables })
+        Ok(Some(Reply { value, callables }))
     }
 
     /// Finds `function`, and converts its arguments to its WIT types.
@@ -588,13 +659,6 @@ impl Exports<'_> {
                 return Err(e);
             }
         };
-        if let Some(c) = sessions {
-            for n in moved_sessions {
-                if let Some(t) = store.data_mut().sessions.get_mut(&c) {
-                    t.remove(&n);
-                }
-            }
-        }
         let results = vec![Val::Bool(false); ty.results().len()];
         Ok(Staged {
             func,
@@ -603,6 +667,7 @@ impl Exports<'_> {
             offered: all,
             results,
             lent: lent_sessions,
+            moved: moved_sessions,
         })
     }
 
@@ -658,7 +723,7 @@ impl Exports<'_> {
         let (reply,) = func.finish_call_concurrent(acc, call).await?;
         let v = match reply {
             Ok(v) => v,
-            Err(e) => return Ok(Err(e.into())),
+            Err(e) => return Ok(Err(Failure::from(e).of_run())),
         };
         Ok(match acc.with(|mut a| a.get().take_value(v))? {
             Ok((value, callables)) => Ok(Reply { value, callables }),
@@ -813,6 +878,28 @@ fn lift(
         others,
         taken,
     }
+}
+
+/// Takes the sessions `moved` from the table of connection `c`, if all of
+/// them are there; else takes none. Whether it took them.
+fn take_sessions(
+    tables: &mut std::collections::BTreeMap<u64, std::collections::BTreeMap<u64, ResourceAny>>,
+    c: u64,
+    moved: &[u64],
+) -> bool {
+    if moved.is_empty() {
+        return true;
+    }
+    let Some(table) = tables.get_mut(&c) else {
+        return false;
+    };
+    if !moved.iter().all(|n| table.contains_key(n)) {
+        return false;
+    }
+    for n in moved {
+        table.remove(n);
+    }
+    true
 }
 
 /// Takes back the callable handles offered to the guest that it did not

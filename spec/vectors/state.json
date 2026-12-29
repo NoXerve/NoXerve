@@ -1,5 +1,5 @@
 {
-  "about": "Frames between workers, and hold, `invoke`, `call` and `refused` frames between a worker and a local client (docs/protocol.md, sections 2.5, 7.5, 9.1, 9.3, 9.4, 9.5, 9.5.1, 9.7 and 9.11). `frames`: frames and their encoding, as sent on a link. `unknown`: frames of a later version, which a worker reads and refuses: a `hello` whose `asks` this version does not know, read as an unknown question. `proof`: the proof of a shared secret in a hello, HMAC-SHA256(secret, exporter || side || prover's peer ID), by the side that opened a link that exports `exporter` under `label`; `side_accepted` is the label of the other side. `map`: the entries of the `map-delta` frame and the digest of a map that holds them, as the non-zero buckets [index, 128-bit value in hex]. Entry tags are (counter, writer, incarnation); worker ids and incarnations use the full 64-bit range.",
+  "about": "Frames between workers, and hold, `invoke`, `call`, `reply` and `refused` frames between a worker and a local client (docs/protocol.md, sections 2.5, 7.5, 9.1, 9.3, 9.4, 9.5, 9.5.1, 9.7 and 9.11). `frames`: frames and their encoding, as sent on a link. `unknown`: frames of a later version, which a worker reads and refuses: a `hello` whose `asks` this version does not know, read as an unknown question. `proof`: the proof of a shared secret in a hello, HMAC-SHA256(secret, exporter || side || prover's peer ID), by the side that opened a link that exports `exporter` under `label`; `side_accepted` is the label of the other side. `map`: the entries of the `map-delta` frame and the digest of a map that holds them, as the non-zero buckets [index, 128-bit value in hex]. Entry tags are (counter, writer, incarnation); worker ids and incarnations use the full 64-bit range.",
   "frames": [
     {
       "cbor": "a16568656c6c6fa56776657273696f6e0b677365727669636578196f72672e6e6f78657276652e6578616d706c652e68656c6c6f66646967657374784061626162616261626162616261626162616261626162616261626162616261626162616261626162616261626162616261626162616261626162616261626162666c697374656e75717569633a2f2f3132372e302e302e313a343030306b696e6361726e6174696f6e182a",
@@ -248,6 +248,14 @@
     {
       "cbor": "a16463616c6ca6626964096866756e6374696f6e6b67726565742e68656c6c6f6461726773806b646561646c696e652d6d7319138863616e79f56e63726564656e7469616c2d72656601",
       "name": "call from a client to any worker, naming the credential presented before"
+    },
+    {
+      "cbor": "a1657265706c79a26269640966726573756c74a163457272a2646b696e646772656675736564676d65737361676573776f726b657220617420697473206c696d6974",
+      "name": "reply refused by a worker at its limit, which did not start the call"
+    },
+    {
+      "cbor": "a1657265706c79a26269640866726573756c74a163457272a3646b696e646b756e617661696c61626c65676d657373616765786a616e20617474656d707420746f6f6b207468697320656666656374206b657920616e642073746f70706564206265666f72652069742066696e69736865643a2069747320656666656374206d6179206f72206d6179206e6f7420686176652074616b656e20706c61636567736574746c6564f5",
+      "name": "reply unavailable and settled, an outcome that is not known"
     },
     {
       "cbor": "a16772656675736564a36269640066726561736f6e6664656e696564676d6573736167656c6e6f742061646d6974746564",

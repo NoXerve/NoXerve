@@ -20,7 +20,7 @@ Every count below is in rounds of a worker's own membership loop, one per 100 ti
 | `health()`, `set_health(health)` | `Worker` | What this worker announces: serving, degraded or draining. Keyed calls prefer healthier workers. It is the program's statement, not `is_degraded()` |
 | `held()`, `holder()`, `observe()` | a hold | Whether this worker has the hold, under which epoch; who holds it |
 | `members` | a reserved call any client may make ([protocol.md, section 9.3](protocol.md#93-calls-and-their-routing)) | The receiver's view, with each worker's node and health |
-| a call's failure | its `Failure` kind | `not-found`, `unavailable`, `denied`, `invalid`, `timeout` or `failed` |
+| a call's failure | its `Failure` kind | `not-found`, `unavailable`, `denied`, `invalid`, `timeout`, `failed` or `refused`. `unavailable` and `timeout` say that the call may or may not have run; `refused` that a worker, at its limit or leaving, did not start it, so nothing of it ran ([protocol.md, section 9.1](protocol.md#91-the-envelope)) |
 
 ## Before a group starts
 

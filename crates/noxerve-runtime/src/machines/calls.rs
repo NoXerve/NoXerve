@@ -7,9 +7,17 @@
 //! placement's ranking, the first within the load bound first; a call
 //! without one to a choice by two draws among the workers not tried yet.
 //! Only a function that may repeat is tried again, on the next worker,
-//! after a failure with `unavailable` or `timeout`, up to three workers in
-//! all, while the deadline allows (protocol.md, section 9.3). Every input
-//! that bears on a deadline carries the pacer's tick it came at.
+//! after a failure with `unavailable`, `timeout` or `refused`, up to three
+//! workers in all, while the deadline allows (protocol.md, section 9.3).
+//! Every input that bears on a deadline carries the pacer's tick it came
+//! at.
+//!
+//! A refusal is definite, as the worker ran nothing of the call. So it
+//! counts as no attempt, and the call goes on to the next worker whatever
+//! the callee's law, a `once` function's too. Like every worker tried, the
+//! one that refused is never tried again, and it counts among the workers
+//! a call chooses, [`PICKS`] at most ([`Attempts::goes_on`]). A call fails
+//! with a refusal only if no attempt of it may have run ([`Tried`]).
 //!
 //! Such a call does not wait for a worker that is in doubt: one that
 //! membership suspects, or any other while this worker hears nobody. It
@@ -48,6 +56,7 @@ use std::time::Duration;
 use noxerve_machine::Machine;
 use noxerve_placement::balance::{LoadConfig, Loads, call_pair};
 use noxerve_placement::draw::DrawKey;
+use noxerve_placement::tries::{self, Attempts, Said};
 use noxerve_placement::{View, WorkerId};
 use noxerve_replication::effect::RequestId;
 
@@ -57,8 +66,9 @@ use crate::worker::Health;
 /// The most workers a call that may repeat is sent to.
 pub(crate) const TRIES: usize = 3;
 
-/// The most workers it tries, with those to which no link opens.
-const PICKS: usize = 2 * TRIES;
+/// The most workers it tries, with those to which no link opens and those
+/// that refused it.
+const PICKS: usize = tries::PICKS;
 
 /// This worker as it stands when a worker is chosen.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -112,7 +122,8 @@ pub(crate) enum Input {
     /// A call to `worker` began.
     Began(WorkerId),
     /// A call to `worker` ended, at `clock`, after `took`; `ok` unless it
-    /// failed with `unavailable` or `timeout`.
+    /// failed with `unavailable`, `timeout` or `refused`, where another
+    /// worker may succeed.
     Ended {
         /// The worker.
         worker: WorkerId,
@@ -120,7 +131,8 @@ pub(crate) enum Input {
         clock: Duration,
         /// How long the call took.
         took: Duration,
-        /// Whether it did not fail with `unavailable` or `timeout`.
+        /// Whether it did not fail with `unavailable`, `timeout` or
+        /// `refused`.
         ok: bool,
     },
     /// Nobody waits any more for a call to `worker` that began.
@@ -202,17 +214,14 @@ struct Route {
     how: How,
     /// This worker, as it stood when the call last ended an attempt.
     own: Own,
-    /// The attempts that went out, or are about to.
-    sent: usize,
+    /// The workers it tried, and the attempts that count.
+    attempts: Attempts,
     /// The rounds that began while the newest attempts were under way.
     rounds: u32,
     /// The least of these `rounds` at which the workers it waits for are
     /// checked on.
     check: u32,
-    /// The workers tried, in order: only the last one's failure, or a
-    /// doubt about it, makes the call go on.
-    tried: Vec<WorkerId>,
-    /// Those of them whose attempts are under way.
+    /// The workers whose attempts are under way.
     open: Vec<WorkerId>,
     tries: usize,
     deadline: u64,
@@ -220,7 +229,8 @@ struct Route {
     /// way, and the answers counted. Only a worker heard after it takes
     /// that attempt.
     due: Option<(u64, u64)>,
-    /// What the caller gets if no worker can be tried at all.
+    /// What the caller gets if no worker can be tried at all, a refusal,
+    /// since nothing went out.
     last: Failure,
 }
 
@@ -267,6 +277,52 @@ pub(crate) struct Calls {
 
 /// Whether a worker is in doubt, and its health.
 type Standing = (bool, Health);
+
+/// What the attempts of one call say of its outcome, beside the answer of
+/// its last one ([`tries::Tried`]). While an attempt that went out runs,
+/// or once one gave no answer, the outcome is not known, and a failure
+/// that says only that a worker ran nothing of the call is not the call's,
+/// which fails as not known. A worker is named by `W`, its id or, for a
+/// caller that knows only addresses, its address.
+#[derive(Clone, Debug)]
+pub(crate) struct Tried<W = WorkerId>(tries::Tried<Failure, W>);
+
+impl<W> Default for Tried<W> {
+    fn default() -> Self {
+        Tried(tries::Tried::default())
+    }
+}
+
+impl<W: PartialEq + std::fmt::Display> Tried<W> {
+    /// An attempt went out to `worker`, and may run until it ends.
+    pub(crate) fn sent(&mut self, worker: W) {
+        let open = format!("the attempt at worker {worker} may still run the call");
+        self.0
+            .sent(worker, Failure::new(FailureKind::Unavailable, open));
+    }
+
+    /// The attempt at `worker` ended with `failure`, if it failed, after
+    /// it went out (`sent`) or before.
+    pub(crate) fn attempted(&mut self, worker: W, sent: bool, failure: Option<&Failure>) {
+        self.0.ended(worker, said(sent, failure), failure);
+    }
+
+    /// The call's answer, when its last attempt gave `last`.
+    pub(crate) fn answer<T>(&self, last: Result<T, Failure>) -> Result<T, Failure> {
+        let said = said(true, last.as_ref().err());
+        self.0.answer(last, said)
+    }
+}
+
+/// What an attempt that went out (`sent`), or did not, says of its call's
+/// outcome, with `failure` if it failed.
+pub(crate) fn said(sent: bool, failure: Option<&Failure>) -> Said {
+    match failure {
+        _ if !sent => Said::Unsent,
+        None => Said::Answer,
+        Some(f) => f.said(),
+    }
+}
 
 impl Calls {
     /// The machine of a worker whose draws use `draw_key`, weighing load
@@ -349,7 +405,7 @@ impl Calls {
         let left =
             self.view.members().len() - out.iter().filter(|&&w| self.view.contains(w)).count();
         let pair = call_pair(&self.draw_key, request, attempt);
-        let local = here.then_some(me);
+        let local = here.then_some(me).filter(|me| !out.contains(me));
         if left > unwell.len() {
             out.extend(unwell.into_iter().map(|(w, _)| w));
             return self
@@ -365,7 +421,8 @@ impl Calls {
     /// The worker that call `route` tries next: not one it tried, and a
     /// one in doubt only if no other is left.
     fn next_target(&self, route: &Route) -> Option<WorkerId> {
-        if route.sent >= route.tries || route.tried.len() >= PICKS {
+        let except = route.attempts.tried();
+        if route.attempts.counted() >= route.tries || except.len() >= PICKS {
             return None;
         }
         // The last goes only to a worker that surely lives, or waits.
@@ -376,15 +433,15 @@ impl Calls {
         let mut order = route.how.order.iter().flatten().copied();
         // Only those out of doubt: rather any other than one of the key's
         // workers that may be lost.
-        let ranked = order
-            .find(|w| self.view.contains(*w) && !self.is_doubted(*w) && !route.tried.contains(w));
+        let ranked =
+            order.find(|w| self.view.contains(*w) && !self.is_doubted(*w) && !except.contains(w));
         ranked.or_else(|| {
             let how = &route.how;
             self.choose(
                 how.here,
-                &route.tried,
+                except,
                 &how.request,
-                how.first + route.tried.len() as u32,
+                how.first + except.len() as u32,
                 &route.own,
             )
         })
@@ -392,20 +449,21 @@ impl Calls {
 
     /// Whether the next attempt of call `route` is its last.
     fn is_last(route: &Route) -> bool {
-        (route.tries > 1 && route.sent + 1 == route.tries) || route.tried.len() + 1 == PICKS
+        let counted = route.attempts.counted();
+        (route.tries > 1 && counted + 1 == route.tries) || route.attempts.tried().len() + 1 == PICKS
     }
 
     /// A worker that surely lives and that call `route` has not tried: this
     /// one, if it may run the call, or else one heard since its last
     /// attempt became due, by load.
     fn sure(&self, route: &Route) -> Option<WorkerId> {
-        let me = route.own.me.0;
-        if route.how.here && !route.tried.contains(&me) {
+        let (me, except) = (route.own.me.0, route.attempts.tried());
+        if route.how.here && !except.contains(&me) {
             return Some(me);
         }
         let (round, answers) = route.due?;
         let lives = |w: &WorkerId| {
-            *w != me && self.view.contains(*w) && !self.is_doubted(*w) && !route.tried.contains(w)
+            *w != me && self.view.contains(*w) && !self.is_doubted(*w) && !except.contains(w)
         };
         let heard = (self.heard.iter()).filter(|&(_, &r)| r > round);
         let answered = self.answer_log.range(answers + 1..).map(|(_, w)| w);
@@ -417,7 +475,7 @@ impl Calls {
         let best = heard().map(|w| self.health(w, &route.own)).min()?;
         let well = |&w: &WorkerId| self.health(w, &route.own) == best;
         let best: Vec<WorkerId> = heard().filter(well).collect();
-        let attempt = route.how.first + route.tried.len() as u32;
+        let attempt = route.how.first + route.attempts.tried().len() as u32;
         let pair = call_pair(&self.draw_key, &route.how.request, attempt);
         self.loads.choose(&best, None, route.own.clock, pair)
     }
@@ -428,12 +486,13 @@ impl Calls {
     fn waits_for_news(&self, route: &Route) -> bool {
         let me = route.own.me.0;
         let others = self.view.members().len() - usize::from(self.view.contains(me));
-        let tried = (route.tried.iter()).filter(|&&w| w != me && self.view.contains(w));
-        route.sent < route.tries
-            && route.tried.len() < PICKS
+        let tried = route.attempts.tried();
+        let tried_here = (tried.iter()).filter(|&&w| w != me && self.view.contains(w));
+        route.attempts.counted() < route.tries
+            && tried.len() < PICKS
             && Self::is_last(route)
             && self.next_target(route).is_none()
-            && others > tried.count()
+            && others > tried_here.count()
     }
 
     /// The last attempt of call `id` becomes due, unless it is already.
@@ -462,8 +521,7 @@ impl Calls {
         }
         // The first round that begins was under way for a part only.
         (route.rounds, route.check) = (0, 2);
-        route.sent += 1;
-        route.tried.push(target);
+        route.attempts.send(target);
         route.open.push(target);
         self.at.entry(target).or_default().insert(id);
         self.waiting.remove(&id);
@@ -496,8 +554,8 @@ impl Calls {
     /// wait for news.
     fn hold(&mut self, id: u64) {
         let held = self.routes.get(&id).is_some_and(|route| {
-            route.sent < route.tries
-                && route.tried.len() < PICKS
+            route.attempts.counted() < route.tries
+                && route.attempts.tried().len() < PICKS
                 && !self.waiting.contains(&id)
                 && self.waits_in_doubt(route)
         });
@@ -615,7 +673,7 @@ impl Machine for Calls {
                 for route in self.routes.values_mut() {
                     route.rounds = route.rounds.saturating_add(1);
                     // Only a call that can go elsewhere has use for it.
-                    if route.rounds < route.check || route.sent >= route.tries {
+                    if route.rounds < route.check || route.attempts.counted() >= route.tries {
                         continue;
                     }
                     let lives = |w| self.heard.contains_key(w) || self.answered.contains(w);
@@ -689,15 +747,14 @@ impl Machine for Calls {
                     Route {
                         how,
                         own,
-                        sent: 0,
+                        attempts: Attempts::default(),
                         rounds: 0,
                         check: 0,
-                        tried: Vec::new(),
                         open: Vec::new(),
                         tries: if repeat { TRIES } else { 1 },
                         deadline,
                         due: None,
-                        last: Failure::new(FailureKind::Unavailable, last),
+                        last: Failure::refused(last),
                     },
                 );
                 if !self.next_attempt(id, out) {
@@ -715,14 +772,22 @@ impl Machine for Calls {
                 now,
                 own,
             } => {
+                // An attempt ends once, so one at a worker the call has no
+                // attempt at says nothing more.
                 let Some(route) = self.routes.get_mut(&id) else {
                     return;
                 };
+                if !route.open.contains(&target) {
+                    return;
+                }
                 route.open.retain(|&w| w != target);
                 self.unindex(target, id);
                 let route = self.routes.get_mut(&id).expect("the route");
                 route.own = own;
-                route.sent -= usize::from(!sent);
+                // A worker that refused the call ran nothing of it, so its
+                // attempt counts as none, as one that never went out.
+                let said = said(sent, failure.as_ref());
+                route.attempts.ended(said);
                 // An attempt that never went out leaves the last one not due.
                 if !Self::is_last(route) {
                     route.due = None;
@@ -735,7 +800,8 @@ impl Machine for Calls {
                         self.answer_log.remove(&old);
                     }
                 }
-                let more = passes && now < route.deadline;
+                let goes_on = route.attempts.goes_on(said, route.tries > 1, route.tries);
+                let more = passes && goes_on && now < route.deadline;
                 // Another attempt may still answer, unless it is in doubt.
                 let stuck = self.waits_in_doubt(&self.routes[&id]);
                 let again = more && stuck && self.next_attempt(id, out);

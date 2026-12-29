@@ -271,7 +271,8 @@ impl Blob {
     /// the replica set pull the blob in the background; a read on any
     /// worker after this returns finds it while this worker or one of
     /// them holds it. [`Written`] says whether another worker confirmed.
-    /// Fails with `unavailable` if the worker leaves meanwhile.
+    /// Fails with `refused` if the worker has begun to leave, and with
+    /// `unavailable` if it leaves while the write waits.
     pub async fn put_reader<R: AsyncRead + Unpin>(
         &self,
         mut reader: R,

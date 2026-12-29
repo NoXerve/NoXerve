@@ -18,6 +18,7 @@ use wasmtime::component::Accessor;
 use super::*;
 use crate::worker::{Wasm, Worker};
 
+mod admission;
 mod deadlines;
 mod ending;
 mod laws;
@@ -49,6 +50,8 @@ imports = []
 "test:calls/probe@0.1.0#failfast" = "read-only"
 "test:calls/probe@0.1.0#fail" = "read-only"
 "test:calls/probe@0.1.0#charge" = { law = "once", effect-key = "order" }
+"test:calls/probe@0.1.0#book" = { law = "once", effect-key = "order" }
+"test:calls/probe@0.1.0#punch" = "once"
 "test:calls/probe@0.1.0#restock" = "idempotent"
 "test:calls/probe@0.1.0#hold" = "once"
 "test:calls/probe@0.1.0#spray" = "read-only"
@@ -644,8 +647,8 @@ async fn a_full_queue_refuses_a_call_at_once_and_counts_it() {
     // arrived last: refused at once, and counted.
     let (_, refused) = ended.recv().await.unwrap();
     let refused = refused.unwrap_err();
-    assert_eq!(refused.kind, FailureKind::Unavailable);
-    assert_eq!(refused.local, tasks::refused().local, "{refused}");
+    assert_eq!(refused.kind, FailureKind::Refused, "{refused}");
+    assert_eq!(refused.message, tasks::refused().message, "{refused}");
     assert_eq!(a.mesh().in_flight.budget.refusals(), 1);
     // The admitted calls still start as the test runs: the slots fill.
     park.until(|s| s.parked.len() == tasks::TASK_SLOTS).await;
@@ -866,7 +869,7 @@ async fn a_gather_of_itself_ends_refused_and_stays_bounded() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the calls guest, named by NOXERVE_CALLS_GUEST"]
-async fn a_refused_call_goes_to_another_worker_when_its_law_allows() {
+async fn a_refused_call_goes_to_another_worker_whatever_its_law() {
     let park = Arc::new(Park::default());
     let dir = tempfile::tempdir().unwrap();
     let workers = group(&host(&park), dir.path(), 2).await;
@@ -884,26 +887,30 @@ async fn a_refused_call_goes_to_another_worker_when_its_law_allows() {
     // `a.ask` calls `wait`, a read-only function, by the key of `b`: `b`
     // refuses it before it starts, and NoXerve sends it to the next
     // worker of the key's order, `a`, where it runs.
+    let refusals = b.mesh().in_flight.budget.refusals();
     let args = vec![Value::Bytes(to_b), Value::Text("moved".into())];
     let asked = start(a, "probe.ask", args);
     park.until(|s| s.parked.contains_key("moved")).await;
     assert_eq!(park.parked()["moved"], a.id());
-    assert!(b.mesh().in_flight.budget.refusals() >= 1);
+    assert_eq!(b.mesh().in_flight.budget.refusals(), refusals + 1);
     park.release("moved", "here");
     let got = elements(asked.await.unwrap()).unwrap();
     assert_eq!(got, [format!("text:{}:here", a.id())]);
-    // `hold` is `once`, with no effect key: it goes to one worker and is
-    // never sent again, not even after a refusal. `b` refuses it, and the
-    // caller hears so.
+    // `hold` is `once`, with no effect key, and goes to one worker that
+    // may run it. `b` refuses it before it starts, so nothing of it ran
+    // there, and NoXerve sends it on to `a`, where it runs.
     let refusals = b.mesh().in_flight.budget.refusals();
     let args = vec![
         Value::Bytes(key_of(&workers, b.id())),
         Value::Text("once".into()),
     ];
-    let failed = elements(call(a, "probe.commit", args).await).unwrap_err();
-    assert!(failed.contains("refused"), "{failed}");
+    let committed = start(a, "probe.commit", args);
+    park.until(|s| s.parked.contains_key("once")).await;
+    assert_eq!(park.parked()["once"], a.id());
     assert_eq!(b.mesh().in_flight.budget.refusals(), refusals + 1);
-    assert!(!park.parked().contains_key("once"));
+    park.release("once", "here");
+    let got = elements(committed.await.unwrap()).unwrap();
+    assert_eq!(got, [format!("text:{}:here", a.id())]);
     let mut released = 0;
     while released < full {
         park.until(|s| s.parked.values().any(|(_, r)| r.is_some()))

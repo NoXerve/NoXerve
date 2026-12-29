@@ -30,6 +30,10 @@ pub(crate) enum Event {
     Read(Result<(Option<Stored>, Slot), Failure>, Known),
     /// The compare-and-set took effect, or did not.
     Wrote(Result<bool, Failure>),
+    /// The call was admitted to run again, after its slot was read and
+    /// before its claim is written. The attempt decides again whether it
+    /// may claim, and asks for the same write if it may.
+    Admitted,
     /// The function ran, with this outcome, as the record keeps it.
     Ran(Vec<u8>),
     /// A wait ended: the run waited for ended, the view changed, a pause
@@ -95,8 +99,9 @@ enum State {
     New,
     /// Reading its slot, to decide.
     Reading,
-    /// Writing a claim: the function runs if it takes effect.
-    Claiming,
+    /// Writing a claim, with what the read found and the slot to write.
+    /// The function runs if it takes effect.
+    Claiming(Option<Stored>, Slot),
     /// Writing an adoption or an uncertain outcome; read again after.
     Writing,
     /// Waiting for another run, or pausing.
@@ -195,6 +200,20 @@ impl Attempt {
         out.push(Output::Pause(RETRY_TICKS));
     }
 
+    /// Claims the key, writing `next` if the slot still holds `found`. It
+    /// decides before it claims, as the call is read and as it is admitted
+    /// again. Past the deadline the key stays unclaimed, so that a later
+    /// copy runs.
+    fn claim(&mut self, now: u64, found: Option<Stored>, next: Slot, out: &mut Vec<Output>) {
+        if now >= self.deadline {
+            let last = self.last.clone();
+            self.fail(last, out);
+        } else {
+            self.state = State::Claiming(found.clone(), next.clone());
+            out.push(Output::Write { found, next });
+        }
+    }
+
     fn run(&mut self, out: &mut Vec<Output>) {
         self.state = State::Running;
         out.push(Output::Run);
@@ -248,10 +267,7 @@ impl Attempt {
                 self.end(false, out);
             }
             Step::Mine => self.run(out),
-            Step::Claim(next) => {
-                self.state = State::Claiming;
-                out.push(Output::Write { found, next });
-            }
+            Step::Claim(next) => self.claim(now, found, next, out),
             Step::Adopt(next) => {
                 self.state = State::Writing;
                 out.push(Output::Write { found, next });
@@ -294,10 +310,14 @@ impl Machine for Attempt {
                 self.pause(out);
             }
             (State::Reading, Event::Read(Err(f), _)) => self.fail(f, out),
-            (State::Claiming, Event::Wrote(Ok(true))) => self.run(out),
+            (State::Claiming(found, next), Event::Admitted) => {
+                let (found, next) = (found.clone(), next.clone());
+                self.claim(now, found, next, out);
+            }
+            (State::Claiming(..), Event::Wrote(Ok(true))) => self.run(out),
             // Taken by another, or not known: read again.
-            (State::Claiming, Event::Wrote(Ok(false))) => self.read(now, out),
-            (State::Claiming, Event::Wrote(Err(f))) => {
+            (State::Claiming(..), Event::Wrote(Ok(false))) => self.read(now, out),
+            (State::Claiming(..), Event::Wrote(Err(f))) => {
                 self.last = f;
                 self.pause(out);
             }
@@ -525,6 +545,57 @@ mod tests {
                 Output::Over { recorded: false }
             ]
         );
+    }
+
+    /// A first copy whose read comes back past its deadline, or that is
+    /// admitted again past it, claims nothing, and a retry of the call
+    /// with the same key runs.
+    #[test]
+    fn a_late_copy_claims_nothing_and_a_retry_runs() {
+        let mut late = attempt();
+        let mut out = Vec::new();
+        late.step(at(0, Event::Start), &mut out);
+        let read = Event::Read(Ok((None, Slot::default())), known());
+        late.step(at(100, read), &mut out);
+        let timeout = Failure::new(FailureKind::Timeout, "the deadline passed");
+        assert_eq!(
+            out,
+            [
+                Output::Read,
+                Output::Answer(Answer::Failed(timeout.clone())),
+                Output::Over { recorded: false }
+            ]
+        );
+        // One that read in time and is admitted past the deadline claims
+        // nothing either.
+        let mut admitted_late = attempt();
+        let read = Event::Read(Ok((None, Slot::default())), known());
+        let out = run(&mut admitted_late, vec![Event::Start, read]);
+        assert!(
+            matches!(&out[..], [Output::Read, Output::Write { .. }]),
+            "{out:?}"
+        );
+        let mut out = Vec::new();
+        admitted_late.step(at(100, Event::Admitted), &mut out);
+        assert_eq!(
+            out,
+            [
+                Output::Answer(Answer::Failed(timeout)),
+                Output::Over { recorded: false }
+            ]
+        );
+        let mut retry = Attempt::new([1; 32], [2; 32], root(5), claim(1, 1), 200);
+        let read = Event::Read(Ok((None, Slot::default())), known());
+        let out = run(&mut retry, vec![Event::Start, read]);
+        let write = out[1].clone();
+        assert!(
+            matches!(&out[..], [Output::Read, Output::Write { .. }]),
+            "{out:?}"
+        );
+        // Admitted in time, it asks for the same write, and runs once it
+        // took effect.
+        assert_eq!(run(&mut retry, vec![Event::Admitted]), [write]);
+        assert_eq!(run(&mut retry, vec![Event::Wrote(Ok(true))]), [Output::Run]);
     }
 
     #[test]

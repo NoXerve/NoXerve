@@ -215,6 +215,11 @@ pub(crate) enum Job {
         /// this worker, the first one called first; empty for a call from
         /// elsewhere.
         path: Vec<String>,
+        /// How the worker and the caller tell each other when the call is
+        /// admitted and whether it starts, for a call that waits to be told,
+        /// as one with an effect key does. `None` for a call that starts
+        /// once it is admitted.
+        told: Option<Told>,
         /// Where the answer goes.
         reply: oneshot::Sender<Answer>,
     },
@@ -249,6 +254,27 @@ pub(crate) enum Job {
     Count(u64, i32),
     /// A client connection closed: its sessions end.
     Closed(u64),
+}
+
+/// How a call that waits to be told to start and its caller tell each
+/// other. The worker says when the call is admitted, past every limit
+/// that could refuse it and right before it runs. The caller then says
+/// whether it runs, or drops it, and the call ends unstarted.
+#[derive(Debug)]
+pub(crate) struct Told {
+    /// Told once the call is admitted.
+    pub(crate) admitted: oneshot::Sender<()>,
+    /// Whether the call runs. It does once this is told, and never if it
+    /// is dropped.
+    pub(crate) go: oneshot::Receiver<()>,
+}
+
+impl Told {
+    /// Says that the call is admitted, and waits to hear whether it runs.
+    pub(crate) async fn admit(self) -> bool {
+        let _ = self.admitted.send(());
+        self.go.await.is_ok()
+    }
 }
 
 /// A number no earlier call in this process gave: with the process id,

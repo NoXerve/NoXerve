@@ -22,8 +22,11 @@
 //! takes a share of the worker's budget ([`crate::budget`]), in place or
 //! not. A call refused for want of a slot, a place in the queue or a share
 //! is refused at once ([`refused`]). The refusal is counted and never
-//! dropped silently. The call never started, so its caller's NoXerve may
-//! send it to another worker if the callee's law allows.
+//! dropped silently. The call never started, so its caller's NoXerve sends
+//! it to another worker, whatever the callee's law. A call with an effect
+//! key waits, admitted, until its caller has claimed the key, and tells it
+//! so right before it would start, past every limit that could refuse it
+//! ([`crate::serve::Told`]).
 //!
 //! A call in place that would come back to a function still waiting on
 //! its chain in this worker is refused with a cycle, and so is a chain of
@@ -801,6 +804,7 @@ impl Exports<'_> {
                 pedigree,
                 deadline,
                 path,
+                told,
                 reply,
                 ..
             } => {
@@ -818,10 +822,14 @@ impl Exports<'_> {
                     reads,
                 };
                 let called = self
-                    .call(acc, &function, args, handles, sessions, context, account)
+                    .call(
+                        acc, &function, args, handles, sessions, context, account, told,
+                    )
                     .await;
                 let answer = match called {
-                    Ok(r) => Ok((r.value, r.callables)),
+                    Ok(Some(r)) => Ok((r.value, r.callables)),
+                    // Its caller went another way, and nobody waits for it.
+                    Ok(None) => return Ok(()),
                     Err(e) => Err(e.failure()),
                 };
                 let _ = reply.send(answer);
