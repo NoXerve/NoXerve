@@ -353,7 +353,8 @@ mod tests {
         assert!(graph.alt().starts_with(alt), "{}", graph.alt());
         let svg = graph.svg();
         assert!(svg.contains(alt));
-        // Only the sizes judged are drawn and stand below the axis.
-        assert!(!svg.contains(">1,000<"));
+        // Only the sizes judged are drawn, and their costs stand below the
+        // axis.
+        assert!(svg.contains(">10<") && !svg.contains(">50<"));
     }
 }
