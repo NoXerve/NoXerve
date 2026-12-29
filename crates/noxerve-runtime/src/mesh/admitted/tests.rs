@@ -1,5 +1,6 @@
-//! Links admitted by an admission credential, a worker's by `admit` and a
-//! client's by `connect`, decided about again when the trust set or the
+//! Links admitted by an admission credential, of a worker of the
+//! receiver's own group by `admit` and of any other peer by `connect`,
+//! decided about again when the trust set or the
 //! policy changes, and closed when refused. Every wait is on an event,
 //! never on the clock.
 
@@ -274,6 +275,28 @@ async fn a_worker_of_another_service_connects_and_never_joins() {
         assert!(!greeted(&admits).await, "listening {listens}");
         refused(&admits, "restricted to other actions").await;
     }
+    mesh.leave().await;
+}
+
+/// What a hello is asked follows the service it names, not its address.
+/// A worker of the group that does not listen yet is asked `admit`, which
+/// a credential for `connect` does not cover, and a worker of another
+/// service is asked `connect`, which a rule for `admit` everywhere does not
+/// grant.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hello_is_asked_by_the_service_it_names() {
+    let creds = credentials();
+    let mut rules = policy(true).rules;
+    rules.push(Rule::group("workers", Action::Admit, Target::any()));
+    creds.set_policy(Policy::new(rules));
+    let (mesh, _jobs) = started(&creds).await;
+    let mut unlisted = hello_of(1);
+    unlisted.listen = None;
+    let early = peer(&mesh, ("carol", "users"), EPOCH, unlisted, CONNECT);
+    let open = peer(&mesh, ("worker-o", "workers"), EPOCH, other(true), None);
+    assert!(!greeted(&early).await && !greeted(&open).await);
+    refused(&early, "restricted to other actions").await;
+    refused(&open, "not permitted").await;
     mesh.leave().await;
 }
 

@@ -88,6 +88,16 @@ fn restrictions_json(r: &Restrictions) -> Json {
             json!(ts.iter().map(Target::as_str).collect::<Vec<_>>()),
         );
     }
+    if let Some(gs) = &r.grants {
+        let grant = |g: &Grant| {
+            let targets: Vec<&str> = g.targets.iter().map(Target::as_str).collect();
+            json!({ "action": g.action.as_str(), "targets": targets })
+        };
+        out.insert(
+            "grants".into(),
+            json!(gs.iter().map(grant).collect::<Vec<_>>()),
+        );
+    }
     if let Some(h) = &r.hints {
         out.insert(
             "hints".into(),
@@ -161,6 +171,20 @@ fn make_all() -> Vec<Made> {
                     .peers([WORKER_PEER]),
             ),
         3,
+    );
+    issue(
+        &mut out,
+        "worker-paired",
+        "issuer-a",
+        Claims::new("worker-42", EPOCH)
+            .groups(["workers"])
+            .restrictions(
+                Restrictions::none()
+                    .peers([WORKER_PEER])
+                    .grant(Action::Admit, [t("org.x.kv")])
+                    .grant(Action::Connect, [t("org.y.files")]),
+            ),
+        30,
     );
     issue(
         &mut out,
@@ -732,6 +756,33 @@ fn generate_vectors() {
             vec![],
             vec![],
             connect.clone().with_peer(WORKER_PEER),
+            EPOCH,
+        ),
+        (
+            "a grant of admit joins its own group",
+            "worker-paired",
+            a(),
+            vec![],
+            vec![],
+            admit.clone().with_peer(WORKER_PEER),
+            EPOCH,
+        ),
+        (
+            "a grant of connect connects to another service",
+            "worker-paired",
+            a(),
+            vec![],
+            vec![],
+            Request::connect("org.y.files").with_peer(WORKER_PEER),
+            EPOCH,
+        ),
+        (
+            "a grant of connect does not join that service's group",
+            "worker-paired",
+            a(),
+            vec![],
+            vec![],
+            Request::admit("org.y.files").with_peer(WORKER_PEER),
             EPOCH,
         ),
         (

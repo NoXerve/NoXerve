@@ -1,4 +1,4 @@
-//! Credentials end to end: workers that admit their group's workers by an
+//! Credentials end to end. Workers admit their group's workers by an
 //! admission credential for `admit` and clients by one for `connect`,
 //! check the caller credential of every call against the trust set, the
 //! functions' access lists and the deployment's policy, pass it on when

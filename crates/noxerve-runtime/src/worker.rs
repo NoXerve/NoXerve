@@ -845,7 +845,7 @@ impl WorkerBuilder {
     }
 
     /// Admits the peers that present a valid admission credential, and no
-    /// others: see [`admit_by_credential`]. A hello that names this
+    /// others, by [`admit_by_credential`]. A hello that names this
     /// worker's service is checked for the action `admit` of it, and every
     /// other hello, a client's or a worker's of another service, for
     /// `connect`, so the policy grants joining and connecting apart, with

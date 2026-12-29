@@ -584,9 +584,9 @@ async fn a_call_whose_root_does_not_fit_its_sender_is_refused() {
     mesh.leave().await;
 }
 
-/// A link opened before the worker listens said hello as a client's:
-/// neither end takes it for one between members, and no call to a
-/// member goes over it once the worker listens.
+/// A link opened before the worker listens said hello without an
+/// address, so neither end takes it for one between members, and no call
+/// to a member goes over it once the worker listens.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_link_opened_before_the_worker_listens_is_a_clients() {
     let start = async |mesh: &Arc<Mesh>| {

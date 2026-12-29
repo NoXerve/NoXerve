@@ -18,10 +18,12 @@ pub enum Action {
     /// Grant permissions on a target to others.
     Grant,
     /// Join a service's group as one of its workers. It never lets its
-    /// holder connect as a client, which is [`Action::Connect`].
+    /// holder connect to a worker of the service from outside the group,
+    /// which is [`Action::Connect`].
     Admit,
-    /// Connect to a worker of a service as a client. It never lets its
-    /// holder join the service's group, which is [`Action::Admit`].
+    /// Connect to a worker of a service from outside its group, as a
+    /// client or a worker of another service. It never lets its holder
+    /// join the service's group, which is [`Action::Admit`].
     Connect,
 }
 
@@ -153,14 +155,14 @@ impl Request {
         Self::other(Action::Grant, service, function)
     }
 
-    /// Joining the group of `service` as one of its workers, which a
-    /// worker's hello asks.
+    /// Joining the group of `service` as one of its workers, which a hello
+    /// that names the receiver's own service asks.
     pub fn admit(service: &str) -> Self {
         Self::other(Action::Admit, service, None)
     }
 
-    /// Connecting to a worker of `service` as a client, which a client's
-    /// hello asks.
+    /// Connecting to a worker of `service` from outside its group, which a
+    /// hello asks that names another service or none.
     pub fn connect(service: &str) -> Self {
         Self::other(Action::Connect, service, None)
     }

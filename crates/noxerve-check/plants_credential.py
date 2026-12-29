@@ -154,6 +154,21 @@ PLANTS |= {
     ],
 }
 
+# A grant holds its action to its own targets, so that a worker that may
+# join its own group and connect to other services joins none of theirs
+# (docs/protocol.md, section 14.3). The plant checks grants as the product
+# of their actions and targets.
+PLANTS |= {
+    "restrictions-checked-as-product": [
+        (
+            CREDENTIAL + "credential.rs",
+            "let targets: Vec<&Target> = grant.targets.iter().collect();",
+            f"let targets: Vec<&Target> = if {on('restrictions-checked-as-product')} "
+            "{ grants.iter().flat_map(|g| &g.targets).collect() } else { grant.targets.iter().collect() };",
+        )
+    ],
+}
+
 CHECKS = {
     "floor-ignored": FAILS + "-p noxerve-credential --test floors "
     "a_credential_below_its_subjects_floor_is_revoked -- --exact",
@@ -177,4 +192,6 @@ CHECKS = {
     "mesh::admitted::tests::an_admit_credential_connects_only_where_the_policy_grants_connect -- --exact",
     "worker-asked-connect": FAILS + "-p noxerve-runtime --lib "
     "mesh::admitted::tests::a_client_credential_cannot_join_as_a_worker -- --exact",
+    "restrictions-checked-as-product": FAILS + "-p noxerve-credential --test credentials "
+    "a_grant_holds_its_action_to_its_own_targets -- --exact",
 }

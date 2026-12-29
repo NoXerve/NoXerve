@@ -79,8 +79,9 @@ pub enum Role {
         /// The service it runs.
         service: String,
         /// Whether it runs this service, with the same package digest, at
-        /// an address it listens on, so that it is a member of this
-        /// worker's group.
+        /// an address it listens on, and this worker listens too, so that
+        /// it is a member of this worker's group. Before either listens,
+        /// it is false, and the credential was still checked for `admit`.
         same_group: bool,
     },
     /// A client, a program that calls workers but is not one, whose hello

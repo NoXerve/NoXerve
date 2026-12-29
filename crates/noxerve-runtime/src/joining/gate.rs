@@ -25,8 +25,9 @@ pub(crate) struct Gate<'a> {
     pub(crate) secret: Option<&'a SharedSecret>,
     /// The peer's side of the link, which its proof names.
     pub(crate) peer_side: Side,
-    /// Whether this worker's own hello on the link names its address: else
-    /// it spoke as a client.
+    /// Whether this worker's own hello on the link names its address, as
+    /// it does once it listens. Before, it names its service and no
+    /// address, and so is no member of the peer's group.
     pub(crate) named: bool,
 }
 
