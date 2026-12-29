@@ -85,25 +85,49 @@ PLANTS = {
             "                        }\n",
         ),
     ],
-    # A copy takes every check that a gift carries, also those it never
-    # lent, so a copy that sends many fills what waits beyond `kept`.
+    # A copy takes apart every check that a gift carries, also those it
+    # never lent, so a copy that sends many fills what waits beyond `kept`.
     "takes-unlent-checks": [
         (
             REPLICATION + "reconcile/machine.rs",
-            "                for (range, theirs) in checks.into_iter().take(lent) {\n",
-            f"                let lent = if {on('takes-unlent-checks')} {{\n"
-            "                    usize::MAX\n"
-            "                } else {\n"
-            "                    lent\n"
-            "                };\n"
-            "                for (range, theirs) in checks.into_iter().take(lent) {\n",
+            "                    if at < lent {\n",
+            f"                    if at < lent || {on('takes-unlent-checks')} {{\n",
+        )
+    ],
+    # A copy drops the checks of a gift beyond what it lent, so a gift that
+    # comes late, by a second link or after a leave and a return, leaves a
+    # range that differs uncompared.
+    "drops-checks-past-lent": [
+        (
+            REPLICATION + "reconcile/machine.rs",
+            "                if let Some(span) = beyond.span() {\n",
+            "                if let Some(span) = beyond\n"
+            "                    .span()\n"
+            f"                    .filter(|_| !{on('drops-checks-past-lent')})\n"
+            "                {\n",
+        )
+    ],
+    # A gift without checks, such as one for a kept answer, takes what the
+    # next answer by rank lent, so the checks of the gift for that answer
+    # are not taken apart.
+    "kept-gift-takes-lent": [
+        (
+            REPLICATION + "reconcile/machine.rs",
+            "                let lent = if checks.is_empty() {\n",
+            "                let lent = if checks.is_empty()\n"
+            f"                    && !{on('kept-gift-takes-lent')}\n"
+            "                {\n",
         )
     ],
 }
 
 CHECKS = {
     "takes-unlent-checks": FAILS + "-p noxerve-replication --test reconcile_ranks "
-    "a_gift_with_unlent_checks_adds_none -- --exact",
+    "unlent_checks_wait_as_one_range -- --exact",
+    "drops-checks-past-lent": FAILS + "-p noxerve-replication --test reconcile_ranks "
+    "gifts_that_come_in_another_order_are_compared -- --exact",
+    "kept-gift-takes-lent": FAILS + "-p noxerve-replication --test reconcile_ranks "
+    "a_gift_for_a_kept_answer_takes_nothing_lent -- --exact",
     "spans-past-the-limit": FAILS + "-p noxerve-replication --test reconcile_ranks "
     "a_copy_that_names_more_ranges_than_the_limit_is_held_back -- --exact",
     "joins-the-differing-checks": FAILS + "-p noxerve-replication --test reconcile_ranks "

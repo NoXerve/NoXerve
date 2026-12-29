@@ -572,76 +572,6 @@ fn a_copy_that_names_more_ranges_than_the_limit_is_held_back() {
     );
 }
 
-/// A gift without checks takes nothing that was lent. A asks B, which
-/// joins, about [0, 10) before B covers it, so B keeps the question. B then
-/// covers all, answers the kept question with its items, and answers A's
-/// next question, about [10, 20), by rank. A's gift for the kept answer
-/// comes first and carries no check. The gift for the answer by rank checks
-/// [10, 20), which differs at B, written to meanwhile, so B compares that
-/// range with A.
-#[test]
-fn a_gift_for_a_kept_answer_takes_nothing_lent() {
-    let (a, c) = (0, 2);
-    let mut b = Copy::joining(limits());
-    for other in [a, c] {
-        step(&mut b, Input::Entered(other));
-    }
-    step(&mut b, Input::CatchUp(vec![c]));
-    let kept = Range::new(Some(0), Some(10));
-    let asked = Range::new(Some(10), Some(20));
-    let q0 = Message::Question(vec![Ask {
-        range: kept,
-        claim: Claim::Digest(Digest::default()),
-        cover: true,
-    }]);
-    let sent = sends(&step(&mut b, Input::Received(a, q0)), a);
-    let [Message::Answer(replies)] = sent.as_slice() else {
-        panic!("{sent:?}");
-    };
-    assert!(replies.iter().all(|r| r.body == Body::Later), "{replies:?}");
-    // Its source answers: B covers all, and answers the kept question.
-    let whole = Message::Answer(vec![Reply {
-        range: Range::all(),
-        body: Body::Lacks(vec![(5, w(1)), (15, w(1))]),
-        covers: Cover::Yes,
-    }]);
-    let sent = sends(&step(&mut b, Input::Received(c, whole)), a);
-    assert!(b.is_whole());
-    assert_eq!(sent.len(), 1, "the kept answer: {sent:?}");
-    // A holds 12@0 and 15@1 in [10, 20), B 15@1.
-    let mut mine = Copy::founded(limits());
-    step(&mut mine, Input::Join(12, w(0)));
-    step(&mut mine, Input::Join(15, w(1)));
-    let q1 = Message::Question(vec![Ask {
-        range: asked.clone(),
-        claim: Claim::Digest(mine.content().digest(&asked)),
-        cover: false,
-    }]);
-    let sent = sends(&step(&mut b, Input::Received(a, q1)), a);
-    let [Message::Answer(replies)] = sent.as_slice() else {
-        panic!("{sent:?}");
-    };
-    assert!(
-        matches!(
-            replies.as_slice(),
-            [Reply {
-                body: Body::Ranks(_),
-                ..
-            }]
-        ),
-        "{replies:?}"
-    );
-    // The gift for the kept answer, then a write, then the gift for the
-    // answer by rank.
-    let kept_gift = Message::Give(vec![(3, w(0))], Vec::new());
-    assert_eq!(sends(&step(&mut b, Input::Received(a, kept_gift)), a), []);
-    step(&mut b, Input::Join(17, w(0)));
-    let check = (asked.clone(), mine.content().digest(&asked));
-    let gift = Message::Give(vec![(12, w(0))], vec![check]);
-    let out = step(&mut b, Input::Received(a, gift));
-    assert_eq!(asked_of(&out, a), [asked], "the check was compared");
-}
-
 /// The ranges that a copy asks `of` about in `out`.
 fn asked_of(out: &[Output<u64, Write>], of: WorkerId) -> Vec<Range<u64>> {
     sends(out, of)
@@ -654,12 +584,167 @@ fn asked_of(out: &[Output<u64, Write>], of: WorkerId) -> Vec<Range<u64>> {
         .collect()
 }
 
-/// A copy takes no check that it did not lend. Y holds five names. A gift
-/// from X that checks five ranges apart, none of them lent, starts no
-/// comparison, and the same gift after an answer with one reply by rank
-/// starts one of a single range, the first.
+/// A question about `ranges` from a copy that holds `holds`, which claims
+/// its digest of each.
+fn question(holds: &Copy, ranges: &[Range<u64>]) -> Message<u64, Write> {
+    let asks = ranges.iter().map(|r| Ask {
+        range: r.clone(),
+        claim: Claim::Digest(holds.content().digest(r)),
+        cover: false,
+    });
+    Message::Question(asks.collect())
+}
+
+/// A gift that checks `ranges` as `holds` holds them.
+fn checks(holds: &Copy, ranges: &[Range<u64>]) -> Message<u64, Write> {
+    let checks = ranges
+        .iter()
+        .map(|r| (r.clone(), holds.content().digest(r)));
+    Message::Give(Vec::new(), checks.collect())
+}
+
+/// Whether `sent` is one answer, with a reply by rank to each range asked.
+fn by_rank_alone(sent: &[Message<u64, Write>], asked: usize) -> bool {
+    let [Message::Answer(replies)] = sent else {
+        return false;
+    };
+    replies.len() == asked && replies.iter().all(|r| matches!(r.body, Body::Ranks(_)))
+}
+
+/// A holds 12@0 and 32@0. B is to hold 10@1 and 30@1.
+fn twelve_and_thirty_two(limits: Limits) -> Copy {
+    let mut a = Copy::founded(limits);
+    step(&mut a, Input::Join(12, w(0)));
+    step(&mut a, Input::Join(32, w(0)));
+    a
+}
+
+fn low() -> Range<u64> {
+    Range::new(Some(10), Some(20))
+}
+
+fn high() -> Range<u64> {
+    Range::new(Some(30), Some(40))
+}
+
+/// A gift without checks takes nothing that was lent. A asks B, which
+/// joins, about [0, 10) before B covers it, so B keeps the question. B then
+/// covers all, answers the kept question with its items, and answers A's
+/// next question, about [10, 20) and [30, 40), by rank. A's gift for the
+/// kept answer comes first and carries no check. The gift for the answers
+/// by rank checks both ranges, which differ at B, written to meanwhile, so
+/// B compares them with A, each apart, as both were lent.
 #[test]
-fn a_gift_with_unlent_checks_adds_none() {
+fn a_gift_for_a_kept_answer_takes_nothing_lent() {
+    let (a, c) = (0, 2);
+    let mut b = Copy::joining(limits());
+    for other in [a, c] {
+        step(&mut b, Input::Entered(other));
+    }
+    step(&mut b, Input::CatchUp(vec![c]));
+    let q0 = Message::Question(vec![Ask {
+        range: Range::new(Some(0), Some(10)),
+        claim: Claim::Digest(Digest::default()),
+        cover: true,
+    }]);
+    let sent = sends(&step(&mut b, Input::Received(a, q0)), a);
+    let [Message::Answer(replies)] = sent.as_slice() else {
+        panic!("{sent:?}");
+    };
+    assert!(replies.iter().all(|r| r.body == Body::Later), "{replies:?}");
+    // Its source answers. B covers all, and answers the kept question.
+    let whole = Message::Answer(vec![Reply {
+        range: Range::all(),
+        body: Body::Lacks(vec![(5, w(1)), (10, w(1)), (30, w(1))]),
+        covers: Cover::Yes,
+    }]);
+    let sent = sends(&step(&mut b, Input::Received(c, whole)), a);
+    assert!(b.is_whole());
+    assert_eq!(sent.len(), 1, "the kept answer: {sent:?}");
+    let mine = twelve_and_thirty_two(limits());
+    let both = [low(), high()];
+    let sent = sends(&step(&mut b, Input::Received(a, question(&mine, &both))), a);
+    assert!(by_rank_alone(&sent, 2), "{sent:?}");
+    // The gift for the kept answer, then writes, then the gift for the
+    // answers by rank.
+    let kept_gift = Message::Give(vec![(3, w(0))], Vec::new());
+    assert_eq!(sends(&step(&mut b, Input::Received(a, kept_gift)), a), []);
+    step(&mut b, Input::Join(17, w(0)));
+    step(&mut b, Input::Join(37, w(0)));
+    let out = step(&mut b, Input::Received(a, checks(&mine, &both)));
+    assert_eq!(asked_of(&out, a), both, "the checks were lent");
+}
+
+/// Y answers two questions of X by rank, one about [10, 20) and then one
+/// about [30, 40), while it asks Z. The gift for the second comes first,
+/// as a second link between them may bring it, and takes what the second
+/// answer lent. The gift for the first then finds nothing lent, and its
+/// check waits as a range that covers it. Once Z answers, Y compares both
+/// ranges with X, and they end with the same there.
+#[test]
+fn gifts_that_come_in_another_order_are_compared() {
+    let (mut x, mut y, mut z) = (
+        twelve_and_thirty_two(limits()),
+        Copy::founded(limits()),
+        Copy::founded(limits()),
+    );
+    for (copy, others) in [(&mut x, [1, 2]), (&mut y, [0, 2]), (&mut z, [0, 1])] {
+        for other in others {
+            step(copy, Input::Entered(other));
+        }
+    }
+    step(&mut y, Input::Join(10, w(1)));
+    step(&mut y, Input::Join(30, w(1)));
+    let compare = Input::Compare {
+        with: 2,
+        range: Range::all(),
+        differs: true,
+    };
+    let to_z = sends(&step(&mut y, compare), 2);
+    for range in [low(), high()] {
+        let sent = sends(&step(&mut y, Input::Received(0, question(&x, &[range]))), 0);
+        assert!(by_rank_alone(&sent, 1), "{sent:?}");
+    }
+    step(&mut y, Input::Join(15, w(0)));
+    step(&mut y, Input::Join(35, w(0)));
+    for range in [high(), low()] {
+        let out = step(&mut y, Input::Received(0, checks(&x, &[range])));
+        assert_eq!(asked_of(&out, 0), [], "Y asks Z first");
+    }
+    let [to_z] = to_z.try_into().expect("one question");
+    let answer = sends(&step(&mut z, Input::Received(1, to_z)), 1);
+    let [answer] = answer.try_into().expect("one answer");
+    let out = step(&mut y, Input::Received(2, answer));
+    assert_eq!(asked_of(&out, 0), [low(), high()], "both are compared");
+    settle(&mut [&mut x, &mut y, &mut z], 1, out);
+    for range in [low(), high()] {
+        assert_eq!(x.content().digest(&range), y.content().digest(&range));
+    }
+}
+
+/// X leaves Y's view and comes back between Y's answer by rank and X's
+/// gift, which then finds nothing lent. Its check waits as a range that
+/// covers it, and Y compares that range with X.
+#[test]
+fn a_gift_after_a_leave_and_a_return_is_compared() {
+    let x = twelve_and_thirty_two(limits());
+    let mut y = Copy::founded(limits());
+    step(&mut y, Input::Entered(0));
+    step(&mut y, Input::Join(10, w(1)));
+    let sent = sends(&step(&mut y, Input::Received(0, question(&x, &[low()]))), 0);
+    assert!(by_rank_alone(&sent, 1), "{sent:?}");
+    step(&mut y, Input::Join(15, w(0)));
+    step(&mut y, Input::Left(0));
+    step(&mut y, Input::Entered(0));
+    let out = step(&mut y, Input::Received(0, checks(&x, &[low()])));
+    assert_eq!(asked_of(&out, 0), [low()]);
+}
+
+/// A copy takes apart no more checks than it lent. Y holds five names. A
+/// gift from X that checks five ranges apart, none of them lent, where each
+/// differs, starts one comparison, of the one range that covers them.
+#[test]
+fn unlent_checks_wait_as_one_range() {
     let limits = Limits {
         kept: 2,
         ..limits()
@@ -675,32 +760,10 @@ fn a_gift_with_unlent_checks_adds_none() {
         .iter()
         .map(|r| (r.clone(), Digest::default()))
         .collect();
-    let gift = Message::Give(Vec::new(), checks);
-    let out = step(&mut y, Input::Received(0, gift.clone()));
-    assert_eq!(asked_of(&out, 0), [], "nothing was lent");
-    // One reply by rank lends one check.
-    let mut x = Copy::founded(limits);
-    step(&mut x, Input::Join(12, w(0)));
-    let first = ranges[0].clone();
-    let question = Message::Question(vec![Ask {
-        range: first.clone(),
-        claim: Claim::Digest(x.content().digest(&first)),
-        cover: false,
-    }]);
-    let sent = sends(&step(&mut y, Input::Received(0, question)), 0);
-    let [Message::Answer(replies)] = sent.as_slice() else {
-        panic!("{sent:?}");
-    };
-    assert!(
-        matches!(
-            replies.as_slice(),
-            [Reply {
-                body: Body::Ranks(_),
-                ..
-            }]
-        ),
-        "{replies:?}"
+    let out = step(
+        &mut y,
+        Input::Received(0, Message::Give(Vec::new(), checks)),
     );
-    let out = step(&mut y, Input::Received(0, gift));
-    assert_eq!(asked_of(&out, 0), [first], "one check was lent");
+    let covering = Range::new(Some(10), Some(55));
+    assert_eq!(asked_of(&out, 0), [covering], "one range");
 }

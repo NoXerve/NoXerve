@@ -198,8 +198,8 @@ struct Peer<N> {
     /// Its link closed, and since then no link to it opened, no message came
     /// from it, and it did not enter the view again.
     resting: bool,
-    /// The comparison that this exchange runs, if it runs one: its ranges,
-    /// and whether the copies were known to differ there.
+    /// The ranges of the comparison that this exchange runs, if it runs
+    /// one, and whether the copies were known to differ there.
     comparing: Option<(Ranges<N>, bool)>,
 }
 
@@ -262,20 +262,24 @@ where
     /// Comparisons that wait, in the order they were asked for: the other
     /// copy, the ranges, and whether the copies are known to differ there.
     /// One for each other copy at most, with the ranges it was asked for.
-    /// What gifts add to them is bounded by `kept` for each other copy,
-    /// without joining any, as `lent` says.
+    /// What gifts add to them is bounded by `kept` for each other copy, in
+    /// any order of the gifts, as `lent` says.
     later: VecDeque<(WorkerId, Ranges<N>, bool)>,
     /// Per asker, how many ranges its next gift with checks may ask this
-    /// copy to compare, one for each answer by rank in the last answer to
-    /// it, as only those bring checks. Frames on a link come in order, and
-    /// the asker sends the gift for an answer before it asks again, so that
-    /// gift is the first with checks to come after the answer. An answer lends no more than `kept`, less
-    /// the ranges that wait or are compared with that copy, and a gift's
-    /// checks beyond what was lent are not taken. So what gifts add to the
-    /// ranges that wait or are compared with one copy keeps them at most
-    /// `kept`, and none is joined to stay below it. Once they are that
-    /// many, this copy answers that copy with items, which bring no check,
-    /// until a comparison with it ends.
+    /// copy to compare apart, one for each answer by rank in the last
+    /// answer to it, as only those bring checks. An answer lends no more
+    /// than `kept`, less the ranges that wait or are compared with that
+    /// copy. Checks that a gift brings beyond what was lent, such as those
+    /// of a gift that a second link to that copy brought late, or one sent
+    /// before that copy left the view and came back, are never dropped.
+    /// Those that differ wait as one range that covers them, and all that
+    /// waits for that copy becomes one range if it would be more than
+    /// `kept`. So the ranges that wait or are compared with one copy are at
+    /// most `kept` beyond what the program asks to compare, in any order,
+    /// and those lent stay apart until such checks come. Once they are that
+    /// many, this copy answers
+    /// that copy with items, which bring no check, until a comparison with
+    /// it ends.
     lent: BTreeMap<WorkerId, usize>,
     /// Per asker, ranges to answer once this copy covers them.
     kept: BTreeMap<WorkerId, Ranges<N>>,
@@ -486,6 +490,20 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
         }
     }
 
+    /// Lets `span`, which covers checks beyond what was lent to `with`,
+    /// wait to be compared with it, and joins all that waits for that copy
+    /// into one range if it would be more than `kept`.
+    fn fold(&mut self, with: WorkerId, span: Range<N>) {
+        self.wait(with, Ranges::of(span), true);
+        let kept = self.limits.kept;
+        if let Some((_, waits, _)) = self.later.iter_mut().find(|(w, ..)| *w == with)
+            && waits.len() > kept
+            && let Some(all) = waits.span()
+        {
+            *waits = Ranges::of(all);
+        }
+    }
+
     /// The link to `w` may work again: what waits for it may start.
     fn wake(&mut self, w: WorkerId) {
         if let Some(peer) = self.peers.get_mut(&w) {
@@ -636,10 +654,10 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
                 // that this copy took them, holds items of equal rank that
                 // differ, and is compared in a comparison that waits, as
                 // others do. Not with a worker outside the view, which
-                // can't be compared with. It takes no more checks than it
-                // lent, so a copy that sends more only slows itself. A gift
-                // without checks, such as one for an answer it kept, takes
-                // nothing that was lent.
+                // can't be compared with. Those it lent wait apart, and the
+                // rest as one range that covers them. A gift without checks,
+                // such as one for an answer it kept, takes nothing that was
+                // lent.
                 let lent = if checks.is_empty() {
                     0
                 } else {
@@ -648,10 +666,19 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
                 if !self.view.contains(&from) {
                     return;
                 }
-                for (range, theirs) in checks.into_iter().take(lent) {
-                    if self.check_range(&range, &BTreeSet::new()) != theirs {
-                        self.wait(from, Ranges::of(range), true);
+                let mut beyond = Ranges::none();
+                for (at, (range, theirs)) in checks.into_iter().enumerate() {
+                    if self.check_range(&range, &BTreeSet::new()) == theirs {
+                        continue;
                     }
+                    if at < lent {
+                        self.wait(from, Ranges::of(range), true);
+                    } else {
+                        beyond.insert(range);
+                    }
+                }
+                if let Some(span) = beyond.span() {
+                    self.fold(from, span);
                 }
             }
         }
@@ -697,7 +724,6 @@ impl<N: Name, I: Item<N>> Machine for Reconciler<N, I> {
             Input::Left(w) => {
                 self.view.remove(&w);
                 self.named.remove(&w);
-                self.lent.remove(&w);
                 let comparing = self.peers.get(&w).is_some_and(|p| p.comparing.is_some());
                 let ended = comparing || self.waits_for(w);
                 self.close(w);
