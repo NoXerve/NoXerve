@@ -1,8 +1,9 @@
-//! Credentials end to end: workers that admit peers by admission
-//! credential, check the caller credential of every call against the trust
-//! set, the functions' access lists and the deployment's policy, pass it on
-//! when they forward a call, and refuse what is revoked, for another
-//! service, or narrowed away. No clock is read anywhere.
+//! Credentials end to end. Workers admit their group's workers by an
+//! admission credential for `admit` and clients by one for `connect`,
+//! check the caller credential of every call against the trust set, the
+//! functions' access lists and the deployment's policy, pass it on when
+//! they forward a call, and refuse what is revoked, for another service,
+//! or narrowed away. No clock is read anywhere.
 
 // The tests act as programs do: they wait on the clock.
 #![allow(clippy::disallowed_methods)]
@@ -35,10 +36,10 @@ fn credentials() -> Credentials {
         Policy::new(vec![
             // Workers join; operators connect and call anything.
             Rule::group("workers", Action::Admit, Target::parse(SERVICE).unwrap()),
-            Rule::group("ops", Action::Admit, Target::any()),
+            Rule::group("ops", Action::Connect, Target::any()),
             Rule::group("ops", Action::Call, Target::any()),
-            // Anyone known may connect.
-            Rule::group("users", Action::Admit, Target::any()),
+            // Anyone known may connect, and no user may join.
+            Rule::group("users", Action::Connect, Target::any()),
         ]),
     )
     .unwrap()
@@ -106,7 +107,15 @@ async fn worker(
 }
 
 async fn client(at: &str, admission: Vec<u8>) -> Result<Client, ClientError> {
-    let key = Arc::new(PeerKey::generate().unwrap());
+    client_keyed(at, Arc::new(PeerKey::generate().unwrap()), admission).await
+}
+
+/// [`client`], with the peer key `key`.
+async fn client_keyed(
+    at: &str,
+    key: Arc<PeerKey>,
+    admission: Vec<u8>,
+) -> Result<Client, ClientError> {
     let mut c = Client::connect(
         at,
         &Connect {
@@ -178,17 +187,32 @@ async fn workers_admit_by_credential_and_check_every_call() {
     }
     assert_eq!(a.peers().len(), 2);
 
-    // Clients too. A worker's admission credential is for workers.
+    // A user's credential connects, and never joins, since a worker's
+    // hello is checked for `admit`, which no rule grants users.
+    let user = issue(&Claims::new("erin", EPOCH + 1).groups(["users"])).to_bytes();
+    let refused = worker(&creds, Some(user), Some(&at)).await.unwrap_err();
+    assert!(
+        matches!(
+            &refused,
+            WorkerError::Join(JoinError::Refused { reason: RefusedReason::Denied, message, .. })
+                if message.contains("not permitted")
+        ),
+        "{refused}"
+    );
+
+    // Clients too. A worker's admission credential is for joining, and a
+    // client's hello is checked for `connect`, even bound to the client.
     let alice = issue(&Claims::new("alice", EPOCH + 1).groups(["ops"]));
     let bob = issue(&Claims::new("bob", EPOCH).groups(["users"]));
-    let refused = client(&at, admission(&PeerKey::generate().unwrap())).await;
+    let key = Arc::new(PeerKey::generate().unwrap());
+    let refused = client_keyed(&at, key.clone(), admission(&key)).await;
     assert!(
         matches!(
             &refused,
             Err(ClientError::Refused {
                 reason: RefusedReason::Denied,
-                ..
-            })
+                message,
+            }) if message.contains("restricted to other actions")
         ),
         "{:?}",
         refused.err()

@@ -669,8 +669,9 @@ impl Mesh {
         let addrs = listeners.iter().skip(1).map(|l| l.local_addr().to_string());
         *self.addrs.lock().expect("addrs lock") = addrs.collect();
         {
-            // A link opened before now said hello as a client's: calls to
-            // a member open another.
+            // A link opened before now said hello without an address, so it
+            // is no link between members, and calls to a member open
+            // another.
             let mut pool = self.pool.lock().expect("pool lock");
             let _ = self.listen.set(addr.clone());
             pool.retain(|l| l.named);
