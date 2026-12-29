@@ -208,12 +208,15 @@ fn with_block(code: &str) -> Vec<u8> {
 fn holders_cannot_lift_a_floor() {
     let checker = floored(&checker(), "alice", 4);
     // Facts of an attenuation block are not trusted, neither a higher
-    // subject epoch, nor a floor, nor another subject.
-    let forged = with_block(r#"subject_epoch(99); floor(0); subject("bob");"#);
+    // subject epoch nor another subject, and a block that states a floor
+    // is malformed, since only the checker states one.
+    let forged = with_block(r#"subject_epoch(99); subject("bob");"#);
     assert!(matches!(
         checker.check(&forged, &get()),
         Err(Refusal::Revoked(_))
     ));
+    let forged = with_block(r#"subject_epoch(99); floor(0);"#);
+    assert_eq!(checker.check(&forged, &get()), Err(Refusal::Malformed));
     // A holder may narrow by the floor, never widen.
     let checker = floored(&self::checker(), "alice", 2);
     let narrowed = with_block("check if floor($f), $f <= 1;");

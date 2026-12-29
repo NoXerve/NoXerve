@@ -29,6 +29,28 @@
 //! refuses it instead of accepting it below a floor. An issued block that
 //! states a subject epoch without that check is malformed.
 //!
+//! # Request facts
+//!
+//! Only the checker states the facts of a request, its epoch and floor
+//! among them. A credential any of whose blocks, the issued one or a
+//! holder's, states one by a fact or a rule is malformed, so that every
+//! check reads them as the checker states them.
+//!
+//! # Revoked ids
+//!
+//! Each revoked id in the trust set carries a [`Revoked`] scope, the
+//! subject, subject epoch and epoch of the credential it was made from. A
+//! credential whose chain holds the id is refused only if the scope covers
+//! it, which the checker reads from what the issuer signed, so a scope that
+//! names another subject revokes nothing of this one. An id may leave the
+//! trust set once the set refuses, by its epoch or a floor, every
+//! credential its scope covers ([`TrustSet::refuses_all`]), and its scope
+//! may change only to one that covers every credential holding the id that
+//! the scope held covered ([`TrustSet::lifted_by`]). The checker
+//! refuses a credential by the same comparisons of the trust set's epoch
+//! and floor with the scope it reads from it. Since neither ever goes
+//! down, what was revoked stays refused.
+//!
 //! # Choice of format
 //!
 //! The format must be checked offline with public keys only, let any holder
@@ -96,6 +118,7 @@
 
 #![forbid(unsafe_code)]
 
+mod blocks;
 mod check;
 mod credential;
 mod issuance;
@@ -105,7 +128,9 @@ pub mod threshold;
 
 #[doc(hidden)]
 pub use check::checker_limits;
-pub use check::{Allowed, Checker, MAX_BLOCKS, MAX_CREDENTIAL_SIZE, Refusal, TrustSet, Verified};
+pub use check::{
+    Allowed, Checker, Lifted, MAX_BLOCKS, MAX_CREDENTIAL_SIZE, Refusal, Revoked, TrustSet, Verified,
+};
 pub use credential::{
     BlockFeatures, Claims, Credential, CredentialId, IssuerKey, MAX_SUBJECT_EPOCH, Restrictions,
     SigningKey, key_id, verify_signature,
@@ -123,8 +148,9 @@ pub enum Error {
     /// Not a valid target pattern.
     #[error("invalid target pattern {0:?}")]
     InvalidTarget(String),
-    /// Not a valid name: an empty subject or group, or an unknown action or
-    /// call hint.
+    /// Not a valid name, such as an empty subject or group, a string of the
+    /// issued block, a name, a target or any other, with a control character
+    /// or a `"`, or an unknown action or call hint.
     #[error("invalid name {0:?}")]
     InvalidName(String),
     /// A subject epoch above [`MAX_SUBJECT_EPOCH`].
