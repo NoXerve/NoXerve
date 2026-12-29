@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+use noxerve_machine::hex;
 use noxerve_placement::{
     GroupSalt, Needs, Profile, View, WorkerId, place, place_on, prefer_cluster,
 };
@@ -70,15 +71,8 @@ fn vectors_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../spec/vectors/placement.json")
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 fn unhex(s: &str) -> Vec<u8> {
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
-        .collect()
+    noxerve_machine::unhex(s).expect("hex")
 }
 
 fn bytes32(s: &str) -> [u8; 32] {

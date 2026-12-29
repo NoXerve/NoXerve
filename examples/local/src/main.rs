@@ -264,15 +264,8 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 /// An Ed25519 public key, from 64 hex digits.
 #[cfg_attr(not(unix), allow(dead_code))]
 fn public_key(hex: &str) -> Result<[u8; 32], String> {
-    let bad = || format!("--trust {hex}: not 64 hex digits");
-    if hex.len() != 64 || !hex.is_ascii() {
-        return Err(bad());
-    }
-    let mut key = [0; 32];
-    for (i, byte) in key.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_err(|_| bad())?;
-    }
-    Ok(key)
+    let key = noxerve_machine::unhex(hex).and_then(|key| key.try_into().ok());
+    key.ok_or_else(|| format!("--trust {hex}: not 64 hex digits"))
 }
 
 /// Completes when standard input closes or says `quit`, or on Ctrl-C.

@@ -53,6 +53,7 @@ use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{CertificateError, DigitallySignedStruct, DistinguishedName, SignatureScheme};
+use socket2::{Domain, Protocol, Type};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use x509_parser::oid_registry::OID_SIG_ED25519;
@@ -233,6 +234,10 @@ impl QuicLink {
         }))
     }
 
+    /// The endpoint that dials addresses of one family, on a socket of that
+    /// family alone. A socket bound to `[::]` for both families could be
+    /// given a port that a socket on an IPv4 address holds, and keep it once
+    /// that socket is closed.
     fn client_endpoint(&self, ipv6: bool) -> Result<Endpoint, LinkError> {
         let mut clients = self.clients.lock().expect("client endpoints lock");
         let slot = &mut clients[usize::from(ipv6)];
@@ -244,7 +249,15 @@ impl QuicLink {
         } else {
             SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
         };
-        let endpoint = Endpoint::client(bind)?;
+        let socket =
+            socket2::Socket::new(Domain::for_address(bind), Type::DGRAM, Some(Protocol::UDP))?;
+        if ipv6 {
+            socket.set_only_v6(true)?;
+        }
+        socket.bind(&bind.into())?;
+        let runtime = quinn::default_runtime()
+            .ok_or_else(|| LinkError::Handshake("no async runtime found".into()))?;
+        let endpoint = Endpoint::new(EndpointConfig::default(), None, socket.into(), runtime)?;
         *slot = Some(endpoint.clone());
         Ok(endpoint)
     }
@@ -661,7 +674,9 @@ pub(crate) fn peer_of_certificate(cert: &CertificateDer<'_>) -> Result<PeerId, r
         .try_into()
         .map_err(|_| bad(CertificateError::BadEncoding))?;
     let tbs: &[u8] = x509.tbs_certificate.as_ref();
-    if !crate::peer::verify(&public_key, tbs, &x509.signature_value.data) {
+    let signature = <&[u8; 64]>::try_from(&x509.signature_value.data[..])
+        .map_err(|_| bad(CertificateError::BadSignature))?;
+    if !noxerve_credential::verify_signature(&public_key, tbs, signature) {
         return Err(bad(CertificateError::BadSignature));
     }
     Ok(PeerId::from_public_key(&public_key))

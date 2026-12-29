@@ -259,21 +259,25 @@ mod quic {
         super::oversized_frames(&a, &b, &loopback()).await;
     }
 
-    /// A released listener frees its address before it returns, with a
-    /// peer that answers and with one that fell silent, whose packets stop
-    /// in a proxy between the two.
+    /// A released listener frees its address before it returns, on either
+    /// family, with a peer that answers and with one that fell silent,
+    /// whose packets stop in a proxy between the two.
     #[tokio::test]
     async fn a_released_listener_frees_its_address() {
         let (a, b) = (
             QuicLink::new(&key()).unwrap(),
             QuicLink::new(&key()).unwrap(),
         );
-        for silent in [false, true] {
-            let listener = a.listen(&loopback()).await.unwrap();
+        let families = [
+            std::net::IpAddr::from(std::net::Ipv4Addr::LOCALHOST),
+            std::net::IpAddr::from(std::net::Ipv6Addr::LOCALHOST),
+        ];
+        for (here, silent) in families.into_iter().flat_map(|h| [(h, false), (h, true)]) {
+            let listener = a.listen(&LinkAddr::quic((here, 0).into())).await.unwrap();
             let LinkAddr::Quic { port, .. } = listener.local_addr() else {
                 unreachable!()
             };
-            let proxy = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let proxy = tokio::net::UdpSocket::bind((here, 0)).await.unwrap();
             let through = LinkAddr::quic(proxy.local_addr().unwrap());
             let passes = tokio::spawn(async move {
                 let (mut packet, mut peer) = ([0; 2048], None);
@@ -285,7 +289,7 @@ mod quic {
                         peer.expect("the peer spoke first")
                     } else {
                         peer = Some(from);
-                        ([127, 0, 0, 1], port).into()
+                        (here, port).into()
                     };
                     let _ = proxy.send_to(&packet[..n], to).await;
                 }
@@ -298,7 +302,7 @@ mod quic {
             }
             drop(accepted);
             within(listener.release()).await;
-            std::net::UdpSocket::bind(("127.0.0.1", port)).expect("the address is free");
+            std::net::UdpSocket::bind((here, port)).expect("the address is free");
             if !silent {
                 // The peer heard that the link closed.
                 assert!(within(connected.recv()).await.unwrap().is_none());
