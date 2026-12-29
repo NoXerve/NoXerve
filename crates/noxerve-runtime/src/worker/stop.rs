@@ -56,7 +56,7 @@ impl Worker {
     /// refused at once. Once the worker is gone, nobody answers on QUIC,
     /// which reads no refusal of the operating system, so the dial ends at
     /// the dialer's own deadline, or earlier on membership's verdict that
-    /// the worker left, which ends a member's dial for it. On a Unix
+    /// the worker left, which ends the wait of each dial for it. On a Unix
     /// socket it fails at once.
     ///
     /// Nothing else ends a worker while its async runtime runs: one whose
