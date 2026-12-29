@@ -53,6 +53,9 @@ impl Mesh {
         reads: bool,
     ) -> Answer {
         let name = handle.name();
+        if let Some(refused) = crate::callables::law_refusal(reads, name.local_id) {
+            return Err(refused);
+        }
         // Worker ids fit a signed integer. A local id uses all 64 bits, its
         // top bit the law it was minted with, so it goes as 8 bytes, big
         // endian.
@@ -61,20 +64,6 @@ impl Mesh {
         let named = [owner, local_id, args];
         let (pedigree, _root) = self.begin(parent, INVOKE, &named);
         let [_, _, args] = named;
-        // An invocation that would leave this worker is checked against
-        // the law the callable's id carries here, before it goes, so that
-        // its refusal is this worker's, which a caller hears as
-        // `read-only`, and not the owner's, which crosses the wire as
-        // `invalid`. This worker's own callable is checked where it runs,
-        // which also knows whether it is gone.
-        let leaves = match &handle.route {
-            Route::Own(_) => false,
-            Route::Import(_) => true,
-            Route::Named => name.owner != self.me(),
-        };
-        if let Some(refused) = crate::callables::law_refusal(reads && leaves, name.local_id) {
-            return Err(refused);
-        }
         let (link, target) = match &handle.route {
             Route::Import(import) => (import.link.clone(), Target::Export(import.export)),
             Route::Named if name.owner != self.me() => {
@@ -145,6 +134,8 @@ impl Mesh {
     /// Answers an invocation that arrived on `link`: runs the callable, or
     /// passes the invocation on to the peer this worker has it from.
     pub(super) fn invoked(self: &Arc<Self>, link: &Arc<Link>, invoke: Invoke) {
+        #[cfg(test)]
+        self.invocations_received.fetch_add(1, Ordering::Relaxed);
         link.drain.owe();
         let handles = match link.resolve_all(&invoke.callables) {
             Ok(h) => h,
@@ -255,5 +246,53 @@ impl Link {
             deadline,
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A named handle to one of this worker's own callables, invoked in a
+    /// call in place, runs here as a step of that call's chain. So it goes
+    /// to this worker's jobs with the chain's path, and never on a link,
+    /// and an invocation that comes back to a callable on that path is a
+    /// cycle.
+    #[tokio::test]
+    async fn a_named_own_callable_is_a_step_of_the_chain_in_place() {
+        let (mesh, mut jobs) = super::super::tests::alone(Arc::new(PeerKey::generate().unwrap()));
+        let local_id = 7;
+        let named = Handle::named(crate::callables::CallableRef {
+            owner: mesh.me(),
+            local_id,
+        });
+        let path = vec!["p.f".to_string(), crate::host::invocation(local_id)];
+        let invoking = mesh.clone();
+        let invoked = tokio::spawn(crate::host::with_path(path.clone(), async move {
+            let deadline = invoking.driver.deadline(CALL_DEADLINE);
+            let answer = invoking.invoke(&named, Value::Null, Vec::new(), None, deadline, false);
+            answer.await
+        }));
+        let job = jobs.recv().await.expect("the invocation comes to the jobs");
+        let Job::Invoke {
+            local_id: got,
+            path: kept,
+            ..
+        } = &job
+        else {
+            panic!("an invocation, not {job:?}");
+        };
+        assert_eq!((*got, kept), (local_id, &path));
+        let refused = crate::host::refusal(&job).expect("it comes back to its path");
+        assert!(
+            matches!(refused.local, Some(crate::wire::Local::Cycle(_))),
+            "{refused:?}"
+        );
+        assert_eq!(mesh.invocations_received.load(Ordering::Relaxed), 0);
+        let Job::Invoke { reply, .. } = job else {
+            unreachable!()
+        };
+        let _ = reply.send(Err(refused));
+        assert!(invoked.await.unwrap().is_err());
     }
 }

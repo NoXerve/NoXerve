@@ -137,6 +137,16 @@ PLANTS = {
             "else { crate::host::in_place_path() };",
         )
     ],
+    # The invoker sends an invocation from a call that reads without
+    # checking the law its callable's id carries, so the refusal comes
+    # from the owner, over the wire, as `invalid`.
+    "invoker-skips-the-law": [
+        (
+            RUNTIME + "mesh/invoke.rs",
+            "law_refusal(reads, name.local_id)",
+            f"law_refusal(reads && !{on('invoker-skips-the-law')}, name.local_id)",
+        )
+    ],
     "resource-table-unbounded": [
         (
             RUNTIME + "host/renew.rs",
@@ -182,6 +192,9 @@ CHECKS = {
     + "-p noxerve-runtime --lib host::tests::calls::laws::"
     "a_chain_through_invocations_deeper_than_its_bound_is_refused "
     "-- --ignored --exact",
+    "invoker-skips-the-law": FAILS + "-p noxerve-runtime --lib "
+    "worker::callable::tests::a_reading_invoker_refuses_another_workers_callable_itself "
+    "-- --exact",
     "resource-table-unbounded": FAILS + "-p noxerve-runtime --lib "
     "host::isolation::tests::callables_past_the_resource_cap_are_given_all_or_none -- --exact",
 }

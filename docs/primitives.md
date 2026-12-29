@@ -53,7 +53,7 @@ A `once` function may name one of its parameters as its **effect key**. NoXerve 
 
 **Combiner laws.** A combiner states its laws as Rust traits: `Associative`, `Commutative` and `Identity`, which make up `Monoid`, `CommutativeMonoid` and `Lattice`. The SDK provides combiners whose laws hold by construction (`Max`, `Min`, `Sum`, `SetUnion`, `MapUnion`, products and pointwise maps). A struct whose fields are all lattices is a lattice, so `#[derive(Lattice)]` (planned) needs no proof. A hand-written combiner states its laws in an attribute that also generates their law tests; without `tested_by` samples, it does not compile, so a declaration cannot exist without its test.
 
-**Order and repetition in types.** Results that arrive in any order are typed as unordered (`Gather<T, Unordered>`); streams that may deliver an item more than once will be typed as such (planned). A reduction is offered only for the laws the type needs (see [reduce and scan](#reduce-and-scan)).
+**Order and repetition in types.** Results that arrive in any order are typed as unordered. The manifest form gives a `Gather<T>`, which keeps them in an order of its own, by their encoded bytes, and the attribute form a `calls::Gather<'call, R, Unordered>`, which combines them as they arrive. Likewise, streams that may deliver an item more than once will be typed as such (planned). A reduction is offered only for the laws the type needs (see [reduce and scan](#reduce-and-scan)).
 
 **What will not compile, or not pack:**
 
@@ -156,7 +156,7 @@ These are the third level of NoXerve's parallelism, inside a call. The first two
 - **Limits:** a wait for every answer runs at the pace of the slowest; with many parts, a few slow ones set its time (see [cost laws](foundations.md#cost-laws)).
 - **Laws it asks of you:** none to collect; a law of the combiner to [reduce](#reduce-and-scan) the answers.
 - **What NoXerve may do:** cancel the calls whose answers are no longer needed; send the parts along a [fan-out tree](foundations.md#r6-fan-out-tree) to a large group.
-- **Rules it enforces:** S3: every wait names how many answers it needs (`all`, `first`, `at_least(k)`) and ends by the deadline. Answers are typed as unordered (`Gather<T, Unordered>`), since they arrive in any order.
+- **Rules it enforces:** S3: every wait names how many answers it needs (`all`, `first`, `at_least(k)`) and ends by the deadline. Answers are typed as unordered, since they arrive in any order, as a `Gather<T>` in the manifest form and a `calls::Gather<'call, R, Unordered>` in the attribute form.
 - **Built from:** [task groups](foundations.md#r7-task-groups-partly-planned) (first-of and cancellation), [fan-out tree](foundations.md#r6-fan-out-tree).
 - **Today:** `broadcast` (`peer.broadcast` for a component), a call to the target `all`, sends a call to every other worker directly and collects their replies. In the Rust SDK, a broadcast and a task group (`scope`) both return a `Gather`. Sending along a fan-out tree is planned.
 - **Terms:** *gather*.

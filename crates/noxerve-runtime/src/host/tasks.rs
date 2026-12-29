@@ -93,7 +93,7 @@ pub(crate) fn refused() -> Failure {
 mod groups;
 mod path;
 
-pub(super) use path::with_path;
+pub(crate) use path::with_path;
 pub(crate) use path::{chain, in_place_path, invocation};
 
 pub(crate) use groups::{Cancel, Context, Groups, Hook, Lends, Lent, Stuck};
@@ -188,7 +188,7 @@ fn root_of(job: &Job) -> Option<Root> {
 /// or make that chain deeper than [`DEPTH`](path::DEPTH). An invocation is
 /// a step of the chain as a call is, so a chain that goes through
 /// callables is bounded as one of calls is.
-fn refusal(job: &Job) -> Option<Failure> {
+pub(crate) fn refusal(job: &Job) -> Option<Failure> {
     match job {
         Job::Call { function, path, .. } => chain(path, function).err(),
         Job::Invoke { local_id, path, .. } => chain(path, &invocation(*local_id)).err(),
@@ -841,11 +841,8 @@ impl Exports<'_> {
                 let mut path = path;
                 path.push(invocation(local_id));
                 // The closure runs under the law of the call that minted
-                // it, and a call that reads invokes only one minted so. A
-                // callable that is gone is gone first, whatever its law.
-                let generation = acc.with(|mut a| a.get().generation);
-                let ended = super::renew::local_of(generation, local_id).is_none();
-                if let Some(refused) = crate::callables::law_refusal(reads && !ended, local_id) {
+                // it, and a call that reads invokes only one minted so.
+                if let Some(refused) = crate::callables::law_refusal(reads, local_id) {
                     let _ = reply.send(Err(refused));
                     return Ok(());
                 }

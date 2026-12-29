@@ -290,6 +290,9 @@ pub(crate) struct Mesh {
     /// The direct links that dials for holds' voters opened (tests only).
     #[cfg(test)]
     pub(crate) voter_links: AtomicU64,
+    /// The invocations that came on links (tests only).
+    #[cfg(test)]
+    pub(crate) invocations_received: AtomicU64,
 }
 
 /// What a member link did, as the conformance test of the links machine
@@ -413,6 +416,8 @@ impl Mesh {
             undelivered: Mutex::default(),
             #[cfg(test)]
             voter_links: AtomicU64::new(0),
+            #[cfg(test)]
+            invocations_received: AtomicU64::new(0),
         });
         (mesh, inbox)
     }

@@ -27,7 +27,7 @@ pub(crate) fn in_place_path() -> Vec<String> {
 }
 
 /// Runs `f` as the calls of a call whose path is `path`.
-pub(in crate::host) async fn with_path<F: Future>(path: Vec<String>, f: F) -> F::Output {
+pub(crate) async fn with_path<F: Future>(path: Vec<String>, f: F) -> F::Output {
     PATH.scope(path, f).await
 }
 

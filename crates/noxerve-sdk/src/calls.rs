@@ -296,6 +296,13 @@ enum Source<'call, R> {
 /// whether the parts have an order: [`Unordered`] by default, [`Ordered`]
 /// after [`in_order`](Gather::in_order). Its tasks run at once, and
 /// dropping it drops the tasks still running, which cancels their calls.
+///
+/// [`Unordered`] parts are combined in the order they arrive, which no run
+/// repeats, and the types allow that only for what the order cannot
+/// change, a commutative combiner, or `first` and `at_least`, which take
+/// whichever answers come first and are read by their count, not by which
+/// ones they are. [`Ordered`] parts are combined in the order of their
+/// items.
 #[must_use = "a gather runs when one of its methods is awaited"]
 pub struct Gather<'call, R, O = Unordered> {
     source: Source<'call, R>,
@@ -394,8 +401,9 @@ fn in_rank<R>(mut parts: Vec<(usize, R)>) -> Vec<R> {
 }
 
 /// The answers of every worker of the group to a call, which have no
-/// order: what [`Call::on_all`] gives. They combine as the parts of a
-/// [`Gather`] in any order do.
+/// order, and which [`Call::on_all`] gives. They combine as the parts of a
+/// [`Gather`] in any order do, in the order they arrive, and the types
+/// allow only what that order cannot change.
 #[must_use = "the answers are gathered when one of its methods is awaited"]
 pub struct AllWorkers<'call, R>(Gather<'call, R>);
 

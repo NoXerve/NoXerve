@@ -2,11 +2,12 @@
 //!
 //! A [`Gather`] holds the parts that came back and the failures. The
 //! replies of a broadcast are [`Unordered`], because they arrive in any
-//! order, and no order of them is the same in every run. Reducing them
-//! therefore needs a combiner whose result does not depend on the order, a
-//! [`CommutativeMonoid`](crate::algebra::CommutativeMonoid), and a gather
-//! of replies has no way to put them in an order. A plain closure is not a
-//! combiner either, since it states no laws.
+//! order, and no order of them is the same in every run. A gather of them
+//! therefore keeps them in an order of their own, by their encoded bytes,
+//! which says nothing of the calls they answer, and reducing them needs a
+//! combiner whose result does not depend on the order, a
+//! [`CommutativeMonoid`](crate::algebra::CommutativeMonoid). A plain
+//! closure is not a combiner either, since it states no laws.
 //!
 //! ```ignore
 //! let hits: Sum<u64> = functions::index::COUNT
@@ -44,9 +45,10 @@ impl<T: CommutativeMonoid> Reduce for T {}
 
 /// The answers of several calls, which are the parts that came back and
 /// the failures. Nothing in it depends on the order the answers arrived in,
-/// which differs from run to run. The parts have no order, and the
-/// failures are kept in a fixed order, by their text, so that the failure
-/// a gather gives is the same in every run that had the same failures.
+/// which differs from run to run. The parts of a broadcast are kept in the
+/// order of their encoded bytes, and the failures are kept with the
+/// definite ones first, then by their text, so that a gather of the same
+/// answers is the same gather in every run.
 #[derive(Debug)]
 #[must_use]
 pub struct Gather<T> {
@@ -63,7 +65,7 @@ impl<T> Gather<T> {
         }
     }
 
-    /// The answers of calls, in any order.
+    /// The answers of calls, the parts in the order given.
     pub(crate) fn from_results(results: impl IntoIterator<Item = Result<T, Error>>) -> Self {
         let mut gather = Gather::unordered([]);
         for result in results {
@@ -78,7 +80,7 @@ impl<T> Gather<T> {
 
     /// Puts the failures in their fixed order.
     fn settle(&mut self) {
-        self.failures.sort_by_cached_key(|e| format!("{e:?}"));
+        self.failures.sort_by_cached_key(order_of);
     }
 
     /// How many parts came back.
@@ -117,10 +119,10 @@ impl<T> Gather<T> {
         }
     }
 
-    /// Any one part. Which one is not fixed, so it suits parts that are
-    /// all alike, such as the answers of a function that every worker
-    /// answers the same. Fails with the first failure in their fixed
-    /// order, or `unavailable`, when no part came back.
+    /// The first part in the gather's order, which for a broadcast is the
+    /// least by its encoded bytes. It is the same in every run that had the
+    /// same parts. Fails with the first failure in their fixed order, or
+    /// `unavailable`, when no part came back.
     pub fn first(self) -> Result<T, Error> {
         let Gather { parts, failures } = self;
         parts.into_iter().next().ok_or_else(|| {
@@ -169,6 +171,33 @@ impl<T> Gather<T> {
     }
 }
 
+impl Gather<crate::Payload> {
+    /// The replies of a broadcast, the parts in the order of their encoded
+    /// bytes, which is the same in every run that had the same replies.
+    pub(crate) fn from_replies(replies: Vec<Result<crate::Payload, Error>>) -> Self {
+        let mut gather = Gather::from_results(replies);
+        gather.parts.sort_by(|a, b| a.data.cmp(&b.data));
+        gather
+    }
+}
+
+/// Where a failure comes in a gather's fixed order. A definite failure
+/// comes before an unknown outcome, so that a gather that had both gives
+/// the definite one, and failures of one kind come by their text.
+fn order_of(e: &Error) -> (u8, String) {
+    match e {
+        Error::NotFound(m) => (0, m.clone()),
+        Error::Denied(m) => (1, m.clone()),
+        Error::Invalid(m) => (2, m.clone()),
+        Error::ReadOnly(m) => (3, m.clone()),
+        Error::Refused(m) => (4, m.clone()),
+        Error::Cycle(path) => (5, path.join(" -> ")),
+        Error::Remote(m) => (6, m.clone()),
+        Error::Unavailable(m) => (7, m.clone()),
+        Error::Cancelled => (8, String::new()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,7 +223,7 @@ mod tests {
         ]);
         assert_eq!((g.len(), g.failures().len()), (2, 2));
         let g = g.at_least(2).unwrap();
-        assert!(matches!(g.all(), Err(Error::Cancelled)));
+        assert!(matches!(g.all(), Err(Error::Unavailable(_))));
 
         let g = Gather::from_results([Err(Error::Denied("no".into())), Ok(7)]);
         assert!(matches!(g.at_least(2), Err(Error::Denied(_))));
@@ -209,6 +238,16 @@ mod tests {
         let invalid = || Error::Invalid("bad".into());
         assert!(matches!(fails([denied(), invalid()]), Error::Denied(_)));
         assert!(matches!(fails([invalid(), denied()]), Error::Denied(_)));
+        // The replies of a broadcast come in the order of their bytes,
+        // whatever order they arrived in.
+        let reply = |n: i64| Ok(crate::Payload::encode(&crate::Value::Int(n)).unwrap());
+        for replies in [vec![reply(2), reply(1)], vec![reply(1), reply(2)]] {
+            let first = Gather::from_replies(replies).first().unwrap();
+            assert_eq!(first.decode().unwrap(), crate::Value::Int(1));
+        }
+        // A definite failure comes before an unknown outcome.
+        let unknown = || Error::Cancelled;
+        assert!(matches!(fails([unknown(), invalid()]), Error::Invalid(_)));
 
         let g = Gather::from_results([Ok("1"), Ok("x")]);
         let parsed = g.try_map(|s| {

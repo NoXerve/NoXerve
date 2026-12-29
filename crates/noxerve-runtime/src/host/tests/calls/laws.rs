@@ -42,11 +42,12 @@ async fn a_callable_runs_under_the_law_of_the_call_that_made_it_on_any_worker() 
     };
 
     // Made in a call that changes something, and invoked from `b` in a
-    // call that reads, it is refused by `a`, its owner, since the
-    // invocation says that its caller reads.
+    // call that reads, it is refused by `b` itself, on the law its id
+    // carries, before the invocation goes to `a`. So the refusal is
+    // `read-only`, where `a`'s would have come over the wire as `invalid`.
     let refused = applied(lend("probe.lend", "probe.apply").await);
     assert!(
-        refused.contains("read-only: ") && refused.contains("minted in a call that changes"),
+        refused.contains("ReadOnly(") && refused.contains("minted in a call that changes"),
         "{refused}"
     );
 

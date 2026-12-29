@@ -42,8 +42,9 @@ async fn a_callable_of_an_instance_that_ended_reaches_nothing_of_the_next() {
         w.invoke(old_id, &Value::Null).await.unwrap(),
         Err(CallError::NotFound(_))
     ));
-    // Not from a call that reads either, which learns that it is gone
-    // rather than a refusal for the law it was minted under.
+    // A call that reads is refused it on the law it was minted under
+    // first, as for any callable, since that law is in the id the caller
+    // holds and refusing on it says nothing of the next instance.
     let mesh = w.mesh().clone();
     let (pedigree, _root) = mesh.begin(None, "greet.greeter", &[]);
     let (reply, answer) = tokio::sync::oneshot::channel();
@@ -59,10 +60,9 @@ async fn a_callable_of_an_instance_that_ended_reaches_nothing_of_the_next() {
         reply,
     };
     w.one(crate::host::Work::Job(invoke)).await.unwrap();
-    let failure = answer.await.unwrap().expect_err("it is gone");
-    assert_eq!(
-        failure.kind,
-        crate::wire::FailureKind::NotFound,
+    let failure = answer.await.unwrap().expect_err("it is refused");
+    assert!(
+        matches!(failure.local, Some(crate::wire::Local::ReadOnly(_))),
         "{failure:?}"
     );
     // Released, it frees no callable of the new instance.

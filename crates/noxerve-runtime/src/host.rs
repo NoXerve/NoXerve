@@ -59,6 +59,8 @@ pub use isolation::CLOCK_STEP;
 pub(crate) use isolation::{coarse, push_all};
 pub use kernel::SessionRef;
 pub(crate) use tasks::in_place_path;
+#[cfg(test)]
+pub(crate) use tasks::{invocation, refusal, with_path};
 
 /// The bindings of the kernel world, which includes the user world: one
 /// set of types serves both, and the user linker takes only the user

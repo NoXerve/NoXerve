@@ -210,7 +210,7 @@ impl IntoFuture for Broadcast {
             while let Some((_, reply)) = gather.next().await {
                 replies.push(reply.and_then(payload_from_wit));
             }
-            Gather::from_results(replies)
+            Gather::from_replies(replies)
         })
     }
 }

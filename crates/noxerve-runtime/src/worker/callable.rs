@@ -126,6 +126,49 @@ mod tests {
         let named = Callable(Handle::named(callable.name()));
         let answer = worker.invoke(&named, Value::Null, Vec::new()).await;
         assert_eq!(answer.unwrap().value, Value::Text("here".into()));
+        let received = worker.mesh().invocations_received.load(Ordering::Relaxed);
+        assert_eq!(received, 0, "it went out on a link");
         worker.shutdown().await;
+    }
+
+    /// A call that reads refuses, itself, an invocation of a callable
+    /// minted in a call that changes something, wherever its owner is, so
+    /// that the refusal is its own, `read-only` at level 2, and the owner
+    /// never hears of the invocation.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reading_invoker_refuses_another_workers_callable_itself() {
+        let start = |join: Option<String>| async move {
+            let mut builder = Worker::builder("org.example.functions").admit_any();
+            if let Some(at) = join {
+                builder = builder.join(at);
+            }
+            builder.start().await.unwrap()
+        };
+        let a = start(None).await;
+        let b = start(Some(a.addrs()[0].clone())).await;
+        let callable = a
+            .callable(|_| async { Ok(Reply::new(Value::Text("ran".into()))) })
+            .unwrap();
+        let named = Handle::named(callable.name());
+        let mesh = b.mesh().clone();
+        let received = || a.mesh().invocations_received.load(Ordering::Relaxed);
+        let deadline = mesh.driver.deadline(crate::mesh::CALL_DEADLINE);
+        let read = mesh
+            .invoke(&named, Value::Null, Vec::new(), None, deadline, true)
+            .await;
+        assert!(
+            matches!(&read, Err(f) if matches!(f.local, Some(crate::wire::Local::ReadOnly(_)))),
+            "{read:?}"
+        );
+        assert_eq!(received(), 0);
+        // From a call that changes something, the same handle reaches `a`.
+        let deadline = mesh.driver.deadline(crate::mesh::CALL_DEADLINE);
+        let changed = mesh
+            .invoke(&named, Value::Null, Vec::new(), None, deadline, false)
+            .await;
+        assert!(changed.is_ok(), "{changed:?}");
+        assert_eq!(received(), 1);
+        b.shutdown().await;
+        a.shutdown().await;
     }
 }
