@@ -72,6 +72,7 @@ from plants_paths import (
 )
 import plants_ends
 import plants_host
+import plants_reconcile
 import plants_register
 from plants_links import PLANTS as LINK_PLANTS
 from plants_replication import PLANTS as REPLICATION_PLANTS
@@ -582,8 +583,6 @@ BUILDS_DEPTH = "cargo test --locked -p noxerve-runtime --lib --no-run || exit 3;
 CHECKS = {
     "refutation-as-news": SIM.format("accusers that keep up and hold the refutation"),
     "every-raise-ahead": SIM.format("dropped by all, slowest"),
-    "tells-the-other-to-ask": FAILS + "-p noxerve-replication --test laws "
-    "reconcile::what_a_gift_cannot_hold_crosses_once -- --exact",
     "no-questions": FAILS + "-p noxerve-membership --test laws "
     "an_accuser_learns_every_refutation_within_its_next_probes -- --exact",
     "longer-window": FAILS + "-p noxerve-membership --test laws "
@@ -846,6 +845,8 @@ IN_RUNTIME = {
     "an-old-start-wins",
 }
 
+PLANTS |= plants_reconcile.PLANTS
+CHECKS |= plants_reconcile.CHECKS
 PLANTS |= plants_register.PLANTS
 CHECKS |= plants_register.CHECKS
 TESTS |= plants_register.TESTS
