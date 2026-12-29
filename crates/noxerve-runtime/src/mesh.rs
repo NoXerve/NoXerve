@@ -1049,11 +1049,21 @@ impl Mesh {
     /// stored, before the first step.
     pub(crate) fn restore_pins(&self, r: crate::replicas::Restored) {
         let declares = self.state.declares_pinned(self);
+        let holds = self.holds.iter();
+        let dropped = holds.filter(|(_, h)| h.dropped()).map(|(name, _)| name);
+        let dropped: Vec<_> = dropped
+            .map(|n| crate::machines::pins::Object::Hold(n.clone()))
+            .collect();
         let mut core = self.core.lock().expect("core lock");
         if let Some(pins) = core.pins.as_mut() {
             pins.restore(r.universe, r.catching_up);
             pins.restore_unheard(declares, r.unheard);
             pins.restore_losses(r.losses);
+            // A hold's voter that dropped its pin hears every worker again
+            // for it, at each start, as the drop did (rule 7).
+            for object in dropped {
+                pins.restore_hearing(object);
+            }
         }
     }
 

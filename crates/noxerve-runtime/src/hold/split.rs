@@ -167,7 +167,8 @@ impl HoldRt {
     /// those certified, which a member advertises or this worker held on.
     /// One it asks before any other first set, whatever brought it there:
     /// its own voter's first pin, a set its voter dropped, or one a voter
-    /// named; and its voter stands on it. Once it knows two, it wants the
+    /// named, unless it uses a set a move made or awaits the moves to one
+    /// (docs/protocol.md, voter set, rule 3); and its voter stands on it. Once it knows two, it wants the
     /// hold no more, and lets go of one it holds, and every call of its
     /// program is told ([`super::HoldError::FirstSets`]).
     pub(super) fn look_in_use(&self, mesh: &Arc<Mesh>, st: &mut RtState) {

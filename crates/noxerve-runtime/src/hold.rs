@@ -165,6 +165,7 @@ mod calls;
 mod convert;
 pub(crate) mod desk;
 mod events;
+mod gate;
 mod installs;
 mod order;
 mod peer;
@@ -173,6 +174,10 @@ mod seed;
 mod send;
 mod split;
 mod told;
+#[cfg(test)]
+mod voters_stored;
+#[cfg(test)]
+pub(crate) use voters_stored::{store_dropped_voter, store_voter};
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
@@ -950,8 +955,9 @@ pub(crate) struct HoldRt {
     /// Notified after every round.
     ticked: Notify,
     changed: Notify,
-    /// Held for reading from the check of the voter's first set until it is
-    /// stored; an answer to a worker that catches up waits for one under way.
+    /// Held for reading by every answer, from the check of the voter's
+    /// first set until it is stored; an answer to a worker that catches up
+    /// waits for one under way.
     firsts: tokio::sync::RwLock<()>,
     wake: Notify,
     /// What woke the hold through `wake`, for the depth check.
@@ -1073,10 +1079,6 @@ struct RtState {
     /// and its voter refused too, and another set that others hold on or a
     /// voter is pinned to.
     first_sets: Option<(Vec<WorkerId>, Vec<WorkerId>)>,
-    /// A first set dead to this worker that it is told of once it has heard
-    /// the workers it hears again ([`HoldRt::tell_dead`]), and whether it asked
-    /// it as no voter of it.
-    dead_unheard: Option<(Vec<WorkerId>, bool)>,
     /// `first_sets` names a dead set that this worker, no voter of it, was
     /// told of because its own placement gave it: one it places again, as
     /// its universe grows, may give another set.
@@ -1160,7 +1162,6 @@ impl RtState {
     fn recount(&mut self) {
         self.refusing = Default::default();
         self.first_sets = None;
-        self.dead_unheard = None;
         self.dead_placed = false;
     }
 
@@ -1239,37 +1240,6 @@ pub(crate) fn voter_file(data_dir: &StoragePath, name: &str) -> std::io::Result<
         older.rename(&file)?;
     }
     Ok(file)
-}
-
-/// Leaves in `data_dir` the state of a voter of hold `name` on worker `me`
-/// that is pinned to `voters` and granted epoch `epoch`.
-#[cfg(test)]
-pub(crate) fn store_voter(
-    data_dir: &StoragePath,
-    name: &str,
-    me: WorkerId,
-    voters: &[WorkerId],
-    epoch: u64,
-) {
-    let stored = Stored {
-        worker: me,
-        voters: Some(voters.to_vec()),
-        awaits: None,
-        highest: (epoch, 0),
-        holder: None,
-        holder_incarnation: None,
-        released: None,
-        open: Vec::new(),
-        version: 0,
-        moving: None,
-        lost: false,
-        recovered: Vec::new(),
-        named: Vec::new(),
-        refused: Vec::new(),
-    };
-    let file = voter_file(data_dir, name).unwrap();
-    voted_marker(&file).write(&[]).unwrap();
-    file.write(&wire::to_cbor(&stored)).unwrap();
 }
 
 impl HoldRt {
@@ -1362,7 +1332,6 @@ impl HoldRt {
                 elsewhere: Default::default(),
                 refusing: Default::default(),
                 first_sets: None,
-                dead_unheard: None,
                 dead_placed: false,
                 dropping: None,
                 firsts: Default::default(),
@@ -1655,14 +1624,7 @@ impl HoldRt {
     /// is known, and keeps the candidate in line with the set and the view.
     fn refresh(&self, mesh: &Arc<Mesh>, st: &mut RtState) {
         self.look_in_use(mesh, st);
-        // A dead set it was not told of while it heard the others again.
-        if st.dead_unheard.is_some()
-            && !self.unheard(mesh)
-            && let Some((dead, outside)) = st.dead_unheard.take()
-            && st.voters.as_ref() == Some(&dead)
-        {
-            self.tell_dead(mesh, st, &dead, outside);
-        }
+        self.dead_heard(mesh, st);
         // A set of its own choice that no voter named yet follows what this
         // worker learns, between attempts: the candidate counts votes for
         // the set its requests name.
@@ -1855,21 +1817,6 @@ impl HoldRt {
         let near = self.in_scope(mesh);
         mesh.pins(|p| p.hold_set(&self.name, near))
             .filter(|p| !self.desk.refuses(&p.set))
-    }
-
-    /// Whether this worker has not heard again a worker of the hold's
-    /// scope in its view since its voter dropped its pin, or since it lost
-    /// its state (docs/protocol.md, voter set, rule 7).
-    fn unheard(&self, mesh: &Mesh) -> bool {
-        let scope = self.scoped(mesh);
-        mesh.pins(|p| p.has_unheard(scope.members().iter().copied()))
-    }
-
-    /// Tells the hold that its worker heard again a worker it had not heard
-    /// since its voter dropped its pin, or since it lost its state: a dead
-    /// set it was not told of yet is decided again.
-    pub(crate) fn heard_again(&self) {
-        self.wake.notify_one();
     }
 
     /// Tells the hold that the `pins` state machine settled, or that the
@@ -2732,32 +2679,18 @@ impl HoldRt {
         }
         let woken = self.woken.load(std::sync::atomic::Ordering::SeqCst);
         self.seed(mesh);
-        // Only the first votes of a voter take it: see [`HoldRt::firsts`].
-        let first = match self.desk.pinned() {
-            None => Some(self.firsts.read().await),
-            Some(_) => None,
-        };
-        // A voter without a pin grants nothing while this worker catches
-        // up or cannot store its universe, nor on a set that those it has
-        // not heard since it lost its state may know, nor while a worker
-        // of the hold's scope in its view is not heard since its voter
-        // dropped its pin: that one may be pinned to a set in use, beside
-        // which its vote would make a second majority (docs/protocol.md,
-        // voter set, rule 7).
-        let unheard = first.is_some() && self.unheard(mesh);
-        let quiet = unheard || mesh.pins(|p| p.is_catching_up() || p.withholds(voters));
-        let unstored = !quiet && first.is_some() && !mesh.state.keeps_lists(mesh);
-        let silent = quiet || unstored;
-        // What it heard names the first set in use it stands on (rule 1).
-        if !silent && first.is_some() {
-            self.look_for_two(mesh, &mut self.lock());
-        }
-        let agreed = (!silent).then(|| self.placed(mesh, voters));
-        let agreed = agreed.as_ref().map(|a| a.as_deref().unwrap_or_default());
+        // Every answer takes it, as a pin may go before its turn (see
+        // [`HoldRt::firsts`]).
+        let _first = self.firsts.read().await;
+        let unstored = std::sync::atomic::AtomicBool::new(false);
+        let agreed = |unpinned: bool| self.agreed(mesh, voters, unpinned, &unstored);
         // A voter that lost its state and is not pinned recovers on the
         // set a request names, if placement over its base gives it.
-        if self.desk.is_lost() && self.desk.pinned().is_none() && agreed == Some(voters) {
-            self.recovery_round(mesh, &mut self.lock(), Some(voters.to_vec()));
+        if self.desk.is_lost() && self.desk.pinned().is_none() {
+            if agreed(true).as_deref() == Some(voters) {
+                self.recovery_round(mesh, &mut self.lock(), Some(voters.to_vec()));
+            }
+            unstored.store(false, std::sync::atomic::Ordering::Relaxed);
         }
         self.look_again(mesh);
         self.desk.rank_by(mesh.salt(), &self.name);
@@ -2775,7 +2708,7 @@ impl HoldRt {
                 (from, link),
                 voters,
                 request,
-                agreed,
+                &agreed,
                 proves,
                 reaches,
             )
@@ -2807,15 +2740,14 @@ impl HoldRt {
             Decision::Moved(chain) => return Some(Answer::Moved(chain)),
             // Not pinned: it says so, so that a candidate that knows moves
             // ending at the set it named installs them.
-            Decision::Disagree => {
-                let placed = agreed.unwrap_or_default().to_vec();
-                return Some(Answer::Voters(Vec::new(), placed));
-            }
+            Decision::Disagree(placed) => return Some(Answer::Voters(Vec::new(), placed)),
             Decision::Copy => return None,
             // Asked again, it would not know more: it decides the request
             // once it can vote, and answers nothing until then.
             // A universe it cannot store is a store that failed.
-            Decision::NotYet if unstored => recovering(request),
+            Decision::NotYet if unstored.load(std::sync::atomic::Ordering::Relaxed) => {
+                recovering(request)
+            }
             // Nor would it later, with the workers in reach now: it says so.
             // A release it keeps all the same, and answers once it can vote,
             // as nothing else would tell the candidate that it can; one it

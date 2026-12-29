@@ -77,6 +77,7 @@ import plants_ends
 import plants_host
 import plants_lists
 import plants_register
+import plants_drops
 import plants_starts
 from plants_links import PLANTS as LINK_PLANTS
 from plants_replication import PLANTS as REPLICATION_PLANTS
@@ -263,10 +264,12 @@ PLANTS |= {
     ],
     "takes-a-named-set-unchecked": [
         (
-            RUNTIME + "hold/refusals.rs",
-            "            mesh.step_pins(crate::machines::pins::Input::Hear(scope));\n",
-            f"            if !{on_runtime('takes-a-named-set-unchecked')} {{\n"
-            "                mesh.step_pins(crate::machines::pins::Input::Hear(scope));\n"
+            RUNTIME + "machines/pins.rs",
+            "            Input::Hear(object) => self.hear(&object, out),\n",
+            "            Input::Hear(object) => {\n"
+            f"                if !{on_runtime('takes-a-named-set-unchecked')} {{\n"
+            "                    self.hear(&object, out);\n"
+            "                }\n"
             "            }\n",
         )
     ],
@@ -860,6 +863,9 @@ CHECKS |= plants_lists.CHECKS
 PLANTS |= plants_credential.PLANTS
 CHECKS |= plants_credential.CHECKS
 TESTS |= plants_ends.TESTS
+PLANTS |= plants_drops.PLANTS
+TESTS |= plants_drops.TESTS
+IN_RUNTIME |= plants_drops.IN_RUNTIME
 
 SEEDED = [
     "ignores-claims",

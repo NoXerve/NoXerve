@@ -100,6 +100,7 @@ impl Pins {
         if new {
             self.universe_tree.insert(worker);
             self.grew.0.push(worker);
+            self.gate_new(worker);
         }
         new
     }

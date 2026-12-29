@@ -285,100 +285,57 @@ fn a_hold_none_of_whose_sets_has_a_majority_ends_on_one_set() {
 #[test]
 fn a_worker_whose_voter_dropped_its_pin_asks_the_set_in_use() {
     for &seed in DROPPED_ITS_PIN {
-        let world = World::new(seed);
-        let group = Group::new(seed, &world);
-        let mut ids: Vec<(WorkerId, u64)> = (1..=4)
-            .map(|m| (crate::serve::worker_id(&World::key(m).peer_id()), m))
-            .collect();
-        ids.sort_unstable();
-        let w = |i: usize| ids[i].0;
-        let in_use = vec![w(0), w(1), w(2)];
-        let own = vec![w(0), w(1), w(3)];
-        let named = vec![w(1), w(2), w(3)];
-        let pins = [&in_use, &own, &in_use, &named];
-        for (i, &(me, machine)) in ids.iter().enumerate() {
-            let home = world.home(machine, &World::key(machine));
-            let data = crate::storage::StoragePath::new(Arc::new(home), "data");
-            crate::replicas::Replicas::store_caught_up(&data, me, &["sum", "marks"]);
-            crate::hold::store_voter(&data, "lead", me, pins[i], 7);
-        }
-        let watched = watch(&world);
-        world.run(async move {
-            for machine in 1..=4 {
-                group.start(machine).await;
-            }
-            group.whole().await;
-            let hold = group.worker(ids[1].1).unwrap().hold("lead").unwrap();
-            let got = hold.acquire().await;
-            let first_sets = hold.first_sets();
-            got.unwrap_or_else(|e| panic!("seed {seed}: {e:?}, {first_sets:?}"));
-            assert_eq!(hold.voters().as_ref(), Some(&in_use), "seed {seed}");
-        });
-        let broken = watched.lock().expect("watched lock").broken();
-        assert!(broken.is_empty(), "seed {seed}: {broken:?}");
+        let got = dropped_its_pin(seed);
+        assert!(got.is_empty(), "seed {seed}: {got:?}");
     }
 }
 
 /// Seeds in which the worker gets the hold on the set in use, and does not
-/// if it takes that set only in place of its own voter's pin: searched
-/// December 2026 over the first 3,000, in which it got the hold on the set
-/// in use in 1,907.
+/// if it takes that set only in place of its own voter's pin, searched
+/// December 2026 over the first 3,000. In each of the 3,000 it got the hold
+/// on the set in use on its first call, as the probe below counts, which
+/// takes a call that ends without the hold, or with it on another set, for
+/// wrong.
 const DROPPED_ITS_PIN: &[u64] = &[0, 2, 3, 4, 5, 6];
+
+/// The world of [`a_worker_whose_voter_dropped_its_pin_asks_the_set_in_use`]
+/// on `seed`, and what went wrong in it, if anything.
+fn dropped_its_pin(seed: u64) -> Vec<String> {
+    let world = World::new(seed);
+    let group = Group::new(seed, &world);
+    let (ids, in_use) = second_majority_world(&world, Fourth::Pinned);
+    let watched = watch(&world);
+    let w2 = world.clone();
+    let mut got = world.run(async move {
+        for machine in 1..=4 {
+            group.start(machine).await;
+        }
+        group.whole().await;
+        let hold = group.worker(ids[1].1).unwrap().hold("lead").unwrap();
+        acquired(&w2, &hold, &in_use)
+            .await
+            .into_iter()
+            .collect::<Vec<_>>()
+    });
+    got.extend(watched.lock().expect("watched lock").broken());
+    got
+}
 
 /// Two voters of a set pinned to it, the voter of a third member of it
 /// pinned to a set with the fourth worker, and the fourth pinned to a set
 /// of its own, which the others refuse, none certified. The fourth drops
 /// its pin on their answers. Were its voter to grant the set the third
 /// asks at once, that set would have a majority beside the set in use, and
-/// the two sets two holders. It hears the others first, learns the set in
-/// use, and stands on it; so both contenders hold on that set, one after
-/// the other, and neither is told it cannot get the hold before it heard
-/// the others (docs/protocol.md, voter set, rule 7).
+/// the two sets two holders. Its worker hears the others first, learns the
+/// set in use, and its voter stands on it; so both contenders hold on that
+/// set, one after the other, each on its first call, and neither is told
+/// it cannot get the hold before it heard the others (docs/protocol.md,
+/// voter set, rule 7).
 #[test]
 fn a_voter_that_dropped_its_pin_makes_no_second_majority() {
     for &seed in SECOND_MAJORITY.iter().chain(TOLD_TOO_SOON) {
-        let world = World::new(seed);
-        let group = Group::new(seed, &world);
-        let mut ids: Vec<(WorkerId, u64)> = (1..=4)
-            .map(|m| (crate::serve::worker_id(&World::key(m).peer_id()), m))
-            .collect();
-        ids.sort_unstable();
-        let w = |i: usize| ids[i].0;
-        let in_use = vec![w(0), w(1), w(2)];
-        let own = vec![w(0), w(1), w(3)];
-        let dropped = vec![w(1), w(2), w(3)];
-        let pins = [&in_use, &own, &in_use, &dropped];
-        for (i, &(me, machine)) in ids.iter().enumerate() {
-            let home = world.home(machine, &World::key(machine));
-            let data = crate::storage::StoragePath::new(Arc::new(home), "data");
-            crate::replicas::Replicas::store_caught_up(&data, me, &["sum", "marks"]);
-            crate::hold::store_voter(&data, "lead", me, pins[i], 7);
-        }
-        let watched = watch(&world);
-        world.run(async move {
-            for machine in 1..=4 {
-                group.start(machine).await;
-            }
-            group.whole().await;
-            let contend = |i: usize| {
-                let hold = group.worker(ids[i].1).unwrap().hold("lead").unwrap();
-                async move {
-                    let got = hold.acquire().await;
-                    let first_sets = hold.first_sets();
-                    got.unwrap_or_else(|e| {
-                        panic!("seed {seed}, worker {i}: {e:?}, {first_sets:?}")
-                    });
-                    let voters = hold.voters();
-                    hold.release().await.unwrap();
-                    voters
-                }
-            };
-            let (second, first) = tokio::join!(contend(1), contend(0));
-            assert_eq!(second.as_ref(), Some(&in_use), "seed {seed}");
-            assert_eq!(first.as_ref(), Some(&in_use), "seed {seed}");
-        });
-        let broken = watched.lock().expect("watched lock").broken();
-        assert!(broken.is_empty(), "seed {seed}: {broken:?}");
+        let got = second_majority(seed, Fourth::Pinned);
+        assert!(got.is_empty(), "seed {seed}: {got:?}");
     }
 }
 
@@ -389,8 +346,142 @@ const SECOND_MAJORITY: &[u64] = &[44, 103, 153];
 
 /// Seeds of that world in which the third worker, whose voter dropped its
 /// pin, was told it cannot get the hold before it heard the others again,
-/// one of which named the set in use: searched December 2026.
+/// one of which named the set in use, searched December 2026.
 const TOLD_TOO_SOON: &[u64] = &[716];
+
+/// The same world, with the fourth worker's voter stopped after it stored
+/// the drop of its pin, before its worker heard anyone again. Its stored
+/// state says that it dropped, so at the start it hears every worker
+/// again, as at the drop.
+#[test]
+fn a_voter_that_dropped_its_pin_and_stopped_hears_the_others_at_its_start() {
+    for &seed in DROPPED_AND_STOPPED {
+        let got = second_majority(seed, Fourth::Dropped);
+        assert!(got.is_empty(), "seed {seed}: {got:?}");
+    }
+}
+
+/// Seeds of that world in which a voter that started without hearing the
+/// others again granted a set beside the one in use, searched December
+/// 2026. It did in 1,991 of the first 2,000, and with this rule in none.
+const DROPPED_AND_STOPPED: &[u64] = &[0, 1, 2];
+
+/// How the fourth worker of the second-majority world starts.
+#[derive(Clone, Copy, Debug)]
+enum Fourth {
+    /// Its voter pinned to its own set.
+    Pinned,
+    /// Its voter dropped that pin, and stopped before it heard anyone.
+    Dropped,
+}
+
+/// Leaves the second-majority world in the machines' data directories:
+/// the workers sorted, with their machines, and the set in use.
+fn second_majority_world(world: &World, fourth: Fourth) -> (Vec<(WorkerId, u64)>, Vec<WorkerId>) {
+    let mut ids: Vec<(WorkerId, u64)> = (1..=4)
+        .map(|m| (crate::serve::worker_id(&World::key(m).peer_id()), m))
+        .collect();
+    ids.sort_unstable();
+    let w = |i: usize| ids[i].0;
+    let in_use = vec![w(0), w(1), w(2)];
+    let own = vec![w(0), w(1), w(3)];
+    let dropped = vec![w(1), w(2), w(3)];
+    let pins = [&in_use, &own, &in_use, &dropped];
+    for (i, &(me, machine)) in ids.iter().enumerate() {
+        let home = world.home(machine, &World::key(machine));
+        let data = crate::storage::StoragePath::new(Arc::new(home), "data");
+        crate::replicas::Replicas::store_caught_up(&data, me, &["sum", "marks"]);
+        match fourth {
+            Fourth::Dropped if i == 3 => {
+                crate::hold::store_dropped_voter(&data, "lead", me, pins[i], 7);
+            }
+            _ => crate::hold::store_voter(&data, "lead", me, pins[i], 7),
+        }
+    }
+    (ids, in_use)
+}
+
+/// The second-majority world on `seed`, its second and first workers
+/// contending at once, and what went wrong in it, if anything. That is what breaks
+/// the hold's safety, and a contender that does not get the hold on its
+/// first call, or not on the set in use.
+fn second_majority(seed: u64, fourth: Fourth) -> Vec<String> {
+    let world = World::new(seed);
+    let group = Group::new(seed, &world);
+    let (ids, in_use) = second_majority_world(&world, fourth);
+    let watched = watch(&world);
+    let w2 = world.clone();
+    let mut got = world.run(async move {
+        for machine in 1..=4 {
+            group.start(machine).await;
+        }
+        group.whole().await;
+        let contend = |i: usize| {
+            let hold = group.worker(ids[i].1).unwrap().hold("lead").unwrap();
+            let (w2, in_use) = (w2.clone(), &in_use);
+            async move {
+                let got = acquired(&w2, &hold, in_use).await;
+                got.map(|e| format!("worker {i}: {e}"))
+            }
+        };
+        let (second, first) = tokio::join!(contend(1), contend(0));
+        [second, first].into_iter().flatten().collect::<Vec<_>>()
+    });
+    got.extend(watched.lock().expect("watched lock").broken());
+    got
+}
+
+/// Acquires `hold`, as far as ten minutes of the world, and releases it,
+/// and says what went wrong if it did not get the hold on `in_use`.
+async fn acquired(world: &World, hold: &crate::Hold, in_use: &[WorkerId]) -> Option<String> {
+    let got = tokio::select! {
+        got = hold.acquire() => got,
+        () = world.sleep(Duration::from_secs(600)) => return Some("stuck".into()),
+    };
+    if let Err(e) = got {
+        return Some(format!("{e:?}, {:?}", hold.first_sets()));
+    }
+    let voters = hold.voters();
+    hold.release().await.expect("a holder releases");
+    (voters.as_deref() != Some(in_use)).then(|| format!("held on {voters:?}"))
+}
+
+/// Probe of the dropped-pin worlds over many seeds, `NOXERVE_PROBE` naming
+/// the one, `asks`, or the second-majority world's fourth worker,
+/// `pinned` or `dropped`. Prints each seed that went wrong, by
+/// what did.
+#[test]
+#[ignore = "probe"]
+fn probe_dropped_pins() {
+    let probe = std::env::var("NOXERVE_PROBE").unwrap_or_default();
+    let fourth = match probe.as_str() {
+        "dropped" => Fourth::Dropped,
+        _ => Fourth::Pinned,
+    };
+    let (seeds, _) = seeds();
+    let mut wrong = BTreeMap::<String, Vec<u64>>::new();
+    let ran = seeds.clone().count();
+    for seed in seeds {
+        let run = || match probe.as_str() {
+            "asks" => dropped_its_pin(seed),
+            _ => second_majority(seed, fourth),
+        };
+        let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+            .unwrap_or_else(|_| vec!["the run panicked".into()]);
+        for what in got {
+            wrong.entry(what).or_default().push(seed);
+        }
+    }
+    let bad: BTreeSet<u64> = wrong.values().flatten().copied().collect();
+    for (what, seeds) in &wrong {
+        let first: Vec<_> = seeds.iter().take(12).collect();
+        eprintln!("PROBE {what}: {} seeds, first {first:?}", seeds.len());
+    }
+    eprintln!(
+        "PROBE {probe} {fourth:?}: {} of {ran} seeds went wrong",
+        bad.len()
+    );
+}
 
 /// What [`watch`] saw of the hold's requests and votes.
 #[derive(Default)]
@@ -400,12 +491,15 @@ struct Watched {
     /// The set each round of a machine asked.
     asked: BTreeMap<(u64, u64, u64), (Vec<WorkerId>, String)>,
     /// For each epoch, the machines that voted for it, by the set the
-    /// round asked. A worker's own voter votes for its candidate without a
-    /// frame: its vote shows in the holder's certificate.
+    /// round asked, or that signed a holder's certificate of that set, as a
+    /// worker's own voter votes for its candidate without a frame.
     votes: BTreeMap<u64, BTreeMap<Vec<WorkerId>, BTreeSet<u64>>>,
     /// For each epoch, the sets whose voters a holder told that a quorum
     /// of them granted it, with its certificate.
     held: BTreeMap<u64, BTreeSet<Vec<WorkerId>>>,
+    /// The sets that a move made, as certificates show. The checks are of
+    /// first sets, as epochs go on from one set of a lineage to the next.
+    moved: BTreeSet<Vec<WorkerId>>,
 }
 
 impl Watched {
@@ -415,14 +509,19 @@ impl Watched {
     /// on two sets.
     fn broken(&self) -> Vec<String> {
         let mut broken = self.reused.clone();
+        let first = |set: &Vec<WorkerId>| !self.moved.contains(set);
         for (epoch, sets) in &self.votes {
-            let mut quorate = sets.iter().filter(|(set, by)| by.len() > set.len() / 2);
+            let firsts = sets.iter().filter(|(set, _)| first(set));
+            let mut quorate = firsts.filter(|(set, by)| by.len() > set.len() / 2);
             if let (Some(one), Some(two)) = (quorate.next(), quorate.next()) {
                 broken.push(format!("epoch {epoch}: {one:?} and {two:?}"));
             }
         }
-        for (epoch, sets) in self.held.iter().filter(|(_, sets)| sets.len() > 1) {
-            broken.push(format!("epoch {epoch} held on {sets:?}"));
+        for (epoch, sets) in &self.held {
+            let sets: Vec<_> = sets.iter().filter(|set| first(set)).collect();
+            if sets.len() > 1 {
+                broken.push(format!("epoch {epoch} held on {sets:?}"));
+            }
         }
         broken
     }
@@ -434,6 +533,10 @@ fn watch(world: &World) -> Arc<Mutex<Watched>> {
     use crate::wire::{Frame, HoldMessage, HoldReply, HoldRequest};
     let watched = Arc::new(Mutex::new(Watched::default()));
     let w = watched.clone();
+    // The machines by their voters' keys, which seal the votes.
+    let machines: BTreeMap<Vec<u8>, u64> = (1..=16)
+        .map(|m| (World::key(m).public_key().to_vec(), m))
+        .collect();
     world.hold(move |from, to, frame| {
         let Frame::Hold(hold) = frame else {
             return false;
@@ -461,12 +564,21 @@ fn watch(world: &World) -> Arc<Mutex<Watched>> {
             }
             HoldMessage::Holder {
                 token,
-                certificate: Some(_),
+                certificate: Some(certificate),
                 voters: Some(voters),
                 ..
             } => {
+                if !certificate.moves.is_empty() {
+                    w.moved.insert(voters.clone());
+                }
                 let sets = w.held.entry(token.epoch).or_default();
                 sets.insert(voters.clone());
+                let signers = certificate
+                    .votes
+                    .iter()
+                    .filter_map(|v| machines.get(&v.key));
+                let by = w.votes.entry(token.epoch).or_default();
+                by.entry(voters.clone()).or_default().extend(signers);
             }
             HoldMessage::Reply {
                 reply: HoldReply::Granted { round, token, .. },

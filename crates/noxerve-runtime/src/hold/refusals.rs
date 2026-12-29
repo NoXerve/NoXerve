@@ -13,6 +13,7 @@ use std::sync::Arc;
 use noxerve_placement::WorkerId;
 
 use super::{HoldRt, MoveCertificate, RtState, fault};
+use crate::machines::pins::Input;
 use crate::mesh::Mesh;
 
 /// What a voter that dropped its first pin uses next: the set a voter
@@ -43,10 +44,10 @@ impl HoldRt {
         set: &[WorkerId],
         asked: &[WorkerId],
     ) {
-        // Only answers to the set the candidate asks now count, and only
-        // while it is the set this worker uses.
-        let first =
-            st.moves.is_empty() && st.voters.as_deref() == Some(asked) && st.cand_voters == asked;
+        // Only answers while `asked` is the set this worker uses count. An
+        // answer to an earlier request of its candidate for the same set
+        // counts too, as one that refuses a set for good never grants it.
+        let first = st.moves.is_empty() && st.voters.as_deref() == Some(asked);
         if !first || !asked.contains(&from) || set == asked {
             return;
         }
@@ -84,12 +85,11 @@ impl HoldRt {
     }
 
     /// The first set `asked` is dead to this worker (rule 7). A first set
-    /// in use that it knows it asks instead (rule 3): it is told it cannot
-    /// get the hold only if it knows none, and only once it has heard each
-    /// worker of the hold's scope in its view that it hears again since
-    /// its voter dropped its pin, as one of those may name the set in use.
-    /// Until then it waits, and [`refresh`](Self::refresh) decides again
-    /// once it has heard them.
+    /// in use that it knows it asks instead (rule 3). It is told it cannot
+    /// get the hold only if it knows none, and only once it has heard again
+    /// each worker of the hold's scope in its view, after a loss of state
+    /// or its voter's drop, as one of those may name the set in use; until
+    /// then it waits, and [`dead_heard`](Self::dead_heard) judges again.
     pub(super) fn tell_dead(
         &self,
         mesh: &Arc<Mesh>,
@@ -103,7 +103,6 @@ impl HoldRt {
             return;
         }
         if self.unheard(mesh) {
-            st.dead_unheard = Some((asked.to_vec(), outside));
             return;
         }
         let instead = st
@@ -115,6 +114,26 @@ impl HoldRt {
         st.first_sets = Some((asked.to_vec(), held.or(instead).unwrap_or_default()));
         st.dead_placed = outside && !self.desk.refuses(asked);
         self.changed.notify_waiters();
+    }
+
+    /// Judges again, as each change wakes the hold, a set dead to this
+    /// worker that it was not told of while it heard the others again. That
+    /// is the set it asks, which too many refused, and its own voter refused
+    /// too, or which it is no voter of and places again
+    /// ([`Self::tell_dead`]).
+    pub(super) fn dead_heard(&self, mesh: &Arc<Mesh>, st: &mut RtState) {
+        let Some(asked) = st.voters.clone() else {
+            return;
+        };
+        let first = st.moves.is_empty() && st.cand_voters == asked;
+        if !first || st.first_sets.is_some() || !st.dead(&asked) || self.unheard(mesh) {
+            return;
+        }
+        let placed = || self.placed(mesh, &[]).as_ref() == Some(&asked);
+        let outside = !asked.contains(&self.me) && placed();
+        if self.desk.refuses(&asked) || outside {
+            self.tell_dead(mesh, st, &asked, outside);
+        }
     }
 
     /// Counts voter `from`'s answer to a request for `asked`, that it is
@@ -144,10 +163,11 @@ impl HoldRt {
     }
 
     /// Drops the voter's first pin `pinned`, in a task, since the voter
-    /// stores first; then its worker hears the workers of the hold's scope
-    /// again, and its voter grants no first set until each in its view
-    /// answered; and its candidate uses what voter `from` named, as one
-    /// whose voter is not pinned does (docs/protocol.md, voter set, rule 7).
+    /// stores first. Its worker hears every worker again for the hold
+    /// before, so the voter, not pinned, grants no first set until each of
+    /// the hold's scope in its view answered; then its candidate uses what
+    /// voter `from` named, as one whose voter is not pinned does
+    /// (docs/protocol.md, voter set, rule 7).
     pub(super) fn drop_pin(
         &self,
         mesh: &Arc<Mesh>,
@@ -162,6 +182,10 @@ impl HoldRt {
         st.dropping = Some(pinned.clone());
         let mesh = mesh.clone();
         mesh.driver.clone().spawn(async move {
+            // Its worker hears every worker again for the hold before the
+            // pin goes, so its voter, once not pinned, grants no first set
+            // until each of the scope in its view answered (rule 7).
+            mesh.step_pins(Input::Hear(rt.object()));
             let dropped = rt.desk.drop_pin(&mesh.driver, &pinned).await;
             let ended = || rt.lock().dropping = None;
             match dropped {
@@ -174,10 +198,6 @@ impl HoldRt {
                 }
             }
             mesh.publish_meta();
-            // It hears the workers of the hold's scope again, and its voter
-            // grants no first set until each in its view answered (rule 7).
-            let scope = rt.scoped(&mesh).members().to_vec();
-            mesh.step_pins(crate::machines::pins::Input::Hear(scope));
             let mut st = rt.lock();
             st.dropping = None;
             // The candidate lets the dropped set go, whatever it takes next

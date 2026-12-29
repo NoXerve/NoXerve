@@ -64,8 +64,8 @@ pub(crate) enum Decision {
     /// made: the moves, from the first set of the hold to the pinned one.
     Moved(Vec<MoveCertificate>),
     /// The voter is not pinned, and the request named a set other than the
-    /// one placement over its base gives.
-    Disagree,
+    /// one placement over its base gives, which it names.
+    Disagree(Vec<WorkerId>),
     /// The state could not be stored: nothing changed, and the answer is
     /// `recovering`, which promises nothing.
     Failed(std::io::Error),
@@ -242,6 +242,15 @@ impl Desk {
         if !st.loaded {
             st.lost = true;
         }
+    }
+
+    /// Whether the voter dropped its first pin, as it is pinned to no set
+    /// and refused one, which only a pinned voter does. Its stored state says
+    /// so, so a start after a crash knows it as the drop did
+    /// (docs/protocol.md, voter set, rule 7).
+    pub(crate) fn dropped(&self) -> bool {
+        let st = self.lock();
+        st.pinned.is_none() && !st.refused.is_empty()
     }
 
     /// Whether the voter lost its state and has not recovered yet.
@@ -642,11 +651,16 @@ impl Desk {
     /// request again while it has no answer: a copy of one that still waits
     /// here is dropped, as its answer is on the way. One that came on
     /// another link is answered too: the first link may have closed, and the
-    /// first answer is lost with it. `agreed` is the set placement over this
-    /// worker's base gives, which a voter not pinned yet requires; `None`
-    /// while this worker catches up, when a voter not pinned yet cannot
-    /// vote ([`Decision::NotYet`]). `proves` says whether the request carries a valid
-    /// certificate, for a voter on the set it is given, that the moves it is
+    /// first answer is lost with it. `agreed` gives the set placement over
+    /// this worker's base gives, which a voter not pinned yet requires, or
+    /// `None` while it cannot vote ([`Decision::NotYet`]), as while its
+    /// worker catches up, or has not heard again a worker that may name a
+    /// set in use. It is told whether the voter is not pinned, for which
+    /// alone a worker not heard again keeps it from voting. The voter
+    /// reads it under its turn, so that a drop of its pin under way is
+    /// stored by then, and its worker hears the others again before
+    /// ([`Desk::drop_pin`]). `proves` says whether the request carries a
+    /// valid certificate, for a voter on the set it is given, that the moves it is
     /// given led to ([`HoldRequest::proves`]). `reaches` says whether this
     /// worker sees a path to it from a member: it votes for the successor of
     /// a handover only if it sees one
@@ -658,7 +672,7 @@ impl Desk {
         from: From,
         voters: &[WorkerId],
         request: &HoldRequest,
-        agreed: Option<&[WorkerId]>,
+        agreed: impl Fn(bool) -> Option<Vec<WorkerId>>,
         proves: impl FnOnce(&[WorkerId], &[MoveCertificate]) -> bool,
         reaches: impl Fn(WorkerId) -> bool,
     ) -> Decision {
@@ -678,7 +692,9 @@ impl Desk {
             request: request_id,
         };
         let _turn = self.turn.lock().await;
-        let decided = self.decide(from.0, voters, request, agreed, proves, reaches);
+        let unpinned = self.lock().pinned.is_none();
+        let agreed = unpinned.then(|| agreed(true)).flatten();
+        let decided = self.decide(from.0, voters, request, agreed.as_deref(), proves, reaches);
         let (vote, pin, pinned) = match decided {
             Decided::Vote(vote, pin, pinned) => (vote, pin, pinned),
             Decided::Now(decision) => return decision,
@@ -752,6 +768,14 @@ impl Desk {
             Some(p) => Some(p),
             None => Pins::first_granted(in_use.or(st.shown.as_deref()), || agreed).used(),
         };
+        // Not pinned, it never grants a set it refused or dropped, the set
+        // in use it stands on included (rule 7).
+        if st.pinned.is_none() && st.refuses(voters) {
+            return Decided::Now(match own {
+                Some(p) if p != voters => Decision::Voters(p.to_vec()),
+                _ => Decision::Disagree(agreed.to_vec()),
+            });
+        }
         match own {
             // A set that a move made is never named without its moves:
             // the candidate follows them, or has more of them and
@@ -770,16 +794,11 @@ impl Desk {
                 let bytes = self.bytes(&st, st.voter.durable(), st.pinned.clone(), &moving);
                 return Decided::Refuse(own, bytes);
             }
-            // A set placement does not give, or one the voter refused
-            // or dropped: the voter votes for none but the one it
-            // gives, and names none, since a set it computes is no pin.
-            None if agreed != voters || st.refuses(voters) => {
-                return Decided::Now(Decision::Disagree);
-            }
-            // The set in use that it stands on, but refused for good: it
-            // keeps its promise, and grants no other set either (rule 7).
-            Some(_) if st.pinned.is_none() && st.refuses(voters) => {
-                return Decided::Now(Decision::Disagree);
+            // A set placement does not give. The voter votes for none but
+            // the one it gives, and names none, since a set it computes is
+            // no pin.
+            None if agreed != voters => {
+                return Decided::Now(Decision::Disagree(agreed.to_vec()));
             }
             _ => {}
         }

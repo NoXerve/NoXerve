@@ -48,7 +48,9 @@ impl Replicas {
         if asks {
             self.keep(k, from, set, request.clone());
         }
-        let (catching_up, withheld) = mesh.pins(|p| (p.is_catching_up(), p.withholds(set)));
+        let object = pins::Object::Register(k.0.clone());
+        let withholds = |p: &Pins| p.withholds(set, &object);
+        let (catching_up, withheld) = mesh.pins(|p| (p.is_catching_up(), withholds(p)));
         if catching_up || (withheld && self.is_unpinned(k)) {
             let reply = self.stateless(&request, Answer::Recovering);
             if catching_up {

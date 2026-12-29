@@ -899,8 +899,11 @@ impl Replicas {
         from: WorkerId,
         pins: BTreeMap<pins::Place, pins::PinnedSet>,
     ) -> bool {
-        let others = mesh.pins(|p| p.unheard().iter().any(|w| *w != from));
+        // Another worker not heard again for the object may know a pin
+        // that this worker lost.
+        let others = |of: &Object| mesh.pins(|p| p.unheard_for(of).any(|w| w != from));
         let learned = |((object, key), pin): (pins::Place, pins::PinnedSet)| {
+            let others = others(&object);
             let Object::Register(name) = object else {
                 return None;
             };
@@ -2079,7 +2082,9 @@ impl Replicas {
         request: epoch::EpochRequest,
     ) -> Option<epoch::EpochReply> {
         let k = (name.to_string(), key.to_vec());
-        let unheard = || !mesh.pins(Pins::unheard).is_empty() && self.is_unpinned(&k);
+        let object = Object::Register(k.0.clone());
+        let unheard = || mesh.pins(|p| p.unheard_for(&object).next().is_some());
+        let unheard = || unheard() && self.is_unpinned(&k);
         if self.is_amnesic() || unheard() {
             return Some(EpochReplica::recovering(self.incarnation).handle(from, request));
         }

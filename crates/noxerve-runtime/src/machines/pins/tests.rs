@@ -3,6 +3,7 @@ use noxerve_replication::tree::Prefix;
 
 use super::*;
 
+mod hear;
 mod lists;
 mod push;
 
@@ -297,17 +298,22 @@ fn a_worker_that_lost_its_state_withholds_the_sets_of_those_it_has_not_heard() {
     again.restore_unheard(true, m.unheard());
     for mut m in [m, again] {
         assert_eq!(m.unheard(), [3, 4]);
-        assert!(m.withholds(&[1, 2, 3]) && m.withholds(&[1, 3]));
-        assert!(m.withholds(&[1, 2, 3, 4, 5]) && !m.withholds(&[1, 2, 3, 5, 6]));
-        assert!(!m.withholds(&[1, 2]) && !m.withholds(&[1]));
+        assert!(m.withholds(&[1, 2, 3], &register("r")) && m.withholds(&[1, 3], &register("r")));
+        assert!(
+            m.withholds(&[1, 2, 3, 4, 5], &register("r"))
+                && !m.withholds(&[1, 2, 3, 5, 6], &register("r"))
+        );
+        assert!(!m.withholds(&[1, 2], &register("r")) && !m.withholds(&[1], &register("r")));
         let mut out = Vec::new();
         m.step(Input::View(vec![1, 2, 3]), &mut out);
         assert_eq!(asks(&out), [3]);
         m.step(answer(3, &seen, true), &mut out);
-        assert!(m.withholds(&[1, 2, 3]));
+        assert!(m.withholds(&[1, 2, 3], &register("r")));
         m.step(Input::Took(3), &mut out);
         assert_eq!(out.last(), Some(&Output::Unheard(vec![4])));
-        assert!(!m.withholds(&[1, 2, 3]) && m.withholds(&[1, 2, 4]));
+        assert!(
+            !m.withholds(&[1, 2, 3], &register("r")) && m.withholds(&[1, 2, 4], &register("r"))
+        );
     }
 }
 
@@ -974,7 +980,10 @@ fn a_catch_up_withholds_the_keys_of_a_worker_that_lost_its_state_too() {
     assert_eq!(learned, Some(BTreeMap::new()), "{out:?}");
     m.step(Input::Stored, &mut out);
     assert_eq!(m.unheard(), [2, 4]);
-    assert!(m.withholds(&set), "the key's set is withheld");
+    assert!(
+        m.withholds(&set, &register("r")),
+        "the key's set is withheld"
+    );
     // Caught up itself, worker 2 answers in full: its pin is taken.
     out.clear();
     m.step(

@@ -100,9 +100,9 @@
 //! goodbye, and is waited for as one that is down.
 //!
 //! A hold's voter that dropped its first pin is in the place of a worker
-//! that lost its state: it pins nothing it would not pin with every pin in
-//! the group known. So its worker hears the workers of the hold's scope
-//! again, the same way ([`Input::Hear`]).
+//! that lost its state, for that hold alone. Its worker hears every worker
+//! of its universe again for the hold, the same way ([`Input::Hear`],
+//! [`unheard::Gates`]).
 //!
 //! **After a loss.** A worker that lost its state may have held a pin that
 //! only a worker that is down knows as well. So it keeps the workers it
@@ -131,12 +131,14 @@ pub(crate) use lists::{Asked, Loss, Ranges, loss_tree_of, ranges_of, tree_of};
 pub(crate) use named::{
     Digest, Digests, Key, Learned, List, NamedSet, Object, PinnedSet, Place, leaves_out,
 };
+use unheard::Gates;
 
 mod choice;
 mod listed;
 mod lists;
 mod named;
 mod reads;
+mod unheard;
 mod unsent;
 
 /// One input to the `pins` state machine.
@@ -194,10 +196,10 @@ pub(crate) enum Input {
     /// The driver stored the pins that this worker named
     /// ([`Output::Told`]).
     Took(WorkerId),
-    /// A voter of this worker dropped its first pin (docs/protocol.md,
-    /// voter set, rule 7): it hears these workers again, as one that lost
-    /// its state does once it has caught up.
-    Hear(Vec<WorkerId>),
+    /// The voter of this hold dropped its first pin (docs/protocol.md,
+    /// voter set, rule 7). The worker hears every worker of its universe
+    /// again for it, as one that lost its state does for every object.
+    Hear(Object),
     /// The question to `worker` was not sent: no link took it.
     Unsent(WorkerId),
     /// A relay that had no place for a stream of this worker has one now,
@@ -303,8 +305,8 @@ pub(crate) enum Output {
     /// pinned to. Store each key's replica, and each hold's voter set
     /// ([`Pins::hold_set`]), then give [`Input::Stored`].
     Learned(BTreeMap<Key, Learned>),
-    /// After the catch-up, worker `from`, not heard since this worker lost
-    /// its state, named these pins: store a replica for each key that has
+    /// After the catch-up, worker `from`, not heard again, named these
+    /// pins of the objects it gates. Store a replica for each key that has
     /// none, then give [`Input::Took`].
     Told {
         /// Who named them.
@@ -411,8 +413,11 @@ pub(crate) struct Pins {
     /// Another worker that lost its state was asked, which this one does not
     /// wait for: nobody may leave a pin out for it.
     all: bool,
-    /// The workers it has not heard since it lost its state.
-    unheard: BTreeSet<WorkerId>,
+    /// The workers it has not heard again, with the objects each gates.
+    unheard: BTreeMap<WorkerId, Gates>,
+    /// The holds whose voters dropped their first pins, for which each
+    /// worker seen later is not heard either.
+    hearing: BTreeSet<Object>,
     /// The losses it heard of as it ran: no answer from before one counts.
     losses: BTreeMap<WorkerId, Incarnation>,
     /// The losses recorded, as a digest tree: those of the start before and
@@ -474,7 +479,8 @@ impl Pins {
             lost: false,
             declares: false,
             all: false,
-            unheard: BTreeSet::new(),
+            unheard: BTreeMap::new(),
+            hearing: BTreeSet::new(),
             losses: BTreeMap::new(),
             losses_tree: loss_tree_of([]),
             answers: BTreeMap::new(),
@@ -529,7 +535,8 @@ impl Pins {
         declares: bool,
         unheard: impl IntoIterator<Item = WorkerId>,
     ) {
-        self.unheard.extend(unheard);
+        self.unheard
+            .extend(unheard.into_iter().map(|w| (w, Gates::Every)));
         self.declares = declares;
     }
 
@@ -589,7 +596,8 @@ impl Pins {
     /// once this worker caught up.
     fn ask_unheard(&self, workers: &BTreeSet<WorkerId>, out: &mut Vec<Output>) {
         if self.catch_up.is_none() && self.declares {
-            self.ask_each(self.unheard.intersection(workers), out);
+            let unheard = workers.iter().filter(|w| self.unheard.contains_key(w));
+            self.ask_each(unheard, out);
         }
     }
 
@@ -648,7 +656,7 @@ impl Pins {
     /// Whether this worker waits for an answer of `worker`.
     fn waits_for(&self, worker: WorkerId) -> bool {
         match &self.catch_up {
-            None => self.unheard.contains(&worker),
+            None => self.unheard.contains_key(&worker),
             Some(c) if c.learned => false,
             Some(c) => c.pending.as_ref().is_some_and(|p| p.contains(&worker)),
         }
@@ -678,10 +686,10 @@ impl Pins {
             for (name, set) in holds {
                 self.name_hold(&name, from, set, out);
             }
-            out.push(Output::Told {
-                from,
-                pins: answer.pins,
-            });
+            // Of a worker heard again for some holds, it takes theirs.
+            let mut pins = answer.pins;
+            pins.retain(|(of, _), _| self.takes_from(from, of));
+            out.push(Output::Told { from, pins });
             return;
         };
         if let Some(pending) = c.pending.as_mut() {
@@ -737,7 +745,8 @@ impl Pins {
         c.learned = true;
         if self.lost && self.declares {
             let others = self.universe.iter().copied().filter(|w| *w != self.me);
-            self.unheard = others.filter(|w| !self.heard.contains_key(w)).collect();
+            let unheard = others.filter(|w| !self.heard.contains_key(w));
+            self.unheard = unheard.map(|w| (w, Gates::Every)).collect();
         }
         let Some(c) = self.catch_up.as_ref() else {
             return;
@@ -747,7 +756,7 @@ impl Pins {
             .iter()
             .filter_map(|(k, named)| {
                 let held = named.iter().any(|(_, p)| p.holds(self.me));
-                let lost = self.lost && (held || !self.unheard.is_empty());
+                let lost = self.lost && (held || !self.unheard().is_empty());
                 Some((k.clone(), Learned::new(self.set_of(named)?, named, lost)))
             })
             .collect();
@@ -789,18 +798,9 @@ impl Machine for Pins {
                 self.pushes.insert(asker, (start, lost));
                 self.push(out);
             }
-            Input::Hear(workers) => {
-                let me = self.me;
-                let new: BTreeSet<WorkerId> = (workers.into_iter())
-                    .filter(|&w| w != me && self.unheard.insert(w))
-                    .collect();
-                if !new.is_empty() {
-                    out.push(Output::Unheard(self.unheard()));
-                    self.ask_unheard(&new, out);
-                }
-            }
+            Input::Hear(object) => self.hear(&object, out),
             Input::Took(worker) => {
-                if self.unheard.remove(&worker) {
+                if self.unheard.remove(&worker).is_some() {
                     out.push(Output::Unheard(self.unheard()));
                 }
             }

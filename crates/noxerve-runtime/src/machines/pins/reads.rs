@@ -69,17 +69,6 @@ impl Pins {
         self.named.get(name).map_or(&[], Vec::as_slice)
     }
 
-    /// Whether this worker has not heard one of `workers` since it lost its
-    /// state, or since a voter of its own dropped its pin.
-    pub(crate) fn has_unheard(&self, workers: impl IntoIterator<Item = WorkerId>) -> bool {
-        workers.into_iter().any(|w| self.unheard.contains(&w))
-    }
-
-    /// The workers this one has not heard since it lost its state, sorted.
-    pub(crate) fn unheard(&self) -> Vec<WorkerId> {
-        self.unheard.iter().copied().collect()
-    }
-
     /// The askers this worker still owes a whole answer: a question came
     /// from each, and its whole answer is not posted, nor its last link
     /// closed. A leave says goodbye only once it owes none.
@@ -123,14 +112,6 @@ impl Pins {
         let waiting = self.catch_up.as_ref().map(|c| &c.cannot);
         let waits = |w: &&WorkerId| waiting.is_some_and(|c| c.contains(*w));
         self.awaited().iter().filter(waits).copied().collect()
-    }
-
-    /// Whether this worker, which holds no pin of an object, may have held
-    /// one to `set` before it lost its state: with it, those of `set` that
-    /// it has not heard since make a quorum.
-    pub(crate) fn withholds(&self, set: &[WorkerId]) -> bool {
-        let unheard = set.iter().filter(|w| self.unheard.contains(w));
-        unheard.count() >= (set.len() / 2).max(1)
     }
 
     /// The workers a first set is placed among: the universe and `with`,

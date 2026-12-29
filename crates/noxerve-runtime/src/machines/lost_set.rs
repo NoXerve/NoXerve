@@ -587,7 +587,7 @@ impl World {
                 n.pins_mut().step(Input::Seen(set.clone()), &mut Vec::new());
             }
             let agreed = rules.takes_any || placed(rank, &n.pins.base(&set)) == set;
-            if !n.pins.is_settled() || n.pins.withholds(&set) || !agreed {
+            if !n.pins.is_settled() || n.pins.withholds(&set, &object()) || !agreed {
                 return;
             }
             n.copy.set.clone_from(&set);

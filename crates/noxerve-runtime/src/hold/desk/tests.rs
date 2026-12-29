@@ -36,6 +36,7 @@ async fn vote_on(
     agreed: Option<&[WorkerId]>,
 ) -> Decision {
     let proves = |_: &[WorkerId], _: &[MoveCertificate]| false;
+    let agreed = |_| agreed.map(<[WorkerId]>::to_vec);
     (desk.vote(&os(), from, voters, request, agreed, proves, |_| true)).await
 }
 
@@ -592,7 +593,7 @@ async fn an_unpinned_voter_votes_only_for_the_set_placement_gives() {
     let desk = Desk::new(7, Some(Arc::new(Kept::default())), None);
     let agreed = [5, 7, 9];
     let d = vote(&desk, 10, &[7], &grant(1, 1), Some(&agreed)).await;
-    assert!(matches!(d, Decision::Disagree), "{d:?}");
+    assert!(matches!(d, Decision::Disagree(_)), "{d:?}");
     assert_eq!(desk.pinned(), None);
     let d = vote(&desk, 10, &agreed, &grant(1, 1), Some(&agreed)).await;
     assert!(
@@ -735,4 +736,51 @@ fn a_short_record_takes_the_next_epoch() {
     let bytes = wire::to_cbor(&again);
     let back: Stored = wire::from_cbor(&bytes).unwrap();
     assert_eq!(back.durable(), voter.durable());
+}
+
+/// A request that comes while the drop of the voter's pin is stored is
+/// decided in its turn, after the drop. What the voter's worker heard, and
+/// placement, are read then, as of a voter not pinned, which is kept from
+/// voting while its worker hears the others again, so it answers nothing yet.
+/// Read before, as of the pinned voter, they would give the set asked,
+/// which the voter would grant once not pinned (voter set, rule 7).
+#[tokio::test(flavor = "current_thread")]
+async fn a_request_that_comes_during_a_drop_is_decided_after_it() {
+    let (store, entered, go) = hook(false);
+    let pinned = Some(vec![7, 8, 9]);
+    let loaded = Loaded {
+        pinned,
+        ..Loaded::default()
+    };
+    let desk = Arc::new(Desk::new(7, Some(store.clone()), Some(loaded)));
+    let dropped = tokio::spawn({
+        let desk = desk.clone();
+        async move { desk.drop_pin(&os(), &[7, 8, 9]).await.unwrap() }
+    });
+    while entered.try_recv().is_err() {
+        tokio::task::yield_now().await;
+    }
+    // Not pinned, the worker hearing the others again keeps the voter from
+    // voting; pinned, nothing does.
+    let asked = vec![5, 7, 9];
+    let request = tokio::spawn({
+        let (desk, asked) = (desk.clone(), asked.clone());
+        async move {
+            let proves = |_: &[WorkerId], _: &[MoveCertificate]| false;
+            let agreed = |unpinned: bool| (!unpinned).then(|| asked.clone());
+            let request = grant(1, 9);
+            (desk.vote(&os(), (10, 1), &asked, &request, agreed, proves, |_| true)).await
+        }
+    });
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    // The drop's write goes, and a grant's would, so that a voter that
+    // grants answers rather than waits.
+    go.send(()).unwrap();
+    go.send(()).unwrap();
+    assert!(dropped.await.unwrap());
+    let d = request.await.unwrap();
+    assert!(matches!(d, Decision::NotYet), "{d:?}");
+    assert_eq!(desk.pinned(), None);
 }
