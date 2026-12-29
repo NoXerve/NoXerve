@@ -38,6 +38,8 @@
 
 use std::collections::BTreeMap;
 
+use noxerve_machine::mix;
+
 use crate::rank::Scorer;
 use crate::{GroupSalt, View, WorkerId};
 
@@ -253,12 +255,4 @@ fn kids(p: usize, first: usize, inner: usize, n: usize) -> impl Iterator<Item = 
     (0..count)
         .map(move |turn| below + turn * size)
         .take_while(move |q| *q < n)
-}
-
-/// One step of SplitMix64: spreads the bits of `x`.
-fn mix(x: u64) -> u64 {
-    let x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    let x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    let x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
 }

@@ -1913,6 +1913,7 @@ dependencies = [
  "curve25519-dalek 4.1.3",
  "frost-core",
  "frost-ed25519",
+ "noxerve-machine",
  "proptest",
  "prost",
  "rand_chacha",
@@ -1928,6 +1929,7 @@ name = "noxerve-datatype"
 version = "0.1.0-dev"
 dependencies = [
  "ciborium",
+ "noxerve-machine",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -1969,6 +1971,7 @@ name = "noxerve-example-local"
 version = "0.1.0-dev"
 dependencies = [
  "clap",
+ "noxerve-machine",
  "noxerve-runtime",
  "tokio",
 ]
@@ -1987,6 +1990,7 @@ name = "noxerve-layout"
 version = "0.1.0-dev"
 dependencies = [
  "blake3",
+ "noxerve-machine",
 ]
 
 [[package]]
@@ -2015,8 +2019,9 @@ dependencies = [
  "async-trait",
  "blake3",
  "bytes",
- "ed25519-dalek",
  "futures-util",
+ "noxerve-credential",
+ "noxerve-machine",
  "pem",
  "quinn",
  "rcgen",
@@ -2041,6 +2046,7 @@ dependencies = [
  "noxerve-credential",
  "noxerve-datatype",
  "noxerve-layout",
+ "noxerve-machine",
  "noxerve-version",
  "proptest",
  "rand_chacha",
@@ -2062,6 +2068,7 @@ name = "noxerve-placement"
 version = "0.1.0-dev"
 dependencies = [
  "blake3",
+ "noxerve-machine",
  "proptest",
  "serde_json",
 ]
@@ -2127,6 +2134,7 @@ name = "noxerve-sim"
 version = "0.1.0-dev"
 dependencies = [
  "clap",
+ "noxerve-machine",
  "noxerve-membership",
  "noxerve-placement",
 ]
