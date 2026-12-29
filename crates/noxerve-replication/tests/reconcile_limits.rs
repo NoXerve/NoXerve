@@ -234,7 +234,7 @@ fn a_gift_after_a_fragmented_answer_carries_few_checks() {
     let gifts: Vec<_> = out
         .iter()
         .filter_map(|o| match o {
-            Output::Send(1, m @ Message::Give(items, _, checks)) => Some((m, items, checks)),
+            Output::Send(1, m @ Message::Give(items, checks)) => Some((m, items, checks)),
             _ => None,
         })
         .collect();

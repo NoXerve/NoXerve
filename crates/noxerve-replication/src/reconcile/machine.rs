@@ -600,14 +600,13 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
                 }
             }
             Message::Answer(replies) => self.take_answer(from, replies, changed, out),
-            Message::Give(items, rest, checks) => {
+            Message::Give(items, checks) => {
                 self.take(items, changed);
                 // A range whose items are not what the sender holds, now
                 // that this copy took them, holds items of equal rank that
-                // differ; and where the sender holds more, it is to be
-                // asked. Both are comparisons that wait, as others do.
-                // Not with a worker outside the view, which can't be compared
-                // with.
+                // differ, and is compared in a comparison that waits, as
+                // others do. Not with a worker outside the view, which
+                // can't be compared with.
                 if !self.view.contains(&from) {
                     return;
                 }
@@ -615,9 +614,6 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
                     if self.check_range(&range, &BTreeSet::new()) != theirs {
                         self.wait(from, range, true);
                     }
-                }
-                if let Some(rest) = rest {
-                    self.wait(from, rest, true);
                 }
             }
         }

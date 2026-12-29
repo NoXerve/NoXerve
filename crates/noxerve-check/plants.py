@@ -582,6 +582,8 @@ BUILDS_DEPTH = "cargo test --locked -p noxerve-runtime --lib --no-run || exit 3;
 CHECKS = {
     "refutation-as-news": SIM.format("accusers that keep up and hold the refutation"),
     "every-raise-ahead": SIM.format("dropped by all, slowest"),
+    "tells-the-other-to-ask": FAILS + "-p noxerve-replication --test laws "
+    "reconcile::what_a_gift_cannot_hold_crosses_once -- --exact",
     "no-questions": FAILS + "-p noxerve-membership --test laws "
     "an_accuser_learns_every_refutation_within_its_next_probes -- --exact",
     "longer-window": FAILS + "-p noxerve-membership --test laws "

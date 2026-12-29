@@ -1822,8 +1822,8 @@ The reference implementation uses the counts of section 7.7, and keeps 16 reques
 Each message has exactly one encoding, the deterministic encoding of RFC 8949, section 4.2.1, and a worker closes the link on which bytes arrive that are not the deterministic encoding of the message they decode to:
 
 - every integer, length and tag in its shortest form, and every length definite;
-- the keys of each map in the order of their encodings, compared byte by byte: for the text keys used here, shorter keys first, then by their bytes. The fields of a comparison are `range`, `digest`, `doubts`; of a question, `claim`, `cover`, `range`; of a reply, `holds`, `range`, `covers`; of a gift, `rest`, `checks`, `entries`; and of a record of the member list, `id`, `addr`, `meta`, `status`, `incarnation`, with the keys of `meta` in the same order;
-- a field that is empty, false or none is absent: `doubts`, `cover`, `rest`, `checks`;
+- the keys of each map in the order of their encodings, compared byte by byte: for the text keys used here, shorter keys first, then by their bytes. The fields of a comparison are `range`, `digest`, `doubts`; of a question, `claim`, `cover`, `range`; of a reply, `holds`, `range`, `covers`; of a gift, `checks`, `entries`; and of a record of the member list, `id`, `addr`, `meta`, `status`, `incarnation`, with the keys of `meta` in the same order;
+- a field that is empty or false is absent: `doubts`, `cover`, `checks`;
 - a name and a rank are unsigned integers; a rank above 2⁶⁴ − 1 is a bignum (tag 2) whose byte string has no leading zero byte;
 - a range is an array of its two bounds, each a name or null; a digest is one byte string of 32 bytes: the count, the length and the hash, each big-endian, in 8, 8 and 16 bytes;
 - a variant is a map of one key, its name in kebab case, to its fields, except one without fields, which is its name as text.

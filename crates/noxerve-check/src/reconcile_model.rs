@@ -296,9 +296,9 @@ impl ReconcileModel {
                 }
                 Message::Question(asks)
             }
-            Message::Give(mut items, rest, checks) => {
+            Message::Give(mut items, checks) => {
                 keep(&mut items);
-                Message::Give(items, rest, checks)
+                Message::Give(items, checks)
             }
             Message::Answer(mut replies) => {
                 for r in &mut replies {
