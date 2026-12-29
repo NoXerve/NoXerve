@@ -79,6 +79,10 @@ pub(crate) struct Effects {
     /// Told each time a worker's `effect-wait` is kept (tests only).
     #[cfg(test)]
     pub(crate) asked: Notify,
+    /// Told each time the end of a run sends an `effect-done` to a worker
+    /// whose wait was kept (tests only).
+    #[cfg(test)]
+    pub(crate) told: Notify,
 }
 
 #[cfg(test)]
@@ -246,6 +250,8 @@ impl Drop for Running {
                     claim: wire_claim(self.claim),
                 }),
             );
+            #[cfg(test)]
+            self.mesh.effects.told.notify_waiters();
         }
         self.mesh.effects.done.notify_waiters();
     }
