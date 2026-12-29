@@ -295,7 +295,7 @@ jobs:
     needs: pick
     if: ${{ !cancelled() && needs.pick.result != 'failure' && (!inputs.only || contains(fromJSON(needs.pick.outputs.jobs), 'msrv')) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - name: Read rust-version
