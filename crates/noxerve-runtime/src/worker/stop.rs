@@ -51,11 +51,13 @@ impl Worker {
     ///
     /// By then the worker listens nowhere. Every address it listened on is
     /// free, so the program may listen there again, and start the worker
-    /// again on the same port. From the moment the worker leaves, it ends
-    /// each new link at once, so a dial to it fails at once. Once this
-    /// returns, a dial finds nobody there. On a Unix socket it fails at
-    /// once, and on QUIC, which reads no refusal of the operating system,
-    /// it ends at the dialer's handshake deadline.
+    /// again on the same port. A dial to the worker follows one rule.
+    /// While the worker leaves and releases its listeners, the dial is
+    /// refused at once. Once the worker is gone, nobody answers on QUIC,
+    /// which reads no refusal of the operating system, so the dial ends at
+    /// the dialer's own deadline, or earlier on membership's verdict that
+    /// the worker left, which ends a member's dial for it. On a Unix
+    /// socket it fails at once.
     ///
     /// Nothing else ends a worker while its async runtime runs: one whose
     /// handles are all dropped still serves its group, and starting it

@@ -205,7 +205,7 @@ impl Mesh {
 
     /// Ends once membership declares `member` dead or gone; never for a
     /// peer that is no member.
-    async fn verdict_on(&self, member: Option<WorkerId>) {
+    pub(super) async fn verdict_on(&self, member: Option<WorkerId>) {
         let Some(id) = member else {
             return std::future::pending().await;
         };

@@ -603,7 +603,7 @@ impl Mesh {
     /// A link to worker `id` of this service: the pooled one, a direct
     /// one, or one through relays when no direct link can be opened. Fails
     /// at once for a worker that membership declared dead or gone: nobody
-    /// is asked for a way to it.
+    /// is asked for a way to it. A dial under way ends once it does.
     pub(crate) async fn member_link(self: &Arc<Self>, id: WorkerId) -> Result<Arc<Link>, Failure> {
         if let Some(link) = self.pool.lock().expect("pool lock").open(id) {
             return Ok(link);
@@ -839,7 +839,7 @@ impl Mesh {
             })
             .flatten();
         let addr = addr.ok_or_else(|| not_now(not_in_view(id)))?;
-        let link = self.reach(&addr).await?;
+        let link = self.reach(&addr, Some(id)).await?;
         if link.worker != id {
             return Err(not_now(Failure::new(
                 FailureKind::Unavailable,
