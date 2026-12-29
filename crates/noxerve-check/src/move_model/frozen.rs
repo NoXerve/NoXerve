@@ -70,7 +70,6 @@ impl MoveModel {
             to,
             node.candidate.moves().to_vec(),
             RESEND,
-            ATTEMPT,
         );
         node.own.mover = Some(mover);
         self.own_outputs(w, c, out);
@@ -107,7 +106,7 @@ impl MoveModel {
 
     /// Carries out what candidate `c`'s own mover asked for, and what its
     /// end says.
-    fn own_outputs(&self, w: &mut World, c: usize, out: Vec<(WorkerId, MoveRequest)>) {
+    pub(super) fn own_outputs(&self, w: &mut World, c: usize, out: Vec<(WorkerId, MoveRequest)>) {
         let id = self.candidates[c];
         for (to, r) in out {
             w.net.insert(Envelope {

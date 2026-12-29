@@ -216,6 +216,27 @@ impl MoveModel {
     /// closed.
     pub(super) fn lost(&self, w: &mut World, e: &Envelope) {
         self.closed(w, e.from, e.to);
+        self.movers_hear(w, |at| at == e.from, e.to);
+        self.movers_hear(w, |at| at == e.to, e.from);
+    }
+
+    /// The movers at the workers that `at` picks hear that `worker` may
+    /// answer no more, as their links to it closed, and each tells its
+    /// mover so.
+    fn movers_hear(&self, w: &mut World, at: impl Fn(WorkerId) -> bool, worker: WorkerId) {
+        for i in 0..self.movers.len() {
+            if let Some(mover) = w.movers[i].mover.as_mut().filter(|_| at(self.movers[i].0)) {
+                mover.lost(worker);
+                self.mover_outputs(w, i, Vec::new());
+            }
+        }
+        for c in 0..self.candidates.len() {
+            let own = w.candidates[c].own.mover.as_mut();
+            if let Some(mover) = own.filter(|_| at(self.candidates[c])) {
+                mover.lost(worker);
+                self.own_outputs(w, c, Vec::new());
+            }
+        }
     }
 
     /// The link between `a` and `b` closed, if one is a candidate and the
@@ -251,6 +272,7 @@ impl MoveModel {
             let out = w.candidates[c].candidate.link_closed(id);
             self.outputs(w, c, out);
         }
+        self.movers_hear(w, |_| true, id);
         self.refuse_kept(w);
     }
 

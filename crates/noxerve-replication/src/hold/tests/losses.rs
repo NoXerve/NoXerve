@@ -77,7 +77,9 @@ fn a_voter_outside_the_set_reads_the_set_it_moves_to() {
 
 /// F7. Both workers that join the set lost their state and have not
 /// recovered: the old set is not frozen for a new one that cannot vote. The
-/// hold goes on meanwhile, and giving the move up leaves nothing behind.
+/// hold goes on meanwhile, the move waits however long that takes, and
+/// giving it up once a link to a voter of the new set closes leaves nothing
+/// behind.
 #[test]
 fn a_move_waits_for_the_new_set_before_it_freezes_the_old_one() {
     let mut w = Moves::new(&[1, 2, 3], &[1], &[1]);
@@ -85,7 +87,7 @@ fn a_move_waits_for_the_new_set_before_it_freezes_the_old_one() {
     let held = w.cands[&1].holding().expect("1 holds");
     let before = w.voters.clone();
     let (mut m, mut out) = w.mover(ballot(1, 1), &[1], &[1, 2, 3]);
-    while m.outcome().is_none() {
+    for _ in 0..40 {
         w.deliver(&mut m, std::mem::take(&mut out), |to, _| to == 1);
         w.events.clear();
         let confirm = w.cands.get_mut(&1).unwrap().confirm();
@@ -93,7 +95,9 @@ fn a_move_waits_for_the_new_set_before_it_freezes_the_old_one() {
         let confirmed = |e: &HoldEvent| matches!(e, HoldEvent::Confirmed { .. });
         assert!(w.events.iter().any(|(_, e)| confirmed(e)));
         out = m.tick();
+        assert_eq!(m.outcome(), None, "a move ends by no count of rounds");
     }
+    m.lost(2);
     assert_eq!(m.outcome(), Some(MoveOutcome::GaveUp));
     assert_eq!(w.cands[&1].holding(), Some(held));
     assert_eq!(w.voters[&1].0.moving(), before[&1].0.moving());

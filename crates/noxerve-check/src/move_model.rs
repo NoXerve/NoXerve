@@ -129,9 +129,8 @@ static NOTHING: MoveDurable = MoveDurable {
 /// The member that takes the holders' effects.
 pub const SINK: WorkerId = 0;
 
-/// Rounds a mover resends its requests after, and gives up after.
+/// Rounds a mover resends its requests after.
 const RESEND: u64 = 1;
-const ATTEMPT: u64 = 4;
 
 /// A message in flight.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -629,7 +628,6 @@ impl MoveModel {
             to.clone(),
             Vec::new(),
             RESEND,
-            ATTEMPT,
         );
         node.mover = Some(mover);
         if later {

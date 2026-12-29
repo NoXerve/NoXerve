@@ -877,10 +877,6 @@ const MOVE_RESEND: u64 = 2;
 /// that have not answered.
 const RECOVERY_RESEND: u64 = 3;
 
-/// Rounds of the hold a move runs before its mover gives it up; it moves
-/// again, under a larger ballot, after its rank's wait.
-const MOVE_ATTEMPT: u64 = 20;
-
 /// Signs a voter's answers with the worker's peer key.
 pub(crate) struct PeerSigner<'a>(pub(crate) &'a PeerKey);
 
@@ -3163,7 +3159,6 @@ impl HoldRt {
             to,
             st.moves.clone(),
             MOVE_RESEND,
-            MOVE_ATTEMPT,
         );
         st.mover = Some(mover);
         self.send_moves(mesh, out);

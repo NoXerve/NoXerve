@@ -37,14 +37,17 @@ pub enum MoveOutcome {
         /// That ballot.
         promised: Ballot,
     },
-    /// No quorum answered in the attempt's rounds.
+    /// It cannot end otherwise. A voter of either set may answer no more,
+    /// as a link to it closed or membership took it for dead or gone
+    /// ([`Mover::lost`]), or no voter sealed a move and there is no other
+    /// set to move to.
     GaveUp,
 }
 
 /// One move of a hold's voter set, as its mover runs it: the look at the
 /// new set, the freeze and seal on the old set, then the install on the new
-/// one. Its only notion
-/// of time is its own rounds ([`Mover::tick`]).
+/// one. It resends what is unanswered on its own rounds ([`Mover::tick`]),
+/// and ends on answers and on the loss of a voter, never by its age.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Mover {
     instance: Instance,
@@ -66,17 +69,14 @@ pub struct Mover {
     lives: BTreeMap<WorkerId, Incarnation>,
     /// The moves into `from`, then the new one once sealed.
     chain: Vec<MoveCertificate>,
-    age: u64,
     quiet: u64,
     resend: u64,
-    attempt: u64,
 }
 
 impl Mover {
     /// Starts a move of `from` to `to` under `ballot`, after the moves
     /// `chain` that brought the hold to `from`. Unanswered requests go out
-    /// again every `resend` rounds; the move is given up after `attempt`
-    /// rounds without an end.
+    /// again every `resend` rounds.
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         instance: Instance,
@@ -87,7 +87,6 @@ impl Mover {
         to: Vec<WorkerId>,
         chain: Vec<MoveCertificate>,
         resend: u64,
-        attempt: u64,
     ) -> (Self, Vec<(WorkerId, MoveRequest)>) {
         let mut m = Self {
             instance,
@@ -104,10 +103,8 @@ impl Mover {
             fencing: Fencing::default(),
             lives: BTreeMap::new(),
             chain,
-            age: 0,
             quiet: 0,
             resend: resend.max(1),
-            attempt: attempt.max(1),
         };
         let out = m.send();
         (m, out)
@@ -369,18 +366,23 @@ impl Mover {
         self.send()
     }
 
-    /// One round of the mover's own: resends what is unanswered, and
-    /// gives the move up after its attempt's rounds.
+    /// Voter `voter` may answer this move no more, as a link to it closed
+    /// or membership took it for dead or gone. A move that has not ended and
+    /// that `voter` is a voter of, in either set, is given up, as what it
+    /// sent or answered may be lost with the link.
+    pub fn lost(&mut self, voter: WorkerId) {
+        let of = self.from.contains(&voter) || self.to.contains(&voter);
+        if of && self.outcome().is_none() {
+            self.stage = Stage::GaveUp;
+        }
+    }
+
+    /// One round of the mover's own: resends what is unanswered.
     pub fn tick(&mut self) -> Vec<(WorkerId, MoveRequest)> {
         if self.outcome().is_some() {
             return Vec::new();
         }
-        self.age += 1;
         self.quiet += 1;
-        if self.age >= self.attempt {
-            self.stage = Stage::GaveUp;
-            return Vec::new();
-        }
         if self.quiet >= self.resend {
             return self.send();
         }

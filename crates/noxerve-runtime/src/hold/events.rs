@@ -24,6 +24,7 @@ impl HoldRt {
                 self.answer_waiting(mesh);
                 let mut st = self.lock();
                 st.unranked.remove(&id);
+                self.move_lost(mesh, &mut st, id);
                 self.tell_reach(mesh, &mut st);
             }
             MemberEvent::Reach => self.tell_reach(mesh, &mut self.lock()),
@@ -42,9 +43,22 @@ impl HoldRt {
     /// one of the candidate's that waited at the voter on the other end.
     pub(crate) fn link_closed(&self, mesh: &Arc<Mesh>, worker: WorkerId, link: u64) {
         self.desk.link_closed((worker, link));
-        self.lock().told.forget(worker);
+        {
+            let mut st = self.lock();
+            st.told.forget(worker);
+            self.move_lost(mesh, &mut st, worker);
+        }
         self.answer_waiting(mesh);
         self.step(mesh, |c| c.link_closed(worker));
+    }
+
+    /// `worker` may answer this worker's move no more. A move it is a voter
+    /// of ends, and this worker moves again after its wait.
+    fn move_lost(&self, mesh: &Arc<Mesh>, st: &mut RtState, worker: WorkerId) {
+        if let Some(mover) = st.mover.as_mut() {
+            mover.lost(worker);
+            self.after_move(mesh, st);
+        }
     }
 
     /// Sends the answers to waiting pre-votes that are due now.
