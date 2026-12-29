@@ -9,10 +9,11 @@
 //! signed directly, and every checker checks it the same way.
 
 use std::cell::RefCell;
-use std::ops::Range;
 
 use biscuit_auth::builder::Algorithm;
+use biscuit_auth::format::schema;
 use biscuit_auth::{PrivateKey, PublicKey, UnverifiedBiscuit};
+use prost::Message;
 
 use crate::check::MAX_CREDENTIAL_SIZE;
 use crate::{Claims, Credential, Error, key_id};
@@ -40,7 +41,6 @@ const V1_PREFIX: &[u8] = b"\0BLOCK\0\0VERSION\0";
 pub struct UnsignedCredential {
     issuer: [u8; 32],
     token: Vec<u8>,
-    signature_at: usize,
     message: Vec<u8>,
 }
 
@@ -134,8 +134,10 @@ impl UnsignedCredential {
     /// The credential, with the issuer's signature of [`Self::message`]. It
     /// refuses a signature that does not verify under the issuer key.
     pub fn complete(&self, signature: &[u8; 64]) -> Result<Credential, Error> {
-        let mut bytes = self.token.clone();
-        bytes[self.signature_at..self.signature_at + 64].copy_from_slice(signature);
+        let mut token = schema::Biscuit::decode(self.token.as_slice())
+            .map_err(|e| Error::Format(e.to_string()))?;
+        token.authority.signature = signature.to_vec();
+        let bytes = token.encode_to_vec();
         let credential = Credential::from_bytes(&bytes)?;
         let public = PublicKey::from_bytes(&self.issuer, Algorithm::Ed25519)
             .map_err(|e| Error::Format(e.to_string()))?;
@@ -166,37 +168,40 @@ impl UnsignedCredential {
         if token.len() > MAX_CREDENTIAL_SIZE {
             return Err(malformed("too large"));
         }
-        let top = fields(&token).ok_or_else(|| malformed("not a token"))?;
-        let one = |n: u32| {
-            let mut found = top.iter().filter(|f| f.number == n);
-            match (found.next(), found.next()) {
-                (Some(f), None) => Ok(f.clone()),
-                _ => Err(malformed("the token's fields")),
-            }
-        };
-        if top.iter().any(|f| f.number == 3) {
+        // The token as the token library writes it, and no other encoding
+        // of it, so that the file's bytes are the ones the issuer's key
+        // holders are asked to sign for.
+        let proto = crate::blocks::canonical(&token)
+            .ok_or_else(|| malformed("not a token in the token library's encoding"))?;
+        if !proto.blocks.is_empty() {
             return Err(malformed("an unsigned credential has one block"));
         }
-        let root = one(1)?;
-        if root.wire != 0 || root.varint != u64::from(key_id(&issuer)) {
+        if proto.root_key_id != Some(key_id(&issuer)) {
             return Err(malformed("the root key id does not name the issuer"));
         }
-        let authority = one(2)?;
-        let block = Block::read(&token, authority.value.clone())
-            .ok_or_else(|| malformed("the authority block"))?;
-        if token[block.signature.clone()] != [0; 64] {
+        let authority = &proto.authority;
+        // An external signature would make it a third-party block, not an
+        // authority block.
+        if authority.external_signature.is_some()
+            || authority.signature.len() != 64
+            || authority.next_key.key.len() != 32
+        {
+            return Err(malformed("the authority block"));
+        }
+        if authority.signature != [0; 64] {
             return Err(malformed("the authority block is signed already"));
         }
-        let message = block
-            .payload(&token)
-            .ok_or_else(|| malformed("the signature version"))?;
+        let message = payload(authority).ok_or_else(|| malformed("the signature version"))?;
         let unsigned = UnsignedCredential {
             issuer,
-            signature_at: block.signature.start,
             token,
             message,
         };
         unsigned.source()?;
+        let plain = crate::blocks::read(&unsigned.token).is_some_and(|b| b[0].unplain().is_none());
+        if !plain {
+            return Err(malformed("a string with a control character or a quote"));
+        }
         Ok(unsigned)
     }
 
@@ -229,23 +234,33 @@ impl UnsignedCredential {
         if algorithm != [0; 4] || version > 1 || block.len() > MAX_CREDENTIAL_SIZE {
             return Err(not());
         }
-        // A token around the block, with no signature and a zero next
-        // secret: enough to read the block's Datalog.
-        let public_key = [field_varint(1, 0), field_bytes(2, next_key)].concat();
-        let mut signed = [
-            field_bytes(1, block),
-            field_bytes(2, &public_key),
-            field_bytes(3, &[0; 64]),
-        ]
-        .concat();
-        if version != 0 {
-            signed.extend(field_varint(5, u64::from(version)));
+        // The Datalog printed for a signer writes strings as they are, so a
+        // string with a control character or a quote could read as more of
+        // the block than it is.
+        let strings = crate::blocks::strings_of(block).ok_or_else(not)?;
+        if !strings.iter().all(|s| crate::blocks::plain(s)) {
+            return Err(not());
         }
-        let token = [
-            field_bytes(2, &signed),
-            field_bytes(4, &field_bytes(1, &[0; 32])),
-        ]
-        .concat();
+        // A token around the block, with no signature and a zero next
+        // secret, which is enough to read the block's Datalog.
+        let token = schema::Biscuit {
+            root_key_id: None,
+            authority: schema::SignedBlock {
+                block: block.to_vec(),
+                next_key: schema::PublicKey {
+                    algorithm: 0,
+                    key: next_key.to_vec(),
+                },
+                signature: vec![0; 64],
+                external_signature: None,
+                version: (version != 0).then_some(version),
+            },
+            blocks: Vec::new(),
+            proof: schema::Proof {
+                content: Some(schema::proof::Content::NextSecret(vec![0; 32])),
+            },
+        }
+        .encode_to_vec();
         UnverifiedBiscuit::from(&token)
             .and_then(|t| t.print_block_source(0))
             .map_err(|_| not())
@@ -260,167 +275,35 @@ impl std::fmt::Debug for UnsignedCredential {
     }
 }
 
-/// One field of a Protocol Buffers message: its number, its wire type (0, a
-/// varint, or 2, length-delimited) and its value.
-#[derive(Clone)]
-pub(crate) struct Field {
-    pub(crate) number: u32,
-    pub(crate) wire: u8,
-    pub(crate) varint: u64,
-    pub(crate) value: Range<usize>,
-}
-
-fn read_varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
-    let mut value = 0u64;
-    for shift in (0..64).step_by(7) {
-        let byte = *bytes.get(*at)?;
-        *at += 1;
-        value |= u64::from(byte & 0x7f) << shift;
-        if byte & 0x80 == 0 {
-            return Some(value);
-        }
+/// The bytes the authority block `authority`'s signature covers, or `None`
+/// for a key that is not Ed25519 or a signature version this crate does
+/// not know.
+fn payload(authority: &schema::SignedBlock) -> Option<Vec<u8>> {
+    if authority.next_key.algorithm != 0 {
+        return None;
     }
-    None
-}
-
-/// The fields of the message `bytes[range]`, with absolute ranges; `None`
-/// for anything but varint and length-delimited fields.
-pub(crate) fn fields_in(bytes: &[u8], range: Range<usize>) -> Option<Vec<Field>> {
-    let mut out = Vec::new();
-    let mut at = range.start;
-    while at < range.end {
-        let key = read_varint(bytes, &mut at)?;
-        let number = u32::try_from(key >> 3).ok().filter(|n| *n != 0)?;
-        let wire = (key & 7) as u8;
-        let field = match wire {
-            0 => {
-                let start = at;
-                let varint = read_varint(bytes, &mut at)?;
-                Field {
-                    number,
-                    wire,
-                    varint,
-                    value: start..at,
-                }
-            }
-            2 => {
-                let len = usize::try_from(read_varint(bytes, &mut at)?).ok()?;
-                let end = at.checked_add(len).filter(|e| *e <= range.end)?;
-                let f = Field {
-                    number,
-                    wire,
-                    varint: 0,
-                    value: at..end,
-                };
-                at = end;
-                f
-            }
-            _ => return None,
-        };
-        out.push(field);
+    let algorithm = 0i32.to_le_bytes();
+    let (block, next) = (
+        authority.block.as_slice(),
+        authority.next_key.key.as_slice(),
+    );
+    match authority.version.unwrap_or(0) {
+        0 => Some([block, &algorithm, next].concat()),
+        1 => Some(
+            [
+                V1_PREFIX,
+                &1u32.to_le_bytes(),
+                b"\0PAYLOAD\0",
+                block,
+                b"\0ALGORITHM\0",
+                &algorithm,
+                b"\0NEXTKEY\0",
+                next,
+            ]
+            .concat(),
+        ),
+        _ => None,
     }
-    (at == range.end).then_some(out)
-}
-
-fn fields(bytes: &[u8]) -> Option<Vec<Field>> {
-    fields_in(bytes, 0..bytes.len())
-}
-
-/// A signed block's parts, as ranges of the token.
-struct Block {
-    block: Range<usize>,
-    algorithm: u64,
-    next_key: Range<usize>,
-    signature: Range<usize>,
-    version: u64,
-}
-
-impl Block {
-    fn read(token: &[u8], range: Range<usize>) -> Option<Block> {
-        let fields = fields_in(token, range)?;
-        let one = |n: u32, wire: u8| {
-            let mut found = fields.iter().filter(|f| f.number == n);
-            match (found.next(), found.next()) {
-                (Some(f), None) if f.wire == wire => Some(f.clone()),
-                _ => None,
-            }
-        };
-        if fields.iter().any(|f| f.number == 4) {
-            return None; // an external signature: not an authority block
-        }
-        let key = one(2, 2)?;
-        let key_fields = fields_in(token, key.value)?;
-        let algorithm = key_fields.iter().find(|f| f.number == 1 && f.wire == 0)?;
-        let next_key = key_fields.iter().find(|f| f.number == 2 && f.wire == 2)?;
-        let signature = one(3, 2)?.value;
-        if signature.len() != 64 || next_key.value.len() != 32 {
-            return None;
-        }
-        let version = match fields.iter().find(|f| f.number == 5) {
-            Some(f) if f.wire == 0 => f.varint,
-            Some(_) => return None,
-            None => 0,
-        };
-        Some(Block {
-            block: one(1, 2)?.value,
-            algorithm: algorithm.varint,
-            next_key: next_key.value.clone(),
-            signature,
-            version,
-        })
-    }
-
-    /// The bytes the authority block's signature covers.
-    fn payload(&self, token: &[u8]) -> Option<Vec<u8>> {
-        if self.algorithm != 0 {
-            return None;
-        }
-        let algorithm = 0i32.to_le_bytes();
-        let (block, next) = (&token[self.block.clone()], &token[self.next_key.clone()]);
-        match self.version {
-            0 => Some([block, &algorithm, next].concat()),
-            1 => Some(
-                [
-                    V1_PREFIX,
-                    &1u32.to_le_bytes(),
-                    b"\0PAYLOAD\0",
-                    block,
-                    b"\0ALGORITHM\0",
-                    &algorithm,
-                    b"\0NEXTKEY\0",
-                    next,
-                ]
-                .concat(),
-            ),
-            _ => None,
-        }
-    }
-}
-
-fn varint(mut value: u64) -> Vec<u8> {
-    let mut out = Vec::new();
-    loop {
-        let byte = (value & 0x7f) as u8;
-        value >>= 7;
-        if value == 0 {
-            out.push(byte);
-            return out;
-        }
-        out.push(byte | 0x80);
-    }
-}
-
-fn field_varint(number: u32, value: u64) -> Vec<u8> {
-    [varint(u64::from(number) << 3), varint(value)].concat()
-}
-
-fn field_bytes(number: u32, value: &[u8]) -> Vec<u8> {
-    [
-        varint((u64::from(number) << 3) | 2),
-        varint(value.len() as u64),
-        value.to_vec(),
-    ]
-    .concat()
 }
 
 #[cfg(test)]
@@ -454,6 +337,92 @@ mod tests {
         assert!(unsigned.complete(&[1; 64]).is_err());
         let other = IssuerKey::from_seed(&[2; 32]);
         assert!(unsigned.complete(&other.sign(unsigned.message())).is_err());
+    }
+
+    fn varint(mut value: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        while value >= 0x80 {
+            out.push((value as u8) | 0x80);
+            value >>= 7;
+        }
+        out.push(value as u8);
+        out
+    }
+
+    fn field(number: u64, bytes: &[u8]) -> Vec<u8> {
+        [
+            varint((number << 3) | 2),
+            varint(bytes.len() as u64),
+            bytes.to_vec(),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn an_unsigned_credential_is_read_in_the_library_s_encoding_only() {
+        let issuer = IssuerKey::from_seed(&[1; 32]);
+        let claims = Claims::new("alice", 3);
+        let unsigned =
+            Credential::prepare_with_next_key(&issuer.public_key(), &claims, &[9; 32]).unwrap();
+        let file = |token: &[u8]| [UNSIGNED_MAGIC.as_slice(), &issuer.public_key(), token].concat();
+        let token = unsigned.token.clone();
+        assert!(UnsignedCredential::from_bytes(&file(&token)).is_ok());
+        // The token written field by field, with the next key's algorithm
+        // or without it, which a reader of the schema takes as Ed25519.
+        let proto = schema::Biscuit::decode(token.as_slice()).unwrap();
+        let signed = &proto.authority;
+        let Some(schema::proof::Content::NextSecret(secret)) = &proto.proof.content else {
+            panic!("an unsigned credential holds its next secret")
+        };
+        let written = |next_key: Vec<u8>| {
+            let version = signed
+                .version
+                .map(|v| [varint(5 << 3), varint(u64::from(v))].concat())
+                .unwrap_or_default();
+            let authority = [
+                field(1, &signed.block),
+                field(2, &next_key),
+                field(3, &signed.signature),
+                version,
+            ]
+            .concat();
+            [
+                [
+                    varint(1 << 3),
+                    varint(u64::from(key_id(&issuer.public_key()))),
+                ]
+                .concat(),
+                field(2, &authority),
+                field(4, &field(1, secret)),
+            ]
+            .concat()
+        };
+        let key = &signed.next_key.key;
+        let with_algorithm = written([varint(1 << 3), varint(0), field(2, key)].concat());
+        assert_eq!(with_algorithm, token);
+        let without_algorithm = written(field(2, key));
+        // A field twice, here the root key id, which a reader keeps the
+        // last of, and a field the schema lacks, which a reader skips.
+        let root_twice = [
+            token.as_slice(),
+            &varint(1 << 3),
+            &varint(u64::from(key_id(&issuer.public_key()))),
+        ]
+        .concat();
+        let unknown = [token.as_slice(), &varint(9 << 3), &varint(1)].concat();
+        // Each decodes as the same token, but none is the encoding the
+        // token library writes, which alone the file holds.
+        for other in [without_algorithm, root_twice, unknown] {
+            assert_eq!(
+                schema::Biscuit::decode(other.as_slice()).unwrap(),
+                proto,
+                "{other:?}"
+            );
+            assert!(
+                UnsignedCredential::from_bytes(&file(&other)).is_err(),
+                "{other:?}"
+            );
+        }
     }
 
     #[test]
