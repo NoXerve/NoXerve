@@ -456,7 +456,7 @@ Each function returns the fixed path of a space (see [packages.md](packages.md#s
 
 A file write is a change, so it belongs in a function that takes `&mut self`, but types do not see `std::fs`, and a write there in a function that takes `&self` compiles. The host refuses it when it runs, with `read-only`, as it refuses every change from a call whose law is `read-only`. The accessors below are to give the folders with the function's grade, writable only from a function that changes, though a write by a literal path will still pass them.
 
-A service sees five fixed folders, `/data`, `/cache`, `/tmp`, `/assets` and `/spaces/<name>`, and nothing else of the node. Accessors generated from the manifest are to replace these functions (planned), so that a folder the manifest does not declare has no accessor and its use does not compile. Today `/data`, `/cache` and `/assets` exist.
+A service sees fixed folders only, `/data`, `/cache`, `/tmp`, `/assets`, `/spaces/<name>` and, for the content it accepts, `/content/<kind>/<id>` ([content.md](content.md), planned), and nothing else of the node. Accessors generated from the manifest are to replace these functions (planned), so that a folder the manifest does not declare has no accessor and its use does not compile. Today `/data`, `/cache` and `/assets` exist.
 
 ### Holds
 
