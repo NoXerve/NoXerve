@@ -3,15 +3,16 @@
 //! `hits` counts the points of one chunk that fall inside the quarter
 //! circle. It draws them from the chunk's number, so every run of a chunk,
 //! on any worker, counts the same, and it logs the chunk it counts.
-//! `hello` spreads the chunks over the other workers of the group: each
-//! goes to the worker that placement ranks first for its number, the
-//! caller left out. It adds up their counts as integers, and says hello
-//! with the estimate: the digits are the same on one worker or on many.
+//! `hello` spreads the chunks over the workers of the group. Each goes to
+//! the worker that placement ranks first for its number, the caller
+//! included, which counts its own chunks in place. It adds up their counts
+//! as integers, and says hello with the estimate, whose digits are the
+//! same on one worker or on many.
 //!
-//! Each function states its law above it. `hits` and `hello` change
-//! nothing, so both are `read_only`: the runtime library may run them
-//! again, anywhere, and get the same answer, and a worker alone in its
-//! group runs its chunks itself.
+//! Each function states its law by its receiver. `hits` and `hello` take
+//! `&self`, so they read and change nothing, and NoXerve may run them again,
+//! anywhere, and get the same answer, and a worker alone in its group runs
+//! its chunks itself.
 //!
 //! The interface is written from this `impl`: wit/pi.wit is what the
 //! attribute writes, with the doc comments below, and the build checks it.
@@ -28,7 +29,6 @@ struct Pi;
 #[noxerve::service]
 impl Pi {
     /// How many of a chunk's points fall inside the quarter circle.
-    #[read_only]
     pub fn hits(&self, chunk: u64) -> u64 {
         debug!("chunk {chunk}");
         let mut draws = seeded(chunk);
@@ -41,7 +41,6 @@ impl Pi {
     }
 
     /// Hello, world, with π estimated from `chunks` chunks.
-    #[read_only]
     pub async fn hello(&self, chunks: u64) -> Result<String> {
         if chunks == 0 {
             bail!("π needs at least one chunk");

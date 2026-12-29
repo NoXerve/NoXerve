@@ -375,6 +375,7 @@ impl Client {
             request: None,
             root: None,
             mark: None,
+            reads: false,
         });
         self.request(id, &frame, deadline).await
     }

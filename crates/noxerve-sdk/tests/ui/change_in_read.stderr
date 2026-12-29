@@ -1,0 +1,20 @@
+error[E0277]: a function that takes `&self` reads, and changes nothing, but this changes something
+  --> tests/ui/change_in_read.rs:10:14
+   |
+10 |         self.remember(&name);
+   |              ^^^^^^^^ changes something
+   |
+   = help: the trait `MayChange` is not implemented for `Reads`
+   = note: take `&mut self` in the function that makes this call; its calls then run at most once, and exactly once when NoXerve derives effect keys
+help: the trait `MayChange` is implemented for `Changes`
+  --> src/law.rs
+   |
+   | impl MayChange for Changes {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `Greeter::<'call, G>::remember`
+  --> tests/ui/change_in_read.rs:15:18
+   |
+ 7 | #[noxerve::service]
+...
+15 |     fn remember(&mut self, name: &str) {
+   |                  ^^^ required by this bound in `Greeter::<'call, G>::remember`

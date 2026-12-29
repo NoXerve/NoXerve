@@ -687,7 +687,7 @@ voters = 5
 ```
 
 ```rust
-let scheduler = noxerve::hold::Holding::open("scheduler", None)?;
+let scheduler = Scheduler::holding("scheduler", None)?;
 scheduler.acquire()?;                       // contends until this worker has the hold
 while let Some(token) = scheduler.held() {
     run_one_job(token.stamp(), token.certificate())?;   // every effect carries the epoch and its certificate
