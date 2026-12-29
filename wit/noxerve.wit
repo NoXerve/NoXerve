@@ -82,10 +82,13 @@ interface types {
     /// routes every call back to that worker, wherever the handle travels.
     resource callable {
         /// Wraps one of this worker's own functions. `local-id` is chosen by
-        /// the guest, and is below 2^40: a larger one traps. The host calls
-        /// `callables.invoke(local-id, ..)` on this worker when anyone
-        /// invokes the handle, as long as the instance that made it runs: a
-        /// handle to a callable of an instance that ended gets `not-found`.
+        /// the guest, and is below 2^40, as a larger one traps. The host
+        /// calls `callables.invoke(local-id, ..)` on this worker when anyone
+        /// invokes the handle, as long as the instance that made it runs. A
+        /// handle to a callable of an instance that ended gets `not-found`,
+        /// unless the call that invokes it reads and the callable was made
+        /// in a call that changes something, which is refused first, with
+        /// `invalid` and a text that starts `read-only:`.
         constructor(local-id: u64);
         /// Invokes the callable, wherever it lives.
         call: func(args: payload) -> result<payload, error>;

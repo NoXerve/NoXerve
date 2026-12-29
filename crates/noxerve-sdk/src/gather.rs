@@ -44,11 +44,17 @@ pub trait Reduce: CommutativeMonoid {}
 impl<T: CommutativeMonoid> Reduce for T {}
 
 /// The answers of several calls, which are the parts that came back and
-/// the failures. Nothing in it depends on the order the answers arrived in,
-/// which differs from run to run. The parts of a broadcast are kept in the
-/// order of their encoded bytes, and the failures are kept with the
-/// definite ones first, then by their text, so that a gather of the same
-/// answers is the same gather in every run.
+/// the failures. The parts of a broadcast are kept in the order of their
+/// encoded bytes, compared bytewise and lexicographically, a prefix first,
+/// so that any SDK keeps them alike. The failures are kept with the
+/// definite ones first, then by kind and text. So a gather of the same
+/// answers is the same gather in every run, with one limit. Parts whose
+/// bytes are equal but whose callables differ, as when every worker
+/// answers with a callable of its own, keep the order they arrived in, as
+/// a guest cannot tell one callable from another. The host hands a
+/// broadcast's replies to the guest one at a time, as they arrive, which
+/// `first` and `at_least` in the attribute form rely on, so it cannot
+/// order them either.
 #[derive(Debug)]
 #[must_use]
 pub struct Gather<T> {
@@ -133,8 +139,9 @@ impl<T> Gather<T> {
         })
     }
 
-    /// Each part through `f`. `f` is a `Fn`, as it sees the parts in an
-    /// order no run repeats, so it may keep nothing from one to the next.
+    /// Each part through `f`, in the gather's order. `f` is a `Fn`, so it
+    /// keeps nothing from one part to the next, and what it makes of a part
+    /// depends on that part alone, whatever its place in the order.
     pub fn map<U>(self, f: impl Fn(T) -> U) -> Gather<U> {
         Gather {
             parts: self.parts.into_iter().map(f).collect(),
@@ -173,7 +180,9 @@ impl<T> Gather<T> {
 
 impl Gather<crate::Payload> {
     /// The replies of a broadcast, the parts in the order of their encoded
-    /// bytes, which is the same in every run that had the same replies.
+    /// bytes, bytewise and lexicographic, a prefix first, which is the same
+    /// in every run that had the same replies. Parts of equal bytes keep
+    /// the order they arrived in.
     pub(crate) fn from_replies(replies: Vec<Result<crate::Payload, Error>>) -> Self {
         let mut gather = Gather::from_results(replies);
         gather.parts.sort_by(|a, b| a.data.cmp(&b.data));
@@ -181,11 +190,12 @@ impl Gather<crate::Payload> {
     }
 }
 
-/// Where a failure comes in a gather's fixed order. A definite failure
-/// comes before an unknown outcome, so that a gather that had both gives
-/// the definite one, and failures of one kind come by their text.
-fn order_of(e: &Error) -> (u8, String) {
-    match e {
+/// Where a failure comes in the fixed order of failures, which both forms'
+/// gathers keep. A definite failure comes before an unknown outcome
+/// ([`Error::is_unknown`]), so that a gather that had both gives the
+/// definite one, and then failures come by kind and by text.
+pub(crate) fn order_of(e: &Error) -> (bool, u8, String) {
+    let (kind, text) = match e {
         Error::NotFound(m) => (0, m.clone()),
         Error::Denied(m) => (1, m.clone()),
         Error::Invalid(m) => (2, m.clone()),
@@ -195,7 +205,8 @@ fn order_of(e: &Error) -> (u8, String) {
         Error::Remote(m) => (6, m.clone()),
         Error::Unavailable(m) => (7, m.clone()),
         Error::Cancelled => (8, String::new()),
-    }
+    };
+    (e.is_unknown(), kind, text)
 }
 
 #[cfg(test)]
