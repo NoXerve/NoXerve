@@ -403,12 +403,14 @@ Every value is one of nine kinds. Each kind except null is a CBOR map with exact
 | int | `{"Int": i}`, `i` an unsigned (major type 0) or negative (major type 1) integer | signed 64-bit |
 | float | `{"Float": f}`, `f` a CBOR float (major type 7) | IEEE 754 binary64 |
 | text | `{"Text": t}`, `t` a text string | UTF-8 |
-| bytes | `{"Bytes": [b0, b1, ...]}`: an **array** of unsigned integers, one per byte | each 0 to 255 |
+| bytes | `{"Bytes": b}`, `b` a byte string (major type 2) | |
 | list | `{"List": [v0, v1, ...]}`: an array of values | |
 | map | `{"Map": {k0: v0, k1: v1, ...}}`: a map from text strings to values | keys distinct |
 | callable | `{"Callable": i}`, `i` an unsigned integer | 0 to `2^32 - 1` |
 
 The kind names are case-sensitive: `Null`, `Bool`, `Int`, `Float`, `Text`, `Bytes`, `List`, `Map`, `Callable`.
+
+Bytes are a byte string and nothing else. A receiver MUST refuse bytes given in another form, such as an array of integers.
 
 Examples (vector `datatype.json`):
 
@@ -417,7 +419,7 @@ Examples (vector `datatype.json`):
 | null | `644e756c6c` |
 | int 256 | `a163496e74190100` |
 | float 1.5 | `a165466c6f6174f93e00` |
-| bytes `01 02 ff` | `a165427974657383010218ff` |
+| bytes `01 02 ff` | `a1654279746573430102ff` |
 | callable 0 | `a16843616c6c61626c6500` |
 
 ### 5.2 Canonical encoding
@@ -439,7 +441,6 @@ A receiver MUST accept the canonical encoding. The reference decoder is more len
 
 | Input | Reference decoder |
 |---|---|
-| bytes given as a CBOR byte string | accepted |
 | null given as `{"Null": null}` | accepted |
 | non-shortest heads, indefinite-length strings, arrays and maps | accepted |
 | map entries out of order | accepted |
@@ -450,6 +451,7 @@ A receiver MUST accept the canonical encoding. The reference decoder is more len
 | an unknown kind name, or a kind map with other than one entry | refused |
 | int outside the signed 64-bit range, int given as a float, float given as an integer | refused |
 | text that is not valid UTF-8, a map key that is not text | refused |
+| bytes given as an array of integers | refused |
 | callable index of `2^32` or more | refused |
 | empty `data` | refused |
 | 128 or more nested lists | refused (127 decode) |
@@ -2291,7 +2293,7 @@ The points below describe what the code does today where its behaviour looks acc
 1. **Frame size negotiation.** `M` is local and not negotiated (section 3.2). A sender with a larger `M` than its peer breaks the connection by sending a frame the peer refuses.
 2. **Unix link errors.** After an oversized frame, the Unix link stops reading but does not shut the socket down or tell the peer (section 4.3.5). A failed signature check closes the socket without a status byte, so the peer cannot tell why. On refusal the connecting side's error names its own peer ID.
 3. **No ALPN offered.** The behaviour when a client offers no ALPN at all is left to the TLS library.
-4. **NoxDataType form.** The payload is the externally tagged encoding of the reference implementation's value type rather than CBOR's own types: null is the text `"Null"`, bytes are an array of integers (about twice the size of a byte string), and map keys follow string order instead of RFC 8949's deterministic order (section 5.2).
+4. **NoxDataType form.** The payload is the externally tagged encoding of the reference implementation's value type rather than CBOR's own types: null is the text `"Null"`, every other value is a one-entry map naming its kind, and map keys follow string order instead of RFC 8949's deterministic order (section 5.2).
 5. **Lenient decoding.** The reference decoder ignores bytes after the data item, skips tags, accepts duplicate map keys (last wins) and non-canonical encodings (section 5.4). Two receivers that differ here can read the same payload differently.
 6. **Nesting asymmetry.** The encoder accepts any nesting depth, the decoder refuses 128 nested lists, so a value can encode and then fail to decode.
 7. **NaN.** Floats are kept bit for bit; NaNs with other payloads or signs encode as binary32 or binary64, and no canonical NaN is required.

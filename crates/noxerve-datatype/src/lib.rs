@@ -43,8 +43,8 @@ pub enum Value {
     Float(f64),
     /// UTF-8 text.
     Text(String),
-    /// Raw bytes.
-    Bytes(Vec<u8>),
+    /// Raw bytes, a CBOR byte string.
+    Bytes(#[serde(with = "byte_string")] Vec<u8>),
     /// An ordered list.
     List(Vec<Value>),
     /// A map with text keys.
@@ -94,6 +94,41 @@ impl<H> Payload<H> {
             .map_err(|e| Error::Decode(e.to_string()))?;
         check_indices(&value, self.callables.len())?;
         Ok(value)
+    }
+}
+
+/// `Vec<u8>` as a CBOR byte string (major type 2), and only as one: an
+/// array of integers is refused (docs/protocol.md, section 5.1).
+mod byte_string {
+    use serde::de::{Deserializer, Error, Visitor};
+    use serde::ser::Serializer;
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(bytes)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        d.deserialize_byte_buf(ByteString)
+    }
+
+    /// Takes a byte string and nothing else: without `visit_seq`, an array
+    /// is an invalid type.
+    struct ByteString;
+
+    impl Visitor<'_> for ByteString {
+        type Value = Vec<u8>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a byte string")
+        }
+
+        fn visit_bytes<E: Error>(self, v: &[u8]) -> Result<Vec<u8>, E> {
+            Ok(v.to_vec())
+        }
+
+        fn visit_byte_buf<E: Error>(self, v: Vec<u8>) -> Result<Vec<u8>, E> {
+            Ok(v)
+        }
     }
 }
 

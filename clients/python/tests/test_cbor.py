@@ -52,6 +52,26 @@ def test_a_call_frame_embeds_its_arguments_as_they_are():
     )
 
 
+def test_bytes_are_a_byte_string_in_a_value_and_in_a_frame():
+    # Major type 2, with a one-byte length from 24 bytes on, under every
+    # cbor2 release: the value is written by the library, the frame around
+    # it by cbor2.
+    data = bytes(range(250, 256)) + bytes(18)
+    value = h("a1654279746573" "5818") + data
+    assert encode(data) == value
+    assert encode(bytearray(b"\x01\x02\xff")) == h("a1654279746573430102ff")
+    assert dumps({"args": [Raw(encode(data))], "proof": data}) == (
+        h("a2" "6461726773" "81") + value + h("6570726f6f66" "5818") + data
+    )
+
+
+def test_bytes_given_as_an_array_are_refused():
+    with pytest.raises(DecodeError):
+        datatype.decode(h("a1654279746573820102"))
+    with pytest.raises(DecodeError):
+        datatype.decode(h("a165427974657380"))
+
+
 def test_frame_scalars_byte_for_byte():
     item = [None, True, -(2**63), 2**64 - 1, 1.5, 0.1, "ü", b"\xff"]
     assert dumps(item) == h(

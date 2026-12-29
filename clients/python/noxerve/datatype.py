@@ -146,7 +146,7 @@ def _encode(value, n: int | None) -> bytes:
         return _kind("Text", _text(value))
     if isinstance(value, (bytes, bytearray, memoryview)):
         data = bytes(value)
-        return _kind("Bytes", _head(4, len(data)) + b"".join(_head(0, b) for b in data))
+        return _kind("Bytes", _head(2, len(data)) + data)
     if isinstance(value, (list, tuple)):
         return _kind("List", _head(4, len(value)) + b"".join(_encode(v, n) for v in value))
     if isinstance(value, dict):
@@ -340,13 +340,8 @@ def from_item(item, callables: int | None = None, depth: int = 0):
         return body
     if kind == "Text" and isinstance(body, str):
         return body
-    if kind == "Bytes":
-        if isinstance(body, bytes):
-            return body
-        if isinstance(body, list) and all(
-            isinstance(b, int) and not isinstance(b, bool) and 0 <= b <= 255 for b in body
-        ):
-            return bytes(body)
+    if kind == "Bytes" and isinstance(body, bytes):
+        return body
     if kind in ("List", "Map") and depth >= MAX_DEPTH:
         raise DecodeError(f"values nest more than {MAX_DEPTH} deep")
     if kind == "List" and isinstance(body, list):
