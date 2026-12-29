@@ -8,10 +8,10 @@
 //!
 //! Every wait ends on an event. A copy that must wait for a run is seen
 //! waiting when the run's worker keeps its `effect-wait`, and such a copy
-//! has a deadline far past the guard of [`within`], so that a copy the end
-//! of the run does not wake hangs, and fails there.
+//! has a deadline far past the guard of [`within`], so that a copy nothing
+//! wakes hangs, and fails there.
 
-// The tests act as programs do: they start tasks, and QUIC runs on the
+// The tests act as programs do. They start tasks, and QUIC runs on the
 // real clock, which the guard of `within` reads.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
@@ -149,8 +149,8 @@ async fn sees_all(w: &Worker) {
     }
 }
 
-/// Waits until `w` keeps an `effect-wait` of another worker: a copy of a
-/// call there waits for a run of `w`.
+/// Waits until `w` keeps an `effect-wait` of another worker, which a copy
+/// of a call there sends to wait for a run of `w`.
 async fn asked(w: &Worker) {
     let effects = &w.mesh().effects;
     within(async {
@@ -225,9 +225,11 @@ async fn a_key_runs_once_across_workers_and_every_copy_replays() {
 }
 
 /// A copy of a call on another worker waits for the run without reading
-/// its record on a timer: the run's end wakes it, through an
-/// `effect-done`. The copy's deadline is far past the guard, so only that
-/// wake ends its call in time.
+/// its record on a timer, and the run's end wakes it with an
+/// `effect-done`. The copy also reads its record again when its view
+/// changes or a link closes, which a group just formed still sees, so its
+/// answer alone does not show that the `effect-done` went out. The test
+/// waits for the end of the run to send it, then for the copy's answer.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_copy_on_another_worker_is_woken_by_the_end_of_the_run() {
     let ledger = Arc::new(Ledger::default());
@@ -251,7 +253,12 @@ async fn a_copy_on_another_worker_is_woken_by_the_end_of_the_run() {
     // when the run ends.
     asked(&a).await;
     assert!(!copy.is_finished());
+    // Taken before the release, so that the `effect-done` is not missed.
+    let told = a.mesh().effects.told.notified();
+    tokio::pin!(told);
+    told.as_mut().enable();
     ledger.release();
+    within(told).await;
     let first = within(first).await.unwrap().unwrap();
     let copy = within(copy).await.unwrap().unwrap();
     assert_eq!(copy, first.value);
@@ -317,12 +324,16 @@ async fn a_run_cut_short_by_a_restart_never_runs_again() {
     // start, whose hello the others see. The run's effect may or may not
     // have taken place, so nobody runs it again.
     let stopped = workers.remove(1);
-    stopped.shutdown().await;
+    within(stopped.shutdown()).await;
     let at = workers[0].addrs()[0].clone();
-    workers.push(start(&ledger, Some(&at), Some(&dir.path().join("w1"))).await);
-    for w in &workers {
-        w.view_complete().await;
-    }
+    let again = within(start(&ledger, Some(&at), Some(&dir.path().join("w1")))).await;
+    workers.push(again);
+    within(async {
+        for w in &workers {
+            w.view_complete().await;
+        }
+    })
+    .await;
     ledger.release();
     let copy = within(waiting).await.unwrap().unwrap_err();
     assert_eq!(copy.kind, FailureKind::Failed, "{copy}");
@@ -332,7 +343,7 @@ async fn a_run_cut_short_by_a_restart_never_runs_again() {
         .unwrap_err();
     assert_eq!(later, copy);
     assert_eq!(ledger.runs("o-9"), 1);
-    let _ = pending.await;
+    let _ = within(pending).await;
     for w in workers {
         w.shutdown().await;
     }
