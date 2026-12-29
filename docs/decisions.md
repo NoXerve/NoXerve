@@ -38,11 +38,13 @@ These waits and rhythms still end on a count of the pacer's ticks or of the work
 | `PATIENCE` | `crates/noxerve-replication/src/contention.rs:29` | polls a `register` or epoch counter operation makes while a higher-ranked proposer's round is unresolved, before it bids anyway |
 | `BlobConfig` `backoff_ticks`, `max_backoff_ticks`, `recheck_ticks`, `grace_ticks` | `crates/noxerve-replication/src/blob.rs:117`, `:119`, `:125`, `:132` | ticks a blob store backs off from a failing source, waits before asking a lacking source again, and keeps a blob nobody pins before it may be collected |
 | `RelayConfig` `gap_ticks`, `check_ticks`, `pull_ticks`, `pull_attempts`, `digest_ticks`, `digest_rounds` | `crates/noxerve-placement/src/fanout/relay.rs:72` to `:85` | ticks the fan-out relay waits before it pulls a missing message, checks its children, gives up on a pull or sends a digest, and how many pulls and digests it makes |
-| `join_rounds` | `crates/noxerve-membership/src/config.rs:78` | rounds a newcomer waits for an answer before it tries the next address |
+| `join_rounds` | `crates/noxerve-membership/src/config.rs:79` | rounds a newcomer waits for an answer before it tries the next address |
 | `repair_rounds`, and the member list's `patience` | `crates/noxerve-membership/src/config.rs:75`; `PATIENCE` in `crates/noxerve-membership/src/list/machine/tests.rs:14` and `crates/noxerve-membership/tests/list_costs.rs:19` | rounds in which a peer's member list differs before a full exchange, or before the list asks for a copy |
 | `DIAL_TICKS` | `crates/noxerve-runtime/src/driver.rs:40` | ticks opening a link may take before the attempt fails |
-| `SETTLE_ROUNDS` | `crates/noxerve-runtime/src/hold.rs:774` | rounds a worker that joined waits for its view to hold the members its join answer listed, before it may pin a voter set anyway |
-| `PROBE_ROUNDS` | `crates/noxerve-runtime/src/hold.rs:777` | rounds between two asks for the voters' keys a worker does not know |
+| `PROBE_ROUNDS` | `crates/noxerve-runtime/src/hold.rs:868` | rounds between two asks for the voters' keys a worker does not know |
+| `MOVE_RESEND` | `crates/noxerve-runtime/src/hold.rs:874` | rounds between two sends of a move's unanswered requests |
+| `RECOVERY_RESEND` | `crates/noxerve-runtime/src/hold.rs:878` | rounds between two asks of a hold voter that recovers to the voters that have not answered |
+| `MOVE_STEP` | `crates/noxerve-runtime/src/hold.rs:908` | rounds per place of its rank, `1 + rank × MOVE_STEP` in all, that a mover whose move was refused or given up waits before it moves again |
 | `ATTEMPTS` | `crates/noxerve-runtime/src/machines/join.rs:45` | attempts at one address without an answer, each ended by `ASK_TICKS`, that settle the address |
 | `ASK_TICKS` | `crates/noxerve-runtime/src/machines/join.rs:53` | ticks a join attempt waits for its first answer |
 | `PAUSE_TICKS` | `crates/noxerve-runtime/src/machines/join.rs:57` | ticks before an address that did not admit the worker is asked again |
@@ -50,8 +52,8 @@ These waits and rhythms still end on a count of the pacer's ticks or of the work
 | `RETRY_TICKS` | `crates/noxerve-runtime/src/machines/effects.rs:21` | ticks an effect attempt pauses after a read or a write of its slot failed |
 | `SWEEP_ROUNDS` | `crates/noxerve-runtime/src/machines/view.rs:41` | rounds between two collections of the effect records a worker wrote |
 | `CALL_DEADLINE` | `crates/noxerve-runtime/src/mesh.rs:96` | a fixed duration a call waits when its caller gives no deadline |
-| `RESEND_TICKS` | `crates/noxerve-runtime/src/replicas.rs:93` | ticks a quorum operation waits for replies before it sends its phase again |
-| `STATE_DEADLINE` | `crates/noxerve-runtime/src/replicas.rs:103` | a fixed duration after which a state operation fails |
+| `RESEND_TICKS` | `crates/noxerve-runtime/src/replicas.rs:121` | ticks a quorum operation waits for replies before it sends its phase again |
+| `STATE_DEADLINE` | `crates/noxerve-runtime/src/replicas.rs:150` | a fixed duration after which a state operation fails |
 | `SERVED_ROUNDS` | `crates/noxerve-runtime/src/watch.rs:48` | rounds a replica keeps a watch its watcher has not refreshed |
 
 ### Writing a decision down
