@@ -274,6 +274,53 @@ fn a_hold_none_of_whose_sets_has_a_majority_ends_on_one_set() {
     }
 }
 
+/// Two voters of a set pinned to it, so that it is in use, and the voter
+/// of another of its members pinned to a set of its own, which the others
+/// refuse. That voter drops its pin on their answers, and its worker's
+/// candidate may then ask a set another voter named, or the one its own
+/// placement gives. Once it knows the set in use, it asks that set,
+/// whatever set brought it elsewhere, and gets the hold there
+/// (docs/protocol.md, voter set, rule 3).
+#[test]
+fn a_worker_whose_voter_dropped_its_pin_asks_the_set_in_use() {
+    for &seed in DROPPED_ITS_PIN {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        let mut ids: Vec<(WorkerId, u64)> = (1..=4)
+            .map(|m| (crate::serve::worker_id(&World::key(m).peer_id()), m))
+            .collect();
+        ids.sort_unstable();
+        let w = |i: usize| ids[i].0;
+        let in_use = vec![w(0), w(1), w(2)];
+        let own = vec![w(0), w(1), w(3)];
+        let named = vec![w(1), w(2), w(3)];
+        let pins = [&in_use, &own, &in_use, &named];
+        for (i, &(me, machine)) in ids.iter().enumerate() {
+            let home = world.home(machine, &World::key(machine));
+            let data = crate::storage::StoragePath::new(Arc::new(home), "data");
+            crate::replicas::Replicas::store_caught_up(&data, me, &["sum", "marks"]);
+            crate::hold::store_voter(&data, "lead", me, pins[i], 7);
+        }
+        world.run(async move {
+            for machine in 1..=4 {
+                group.start(machine).await;
+            }
+            group.whole().await;
+            let hold = group.worker(ids[1].1).unwrap().hold("lead").unwrap();
+            let got = hold.acquire().await;
+            let first_sets = hold.first_sets();
+            got.unwrap_or_else(|e| panic!("seed {seed}: {e:?}, {first_sets:?}"));
+            assert_eq!(hold.voters().as_ref(), Some(&in_use), "seed {seed}");
+        });
+    }
+}
+
+/// Seeds in which the worker gets the hold on the set in use, and does not
+/// if it takes that set only in place of its own voter's pin: searched
+/// December 2026 over the first 3,000, in which it got the hold on the set
+/// in use in 1,907.
+const DROPPED_ITS_PIN: &[u64] = &[0, 2, 3, 4, 5, 6];
+
 /// Watches the pre-votes and grants each machine sends, and lists each
 /// round asked again with another set or request.
 fn one_request_a_round(world: &World) -> Arc<std::sync::Mutex<Vec<String>>> {

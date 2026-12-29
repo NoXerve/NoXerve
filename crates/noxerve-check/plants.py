@@ -721,7 +721,7 @@ TESTS = {
     "a-probe-takes-a-kept-place": "hold::tests::a_probe_takes_the_place_of_no_kept_release",
     "a-new-set-asks-before-it-goes-on": "sim::tests::first_sets::a_hold_none_of_whose_sets_has_a_majority_ends_on_one_set",
     "abstains-on-an-answer-to-another-set": "sim::tests::first_sets::a_hold_none_of_whose_sets_has_a_majority_ends_on_one_set",
-    "asks-a-set-its-voter-dropped": "sim::tests::first_sets::a_hold_none_of_whose_sets_has_a_majority_ends_on_one_set",
+    "asks-a-set-its-voter-dropped": "sim::tests::first_sets::a_worker_whose_voter_dropped_its_pin_asks_the_set_in_use",
     "a-moved-release-keeps-its-old-id": "hold::tests::moves::a_release_moved_to_a_new_set_goes_again_to_a_voter_out_of_reach",
     "forgets-a-pre-vote-let-go": "hold::tests::waits::a_late_pre_vote_of_a_member_told_it_holds_waits_nowhere",
     "drops-a-copy-of-a-round-let-go": "hold::tests::waits::a_copy_of_a_pre_vote_let_go_answered_waits_as_it_is_answered",
