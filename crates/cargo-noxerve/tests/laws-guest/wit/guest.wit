@@ -21,6 +21,30 @@ interface tally {
     plus: func(a: s64, b: s64) -> s64;
     /// `a` plus `b`, as floats.
     fsum: func(a: f64, b: f64) -> f64;
+    /// `a` if it is greater than `b`, else `b`, as floats: which zero and
+    /// whether a NaN comes back depend on the order.
+    fmost: func(a: f64, b: f64) -> f64;
+    /// `a` times `n`, which is no combiner, since its two parameters have
+    /// two types.
+    scale: func(a: f64, n: s64) -> f64;
+    /// Adds one to the count under `name`, and gives the new count.
+    next: func(name: string) -> s64;
+    /// How many writes there had been when it was last called: the same
+    /// twice in a row, and another answer after a write than before it.
+    stale: func() -> s64;
+    /// Never ends.
+    spin: func() -> s64;
+    /// Adds one to the mark under `name` in the declared register `marks`.
+    mark: func(name: string);
+    /// Appends `text` to the file `/data/notes`.
+    note: func(text: string);
+
+    /// A tab, which counts nothing.
+    resource tab {
+        constructor();
+        /// What the tab holds, always 0.
+        peek: func() -> s64;
+    }
 }
 
 world guest {

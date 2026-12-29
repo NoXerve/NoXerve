@@ -1,15 +1,16 @@
-//! The checks of `[combiners]`: each declared law of a combiner ⊕, on
+//! The checks of `[combiners]`, each declared law of a combiner ⊕ on
 //! [`TRIPLES`] triples of values drawn from the seed.
 //!
-//! - associative: (a ⊕ b) ⊕ c is a ⊕ (b ⊕ c);
-//! - commutative: a ⊕ b is b ⊕ a;
-//! - idempotent: a ⊕ a is a.
+//! - (a ⊕ b) ⊕ c is a ⊕ (b ⊕ c) for one declared associative;
+//! - a ⊕ b is b ⊕ a for one declared commutative;
+//! - a ⊕ a is a for one declared idempotent.
 //!
 //! Both sides must be the same bit for bit. A combiner whose values hold
 //! floats and that declares `nondeterministic` is checked on floats whose
-//! arithmetic is exact, small integers, since its results may differ in
-//! their bits with the order of its parts; any other combiner on floats of
-//! every class.
+//! arithmetic is exact, small integers, the zeros of both signs, the
+//! infinities and NaN, since its results may otherwise differ in their
+//! bits with the order of its parts. Any other combiner is checked on
+//! floats of every class.
 
 use std::collections::BTreeMap;
 
@@ -18,8 +19,9 @@ use noxerve_pkg::{Combiner, CombinerLaw};
 use noxerve_runtime::Value;
 
 use super::draw::{Floats, Stream, Values};
-use super::same::{Outcome, same_outcome, show, show_outcome};
+use super::same::{Answer, Outcome, Verdict, compare_outcomes, show, show_outcome};
 use super::{Check, Function, Report, Scratch, unchecked_combiner};
+use crate::Error;
 
 /// The triples each combiner is checked on.
 ///
@@ -28,8 +30,53 @@ use super::{Check, Function, Report, Scratch, unchecked_combiner};
 /// probability near 10⁻¹².
 pub(crate) const TRIPLES: u64 = 128;
 
+/// The function `c` combines with, once its shape is right. It takes two
+/// values of one type and gives one of that type, and a combiner declared
+/// `nondeterministic` has floats in its values. A wrong shape is refused
+/// whatever `[unchecked]` says.
+pub(crate) fn shape<'a>(
+    name: &str,
+    c: &Combiner,
+    all: &'a BTreeMap<String, Function>,
+    types: &BTreeMap<String, TypeInfo>,
+) -> Result<&'a Function, Error> {
+    let Some(f) = all.get(&c.combine) else {
+        return Err(format!(
+            "[combiners] `{name}` combines with `{}`, which is no function of an exported \
+             interface with a law",
+            c.combine
+        )
+        .into());
+    };
+    let ty = match (f.params.as_slice(), &f.result) {
+        ([a, b], Some(r)) if a == b && a == r => a,
+        _ => {
+            return Err(format!(
+                "[combiners] `{name}` combines with `{}`, which does not take two values of \
+                 one type and give one of that type",
+                f.key
+            )
+            .into());
+        }
+    };
+    let values = Values {
+        types,
+        floats: Floats::Any,
+    };
+    if c.nondeterministic && !values.has_floats(ty) {
+        return Err(format!(
+            "[combiners] `{name}` is declared `nondeterministic`, but its values hold no \
+             floats, whose results alone may differ in their bits with the order of the parts"
+        )
+        .into());
+    }
+    Ok(f)
+}
+
 /// Checks the laws `c` declares for the combiner `name`, which combines
-/// with `f`. Returns the refusal of the first law broken, if one is.
+/// with `f`, of the right [`shape`]. Returns what ended the checks early,
+/// the refusal of the first law broken or the call that could not run, if
+/// anything did.
 pub(crate) async fn check(
     s: &mut Scratch,
     name: &str,
@@ -37,18 +84,9 @@ pub(crate) async fn check(
     f: &Function,
     types: &BTreeMap<String, TypeInfo>,
     report: &mut Report,
-) -> Option<String> {
+) -> Option<Check> {
     let key = unchecked_combiner(name);
-    let ty = match (f.params.as_slice(), &f.result) {
-        ([a, b], Some(r)) if a == b && a == r => a,
-        _ => {
-            return Some(format!(
-                "combiner `{name}` combines with `{}`, which does not take two values of \
-                 one type and give one of that type",
-                f.key
-            ));
-        }
-    };
+    let ty = &f.params[0];
     let values = Values {
         types,
         floats: if c.nondeterministic {
@@ -77,25 +115,28 @@ pub(crate) async fn check(
             match one(s, f, law, &a, &b, &z).await {
                 Ok(None) => {}
                 Ok(Some(sides)) => {
-                    return Some(refusal(name, c, f, law, &values, ty, [&a, &b, &z], sides));
+                    return Some(Check::Broken(refusal(
+                        name,
+                        c,
+                        f,
+                        law,
+                        &values,
+                        ty,
+                        [&a, &b, &z],
+                        sides,
+                    )));
                 }
                 Err(Check::Unknown(why)) => {
                     report.not_checked.push((key, why));
                     return None;
                 }
-                Err(Check::Broken(text)) => return Some(text),
+                Err(Check::Stuck(_, why)) => return Some(Check::Stuck(key, why)),
+                Err(broken) => return Some(broken),
             }
         }
     }
     let laws: Vec<&str> = c.laws.iter().map(|l| l.as_str()).collect();
-    report.checked.push((
-        key,
-        if laws.is_empty() {
-            "in a fixed order".into()
-        } else {
-            laws.join(", ")
-        },
-    ));
+    report.checked.push((key, laws.join(", ")));
     None
 }
 
@@ -112,12 +153,12 @@ async fn one(
         CombinerLaw::Associative => {
             let ab = s.call(f, &[a.clone(), b.clone()]).await?;
             let left = match ab {
-                Outcome::Value(ab) => s.call(f, &[ab, c.clone()]).await?,
+                Outcome::Value(ab) => s.call(f, &[ab.value, c.clone()]).await?,
                 failed => failed,
             };
             let bc = s.call(f, &[b.clone(), c.clone()]).await?;
             let right = match bc {
-                Outcome::Value(bc) => s.call(f, &[a.clone(), bc]).await?,
+                Outcome::Value(bc) => s.call(f, &[a.clone(), bc.value]).await?,
                 failed => failed,
             };
             (left, right)
@@ -128,10 +169,16 @@ async fn one(
         ),
         CombinerLaw::Idempotent => (
             s.call(f, &[a.clone(), a.clone()]).await?,
-            Outcome::Value(a.clone()),
+            Outcome::Value(Answer::plain(a.clone())),
         ),
     };
-    Ok((!same_outcome(&left, &right)).then_some((left, right)))
+    match compare_outcomes(&left, &right) {
+        Verdict::Same => Ok(None),
+        Verdict::Differ => Ok(Some((left, right))),
+        Verdict::Unknown => Err(Check::Unknown(
+            "its results hold callables, which the checks cannot compare".into(),
+        )),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

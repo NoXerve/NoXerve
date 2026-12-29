@@ -1,4 +1,4 @@
-//! The law checks of `cargo noxerve pack`: a component that keeps the laws
+//! The law checks of `cargo noxerve pack`. A component that keeps the laws
 //! its manifest declares packs, and one that breaks a law is refused, with
 //! the inputs that break it. Every test packs the laws guest
 //! (tests/laws-guest), which CI builds from source and names in
@@ -25,13 +25,21 @@ exports = ["test:laws/tally@0.1.0"]
 [state.tallies]
 kind = "map"
 
+[state.marks]
+kind = "register"
+
+[storage.data]
+size-mb = 1
+
 [workers]
 replicas = 1
 "#;
 
-/// The laws the guest keeps: `bump` counts and `roll` draws, so each is
-/// `once`, and every other function reads or sets.
-const KEPT: [(&str, &str); 9] = [
+/// The laws the guest keeps. `bump`, `next`, `mark` and `note` add, `roll`
+/// draws, `stale` lags and `spin` never ends, so each is `once`, as are a
+/// tab's functions, which the checks cannot run. Every other function
+/// reads or sets.
+const KEPT: [(&str, &str); 18] = [
     ("count", "read-only"),
     ("set", "idempotent"),
     ("bump", "once"),
@@ -41,6 +49,15 @@ const KEPT: [(&str, &str); 9] = [
     ("less", "read-only"),
     ("plus", "read-only"),
     ("fsum", "read-only"),
+    ("fmost", "read-only"),
+    ("scale", "read-only"),
+    ("next", "once"),
+    ("stale", "once"),
+    ("spin", "once"),
+    ("mark", "once"),
+    ("note", "once"),
+    ("[constructor]tab", "once"),
+    ("[method]tab.peek", "once"),
 ];
 
 /// The combiners whose laws the guest keeps.
@@ -106,7 +123,7 @@ fn run(dir: &Path, args: &[&str]) -> Output {
         .expect("cargo-noxerve runs")
 }
 
-/// `cargo noxerve pack` of the guest with `manifest`: whether it packed,
+/// `cargo noxerve pack` of the guest with `manifest`, whether it packed,
 /// its stdout, which names the package, and its stderr, which holds the
 /// report of the law checks or the refusal.
 fn pack(guest: &Path, manifest: &str) -> (bool, String, String) {
@@ -153,14 +170,16 @@ fn a_component_that_keeps_its_laws_packs_and_one_seed_gives_one_report() {
         "checked combiners.most: associative, commutative, idempotent",
         "checked combiners.join: associative",
         "checked combiners.plus: associative, commutative",
-        "checked combiners.float-sum: in a fixed order",
+        "no laws combiners.float-sum: none declared, so NoXerve combines it in a fixed order",
         "checked combiners.any-float-sum: associative, commutative",
     ] {
         assert!(report.contains(line), "{line}:\n{report}");
     }
-    assert!(!report.contains("not checked"), "{report}");
+    assert!(!report.contains("unchecked"), "{report}");
     // `once` functions are never run.
-    assert!(!report.contains("bump"), "{report}");
+    for f in ["bump", "spin"] {
+        assert!(!report.contains(f), "{report}");
+    }
 
     // The seed is the component's, so the same component gives the same
     // checks, call for call.
@@ -180,6 +199,127 @@ fn pack_refuses_a_read_only_function_that_answers_two_ways() {
         "first run:  ",
         "second run: ",
         "law checks, seed ",
+    ] {
+        assert!(err.contains(part), "{part}:\n{err}");
+    }
+}
+
+#[test]
+fn pack_refuses_a_read_that_answers_two_ways_after_a_write_and_blames_it() {
+    let Some(guest) = guest() else { return };
+    // `stale` gives one answer twice in a row, so its own check passes,
+    // and lags behind each write. Two runs of `bump` leave another state
+    // than one, and the read that answers two ways on one state is blamed.
+    let err = refused(
+        &guest,
+        &manifest(&[("stale", "read-only"), ("bump", "idempotent")], ""),
+    );
+    for part in [
+        &format!(
+            "`{TALLY}stale` is declared read-only, but two runs on one state gave different results"
+        ),
+        "arguments:  ()",
+    ] {
+        assert!(err.contains(part), "{part}:\n{err}");
+    }
+}
+
+#[test]
+fn pack_refuses_an_idempotent_function_whose_second_run_answers_otherwise() {
+    let Some(guest) = guest() else { return };
+    let err = refused(&guest, &manifest(&[("next", "idempotent")], ""));
+    for part in [
+        &format!(
+            "`{TALLY}next` is declared idempotent, but its second run gave another result than its first"
+        ),
+        "arguments:  (\"",
+        "first run:  ",
+        "second run: ",
+    ] {
+        assert!(err.contains(part), "{part}:\n{err}");
+    }
+}
+
+#[test]
+fn pack_refuses_an_idempotent_function_that_counts_in_a_register_or_a_file() {
+    let Some(guest) = guest() else { return };
+    for (f, at) in [
+        ("mark", "where:          register `marks` at key \""),
+        ("note", "where:          file /data/notes"),
+    ] {
+        let err = refused(&guest, &manifest(&[(f, "idempotent")], ""));
+        for part in [
+            &format!(
+                "`{TALLY}{f}` is declared idempotent, but two runs leave another state than one"
+            ),
+            at,
+        ] {
+            assert!(err.contains(part), "{part}:\n{err}");
+        }
+    }
+}
+
+#[test]
+fn pack_refuses_what_it_cannot_check_unless_unchecked_gives_the_reason() {
+    let Some(guest) = guest() else { return };
+    // The checks make no tab, since its constructor is `once`, so they
+    // cannot run its read.
+    let peek = [("[method]tab.peek", "read-only")];
+    let err = refused(&guest, &manifest(&peek, ""));
+    for part in [
+        "the law checks could not check every law the component declares",
+        &format!("{TALLY}[method]tab.peek: it is a resource's function"),
+        "[unchecked] is the one way to leave a law out",
+    ] {
+        assert!(err.contains(part), "{part}:\n{err}");
+    }
+    let reason = format!("\n[unchecked]\n\"{TALLY}[method]tab.peek\" = \"it gives 0\"\n");
+    let (packed, _, report) = pack(&guest, &manifest(&peek, &reason));
+    assert!(packed, "{report}");
+    assert!(
+        report.contains(&format!("unchecked {TALLY}[method]tab.peek: it gives 0")),
+        "{report}"
+    );
+}
+
+#[test]
+fn pack_ends_with_a_refusal_when_a_call_never_ends() {
+    let Some(guest) = guest() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::copy(&guest, dir.path().join("service.wasm")).unwrap();
+    std::fs::write(
+        dir.path().join("manifest.toml"),
+        manifest(&[("spin", "read-only")], ""),
+    )
+    .unwrap();
+    let mut child = Command::new(CARGO_NOXERVE)
+        .current_dir(dir.path())
+        .args(["noxerve", "pack", ".", "-o", "dist"])
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The call ends by its deadline, and the worker of the checks is shut
+    // down after it. Waiting is bounded here only so that a pack that
+    // hangs fails this test instead of the whole run.
+    let mut waited = 0;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if waited == 120 {
+            child.kill().unwrap();
+            panic!("pack did not end within {waited} s of a call that never ends");
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        waited += 1;
+    };
+    let mut err = String::new();
+    std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut err).unwrap();
+    assert!(!status.success(), "{err}");
+    assert!(!dir.path().join("dist").exists(), "{err}");
+    for part in [
+        &format!("{TALLY}spin: the worker of the checks could not run it (timeout)"),
+        &format!("the checks stopped at `{TALLY}spin` before they were done with it"),
     ] {
         assert!(err.contains(part), "{part}:\n{err}");
     }
@@ -254,6 +394,53 @@ fn pack_refuses_a_combiner_that_is_not_idempotent() {
     ] {
         assert!(err.contains(part), "{part}:\n{err}");
     }
+}
+
+#[test]
+fn a_combiner_of_the_wrong_shape_is_refused_even_when_unchecked() {
+    let Some(guest) = guest() else { return };
+    let unchecked = "\n[unchecked]\n\"combiners.c\" = \"checked by hand\"\n";
+    let err = refused(
+        &guest,
+        &with_combiner("scale", "\"associative\"", unchecked),
+    );
+    assert!(
+        err.contains(&format!(
+            "[combiners] `c` combines with `{TALLY}scale`, which does not take two values of one type"
+        )),
+        "{err}"
+    );
+    let err = refused(
+        &guest,
+        &with_combiner("most", "\"associative\"", "nondeterministic = true\n"),
+    );
+    assert!(
+        err.contains("is declared `nondeterministic`, but its values hold no floats"),
+        "{err}"
+    );
+    // With the right shape, [unchecked] leaves the laws out.
+    let (packed, _, report) = pack(&guest, &with_combiner("less", "\"associative\"", unchecked));
+    assert!(packed, "{report}");
+    assert!(
+        report.contains("unchecked combiners.c: checked by hand"),
+        "{report}"
+    );
+}
+
+#[test]
+fn a_nondeterministic_combiner_must_still_keep_its_order_laws_on_exact_floats() {
+    let Some(guest) = guest() else { return };
+    // Which zero, and whether a NaN, comes back depends on the order.
+    let err = refused(
+        &guest,
+        &with_combiner("fmost", "\"commutative\"", "nondeterministic = true\n"),
+    );
+    assert!(
+        err.contains(&format!(
+            "combiner `c` ({TALLY}fmost) is declared commutative, but a ⊕ b differs from b ⊕ a"
+        )),
+        "{err}"
+    );
 }
 
 #[test]

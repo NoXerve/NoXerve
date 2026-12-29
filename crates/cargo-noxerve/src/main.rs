@@ -223,7 +223,7 @@ fn run(command: Command) -> Result<(), Error> {
             // Read the key first, so that a bad key file writes nothing.
             let key = sign.as_deref().map(read_key).transpose()?;
             // Packed in a scratch folder, and moved to `out` only once the
-            // component keeps its laws: a refusal writes nothing.
+            // component keeps its laws, so a refusal writes nothing.
             let scratch = tempfile::tempdir()?;
             let packed = match previous {
                 Some(previous) => {
@@ -401,8 +401,8 @@ fn inspect(package: &Path, previous: Option<&Path>) -> Result<(), Error> {
 }
 
 /// What the law checks of `pack` did, on stderr, so that stdout stays the
-/// package's path: the seed, then each function and combiner checked,
-/// left out or not checked, with why.
+/// package's path. It shows the seed, then each function and combiner checked,
+/// that declares no laws, and left out, with why.
 fn print_checks(report: &laws::Report) {
     eprintln!(
         "law checks: seed {}, {} calls",
@@ -412,11 +412,11 @@ fn print_checks(report: &laws::Report) {
     for (what, laws) in &report.checked {
         eprintln!("  checked {what}: {laws}");
     }
+    for what in &report.no_laws {
+        eprintln!("  no laws {what}: none declared, so NoXerve combines it in a fixed order");
+    }
     for (what, reason) in &report.unchecked {
         eprintln!("  unchecked {what}: {reason}");
-    }
-    for (what, why) in &report.not_checked {
-        eprintln!("  not checked {what}: {why}");
     }
 }
 

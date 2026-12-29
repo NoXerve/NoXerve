@@ -1,4 +1,4 @@
-//! The inputs of the law checks: values of a function's WIT types, drawn
+//! The inputs of the law checks, values of a function's WIT types drawn
 //! from small domains by a seed.
 //!
 //! Every draw is a function of the seed, what it is for and its index, so
@@ -6,7 +6,7 @@
 //! the inputs of one function do not move when another is added. Nothing
 //! reads a clock or the system's randomness.
 //!
-//! The domains are small on purpose: inputs drawn from a few values meet
+//! The domains are small on purpose. Inputs drawn from a few values meet
 //! each other, so a function's runs land on the keys and values that the
 //! runs before them wrote, and no input makes a call cost more than a
 //! small one does.
@@ -29,10 +29,10 @@ const BYTES: [u8; 3] = [0, 1, 255];
 /// Fractions whose sums round, so that a sum of three of them depends on
 /// its grouping a third of the time. Three draws of four take one.
 const FRACTIONS: [f64; 6] = [0.1, 0.2, 0.3, 0.6, 0.7, 0.9];
-/// The other classes of float: zeros of both signs, units, the largest
-/// magnitudes, the smallest subnormal, infinity and NaN. One draw of four
-/// takes one: they absorb what they are added to, so they hide rounding.
-const SPECIAL: [f64; 9] = [
+/// The other classes of float, zeros of both signs, units, the largest
+/// magnitudes, the smallest subnormal, the infinities and NaN. One draw of four
+/// takes one, since they absorb what they are added to and so hide rounding.
+const SPECIAL: [f64; 10] = [
     0.0,
     -0.0,
     1.0,
@@ -41,10 +41,24 @@ const SPECIAL: [f64; 9] = [
     -1e308,
     5e-324,
     f64::INFINITY,
+    f64::NEG_INFINITY,
     f64::NAN,
 ];
-/// Floats whose sums and products of a few are exact.
-const EXACT: [f64; 6] = [0.0, 1.0, 2.0, 3.0, -1.0, -2.0];
+/// Floats whose sums and products of a few are exact, or are the same
+/// whatever their order. Small integers, the zeros of both signs, the
+/// infinities and NaN, which a host gives back in one canonical form.
+const EXACT: [f64; 10] = [
+    0.0,
+    -0.0,
+    1.0,
+    2.0,
+    3.0,
+    -1.0,
+    -2.0,
+    f64::INFINITY,
+    f64::NEG_INFINITY,
+    f64::NAN,
+];
 /// The most items a drawn list, map or set of flags holds.
 const ITEMS: usize = 2;
 
@@ -88,7 +102,7 @@ impl Stream {
 pub(crate) enum Floats {
     /// Every class of float.
     Any,
-    /// Small integers, whose arithmetic is exact.
+    /// Floats whose arithmetic is exact ([`EXACT`]).
     Exact,
 }
 
@@ -101,7 +115,7 @@ pub(crate) struct Values<'a> {
 }
 
 impl Values<'_> {
-    /// Whether a value of `ty` can be drawn: a handle, a callable, a
+    /// Whether a value of `ty` can be drawn. A handle, a callable, a
     /// future or a stream cannot, since none exists before a call.
     pub(crate) fn can_draw(&self, ty: &Ty) -> bool {
         match ty {
@@ -155,7 +169,7 @@ impl Values<'_> {
     }
 
     /// A value of `ty`, as the runtime library gives one back from a
-    /// component: `ty` is one that [`Self::can_draw`].
+    /// component. `ty` is one that [`Self::can_draw`].
     pub(crate) fn value(&self, ty: &Ty, s: &mut Stream) -> Value {
         match ty {
             Ty::Bool => Value::Bool(s.below(2) == 1),

@@ -12,11 +12,11 @@ use crate::{Law, Manifest};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CombinerLaw {
-    /// (a ⊕ b) ⊕ c = a ⊕ (b ⊕ c): parts may be grouped any way.
+    /// (a ⊕ b) ⊕ c = a ⊕ (b ⊕ c), so parts may be grouped any way.
     Associative,
-    /// a ⊕ b = b ⊕ a: parts may be combined in the order they arrive.
+    /// a ⊕ b = b ⊕ a, so parts may be combined in the order they arrive.
     Commutative,
-    /// a ⊕ a = a: a part may be combined more than once.
+    /// a ⊕ a = a, so a part may be combined more than once.
     Idempotent,
 }
 
@@ -44,7 +44,7 @@ impl std::fmt::Display for CombinerLaw {
     }
 }
 
-/// `[combiners.<name>]`: a function of the component that combines two
+/// `[combiners.<name>]`, a function of the component that combines two
 /// values of one type into one, and the laws it declares. A combiner that
 /// declares all three is a merge. One that declares neither `associative`
 /// nor `commutative` is combined in a fixed order, by key or by worker
@@ -60,7 +60,7 @@ pub struct Combiner {
     #[serde(default)]
     pub laws: Vec<CombinerLaw>,
     /// Its results may differ in their bits with the order of its parts,
-    /// as a sum of floats does: the order laws are then checked only on
+    /// as a sum of floats does. The order laws are then checked only on
     /// inputs whose arithmetic is exact.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub nondeterministic: bool,
@@ -84,6 +84,14 @@ pub(crate) fn check_manifest(manifest: &Manifest) -> Result<(), String> {
         laws.dedup();
         if laws.len() != c.laws.len() {
             return Err(format!("[combiners] `{name}` names a law twice"));
+        }
+        let ordered = |l: &CombinerLaw| *l != CombinerLaw::Idempotent;
+        if c.nondeterministic && !c.laws.iter().any(ordered) {
+            return Err(format!(
+                "[combiners] `{name}` is declared `nondeterministic`, but declares neither \
+                 `associative` nor `commutative`, so NoXerve combines it in a fixed order and \
+                 its results never depend on one"
+            ));
         }
     }
     for (key, reason) in &manifest.unchecked {
@@ -124,7 +132,7 @@ pub(crate) fn check_functions(
             Some(_) => match manifest.laws.get(&c.combine).map(|l| l.law) {
                 Some(Law::ReadOnly) | None => {}
                 Some(law) => problems.push(format!(
-                    "[combiners] `{name}` combines with `{}`, whose law is `{law}`: a \
+                    "[combiners] `{name}` combines with `{}`, whose law is `{law}`, but a \
                      combiner changes nothing, so its law is `read-only`",
                     c.combine
                 )),
@@ -153,3 +161,6 @@ fn is_name(name: &str) -> bool {
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
+
+#[cfg(test)]
+mod tests;

@@ -25,7 +25,7 @@ noxerve-placement.workspace = true
 noxerve-runtime.workspace = true
 rand_core = { version = "0.6", features = ["getrandom"] }
 tempfile = "3"
-tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 
 [dev-dependencies]
 tempfile = "3"
