@@ -21,6 +21,7 @@ biscuit-auth = { version = "7", default-features = false, features = ["pem", "un
 curve25519-dalek = "4.1"
 frost-core = "3"
 frost-ed25519 = "3"
+noxerve-machine.workspace = true
 prost = { version = "0.14", default-features = false, features = ["std"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 sha2 = "0.10"

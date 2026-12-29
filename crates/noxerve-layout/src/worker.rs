@@ -178,9 +178,5 @@ fn socket_name(service_id: &str, worker_id: &str) -> String {
     hasher.update(service_id.as_bytes());
     hasher.update(b"/");
     hasher.update(worker_id.as_bytes());
-    let hash = hasher.finalize();
-    hash.as_bytes()[..12]
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    noxerve_machine::hex(&hasher.finalize().as_bytes()[..12])
 }

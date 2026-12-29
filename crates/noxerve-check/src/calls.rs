@@ -58,6 +58,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
+use noxerve_machine::hex;
 use noxerve_placement::WorkerId;
 use noxerve_placement::balance::{call_pair, two_choices};
 use noxerve_placement::draw::DrawKey;
@@ -670,10 +671,6 @@ fn describe(a: &Answer) -> String {
         Answer::Refused => "refused".into(),
         Answer::Unavailable => "unavailable".into(),
     }
-}
-
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 /// Runs `p` with `seed`.

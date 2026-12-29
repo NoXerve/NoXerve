@@ -37,7 +37,7 @@ proptest! {
     /// `≤` is transitive, over chains of random changes.
     #[test]
     fn fits_transitively(t in tree(), seed in any::<u64>()) {
-        let mut rng = Rng(seed);
+        let mut rng = Rng::new(seed);
         let u = mutate(&t, &mut rng);
         let w = mutate(&u, &mut rng);
         let (a, b, c) = (
@@ -57,7 +57,7 @@ proptest! {
     /// value of `a` and reads it as `a` does.
     #[test]
     fn fits_soundly(t in tree(), seed in any::<u64>()) {
-        let mut rng = Rng(seed);
+        let mut rng = Rng::new(seed);
         let u = mutate(&t, &mut rng);
         for (from, to) in [(&t, &u), (&u, &t)] {
             let a = flatten(from, "x:y/i@1.0.0");
@@ -85,7 +85,7 @@ fn changes_are_mixed() {
     let (mut fit, mut not) = (0, 0);
     for seed in 0..400u64 {
         let t = tree().new_tree(&mut runner).unwrap().current();
-        let u = mutate(&t, &mut Rng(seed));
+        let u = mutate(&t, &mut Rng::new(seed));
         if le(&flatten(&t, "x:y/i"), &flatten(&u, "x:y/i")) {
             fit += 1;
         } else {

@@ -16,8 +16,10 @@ workspace = true
 [features]
 default = ["node"]
 # The node's side: its roots, store and workers' folders.
-node = ["dep:blake3"]
+node = ["dep:blake3", "dep:noxerve-machine"]
 
 [dependencies]
 # Names a worker's control socket by a hash of its ids.
 blake3 = { version = "1.8.9", optional = true }
+# Writes that hash as hexadecimal text.
+noxerve-machine = { workspace = true, optional = true }

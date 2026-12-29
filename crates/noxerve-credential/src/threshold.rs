@@ -50,6 +50,7 @@ use curve25519_dalek::scalar::Scalar;
 use curve25519_dalek::traits::{Identity, VartimeMultiscalarMul};
 use frost::Identifier;
 use frost_ed25519 as frost;
+use noxerve_machine::hex;
 
 mod dkg;
 mod keys;
@@ -262,10 +263,6 @@ impl From<&KeyRecord> for TrustRoot {
             threshold: record.threshold,
         }
     }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn identifier(holder: Holder) -> Identifier {

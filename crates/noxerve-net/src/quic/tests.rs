@@ -168,6 +168,20 @@ async fn a_refused_peer_learns_it_was_not_admitted() {
     );
 }
 
+/// The socket that dials IPv6 addresses is IPv6 alone, so the port it
+/// got stays free on IPv4, where a listener may want it.
+#[tokio::test]
+async fn the_ipv6_dialing_socket_leaves_ipv4_alone() {
+    let link = QuicLink::new(&PeerKey::generate().unwrap()).unwrap();
+    let port = link
+        .client_endpoint(true)
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    std::net::UdpSocket::bind(("127.0.0.1", port)).expect("the port is free on IPv4");
+}
+
 #[tokio::test]
 async fn neither_side_may_open_another_stream() {
     let a = QuicLink::new(&PeerKey::generate().unwrap()).unwrap();
