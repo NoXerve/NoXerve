@@ -187,7 +187,7 @@ The README names four properties. Each is a precise guarantee with conditions, n
 
 **Blob.** An immutable byte string kept in a declared `blob` object, cut into chunks, listed by its **chunk list**, and named by the hash of that list ([replication.md](replication.md#blob-coordination-free)).
 
-**Pinner.** Whatever references a blob and keeps it by a root of its own, such as a pin, a snapshot or an installation's content, so the blob is kept while any root reaches it ([replication.md](replication.md#blob-coordination-free), [users.md](users.md#shared-stored-data)).
+**Pinner.** Whatever references a blob and pins it, so the blob is kept while any pinner pins it ([replication.md](replication.md#blob-coordination-free)).
 
 **Watch.** A read-only copy of part of a state object, which reports what changes it, so a change delivered twice is reported once ([definition](foundations.md#9-state)).
 
