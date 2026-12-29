@@ -106,8 +106,9 @@ fn run(dir: &Path, args: &[&str]) -> Output {
         .expect("cargo-noxerve runs")
 }
 
-/// `cargo noxerve pack` of the guest with `manifest`: its output, and
-/// whether it packed.
+/// `cargo noxerve pack` of the guest with `manifest`: whether it packed,
+/// its stdout, which names the package, and its stderr, which holds the
+/// report of the law checks or the refusal.
 fn pack(guest: &Path, manifest: &str) -> (bool, String, String) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::copy(guest, dir.path().join("service.wasm")).unwrap();
@@ -130,8 +131,8 @@ fn pack(guest: &Path, manifest: &str) -> (bool, String, String) {
 
 /// The refusal of `manifest`, which must not pack.
 fn refused(guest: &Path, manifest: &str) -> String {
-    let (packed, stdout, stderr) = pack(guest, manifest);
-    assert!(!packed, "packed:\n{manifest}\n{stdout}");
+    let (packed, _, stderr) = pack(guest, manifest);
+    assert!(!packed, "packed:\n{manifest}\n{stderr}");
     stderr
 }
 
@@ -139,8 +140,8 @@ fn refused(guest: &Path, manifest: &str) -> String {
 fn a_component_that_keeps_its_laws_packs_and_one_seed_gives_one_report() {
     let Some(guest) = guest() else { return };
     let manifest = manifest(&[], COMBINERS);
-    let (packed, report, stderr) = pack(&guest, &manifest);
-    assert!(packed, "{stderr}");
+    let (packed, _, report) = pack(&guest, &manifest);
+    assert!(packed, "{report}");
     assert!(report.contains("law checks: seed "), "{report}");
     for (f, law) in KEPT.iter().filter(|(_, l)| *l != "once") {
         assert!(
@@ -163,14 +164,8 @@ fn a_component_that_keeps_its_laws_packs_and_one_seed_gives_one_report() {
 
     // The seed is the component's, so the same component gives the same
     // checks, call for call.
-    let (_, again, _) = pack(&guest, &manifest);
-    let checks = |r: &str| {
-        r.lines()
-            .filter(|l| !l.ends_with(".nox"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    assert_eq!(checks(&report), checks(&again));
+    let (_, _, again) = pack(&guest, &manifest);
+    assert_eq!(report, again);
 }
 
 #[test]
@@ -273,11 +268,11 @@ fn floats_combined_in_any_order_are_refused_unless_nondeterministic() {
     ] {
         assert!(err.contains(part), "{part}:\n{err}");
     }
-    let (packed, report, stderr) = pack(
+    let (packed, _, report) = pack(
         &guest,
         &with_combiner("fsum", laws, "nondeterministic = true\n"),
     );
-    assert!(packed, "{stderr}");
+    assert!(packed, "{report}");
     assert!(
         report.contains("checked combiners.c: associative, commutative"),
         "{report}"
@@ -289,8 +284,8 @@ fn an_unchecked_law_needs_its_reason_and_travels_in_the_package() {
     let Some(guest) = guest() else { return };
     let reason = "counts once per request id, which the edge keeps";
     let unchecked = format!("\n[unchecked]\n\"{TALLY}bump\" = \"{reason}\"\n");
-    let (packed, report, stderr) = pack(&guest, &manifest(&[("bump", "idempotent")], &unchecked));
-    assert!(packed, "{stderr}");
+    let (packed, _, report) = pack(&guest, &manifest(&[("bump", "idempotent")], &unchecked));
+    assert!(packed, "{report}");
     assert!(
         report.contains(&format!("unchecked {TALLY}bump: {reason}")),
         "{report}"

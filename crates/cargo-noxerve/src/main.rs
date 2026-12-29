@@ -400,22 +400,23 @@ fn inspect(package: &Path, previous: Option<&Path>) -> Result<(), Error> {
     Ok(())
 }
 
-/// What the law checks of `pack` did: the seed, then each function and
-/// combiner checked, left out or not checked, with why.
+/// What the law checks of `pack` did, on stderr, so that stdout stays the
+/// package's path: the seed, then each function and combiner checked,
+/// left out or not checked, with why.
 fn print_checks(report: &laws::Report) {
-    println!(
+    eprintln!(
         "law checks: seed {}, {} calls",
         report.seed_hex(),
         report.calls
     );
     for (what, laws) in &report.checked {
-        println!("  checked {what}: {laws}");
+        eprintln!("  checked {what}: {laws}");
     }
     for (what, reason) in &report.unchecked {
-        println!("  unchecked {what}: {reason}");
+        eprintln!("  unchecked {what}: {reason}");
     }
     for (what, why) in &report.not_checked {
-        println!("  not checked {what}: {why}");
+        eprintln!("  not checked {what}: {why}");
     }
 }
 
