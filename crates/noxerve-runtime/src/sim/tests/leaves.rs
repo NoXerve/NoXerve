@@ -640,9 +640,11 @@ fn a_worker_cut_off_from_every_other_leaves() {
 }
 
 /// A dial for a member ends on the member's goodbye, and so does a second
-/// one that waits for its turn at the same address. Nothing answers the
-/// first, and the dialer's pacer is held, so that the dial's own deadline
-/// cannot end it either. The goodbye is the one event left.
+/// caller's wait for the same address, which shares it. Nothing answers
+/// the dial, and the dialer's pacer is held, so that the dial's own
+/// deadline cannot end it either. The goodbye is the one event left. As
+/// nobody else waits for the dial, it stops then, and the address is free
+/// for a new dial at once.
 #[test]
 fn a_dial_for_a_member_ends_on_its_goodbye() {
     let world = World::new(1);
@@ -657,30 +659,78 @@ fn a_dial_for_a_member_ends_on_its_goodbye() {
         let mesh = group.worker(2).unwrap().mesh().clone();
         world.darken(9);
         mesh.driver.hold(true);
-        let dial = || {
-            let (tell, told) = tokio::sync::oneshot::channel();
-            let dialer = mesh.clone();
-            world.spawn(async move {
-                let dialed = dialer.reach("quic://127.0.0.1:9", Some(leaver)).await;
-                let _ = tell.send(dialed.err().map(|u| u.failure));
-            });
-            told
-        };
-        let first = dial();
-        // The first dial is under way, and the second waits for its turn,
-        // before the worker leaves.
+        let dial = |member| dial_to(&world, &mesh, member);
+        let first = dial(Some(leaver));
+        // The first dial is under way, and the second waits for it, before
+        // the worker leaves.
         world.sleep(millis(100)).await;
-        let second = dial();
+        let second = dial(Some(leaver));
         world.sleep(millis(100)).await;
+        assert_eq!(mesh.dials_at(DARK), 1, "the two callers share one dial");
         assert!(group.stop(1).await.is_some());
         for told in [first, second] {
             let failed = told.await.unwrap().expect("the dial opened a link");
-            assert_eq!(
-                failed.kind,
-                crate::wire::FailureKind::NotFound,
-                "{failed:?}"
-            );
+            assert_eq!(failed.kind, FailureKind::NotFound, "{failed:?}");
         }
+        assert_eq!(mesh.dials_at(DARK), 0, "the dial nobody waits for stopped");
+        let again = dial(None);
+        world.sleep(millis(100)).await;
+        assert_eq!(mesh.dials_at(DARK), 1, "a new dial started at once");
         mesh.driver.hold(false);
+        let failed = again.await.unwrap().expect("the dial opened a link");
+        assert_eq!(failed.kind, FailureKind::Timeout, "{failed:?}");
     });
+}
+
+/// A dial that a caller for a member and a caller with no member share
+/// lives while either waits for it. The member's goodbye fails the first
+/// caller alone, and the second gets the dial's own outcome, here the end
+/// of its deadline once the dialer's pacer goes on.
+#[test]
+fn a_shared_dial_lives_while_someone_waits_for_it() {
+    let world = World::new(1);
+    let group = Group::new(1, &world);
+    world.run(async move {
+        let world = group.world.clone();
+        for machine in 1..=3 {
+            group.start(machine).await;
+        }
+        group.whole().await;
+        let leaver = group.worker(1).unwrap().id();
+        let mesh = group.worker(2).unwrap().mesh().clone();
+        world.darken(9);
+        mesh.driver.hold(true);
+        let for_member = dial_to(&world, &mesh, Some(leaver));
+        world.sleep(millis(100)).await;
+        let by_address = dial_to(&world, &mesh, None);
+        world.sleep(millis(100)).await;
+        assert_eq!(mesh.dials_at(DARK), 1, "the two callers share one dial");
+        assert!(group.stop(1).await.is_some());
+        let failed = for_member.await.unwrap().expect("the dial opened a link");
+        assert_eq!(failed.kind, FailureKind::NotFound, "{failed:?}");
+        assert_eq!(mesh.dials_at(DARK), 1, "the dial runs on for the other");
+        mesh.driver.hold(false);
+        let failed = by_address.await.unwrap().expect("the dial opened a link");
+        assert_eq!(failed.kind, FailureKind::Timeout, "{failed:?}");
+        assert_eq!(mesh.dials_at(DARK), 0);
+    });
+}
+
+/// An address where nothing answers, once the test darkens port 9.
+const DARK: &str = "quic://127.0.0.1:9";
+
+/// Dials [`DARK`] from `mesh` for `member` in a task of its own, and tells
+/// how the dial failed.
+fn dial_to(
+    world: &World,
+    mesh: &Arc<crate::mesh::Mesh>,
+    member: Option<WorkerId>,
+) -> tokio::sync::oneshot::Receiver<Option<crate::wire::Failure>> {
+    let (tell, told) = tokio::sync::oneshot::channel();
+    let dialer = mesh.clone();
+    world.spawn(async move {
+        let dialed = dialer.reach(DARK, member).await;
+        let _ = tell.send(dialed.err().map(|u| u.failure));
+    });
+    told
 }

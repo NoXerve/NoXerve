@@ -35,6 +35,7 @@
 
 mod admission;
 mod admitted;
+mod dialing;
 mod direct;
 mod gossip;
 mod greet;
@@ -280,7 +281,9 @@ pub(crate) struct Mesh {
     /// Set, under the `links` lock, once this worker has left: from then on
     /// it takes no link and acts on no frame.
     over: AtomicBool,
-    dials: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// The dial under way to each address, shared by those that wait for
+    /// its outcome.
+    dials: Mutex<BTreeMap<String, Weak<dialing::Dialing>>>,
     /// By address, how many wait for a dial or dial now (tests only).
     #[cfg(test)]
     reaching: Arc<Mutex<BTreeMap<String, usize>>>,
@@ -1286,119 +1289,6 @@ impl Mesh {
         addr.flatten()
             .and_then(|a| reaching.get(&a).copied())
             .unwrap_or(0)
-    }
-
-    /// As [`dial`](Self::dial), and says whether a failure means that the
-    /// address cannot be reached. A dial for `member` also ends once
-    /// membership declares it dead or gone, as on its goodbye, since
-    /// nobody may answer at its address any more. The verdict ends only
-    /// the waits of this dial for that member. A dial that others share
-    /// runs to its own end, as one by address alone does.
-    pub(crate) async fn reach(
-        self: &Arc<Self>,
-        addr: &str,
-        member: Option<WorkerId>,
-    ) -> Result<Arc<Link>, Unreached> {
-        let gate = self
-            .dials
-            .lock()
-            .expect("dials lock")
-            .entry(addr.to_string())
-            .or_default()
-            .clone();
-        // One dial at a time per address, shared: one that comes while
-        // another is under way takes that one's outcome, and dials nothing.
-        let Ok(turn) = gate.clone().try_lock_owned() else {
-            let _turn = self.unless_gone(addr, member, gate.lock()).await?;
-            // It may have left while it waited for its turn.
-            self.may_dial().map_err(Unreached::not_now)?;
-            return self.pooled_at(addr).ok_or_else(|| {
-                Unreached::not_now(Failure::new(
-                    FailureKind::Unavailable,
-                    format!("the dial to {addr} under way failed"),
-                ))
-            });
-        };
-        let mesh = self.clone();
-        let at = addr.to_string();
-        let mut dialing = Box::pin(async move { mesh.dial_turn(&at, turn).await });
-        match self.unless_gone(addr, member, &mut dialing).await {
-            Ok(reached) => reached,
-            Err(gone) => {
-                self.driver.spawn(async move {
-                    let _ = dialing.await;
-                });
-                Err(gone)
-            }
-        }
-    }
-
-    /// The dial to `addr` of [`reach`](Self::reach), in the `turn` that
-    /// is the address's, held until the dial ends.
-    async fn dial_turn(
-        self: &Arc<Self>,
-        addr: &str,
-        turn: tokio::sync::OwnedMutexGuard<()>,
-    ) -> Result<Arc<Link>, Unreached> {
-        let _turn = turn;
-        let unavailable = |why: String| Failure::new(FailureKind::Unavailable, why);
-        let not_now = Unreached::not_now;
-        let unreachable = |failure| Unreached {
-            failure,
-            unreachable: true,
-        };
-        self.may_dial().map_err(not_now)?;
-        if let Some(link) = self.pooled_at(addr) {
-            return Ok(link);
-        }
-        #[cfg(test)]
-        let _counted = Reaching::new(&self.reaching, addr);
-        if let [links::Output::Refuse(_)] = self.step_links(links::Input::Dial(addr.into()))[..] {
-            return Err(not_now(unavailable(format!(
-                "{addr} did not answer just now"
-            ))));
-        }
-        let parsed: LinkAddr = addr
-            .parse()
-            .map_err(|e| unreachable(unavailable(format!("{addr}: {e}"))))?;
-        let conn = match self.driver.dial(&parsed).await {
-            Ok(conn) if self.hangs_direct(&conn.peer_id()) => {
-                // Hangs until the worker leaves, or whoever waits gives up.
-                conn.abort();
-                while self.ticks(1_000).await {}
-                return Err(not_now(unavailable(format!("{addr}: no answer"))));
-            }
-            Ok(conn) if self.refuses_direct(&conn.peer_id()) => {
-                conn.abort();
-                self.step_links(links::Input::Failed(addr.into()));
-                return Err(unreachable(unavailable(format!("{addr}: no direct link"))));
-            }
-            Ok(conn) => conn,
-            Err(DialError::Link(e)) => {
-                self.step_links(links::Input::Failed(addr.into()));
-                return Err(unreachable(unavailable(format!("{addr}: {e}"))));
-            }
-            Err(DialError::Timeout) => {
-                self.step_links(links::Input::Failed(addr.into()));
-                return Err(unreachable(Failure::new(
-                    FailureKind::Timeout,
-                    format!("{addr} did not answer"),
-                )));
-            }
-        };
-        let link = self.adopt(conn);
-        link.dialed.set(addr.to_string()).ok();
-        // The peer answered: it can be reached, whatever it says.
-        if let Err(f) = self.greeted(&link).await {
-            self.step_links(links::Input::Failed(addr.into()));
-            return Err(not_now(Failure::new(
-                f.kind,
-                format!("{addr}: {}", f.message),
-            )));
-        }
-        self.step_links(links::Input::Opened(addr.into()));
-        self.pool_dialed(&link);
-        Ok(link)
     }
 
     /// Waits until the peer of `link`, which this worker opened, has said hello and is admitted.
@@ -2567,6 +2457,7 @@ async fn write_loop(
 }
 
 /// Why a dial opened no link.
+#[derive(Clone)]
 pub(crate) struct Unreached {
     pub(crate) failure: Failure,
     /// Whether it means that the address cannot be reached: no connection
@@ -2577,7 +2468,7 @@ pub(crate) struct Unreached {
 
 impl Unreached {
     /// A failure that says nothing of whether the address can be reached.
-    fn not_now(failure: Failure) -> Self {
+    pub(super) fn not_now(failure: Failure) -> Self {
         Self {
             failure,
             unreachable: false,
@@ -2593,8 +2484,7 @@ fn remaining_ms(driver: &Driver, deadline: Deadline) -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-/// Counts a wait for a dial, or a dial, to an address, while it lasts
-/// (tests only).
+/// Counts a dial to an address while it lasts (tests only).
 #[cfg(test)]
 struct Reaching(Arc<Mutex<BTreeMap<String, usize>>>, String);
 
