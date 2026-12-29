@@ -845,6 +845,7 @@ mod tests {
             Request::manage("org.x.kv"),
             Request::grant("org.x.kv", Some("store.get")),
             Request::admit("org.x.kv").with_peer([1; 32]),
+            Request::connect("org.x.kv").with_peer([1; 32]),
         ] {
             assert!(stated(&other).is_subset(&request), "{other:?}");
         }

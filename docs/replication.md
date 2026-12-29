@@ -203,7 +203,7 @@ Compaction messages (`LogMessage`), from the holder to the replicas and back, or
 
 Code: [`blob`](../crates/noxerve-replication/src/blob.rs).
 
-A `blob` holds large immutable objects: files, images, archives. A blob never changes, so replicas never disagree about its contents; they only differ in which parts of it they hold.
+A `blob` holds large immutable objects, such as files, images and archives. A blob never changes, so replicas never disagree about its contents; they only differ in which parts of it they hold. The files of content packages are kept by the same mechanism, with planned changes that [content.md](content.md#chunks) states. Their chunks are cut by content at about 64 KiB and listed with their lengths, compressed one by one, kept by each worker in its own folders, once per compartment, and collected by the blob's pins ([content.md](content.md#collection)).
 
 **Addressing.** A blob is cut into chunks of 1 MiB; a writer may choose a smaller size, and the last chunk may be shorter. Its **chunk list** lists the blob's size, the chunk size and the BLAKE3 hash of every chunk. The blob's id is the BLAKE3 hash of the chunk list, derived with the context `noxerve 2026 blob manifest`. A replica checks a chunk list against the id, and every chunk against the chunk list, before it stores them, so it never stores a byte it has not checked. Fixed-size chunks keep this simple, since a chunk's offset follows from its index, and the chunk list costs 32 bytes per MiB. A blob's id names its contents and is never a permission to read them. Another service reads a blob only through a blob handle it was given, and large immutable data is shared by passing that handle, never by copying ([handles.md](handles.md#one-owner-for-each-piece-of-data-shared-by-handle)).
 
@@ -687,7 +687,7 @@ voters = 5
 ```
 
 ```rust
-let scheduler = noxerve::hold::Holding::open("scheduler", None)?;
+let scheduler = Scheduler::holding("scheduler", None)?;
 scheduler.acquire()?;                       // contends until this worker has the hold
 while let Some(token) = scheduler.held() {
     run_one_job(token.stamp(), token.certificate())?;   // every effect carries the epoch and its certificate

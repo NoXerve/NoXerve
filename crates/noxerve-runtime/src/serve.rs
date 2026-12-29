@@ -234,6 +234,13 @@ pub(crate) enum Job {
         pedigree: Pedigree,
         /// When its caller stops waiting: the calls it makes end by it.
         deadline: crate::driver::Deadline,
+        /// Whether the call that invokes it reads, so that it may invoke
+        /// only a callable minted in a call that reads.
+        reads: bool,
+        /// The functions and callables of the chain of calls and
+        /// invocations in place that made it, on this worker; empty for an
+        /// invocation from elsewhere.
+        path: Vec<String>,
         /// Where the answer goes.
         reply: oneshot::Sender<Answer>,
     },

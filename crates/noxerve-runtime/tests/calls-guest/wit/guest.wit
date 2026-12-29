@@ -22,6 +22,8 @@ interface park {
 /// that calls another gives the elements of its answer as text, or its
 /// failure as `err`.
 interface probe {
+    use noxerve:platform/types@0.1.0.{callable};
+
     record item {
         name: string,
         tags: list<string>,
@@ -100,6 +102,45 @@ interface probe {
     /// level 1's `peer.call-key`, with `args` as its payload's data: the
     /// data of the reply.
     peered: async func(key: list<u8>, args: list<u8>) -> result<list<u8>, string>;
+    /// Law: idempotent. Makes this guest's callable, which calls
+    /// `charge` with the arguments it is invoked with, on any worker, and
+    /// calls `target(callable, order)` on the worker for `key`.
+    lend: async func(key: list<u8>, target: string, order: string) -> result<list<string>, string>;
+    /// Law: read-only. As `lend`, from a call that reads.
+    lend-reading: async func(key: list<u8>, target: string, order: string) -> result<list<string>, string>;
+    /// Law: read-only. Invokes `c` with the arguments of `charge(order)`,
+    /// through level 2's async `call.invoke`, and gives `ran` or the
+    /// failure. Notes `apply:waiting:<order>` before it invokes `c`, and
+    /// `apply:answered:<order>` once `c` answers.
+    apply: async func(c: callable, order: string) -> result<string, string>;
+    /// Law: idempotent. As `apply`, from a call that changes something.
+    apply-changing: async func(c: callable, order: string) -> result<string, string>;
+    /// Law: idempotent. Makes this guest's callable in a call that changes
+    /// something, and gives it.
+    mint: async func() -> callable;
+    /// Law: idempotent. As `lend`, with a callable that calls `charge` on
+    /// the worker for `charge-key`.
+    lend-routed: async func(key: list<u8>, target: string, order: string, charge-key: list<u8>) -> result<list<string>, string>;
+    /// Law: idempotent. As `lend`, with the callable `lifecycle.start`
+    /// made, which it then no longer keeps.
+    lend-started: async func(key: list<u8>, target: string, order: string) -> result<list<string>, string>;
+    /// Law: idempotent. Invokes this guest's callable, which calls
+    /// `recur(key)` on the worker for `key`, and gives `ran` or the failure.
+    recur: async func(key: list<u8>) -> result<string, string>;
+    /// Law: idempotent. Invokes this guest's callable for step 0, whose
+    /// step `n` invokes the one for step `n + 1`, a callable of its own,
+    /// until step `hops`, which answers. Gives `bottom` or the failure.
+    deepen: async func(hops: u32) -> result<string, string>;
+    /// Law: idempotent. Invokes this guest's callable, which invokes
+    /// itself again, and gives `ran` or the failure.
+    reinvoke: async func() -> result<string, string>;
+    /// Law: once. Opens `/data/kept` to append, keeps it, writes `a`,
+    /// waits until the test releases `tag`, writes `c`, and gives what the
+    /// file holds.
+    keep: async func(tag: string) -> result<string, string>;
+    /// Law: read-only. Writes `b` to the file `keep` keeps, and gives
+    /// `b:ok`, or `b:` and the kind of error.
+    scribble: async func() -> string;
 }
 
 world guest {

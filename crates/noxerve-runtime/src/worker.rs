@@ -709,7 +709,9 @@ impl WorkerBuilder {
 
     /// The admission credential the worker presents to every peer
     /// (docs/protocol.md, section 14.8): bound to its peer ID, so that a
-    /// copy is refused from any other peer. A peer reads its claims before
+    /// copy is refused from any other peer. The workers of its own
+    /// service check it for the action `admit`, and those of any other
+    /// service it calls for `connect`. A peer reads its claims before
     /// it is admitted. A secret the group shares goes to
     /// [`admit_shared_secret`](Self::admit_shared_secret) instead: the
     /// worker does not start with bytes that are no credential here.
@@ -843,7 +845,13 @@ impl WorkerBuilder {
     }
 
     /// Admits the peers that present a valid admission credential, and no
-    /// others: see [`admit_by_credential`]. It needs
+    /// others, by [`admit_by_credential`]. A hello that names this
+    /// worker's service is checked for the action `admit` of it, and every
+    /// other hello, a client's or a worker's of another service, for
+    /// `connect`, so the policy grants joining and connecting apart, with
+    /// rules such as `group workers admit org.x.kv`,
+    /// `group users connect org.x.kv` and, for workers that call other
+    /// services, `group workers connect *`. It needs
     /// [`credentials`](Self::credentials).
     pub fn admit_credentials(self) -> Self {
         let mut b = self.admit(admit_by_credential);
@@ -2073,9 +2081,17 @@ async fn run_native(
                 args,
                 handles,
                 pedigree,
+                reads,
                 reply,
                 ..
             } => {
+                // A callable of Rust code has no law of its own, so its id
+                // says that it may change something, and a call that reads
+                // invokes none.
+                if let Some(refused) = crate::callables::law_refusal(reads, local_id) {
+                    let _ = reply.send(Err(refused));
+                    continue;
+                }
                 let f = worker
                     .inner
                     .native

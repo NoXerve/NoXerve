@@ -32,6 +32,10 @@ pub(crate) struct Context {
     pub(crate) path: Vec<String>,
     /// Set when the call is cancelled.
     pub(crate) cancel: Option<Cancel>,
+    /// Whether its law is `read-only`, the law of the function it calls,
+    /// or for an invocation that of the call that minted the callable. Such
+    /// a call changes nothing, so the host refuses every import that would.
+    pub(crate) reads: bool,
 }
 
 /// A running call's context, and how many times it sent each of its
@@ -176,11 +180,56 @@ impl TaskGroupHook for Hook {
     }
 }
 
+/// What the component runs now reads if its call's law is `read-only`,
+/// asked when a file is written, by a stream kept from any call.
+impl crate::spaces::wasi::Reading for Mutex<Groups> {
+    fn reads(&self) -> bool {
+        self.lock().expect("groups lock").running().context.reads
+    }
+}
+
 impl WorkerState {
     /// The context of the call the component runs now.
     pub(in crate::host) fn context(&self) -> Context {
         let mut groups = self.groups.lock().expect("groups lock");
         groups.running().context.clone()
+    }
+
+    /// The function the component runs now, if its law is `read-only`.
+    /// Such a call changes nothing, so the host refuses every import that
+    /// would change something, whatever language or form the component
+    /// was written in.
+    pub(in crate::host) fn reads(&self) -> Option<String> {
+        let mut groups = self.groups.lock().expect("groups lock");
+        let context = &groups.running().context;
+        let function = context.path.last().map(|f| format!("`{f}`"));
+        context
+            .reads
+            .then(|| function.unwrap_or_else(|| "the callable".into()))
+    }
+
+    /// Refuses `what`, an import that changes something, with `read-only`
+    /// in a call whose law is `read-only`.
+    pub(in crate::host) fn may_change(&self, what: &str) -> Result<(), crate::wire::Failure> {
+        match self.reads() {
+            Some(function) => Err(crate::wire::Failure::read_only(format!(
+                "{function} reads, and {what} changes something"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// Refuses a call of `function` in a call whose law is `read-only`,
+    /// unless `function` is `read-only` too, as `law` says.
+    pub(in crate::host) fn may_call(
+        &self,
+        function: &str,
+        law: Option<noxerve_pkg::Law>,
+    ) -> Result<(), crate::wire::Failure> {
+        if law == Some(noxerve_pkg::Law::ReadOnly) {
+            return Ok(());
+        }
+        self.may_change(&format!("a call of `{function}`, which is not read-only,"))
     }
 
     /// The attempt that sending `request` now is, counting the times the
@@ -243,6 +292,13 @@ impl WorkerState {
     /// Whether the component is of API level 2.
     pub(in crate::host) fn level_two(&self) -> bool {
         self.groups.lock().expect("groups lock").level_two
+    }
+
+    /// Serves the component as one of API level 2 if `level_two`, and of
+    /// level 1 otherwise, for a test of the imports of one level.
+    #[cfg(test)]
+    pub(in crate::host) fn set_level_two(&self, level_two: bool) {
+        self.groups.lock().expect("groups lock").level_two = level_two;
     }
 
     /// Whether the call the component runs now is cancelled, or the worker

@@ -1,0 +1,65 @@
+error[E0277]: a function that takes `&self` reads, and changes nothing, but this changes something
+  --> tests/ui/write_in_read.rs:14:30
+   |
+14 |             let _ = visitors.put(&name, &Value::Int(1));
+   |                              ^^^ changes something
+   |
+   = help: the trait `MayChange` is not implemented for `Reads`
+   = note: take `&mut self` in the function that makes this call; its calls then run at most once, and exactly once when NoXerve derives effect keys
+help: the trait `MayChange` is implemented for `Changes`
+  --> src/law.rs
+   |
+   | impl MayChange for Changes {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `State::<G>::put`
+  --> src/state.rs
+   |
+   | impl<G: Law> State<G> {
+...
+   |     pub fn put(&self, key: impl AsRef<[u8]>, value: &Value) -> Result<(), Error>
+   |     where
+   |         G: MayChange,
+   |            ^^^^^^^^^ required by this bound in `State::<G>::put`
+
+error[E0277]: a function that takes `&self` reads, and changes nothing, but this changes something
+  --> tests/ui/write_in_read.rs:18:26
+   |
+18 |             let _ = self.invoke(&callable, args);
+   |                          ^^^^^^ changes something
+   |
+   = help: the trait `MayChange` is not implemented for `Reads`
+   = note: take `&mut self` in the function that makes this call; its calls then run at most once, and exactly once when NoXerve derives effect keys
+help: the trait `MayChange` is implemented for `Changes`
+  --> src/law.rs
+   |
+   | impl MayChange for Changes {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `Greeter::<'call, G>::invoke`
+  --> tests/ui/write_in_read.rs:6:1
+   |
+ 6 | #[noxerve::service]
+   | ^^^^^^^^^^^^^^^^^^^ required by this bound in `Greeter::<'call, G>::invoke`
+   = note: this error originates in the attribute macro `noxerve::service` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: a function that takes `&self` reads, and changes nothing, but this changes something
+  --> tests/ui/write_in_read.rs:21:31
+   |
+21 |         let _ = self.manage().stop("org.example.notes");
+   |                               ^^^^ changes something
+   |
+   = help: the trait `MayChange` is not implemented for `Reads`
+   = note: take `&mut self` in the function that makes this call; its calls then run at most once, and exactly once when NoXerve derives effect keys
+help: the trait `MayChange` is implemented for `Changes`
+  --> src/law.rs
+   |
+   | impl MayChange for Changes {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `Manage::<G>::stop`
+  --> src/lib.rs
+   |
+   |     impl<G: Law> Manage<G> {
+...
+   |         pub fn stop(&self, service: &str) -> Result<u64, Error>
+   |         where
+   |             G: MayChange,
+   |                ^^^^^^^^^ required by this bound in `Manage::<G>::stop`

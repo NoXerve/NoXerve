@@ -1,7 +1,7 @@
 error[E0277]: no `Sum` of `f64`: `Sum` adds integers, and addition of floats is not associative
-  --> tests/ui/calls/float_sum.rs:23:14
+  --> tests/ui/calls/float_sum.rs:20:14
    |
-23 |             .all()
+20 |             .all()
    |              ^^^ not an integer
    |
    = help: the trait `Integer` is not implemented for `f64`

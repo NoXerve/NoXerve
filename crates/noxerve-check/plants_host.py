@@ -1,7 +1,8 @@
 """The bugs that plants.py plants in the host, which keeps compiled code
 private to its account, one service per process, coarse clocks for its guests, a
 worker's memory and resource table counted in total, canonical NaNs and
-the list of WebAssembly features (docs/security.md). Each entry names the
+the list of WebAssembly features (docs/security.md), and invocations that
+give up the store while they wait and extend the chain in place. Each entry names the
 file, the text there, and the text that plants the bug, and each check
 ends well only if a test finds it."""
 
@@ -112,6 +113,40 @@ PLANTS = {
             f"if !{on('keeps-partial-pushes')} {{ let _ = table.delete(r); }}",
         )
     ],
+    # Level 2's `call.invoke` holds its worker's store while the callable
+    # runs, as a synchronous import would, so a callable that calls back
+    # into the invoking worker waits for that worker until its deadline.
+    "invoke-holds-the-store": [
+        (
+            RUNTIME + "host/call.rs",
+            "            answer = invocation.run(permit) => answer,\n",
+            f"            answer = async {{ if {on('invoke-holds-the-store')} {{ "
+            "let invoked = invocation.run(permit); "
+            "accessor.with(|_s| tokio::task::block_in_place(|| "
+            "tokio::runtime::Handle::current().block_on(invoked))) "
+            "} else { invocation.run(permit).await } } => answer,\n",
+        )
+    ],
+    # An invocation starts a chain in place of its own, so a chain through
+    # callables escapes the bounds of a chain of calls.
+    "invoke-resets-the-path": [
+        (
+            RUNTIME + "mesh/invoke.rs",
+            "let path = crate::host::in_place_path();",
+            f"let path = if {on('invoke-resets-the-path')} {{ Vec::new() }} "
+            "else { crate::host::in_place_path() };",
+        )
+    ],
+    # The invoker sends an invocation from a call that reads without
+    # checking the law its callable's id carries, so the refusal comes
+    # from the owner, over the wire, as `invalid`.
+    "invoker-skips-the-law": [
+        (
+            RUNTIME + "mesh/invoke.rs",
+            "law_refusal(reads, name.local_id)",
+            f"law_refusal(reads && !{on('invoker-skips-the-law')}, name.local_id)",
+        )
+    ],
     "resource-table-unbounded": [
         (
             RUNTIME + "host/renew.rs",
@@ -148,6 +183,18 @@ CHECKS = {
     "host::isolation::tests::a_component_using_a_feature_outside_its_level_is_refused -- --exact",
     "keeps-partial-pushes": FAILS + "-p noxerve-runtime --lib "
     "host::isolation::tests::callables_past_the_resource_cap_are_given_all_or_none -- --exact",
+    # Its test needs the calls guest, which calls-guest.sh builds first.
+    "invoke-holds-the-store": "crates/noxerve-check/calls-guest.sh " + FAILS
+    + "-p noxerve-runtime --lib host::tests::calls::laws::"
+    "a_callable_that_calls_back_into_its_invoker_runs_while_its_invoker_waits "
+    "-- --ignored --exact",
+    "invoke-resets-the-path": "crates/noxerve-check/calls-guest.sh " + FAILS
+    + "-p noxerve-runtime --lib host::tests::calls::laws::"
+    "a_chain_through_invocations_deeper_than_its_bound_is_refused "
+    "-- --ignored --exact",
+    "invoker-skips-the-law": FAILS + "-p noxerve-runtime --lib "
+    "worker::callable::tests::a_reading_invoker_refuses_another_workers_callable_itself "
+    "-- --exact",
     "resource-table-unbounded": FAILS + "-p noxerve-runtime --lib "
     "host::isolation::tests::callables_past_the_resource_cap_are_given_all_or_none -- --exact",
 }
