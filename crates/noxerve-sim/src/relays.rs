@@ -25,7 +25,7 @@
 
 use crate::report::{Limit, Report};
 use crate::{Args, salt};
-use noxerve_membership::Rng;
+use noxerve_machine::Rng;
 use noxerve_placement::relays::{self, Candidate, DIALS, Links, RELAY_TRIES, VIA_ALONE, VIA_COUNT};
 use noxerve_placement::{View, WorkerId, place};
 use std::collections::{BTreeMap, BTreeSet};

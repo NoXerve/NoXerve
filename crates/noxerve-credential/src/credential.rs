@@ -7,6 +7,7 @@ use biscuit_auth::builder::{Algorithm, BlockBuilder, Term};
 use biscuit_auth::datalog::SymbolTable;
 use biscuit_auth::public_keys::PublicKeys;
 use biscuit_auth::{Biscuit, PrivateKey, UnverifiedBiscuit};
+use noxerve_machine::Hex;
 
 use crate::target::Form;
 use crate::{Action, CallHint, Error, Target};
@@ -69,6 +70,14 @@ impl SigningKey {
             .map_err(|e| Error::Format(e.to_string()))
     }
 
+    /// The key as a PKCS#8 v2 document in DER form, with the public key. It
+    /// holds the secret, and whoever reads it can sign.
+    pub fn to_pkcs8_der(&self) -> zeroize::Zeroizing<Vec<u8>> {
+        self.0
+            .to_private_key_der()
+            .expect("an Ed25519 key encodes as PKCS#8")
+    }
+
     /// The key as a PKCS#8 document in PEM form, for a key file. It holds
     /// the secret: whoever reads it can sign.
     pub fn to_pkcs8_pem(&self) -> String {
@@ -113,10 +122,17 @@ impl fmt::Debug for SigningKey {
 }
 
 /// Whether `signature` is a valid Ed25519 signature of `message` by
-/// `public_key`, under the strict rules: the signature's `S` is below the
-/// group order, and neither the public key nor the signature's `R` is a
-/// point of small order. Such keys and signatures are refused, so that one
-/// signature cannot verify for several messages or keys.
+/// `public_key`, under the strict rules of the protocol (section 2.1). The
+/// signature's `S` must be below the group order, neither the public key
+/// nor the signature's `R` may be a point of small order, and `R` must
+/// equal the encoding of `[S]B - [k]A`. So one signature cannot verify for
+/// several messages or keys. The links' certificates and hellos, package
+/// signatures and threshold signatures are checked with it.
+///
+/// The small-order checks matter. For a public key of small order, `R` of
+/// small order and `S = 0` pass the plain RFC 8032 check for about one
+/// message in four, with no private key at all, so such a key would
+/// complete a handshake as a peer that nobody holds.
 pub fn verify_signature(public_key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
     let Ok(key) = biscuit_auth::PublicKey::from_bytes(public_key, Algorithm::Ed25519) else {
         return false;
@@ -144,20 +160,6 @@ impl fmt::Display for CredentialId {
 impl fmt::Debug for CredentialId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "CredentialId({self})")
-    }
-}
-
-struct Hex<'a>(&'a [u8]);
-
-impl fmt::Display for Hex<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
-    }
-}
-
-impl fmt::Debug for Hex<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self, f)
     }
 }
 

@@ -11,6 +11,7 @@ use biscuit_auth::builder::Algorithm;
 use biscuit_auth::builder::Term;
 use biscuit_auth::error::{Format, Logic, Token};
 use biscuit_auth::{AuthorizerBuilder, AuthorizerLimits, Biscuit, PublicKey};
+use noxerve_machine::Hex;
 
 use crate::blocks;
 use crate::credential::Code;
@@ -198,10 +199,7 @@ impl std::fmt::Display for Lifted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Lifted::Id(id) => write!(f, "credential {id}"),
-            Lifted::IssuerKey(key) => {
-                f.write_str("issuer key ")?;
-                key.iter().try_for_each(|b| write!(f, "{b:02x}"))
-            }
+            Lifted::IssuerKey(key) => write!(f, "issuer key {}", Hex(key)),
         }
     }
 }

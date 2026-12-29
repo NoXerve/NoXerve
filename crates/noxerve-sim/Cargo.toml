@@ -14,5 +14,6 @@ workspace = true
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+noxerve-machine.workspace = true
 noxerve-membership.workspace = true
 noxerve-placement.workspace = true

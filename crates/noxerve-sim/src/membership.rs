@@ -5,8 +5,9 @@
 
 use crate::Args;
 use crate::report::{Limit, Report};
+use noxerve_machine::Rng;
+use noxerve_membership::Config;
 use noxerve_membership::sim::{NetConfig, Sim, Slowness};
-use noxerve_membership::{Config, Rng};
 use std::time::Duration;
 
 /// The pace of every member's loop in these scenarios.
@@ -523,4 +524,32 @@ pub fn partition(args: &Args, r: &mut Report) {
         "rounds",
         Limit::AtMost(merge_bound),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use noxerve_machine::Rng;
+
+    /// Membership still keeps a copy of the generator. It must draw what the
+    /// shared one draws, method by method, so that a seed means the same run
+    /// whichever of the two a simulation takes.
+    #[test]
+    fn membership_draws_what_the_shared_generator_draws() {
+        for seed in [0, 1, 7, 1_234_567, u64::MAX] {
+            let (mut ours, mut theirs) = (Rng::new(seed), noxerve_membership::Rng::new(seed));
+            for n in 1..200u64 {
+                assert_eq!(ours.next_u64(), theirs.next_u64());
+                assert_eq!(ours.below(n), theirs.below(n));
+                assert_eq!(ours.index(n as usize), theirs.index(n as usize));
+                assert_eq!(ours.unit().to_bits(), theirs.unit().to_bits());
+                let p = n as f64 / 200.0 - 0.1;
+                assert_eq!(ours.chance(p), theirs.chance(p));
+            }
+            let mut a: Vec<u32> = (0..50).collect();
+            let mut b = a.clone();
+            ours.shuffle(&mut a);
+            theirs.shuffle(&mut b);
+            assert_eq!(a, b);
+        }
+    }
 }

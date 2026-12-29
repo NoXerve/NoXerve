@@ -4,6 +4,8 @@
 use std::fmt;
 use std::sync::Arc;
 
+use noxerve_machine::{Hex, unhex};
+
 use crate::Error;
 
 /// The chunk size: 1 MiB. Also the largest chunk size a manifest may use.
@@ -22,21 +24,14 @@ pub struct BlobId(pub Hash);
 
 impl fmt::Debug for BlobId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "BlobId(")?;
-        for b in &self.0[..6] {
-            write!(f, "{b:02x}")?;
-        }
-        write!(f, "..)")
+        write!(f, "BlobId({}..)", Hex(&self.0[..6]))
     }
 }
 
 impl fmt::Display for BlobId {
     /// The id as 64 lowercase hexadecimal digits.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for b in &self.0 {
-            write!(f, "{b:02x}")?;
-        }
-        Ok(())
+        fmt::Display::fmt(&Hex(&self.0), f)
     }
 }
 
@@ -45,16 +40,8 @@ impl std::str::FromStr for BlobId {
 
     /// Reads 64 hexadecimal digits, in either case.
     fn from_str(text: &str) -> Result<Self, Error> {
-        let text = text.as_bytes();
-        if text.len() != 64 {
-            return Err(Error::BadBlobId);
-        }
-        let digit = |c: u8| (c as char).to_digit(16).ok_or(Error::BadBlobId);
-        let mut id = [0u8; 32];
-        for (i, pair) in text.as_chunks::<2>().0.iter().enumerate() {
-            id[i] = u8::try_from(digit(pair[0])? * 16 + digit(pair[1])?).expect("two hex digits");
-        }
-        Ok(BlobId(id))
+        let id = unhex(text).and_then(|id| id.try_into().ok());
+        id.map(BlobId).ok_or(Error::BadBlobId)
     }
 }
 

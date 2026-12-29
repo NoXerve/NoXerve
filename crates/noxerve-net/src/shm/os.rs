@@ -45,17 +45,13 @@ pub(crate) fn anonymous_file(len: usize) -> io::Result<OwnedFd> {
     use ring::rand::{SecureRandom, SystemRandom};
     use rustix::fs::Mode;
     use rustix::shm;
-    use std::fmt::Write;
 
     let mut random = [0u8; 8];
     SystemRandom::new()
         .fill(&mut random)
         .map_err(|_| io::Error::other("random source failed"))?;
     // macOS allows names of up to 31 bytes.
-    let mut name = String::from("/nxshm-");
-    for byte in random {
-        let _ = write!(name, "{byte:02x}");
-    }
+    let name = format!("/nxshm-{}", noxerve_machine::Hex(&random));
     let fd = shm::open(
         name.as_str(),
         shm::OFlags::CREATE | shm::OFlags::EXCL | shm::OFlags::RDWR,
