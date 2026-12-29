@@ -139,7 +139,7 @@ impl MoveModel {
     }
 
     /// What voter `v` answers an ask with now.
-    fn told(&self, w: &World, v: usize) -> Told {
+    fn told_now(&self, w: &World, v: usize) -> Told {
         match &w.voters[v] {
             Voter::Up(voter, set) if !set.is_empty() => {
                 Some((set.clone(), voter.moving().moves.len()))
@@ -163,7 +163,7 @@ impl MoveModel {
         if matches!(w.voters[v], Voter::Down(..)) {
             return true;
         }
-        let told = self.told(w, v);
+        let told = self.told_now(w, v);
         let pinned = told.is_some();
         w.kept_asks.insert((self.voters[v], from), told);
         !pinned
@@ -171,7 +171,7 @@ impl MoveModel {
 
     /// Voter `v` answers again the asks it keeps whose answer changed.
     pub(super) fn answer_asks(&self, w: &mut World, v: usize) {
-        let (id, now) = (self.voters[v], self.told(w, v));
+        let (id, now) = (self.voters[v], self.told_now(w, v));
         let asked: Vec<WorkerId> = (w.kept_asks.iter())
             .filter(|&(&(voter, _), told)| voter == id && *told != now)
             .map(|(&(_, asker), _)| asker)
