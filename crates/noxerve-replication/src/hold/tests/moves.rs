@@ -857,3 +857,49 @@ fn a_release_refused_for_a_move_goes_again_once_the_move_is_taken() {
     assert!(!release_refused_for_a_move(false), "3 takes the release");
     assert!(release_refused_for_a_move(true), "planted, 3 keeps it");
 }
+
+/// Holder 1 releases as the set moves from 1 to 3 to 1 to 4, and takes the
+/// move before any voter took the release: the release goes on the new set
+/// under a new round. Voter 4 is out of reach, and the others take it.
+/// The release is the last one under its new round too, so it goes to 4
+/// once 4 is back, and 4 keeps no epoch that its holder let go. Before, it
+/// stayed the last release under the old round, and 4 never heard of it:
+/// a waiter there, behind the epoch kept for 1, waited for ever.
+#[test]
+fn a_release_moved_to_a_new_set_goes_again_to_a_voter_out_of_reach() {
+    let mut w = Moves::new(&[1, 2, 3, 4], &[1, 2, 3], &[1, 2]);
+    w.cands.get_mut(&2).unwrap().set_wish(Wish::Nothing);
+    w.rounds(3);
+    let t = w.cands[&1].holding().expect("1 holds");
+    let (mut m, out) = w.mover(ballot(1, 9), &[1, 2, 3], &[1, 2, 3, 4]);
+    w.deliver(&mut m, out, |_, _| true);
+    let out = m.tick();
+    let out = if out.is_empty() { m.tick() } else { out };
+    w.deliver(&mut m, out, |_, _| true);
+    let Some(MoveOutcome::Moved { chain }) = m.outcome() else {
+        panic!("the move ended {:?}", m.outcome());
+    };
+    let c = w.cands.get_mut(&1).unwrap();
+    c.set_wish(Wish::Nothing);
+    let _on_the_old_set = c.release();
+    let out = c.moved(chain);
+    let to_four = |o: &Output| matches!(o, Output::Request(4, _));
+    let round = match out.iter().find(|o| to_four(o)) {
+        Some(Output::Request(_, request)) => request.round(),
+        _ => panic!("the release goes to 4: {out:?}"),
+    };
+    let mut gone = c.unreachable(4, round);
+    gone.extend(out.into_iter().filter(|o| !to_four(o)));
+    w.run(1, gone);
+    assert!(w.cands[&1].is_idle(), "a quorum took the release");
+    assert!(!w.voters[&4].0.durable().released, "4 did not hear of it");
+    let out = w.cands.get_mut(&1).unwrap().voter_back(4);
+    assert!(
+        out.iter().any(to_four),
+        "the release goes to 4 again: {out:?}"
+    );
+    w.run(1, out);
+    let d = w.voters[&4].0.durable();
+    assert_eq!(d.highest, t);
+    assert!(d.released, "4 took the release");
+}

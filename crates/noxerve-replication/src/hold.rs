@@ -1065,8 +1065,15 @@ impl HoldCandidate {
             return out;
         }
         let id = self.next_id();
-        if let Some(round) = self.round_mut() {
-            *round = Round::new(id);
+        let Some(round) = self.round_mut() else {
+            return out;
+        };
+        let before = std::mem::replace(round, Round::new(id)).id;
+        // The last release is the release round, whatever id it runs
+        // under: a voter that it finds no way to on the new set is sent it
+        // again once it is back.
+        if let Some((last, _)) = self.last_release.as_mut().filter(|(r, _)| *r == before) {
+            *last = id;
         }
         out.extend(self.send_round());
         out
