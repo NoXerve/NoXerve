@@ -67,12 +67,15 @@ from plants_paths import (
     FAILS,
     FAILS_ON_SEED_1,
     CREDENTIAL,
+    DATATYPE,
     on,
     on_runtime,
 )
 import plants_credential
+import plants_datatype
 import plants_ends
 import plants_host
+import plants_reconcile
 import plants_register
 from plants_links import PLANTS as LINK_PLANTS
 from plants_replication import PLANTS as REPLICATION_PLANTS
@@ -801,6 +804,8 @@ IN_RUNTIME = {
     "an-old-start-wins",
 }
 
+PLANTS |= plants_reconcile.PLANTS
+CHECKS |= plants_reconcile.CHECKS
 PLANTS |= plants_register.PLANTS
 CHECKS |= plants_register.CHECKS
 TESTS |= plants_register.TESTS
@@ -810,6 +815,8 @@ PLANTS |= plants_host.PLANTS
 CHECKS |= plants_host.CHECKS
 PLANTS |= plants_credential.PLANTS
 CHECKS |= plants_credential.CHECKS
+PLANTS |= plants_datatype.PLANTS
+CHECKS |= plants_datatype.CHECKS
 TESTS |= plants_ends.TESTS
 
 SEEDED = [
@@ -907,7 +914,7 @@ def main():
             if text.count(old) != 1:
                 sys.exit(f"{name}: {file} has its place {text.count(old)} times: {old!r}")
             texts[file] = text.replace(old, new)
-    roots = (REPLICATION, MEMBERSHIP, RUNTIME, PLACEMENT, CREDENTIAL, NET)
+    roots = (REPLICATION, MEMBERSHIP, RUNTIME, PLACEMENT, CREDENTIAL, NET, DATATYPE)
     for root in tuple(crate + "lib.rs" for crate in roots) + (TOOL + "main.rs",):
         texts[root] = (texts.get(root) or (ROOT / root).read_text()) + SWITCH
     for file, text in texts.items():

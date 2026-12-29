@@ -43,8 +43,8 @@ pub enum Value {
     Float(f64),
     /// UTF-8 text.
     Text(String),
-    /// Raw bytes.
-    Bytes(Vec<u8>),
+    /// Raw bytes, a CBOR byte string.
+    Bytes(#[serde(with = "byte_string")] Vec<u8>),
     /// An ordered list.
     List(Vec<Value>),
     /// A map with text keys.
@@ -97,6 +97,57 @@ impl<H> Payload<H> {
     }
 }
 
+/// `Vec<u8>` as a CBOR byte string (major type 2), and only as an untagged
+/// one. An array of integers or a tagged byte string is refused
+/// (docs/protocol.md, section 5.1).
+mod byte_string {
+    use ciborium::tag::Captured;
+    use serde::de::{Deserialize, Deserializer, Error, Visitor};
+    use serde::ser::Serializer;
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(bytes)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        match Captured::<Buf>::deserialize(d)? {
+            Captured(None, Buf(bytes)) => Ok(bytes),
+            Captured(Some(tag), _) => Err(D::Error::custom(format!(
+                "bytes under tag {tag}, not an untagged byte string"
+            ))),
+        }
+    }
+
+    /// The byte string under a tag, if there is one.
+    struct Buf(Vec<u8>);
+
+    impl<'de> Deserialize<'de> for Buf {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            d.deserialize_byte_buf(ByteString).map(Buf)
+        }
+    }
+
+    /// Takes a byte string and nothing else. It has no `visit_seq`, so an
+    /// array is an invalid type.
+    struct ByteString;
+
+    impl Visitor<'_> for ByteString {
+        type Value = Vec<u8>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a byte string")
+        }
+
+        fn visit_bytes<E: Error>(self, v: &[u8]) -> Result<Vec<u8>, E> {
+            Ok(v.to_vec())
+        }
+
+        fn visit_byte_buf<E: Error>(self, v: Vec<u8>) -> Result<Vec<u8>, E> {
+            Ok(v)
+        }
+    }
+}
+
 fn check_indices(value: &Value, table_len: usize) -> Result<(), Error> {
     match value {
         Value::Callable(CallableIndex(i)) if *i as usize >= table_len => {
@@ -126,6 +177,27 @@ mod tests {
         ]));
         let payload = Payload::encode(&value, vec!["handle-a", "handle-b"]).unwrap();
         assert_eq!(payload.decode().unwrap(), value);
+    }
+
+    #[test]
+    fn bytes_decode_as_deep_as_any_value() {
+        // The tag check reads one level deeper than other kinds, and bytes
+        // still decode inside as many lists as null does.
+        let deepest = |inner: Value| {
+            let mut depth = 0;
+            loop {
+                let mut value = inner.clone();
+                for _ in 0..depth + 1 {
+                    value = Value::List(vec![value]);
+                }
+                let payload = Payload::encode(&value, Vec::<()>::new()).unwrap();
+                if payload.decode().is_err() {
+                    return depth;
+                }
+                depth += 1;
+            }
+        };
+        assert_eq!(deepest(Value::Bytes(vec![1, 2])), deepest(Value::Null));
     }
 
     #[test]

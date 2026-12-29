@@ -76,14 +76,16 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
     }
 
     /// The answer about `range` to an asker that claims `claim`, in `room`
-    /// bytes. The first of an answer takes what it needs for one item, so
-    /// that every question is answered in some part.
+    /// bytes, by rank only if `by_rank`. The first of an answer takes what
+    /// it needs for one item, so that every question is answered in some
+    /// part.
     fn body(
         &self,
         range: &Range<N>,
         claim: Option<&Claim<N, I>>,
         room: u64,
         first: bool,
+        by_rank: bool,
     ) -> Body<N, I> {
         let digest = self.content.digest(range);
         let (held, weight) = self.content.size(range);
@@ -146,7 +148,10 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
                 // holds by rank, if it can: then it takes only what it
                 // lacks, and sends only what this copy lacks.
                 let holds = matches!(claim, Some(Claim::Digest(d)) if *d != Digest::default());
-                if holds && let Some(ranks) = self.ranks(range) {
+                if holds
+                    && by_rank
+                    && let Some(ranks) = self.ranks(range)
+                {
                     return Body::Ranks(ranks);
                 }
                 let items = self.content.iter(range);
@@ -169,11 +174,13 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
         }
     }
 
-    /// The answers about `asked`, which fit one message.
+    /// The answers about `asked`, which fit one message, at most `by_rank`
+    /// of them by rank.
     pub(super) fn replies(
         &self,
         asked: Vec<Asked<'_, N, I>>,
         later: Vec<Range<N>>,
+        mut by_rank: usize,
     ) -> Vec<Reply<N, I>> {
         // Each answer has room for at least a digest.
         let frame = |r: &Range<N>| ENTRY + r.weight();
@@ -185,7 +192,10 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
             reserved -= least(&range);
             let taken = used + reserved + frame(&range);
             let room = self.limits.piece.saturating_sub(taken);
-            let body = self.body(&range, claim, room, replies.is_empty());
+            let body = self.body(&range, claim, room, replies.is_empty(), by_rank > 0);
+            if matches!(body, Body::Ranks(_)) {
+                by_rank -= 1;
+            }
             used += frame(&range) + body.weight();
             replies.push(Reply {
                 covers: self.covers(&range),
@@ -228,7 +238,28 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
                 kept.insert(span);
             }
         }
-        self.replies(asked, later)
+        self.answer_to(from, asked, later)
+    }
+
+    /// The answers to `to` about `asked`, by rank no more than its credit
+    /// allows, each of which lends it one check.
+    pub(super) fn answer_to(
+        &mut self,
+        to: WorkerId,
+        asked: Vec<Asked<'_, N, I>>,
+        later: Vec<Range<N>>,
+    ) -> Vec<Reply<N, I>> {
+        let replies = self.replies(asked, later, self.credit(to));
+        let lent = replies
+            .iter()
+            .filter(|r| matches!(r.body, Body::Ranks(_)))
+            .count();
+        if lent == 0 {
+            self.lent.remove(&to);
+        } else {
+            self.lent.insert(to, lent);
+        }
+        replies
     }
 
     /// Answers the questions it kept, as far as it covers them now.
@@ -240,7 +271,8 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
                     kept.remove(r);
                 }
                 let asked = ready.into_iter().map(|r| (r, None)).collect();
-                let replies = self.replies(asked, Vec::new());
+                // Unclaimed, so none by rank.
+                let replies = self.replies(asked, Vec::new(), 0);
                 out.push(Output::Send(to, Message::Answer(replies)));
             }
             if !kept.is_empty() {

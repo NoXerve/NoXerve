@@ -83,7 +83,8 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
     ) {
         let cause = || Cause::Source(from);
         let mut give = Vec::new();
-        let mut rest = Ranges::none();
+        // What it holds more of than it can give in this message.
+        let mut again = Ranges::none();
         let mut checks = Vec::new();
         let mut room = self.limits.piece;
         for Reply {
@@ -111,7 +112,9 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
                 Body::Items(theirs) => {
                     self.take(theirs.clone(), changed);
                     let lacks = self.lacks(&range, &theirs, room);
-                    Self::offer(lacks, &range, &mut give, &mut rest, &mut room);
+                    if let Some(left) = Self::offer(lacks, &range, &mut give, &mut room) {
+                        again.insert(left);
+                    }
                 }
                 Body::Ranked(lacks, wants, theirs) => {
                     self.take(lacks, changed);
@@ -135,13 +138,10 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
                     let held = wants.iter().filter(|n| range.contains(n));
                     let items =
                         held.filter_map(|n| Some((n.clone(), self.content.get(n)?.clone())));
-                    Self::offer(
-                        (items.collect(), None),
-                        &range,
-                        &mut give,
-                        &mut rest,
-                        &mut room,
-                    );
+                    let offered = (items.collect(), None);
+                    if let Some(left) = Self::offer(offered, &range, &mut give, &mut room) {
+                        again.insert(left);
+                    }
                 }
                 Body::Ranks(theirs) => {
                     let ranks: BTreeMap<&N, &u128> = theirs.iter().map(|(n, r)| (n, r)).collect();
@@ -174,11 +174,10 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
                         continue;
                     }
                     if !fits || left.is_some() {
-                        let task = Task::new(range, None);
-                        if self.covers_by(covers, &task.range) {
-                            self.shared.push_front(task);
+                        if self.covers_by(covers, &range) {
+                            self.shared.push_front(Task::new(range, None));
                         } else {
-                            self.peers.entry(from).or_default().tasks.push_front(task);
+                            self.ask_again(from, range);
                         }
                         continue;
                     }
@@ -204,7 +203,11 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
             }
             self.cover(range, covers, cause, out);
         }
-        let rest = rest.span();
+        // Asked about first, in the order of their names.
+        let again: Vec<Range<N>> = again.iter().cloned().collect();
+        for range in again.into_iter().rev() {
+            self.ask_again(from, range);
+        }
         // In the order of their names, each once.
         give.sort_by(|a, b| a.0.cmp(&b.0));
         give.dedup_by(|later, kept| {
@@ -229,19 +232,49 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
         });
         // At most `parts` of them, as no reader takes more: neighbours join
         // into their span, whose digest is checked instead. A wider range
-        // that differs costs one comparison more, no more.
+        // that differs costs one comparison more, no more. What a gift asks
+        // the other copy to compare never holds a name that this copy still
+        // asks about, so a span ends before such a name. Spans that no gift
+        // can hold, it checks when it asks again.
         let most = self.limits.parts;
         if checks.len() > most {
             let per = checks.len().div_ceil(most);
-            let spans = checks.chunks(per).map(|c| {
-                let span = Range::new(c[0].0.from.clone(), c[c.len() - 1].0.to.clone());
-                let digest = self.check_range(&span, &BTreeSet::new());
-                (span, digest)
+            let asking = self.asking();
+            let mut runs: Vec<Vec<(Range<N>, Digest)>> = Vec::new();
+            for check in checks {
+                let joins = runs
+                    .last()
+                    .and_then(|run| run.first())
+                    .is_some_and(|(first, _)| {
+                        let span = Range::new(first.from.clone(), check.0.to.clone());
+                        asking.within(&span).is_empty()
+                    });
+                match runs.last_mut() {
+                    Some(run) if joins => run.push(check),
+                    _ => runs.push(vec![check]),
+                }
+            }
+            let mut groups: Vec<&[(Range<N>, Digest)]> =
+                runs.iter().flat_map(|run| run.chunks(per)).collect();
+            if groups.len() > most {
+                groups = runs.iter().map(Vec::as_slice).collect();
+            }
+            let spans: Vec<Range<N>> = groups
+                .iter()
+                .map(|c| Range::new(c[0].0.from.clone(), c[c.len() - 1].0.to.clone()))
+                .collect();
+            let (held, asked) = spans.split_at(spans.len().min(most));
+            let checked = held.iter().map(|span| {
+                let digest = self.check_range(span, &BTreeSet::new());
+                (span.clone(), digest)
             });
-            checks = spans.collect();
+            checks = checked.collect();
+            for span in asked.iter().rev() {
+                self.ask_again(from, span.clone());
+            }
         }
-        if !give.is_empty() || rest.is_some() || !checks.is_empty() {
-            out.push(Output::Send(from, Message::Give(give, rest, checks)));
+        if !give.is_empty() || !checks.is_empty() {
+            out.push(Output::Send(from, Message::Give(give, checks)));
         }
     }
 
@@ -271,25 +304,53 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
     }
 
     /// Adds `lacks`, what the other copy of `range` lacks, to what is given
-    /// it, if it fits `room` or nothing is given yet; else the other copy is
-    /// to ask for it.
+    /// it, if it fits `room` or nothing is given yet. Gives the part of
+    /// `range` whose items are not given, if there is one.
     pub(super) fn offer(
         (lacks, left): (Vec<(N, I)>, Option<N>),
         range: &Range<N>,
         give: &mut Vec<(N, I)>,
-        rest: &mut Ranges<N>,
         room: &mut u64,
-    ) {
+    ) -> Option<Range<N>> {
         let weight = weight_of(&lacks);
         if weight > *room && !give.is_empty() {
-            rest.insert(range.clone());
-        } else {
-            *room = room.saturating_sub(weight);
-            give.extend(lacks);
-            if let Some(left) = left {
-                rest.insert(Range::new(Some(left), range.to.clone()));
+            return Some(range.clone());
+        }
+        *room = room.saturating_sub(weight);
+        give.extend(lacks);
+        left.map(|left| Range::new(Some(left), range.to.clone()))
+    }
+
+    /// The names that this copy still asks about, of any copy, in questions
+    /// under way, in ranges it is to ask about, in those that any source may
+    /// be asked about, and in comparisons that wait.
+    fn asking(&self) -> Ranges<N> {
+        let mut asking = Ranges::none();
+        for peer in self.peers.values() {
+            let open = peer.open.iter().map(|(task, _)| task);
+            for task in open.chain(&peer.tasks) {
+                asking.insert(task.range.clone());
             }
         }
+        for task in &self.shared {
+            asking.insert(task.range.clone());
+        }
+        for (_, ranges, _) in &self.later {
+            for range in ranges.iter() {
+                asking.insert(range.clone());
+            }
+        }
+        asking
+    }
+
+    /// Asks `of` about `range` again, in this exchange, to give it what this
+    /// copy holds more of there and could not give yet. The other copy is
+    /// never told to ask for it, since an exchange of its own would ask
+    /// about names that this one still asks about, and the same item could
+    /// cross twice.
+    pub(super) fn ask_again(&mut self, of: WorkerId, range: Range<N>) {
+        let task = Task::new(range, None);
+        self.peers.entry(of).or_default().tasks.push_front(task);
     }
 
     /// The next range to ask `of` about, and whether any source could be
@@ -435,11 +496,13 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
     /// and the comparison it ran waits again, if `w` is in the view.
     pub(super) fn close(&mut self, w: WorkerId) {
         self.kept.remove(&w);
+        // A gift that the link carried is gone with it.
+        self.lent.remove(&w);
         if let Some(peer) = self.peers.remove(&w) {
-            if let Some((range, differs)) = peer.comparing
+            if let Some((ranges, differs)) = peer.comparing
                 && self.view.contains(&w)
             {
-                self.wait(w, range, differs);
+                self.wait(w, ranges, differs);
             }
             // A question by name is one for this copy alone: another source
             // is asked about the whole range.

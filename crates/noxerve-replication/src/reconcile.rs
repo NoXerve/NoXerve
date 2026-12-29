@@ -57,7 +57,11 @@
 //! holds more of, which the asker sends; or, to an asker that claimed a
 //! digest, it names its own by rank, and the asker sends what it holds more
 //! of and asks for the rest by its ranks of the names it was told. This
-//! takes one crossing more than sending the items. An
+//! takes one crossing more than sending the items. What the asker holds
+//! more of and can't fit in one message, it sends once it asks about the
+//! range again. It never tells the other copy to ask for it, since that
+//! would start a second exchange between the two over names that the first
+//! still asks about, and an item could cross twice. An
 //! **answer is a fact** about the copy that gave it: one that comes late,
 //! twice or unasked does no harm, whatever the asker did since. Two kinds,
 //! [`Body::Equal`] and [`Body::Lacks`], speak of what the asker claimed to
@@ -232,7 +236,10 @@ pub struct Limits {
     pub sources: usize,
     /// How many ranges a copy keeps for one asker, to answer once it covers
     /// them. Above that it keeps one range that spans them all: the asker
-    /// then hears more than it asked for, and misses nothing.
+    /// then hears more than it asked for, and misses nothing. It bounds too
+    /// the ranges it compares with one copy, or waits to, that the checks
+    /// of that copy's gifts add, which it holds back beyond it, joining them
+    /// only when a gift brings checks beyond what it lent.
     pub kept: usize,
 }
 

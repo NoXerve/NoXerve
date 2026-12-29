@@ -97,13 +97,13 @@ pub enum Message<N, I> {
     Question(Vec<Ask<N, I>>),
     /// Answers.
     Answer(Vec<Reply<N, I>>),
-    /// Items the receiver lacks; a range in which the sender holds more of
-    /// them than it sent, which the receiver compares; and ranges, in order
-    /// and apart, with the digest of what the sender holds there, those
-    /// items that digests leave out included: once the receiver took the
-    /// items, it holds the same there, unless items of equal rank differ,
-    /// and it compares those ranges as well.
-    Give(Vec<(N, I)>, Option<Range<N>>, Vec<(Range<N>, Digest)>),
+    /// Items the receiver lacks, and ranges, in order and apart, with the
+    /// digest of what the sender holds there, those items that digests
+    /// leave out included. Once the receiver took the items, it holds the
+    /// same there unless items of equal rank differ, and then it compares
+    /// those ranges. What the sender holds more of and did not send, it
+    /// sends once it asks again.
+    Give(Vec<(N, I)>, Vec<(Range<N>, Digest)>),
 }
 
 /// The weight of one range's frame within a message, beside its names.
@@ -175,12 +175,12 @@ impl<N: Name, I: Item<N>> Message<N, I> {
                 .iter()
                 .map(|r| ENTRY + r.range.weight() + r.body.weight())
                 .sum(),
-            Message::Give(items, rest, checks) => {
+            Message::Give(items, checks) => {
                 let checks: u64 = checks
                     .iter()
                     .map(|(r, _)| ENTRY + r.weight() + Digest::WEIGHT)
                     .sum();
-                ENTRY + weight_of(items) + rest.as_ref().map_or(1, Range::weight) + checks
+                ENTRY + weight_of(items) + checks
             }
         }
     }

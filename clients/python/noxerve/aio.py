@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 import os
 
-from .client import Client, Holder, Hold, HoldEvent, Watch
+from .client import CALL_DEADLINE, Client, Holder, Hold, HoldEvent, Watch
 from .fence import Certificate, Token, VoterSet
 
 
@@ -98,20 +98,21 @@ class AsyncClient:
         """As :meth:`noxerve.Client.present`."""
         self.client.present(credential)
 
-    async def functions(self) -> list[str]:
-        return await asyncio.to_thread(self.client.functions)
+    async def functions(self, *, deadline: float = CALL_DEADLINE) -> list[str]:
+        """As :meth:`noxerve.Client.functions`."""
+        return await asyncio.to_thread(self.client.functions, deadline=deadline)
 
-    async def members(self) -> list[dict]:
+    async def members(self, *, deadline: float = CALL_DEADLINE) -> list[dict]:
         """As :meth:`noxerve.Client.members`."""
-        return await asyncio.to_thread(self.client.members)
+        return await asyncio.to_thread(self.client.members, deadline=deadline)
 
-    async def describe(self):
+    async def describe(self, *, deadline: float = CALL_DEADLINE):
         """As :meth:`noxerve.Client.describe`."""
-        return await asyncio.to_thread(self.client.describe)
+        return await asyncio.to_thread(self.client.describe, deadline=deadline)
 
-    async def close_session(self, session: str) -> None:
+    async def close_session(self, session: str, *, deadline: float = CALL_DEADLINE) -> None:
         """As :meth:`noxerve.Client.close_session`."""
-        await asyncio.to_thread(self.client.close_session, session)
+        await asyncio.to_thread(self.client.close_session, session, deadline=deadline)
 
     async def hold(self, name: str, wait: float | None = None) -> AsyncHold:
         return AsyncHold(await asyncio.to_thread(self.client.hold, name, wait))

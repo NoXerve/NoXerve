@@ -103,6 +103,13 @@ impl<N: Name> Ranges<N> {
         Self::default()
     }
 
+    /// The names of one range.
+    pub fn of(range: Range<N>) -> Self {
+        let mut one = Self::none();
+        one.insert(range);
+        one
+    }
+
     /// All names.
     pub fn all() -> Self {
         Self(vec![Range::all()])

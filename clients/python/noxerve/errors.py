@@ -43,7 +43,10 @@ class HoldError(NoxerveError):
 
 
 class HoldTimeout(HoldError):
-    """The hold was not granted within the wait the caller gave."""
+    """The hold was not granted within the wait the caller gave, or a try
+    (``wait=0``) had no answer within the default deadline of a request.
+    If the request went out, the client sent ``release`` for it, so that a
+    hold the worker won for it meanwhile is released."""
 
 
 class HoldRefused(HoldError):

@@ -19,9 +19,10 @@
 //! encodes to ([`Message::decode`]): each message has one form, the
 //! deterministic encoding of RFC 8949, section 4.2.1 (protocol.md, section
 //! 9.5). Who reads such a message closes the link it came on, as for bytes
-//! that don't decode. The range that a gift says the sender holds more of
-//! is any it likes: the receiver compares it with the sender's, as one
-//! comparison that waits, which costs the sender as much as the receiver.
+//! that don't decode. The ranges that a gift checks are any the sender
+//! likes. The receiver compares each whose digest is not its own with the
+//! sender's, as one comparison that waits, which costs the sender as much
+//! as the receiver.
 //!
 //! A range is an array of its two bounds, `null` for none. A rank is an
 //! array of a name and an unsigned integer. A digest is one
@@ -81,19 +82,12 @@ pub enum Frame<N, E> {
     Answer(Vec<Replied<N, E>>),
     /// [`Message::Give`].
     Give {
-        /// Where the sender holds more of it.
-        #[serde(default = "none", skip_serializing_if = "Option::is_none")]
-        rest: Option<Span<N>>,
         /// Ranges with the digest of what the sender holds there.
         #[serde(default = "Vec::new", skip_serializing_if = "Vec::is_empty")]
         checks: Vec<(Span<N>, Sum)>,
         /// What the receiver lacks.
         entries: Vec<E>,
     },
-}
-
-fn none<T>() -> Option<T> {
-    None
 }
 
 /// The form of an [`Ask`].
@@ -244,8 +238,7 @@ impl<N: Name, I: Encoded<N>> Message<N, I> {
                     })
                     .collect(),
             ),
-            Self::Give(items, rest, checks) => Frame::Give {
-                rest: rest.as_ref().map(span::<N, I>),
+            Self::Give(items, checks) => Frame::Give {
                 checks: checks
                     .iter()
                     .map(|(r, d)| (span::<N, I>(r), (*d).into()))
@@ -352,12 +345,8 @@ impl<N: Name, I: Encoded<N>> Message<N, I> {
                 };
                 Self::Answer(replies.into_iter().map(read).collect::<Option<_>>()?)
             }
-            Frame::Give {
-                rest,
-                checks,
-                entries,
-            } => {
-                let something = !entries.is_empty() || rest.is_some() || !checks.is_empty();
+            Frame::Give { checks, entries } => {
+                let something = !entries.is_empty() || !checks.is_empty();
                 (something && checks.len() <= limits.parts).then_some(())?;
                 let checks: Vec<(Range<N>, Digest)> = checks
                     .into_iter()
@@ -365,14 +354,7 @@ impl<N: Name, I: Encoded<N>> Message<N, I> {
                     .collect::<Option<_>>()?;
                 let ranges: Vec<Range<N>> = checks.iter().map(|(r, _)| r.clone()).collect();
                 apart(&ranges).then_some(())?;
-                Self::Give(
-                    read_entries(entries, Some(&Range::all()))?,
-                    match rest {
-                        Some(rest) => Some(read_span::<N, I>(rest)?),
-                        None => None,
-                    },
-                    checks,
-                )
+                Self::Give(read_entries(entries, Some(&Range::all()))?, checks)
             }
         })
     }
