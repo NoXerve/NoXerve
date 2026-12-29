@@ -10,7 +10,8 @@ use crate::Args;
 use crate::joins::{Setting, group, runs, sizes};
 use crate::membership::{round, rounds, slowest_bound};
 use crate::report::{Limit, Report};
-use noxerve_membership::{Config, Rng, Status};
+use noxerve_machine::Rng;
+use noxerve_membership::{Config, Status};
 
 /// The longest wait for the verdicts, in rounds.
 const LIMIT: u32 = 400;

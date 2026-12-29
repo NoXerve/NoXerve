@@ -141,6 +141,9 @@ impl hold::HostHolding for WorkerState {
         &mut self,
         h: Resource<HoldingRef>,
     ) -> wasmtime::Result<Result<Resource<TokenRef>, WitError>> {
+        if let Err(f) = self.may_change("taking a hold") {
+            return Ok(Err(f.into()));
+        }
         let hold = self.holding(&h)?;
         let r = hold.acquire().await;
         match granted(&hold, r) {
@@ -153,6 +156,12 @@ impl hold::HostHolding for WorkerState {
         &mut self,
         h: Resource<HoldingRef>,
     ) -> wasmtime::Result<Result<Resource<TokenRef>, hold::Refusal>> {
+        // A read-only call takes no hold. `refusal` has no case of its own
+        // for it in this version of the interface, and `gives-way` says
+        // that this worker's one attempt is over.
+        if self.may_change("taking a hold").is_err() {
+            return Ok(Err(hold::Refusal::GivesWay));
+        }
         let hold = self.holding(&h)?;
         let r = hold.try_acquire().await;
         match granted(&hold, r) {
@@ -194,6 +203,9 @@ impl hold::HostHolding for WorkerState {
         h: Resource<HoldingRef>,
         token: Resource<TokenRef>,
     ) -> wasmtime::Result<Result<(), WitError>> {
+        if let Err(f) = self.may_change("releasing a hold") {
+            return Ok(Err(f.into()));
+        }
         let hold = self.holding(&h)?;
         let stamp = self.table.get(&token)?.stamp;
         if hold.held() != Some(stamp) {
@@ -207,6 +219,9 @@ impl hold::HostHolding for WorkerState {
         h: Resource<HoldingRef>,
         token: Resource<TokenRef>,
     ) -> wasmtime::Result<Result<(), WitError>> {
+        if let Err(f) = self.may_change("handing a hold over") {
+            return Ok(Err(f.into()));
+        }
         let hold = self.holding(&h)?;
         let stamp = self.table.get(&token)?.stamp;
         if hold.held() != Some(stamp) {

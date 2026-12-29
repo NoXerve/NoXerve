@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use noxerve_machine::hex;
 use noxerve_net::{LinkAddr, PeerId, PeerKey};
 use serde_json::{Value as Json, json};
 
@@ -22,15 +23,8 @@ fn vectors_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../spec/vectors/net.json")
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 fn unhex(s: &str) -> Vec<u8> {
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
-        .collect()
+    noxerve_machine::unhex(s).expect("hex")
 }
 
 fn bytes32(s: &str) -> [u8; 32] {

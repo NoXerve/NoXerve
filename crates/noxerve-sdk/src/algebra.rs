@@ -72,7 +72,7 @@ pub trait Identity: Combine + Declared {
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not declared commutative",
     label = "parts that arrive in any order need a commutative combiner",
-    note = "declare `commutative` in `#[noxerve::laws(...)]` only if `a.combine(b) == b.combine(a)`; otherwise call `.ordered()` on the gather first, which needs only a `Monoid`"
+    note = "declare `commutative` in `#[noxerve::laws(...)]` only if `a.combine(b) == b.combine(a)`; otherwise combine parts that have an order the same in every run, such as `in_order()` on the calls of several keys, which needs only a `Monoid`"
 )]
 pub trait Commutative: Combine + Declared {}
 

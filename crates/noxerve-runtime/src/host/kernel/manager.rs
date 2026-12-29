@@ -14,6 +14,7 @@ impl WorkerState {
     /// Calls the deployment's service manager, by the contract's law.
     async fn manage(&mut self, function: &str, args: Vec<Value>) -> Result<Value, WitError> {
         let law = contract::law(function).unwrap_or(Law::Once);
+        self.may_call(function, Some(law)).map_err(WitError::from)?;
         let addrs = match self.kernel()?.source.clone() {
             Source::Manager(addrs) => addrs,
             Source::Directory(directory) => {

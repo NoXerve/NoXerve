@@ -363,12 +363,25 @@ pub fn collect(slot: &Slot, known: &impl Knowledge, retain: u64) -> Slot {
 }
 
 /// The hash of the effect key's value, `encoded` by the runtime library,
-/// for `function`.
+/// for `function`, of a call made for no caller.
 pub fn key_hash(function: &str, encoded: &[u8]) -> KeyHash {
+    key_hash_of(None, function, encoded)
+}
+
+/// The hash of the effect key's value, `encoded` by the runtime library,
+/// for `function`, of a call made for `account`, the issuer's key and the
+/// subject of the caller's credential. Two accounts never share a key, so
+/// one account's calls never answer from another's records.
+pub fn key_hash_of(account: Option<(&[u8; 32], &str)>, function: &str, encoded: &[u8]) -> KeyHash {
     let mut h = blake3::Hasher::new_derive_key("noxerve 2026 effect key");
     h.update(&(function.len() as u64).to_be_bytes());
     h.update(function.as_bytes());
     h.update(encoded);
+    if let Some((issuer, subject)) = account {
+        h.update(issuer);
+        h.update(&(subject.len() as u64).to_be_bytes());
+        h.update(subject.as_bytes());
+    }
     *h.finalize().as_bytes()
 }
 
@@ -587,6 +600,20 @@ impl Knowledge for Known {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_named_key_is_scoped_by_the_calling_account() {
+        let (ada, bob) = (([1; 32], "ada"), ([1; 32], "bob"));
+        let other_issuer = ([2; 32], "ada");
+        let of = |a: Option<([u8; 32], &str)>| {
+            key_hash_of(a.as_ref().map(|(i, s)| (i, *s)), "pay.charge", b"order-1")
+        };
+        assert_ne!(of(Some(ada)), of(Some(bob)));
+        assert_ne!(of(Some(ada)), of(Some(other_issuer)));
+        assert_ne!(of(Some(ada)), of(None));
+        assert_eq!(of(None), key_hash("pay.charge", b"order-1"));
+        assert_eq!(of(Some(ada)), of(Some(ada)));
+    }
 
     const K: KeyHash = [7; 32];
     const A: ArgsHash = [1; 32];

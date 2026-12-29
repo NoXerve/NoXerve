@@ -93,7 +93,7 @@ fn keeps(w: &Worker, id: BlobId) -> bool {
 
 /// Where worker `i` stores the item `hash`.
 fn item_path(dir: &Path, i: usize, hash: &[u8; 32]) -> PathBuf {
-    let name: String = FILES.bytes().map(|b| format!("{b:02x}")).collect();
+    let name = noxerve_machine::hex(FILES.as_bytes());
     dir.join(format!("{i}"))
         .join("blobs")
         .join(name)

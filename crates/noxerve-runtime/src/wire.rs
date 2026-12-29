@@ -341,8 +341,9 @@ pub enum Desc {
         export: u64,
     },
     /// A callable named by owner and local id, as kept in replicated state.
-    /// Holders invoke it with [`Target::Named`] through a link to the owner;
-    /// no table counts it.
+    /// Holders invoke it with [`Target::Named`] through a link to the owner,
+    /// and no table counts it. Only workers of the group send it, since
+    /// the local id carries the law the callable was made under.
     Named {
         /// The worker that created the callable.
         owner: WorkerId,
@@ -1505,15 +1506,26 @@ pub struct Failure {
     pub kind: FailureKind,
     /// A message for people.
     pub message: String,
+    /// Whether the outcome is settled, so that every copy of the call, sent
+    /// anywhere, answers alike and NoXerve sends none again, whatever the
+    /// kind. It is set for an unknown outcome, a run cut short under its
+    /// claim, and for a copy whose root is closed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub settled: bool,
     /// What this process knows of the failure beyond its kind, which no
     /// frame carries yet: a call it refused, or the chain of a cycle.
     #[serde(skip)]
     pub(crate) local: Option<Local>,
 }
 
+/// The start of the message of a refusal of a change in a call whose law
+/// is `read-only`. Until the wire has a kind for refusals, such a refusal
+/// travels as `invalid`, which is never sent again, with this message.
+pub(crate) const READ_ONLY: &str = "read-only: ";
+
 /// What a [`Failure`] says beyond its kind, inside the process it arose
-/// in. On the wire a refusal is `unavailable` and a cycle is `invalid`,
-/// with the same message.
+/// in. On the wire a refusal is `unavailable`, and a cycle and a refusal
+/// of a change in a call that reads are `invalid`, with the same message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Local {
     /// The worker refused to start the call, which never ran, for this
@@ -1522,6 +1534,9 @@ pub(crate) enum Local {
     /// The call would come back to a function still waiting on its chain:
     /// the chain's functions, the first one called first.
     Cycle(Vec<String>),
+    /// The host refused a change in a call whose law reads, with this
+    /// message, which starts with [`READ_ONLY`].
+    ReadOnly(String),
 }
 
 /// The kinds of [`Failure`].
@@ -1562,6 +1577,7 @@ impl Failure {
         Failure {
             kind,
             message: message.into(),
+            settled: false,
             local: None,
         }
     }
@@ -1573,8 +1589,34 @@ impl Failure {
         Failure {
             kind: FailureKind::Unavailable,
             message: format!("refused: {why}"),
+            settled: false,
             local: Some(Local::Refused(why)),
         }
+    }
+
+    /// The host's refusal of a change in a call whose law is `read-only`,
+    /// for the reason `why`. Every run of the call would be refused alike,
+    /// so it is definite and never sent again. It is `read-only` at level 2,
+    /// and `invalid` with a message that starts with [`READ_ONLY`] at level
+    /// 1 and on the wire.
+    pub(crate) fn read_only(why: impl std::fmt::Display) -> Self {
+        Failure::read_only_message(format!("{READ_ONLY}{why}"))
+    }
+
+    /// [`Failure::read_only`], from its whole `message`.
+    pub(crate) fn read_only_message(message: String) -> Self {
+        Failure {
+            kind: FailureKind::Invalid,
+            message: message.clone(),
+            settled: false,
+            local: Some(Local::ReadOnly(message)),
+        }
+    }
+
+    /// This failure, settled, since every copy of the call answers it.
+    pub(crate) fn settled(mut self) -> Self {
+        self.settled = true;
+        self
     }
 
     /// The refusal of a call that would come back along `path`.
@@ -1582,13 +1624,15 @@ impl Failure {
         Failure {
             kind: FailureKind::Invalid,
             message: format!("cycle: {}", path.join(" -> ")),
+            settled: false,
             local: Some(Local::Cycle(path)),
         }
     }
 
-    /// Whether another worker may succeed where this one failed.
+    /// Whether another worker may succeed where this one failed. A settled
+    /// outcome answers the same anywhere, so it is never sent again.
     pub fn is_retryable(&self) -> bool {
-        matches!(self.kind, FailureKind::Unavailable | FailureKind::Timeout)
+        !self.settled && matches!(self.kind, FailureKind::Unavailable | FailureKind::Timeout)
     }
 }
 

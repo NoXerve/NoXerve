@@ -188,7 +188,7 @@ impl WorkerState {
 
     /// A value from the guest, with its elements and its callables, which
     /// the host takes.
-    fn take_value(
+    pub(in crate::host) fn take_value(
         &mut self,
         v: WitValue,
     ) -> wasmtime::Result<Result<(Value, Vec<Handle>), CallFailure>> {
@@ -200,7 +200,11 @@ impl WorkerState {
     }
 
     /// A value for the guest.
-    fn give_value(&mut self, value: &Value, handles: Vec<Handle>) -> wasmtime::Result<WitValue> {
+    pub(in crate::host) fn give_value(
+        &mut self,
+        value: &Value,
+        handles: Vec<Handle>,
+    ) -> wasmtime::Result<WitValue> {
         Ok(WitValue {
             elements: elements::flatten(value),
             callables: self.give_callables(handles)?,
@@ -227,6 +231,9 @@ impl WorkerState {
             Ok(taken) => taken,
             Err(e) => return Ok(Err(e)),
         };
+        if let Err(f) = self.may_call(&function, Some(self.mesh.law(&function))) {
+            return Ok(Err(f.into()));
+        }
         let Value::List(args) = value else {
             return Ok(Err(CallFailure::Invalid(
                 "the arguments of a call are a list, one value per parameter".into(),
@@ -251,6 +258,74 @@ impl WorkerState {
             },
             root,
             again,
+            path: context.path,
+        }))
+    }
+}
+
+/// An invocation ready to go out, with everything it needs from the store.
+struct Invocation {
+    mesh: Arc<Mesh>,
+    target: Handle,
+    args: Value,
+    handles: Vec<Handle>,
+    parent: Option<crate::pedigree::Pedigree>,
+    deadline: Deadline,
+    reads: bool,
+    /// The path of the call that makes it, which the invocation extends
+    /// when the callable runs on this worker.
+    path: Vec<String>,
+}
+
+impl Invocation {
+    /// Invokes the callable, and gives its answer. `permit` is its share of
+    /// the budget, given back when it ends.
+    async fn run(self, permit: Permit) -> Answer {
+        let Invocation {
+            mesh,
+            target,
+            args,
+            handles,
+            parent,
+            deadline,
+            reads,
+            path,
+        } = self;
+        let invoked = mesh.invoke(&target, args, handles, parent, deadline, reads);
+        let answer = with_path(path, invoked).await;
+        drop(permit);
+        answer
+    }
+}
+
+impl WorkerState {
+    /// Readies an invocation of `callable` with `args`, as a child of the
+    /// call the component runs, under that call's law. The callable's owner
+    /// holds it to the law it was made under, this worker as any other.
+    fn prepare_invoke(
+        &mut self,
+        callable: &Resource<Handle>,
+        args: WitValue,
+        shorten: Option<u64>,
+    ) -> wasmtime::Result<Result<Invocation, CallFailure>> {
+        let target = self.table.get(callable)?.duplicate();
+        let (args, handles) = match self.take_value(args)? {
+            Ok(taken) => taken,
+            Err(e) => return Ok(Err(e)),
+        };
+        let deadline = match self.call_deadline(shorten) {
+            Ok(d) => d,
+            Err(e) => return Ok(Err(e)),
+        };
+        let context = self.context();
+        Ok(Ok(Invocation {
+            mesh: self.mesh.clone(),
+            target,
+            args,
+            handles,
+            parent: context.pedigree,
+            deadline,
+            reads: context.reads,
             path: context.path,
         }))
     }
@@ -286,6 +361,38 @@ impl<T: Send> call::HostWithStore<T> for HasSelf<WorkerState> {
         // Once the call this task runs for is cancelled, so is this one.
         let answer = tokio::select! {
             answer = call.routed(route, permit) => answer,
+            () = cancelled => return Ok(Err(CallFailure::Cancelled)),
+        };
+        accessor.with(|mut s| s.get().give_answer(answer))
+    }
+
+    async fn invoke(
+        accessor: &Accessor<T, Self>,
+        callable: Resource<Handle>,
+        args: WitValue,
+        shorten: Option<u64>,
+    ) -> wasmtime::Result<Result<WitValue, CallFailure>> {
+        let prepared = accessor.with(|mut s| -> wasmtime::Result<_> {
+            let state = s.get();
+            let permit = match state.permit() {
+                Ok(p) => p,
+                Err(e) => return Ok(Err(e)),
+            };
+            let cancelled = state.cancelled();
+            Ok(state
+                .prepare_invoke(&callable, args, shorten)?
+                .map(|i| (i, permit, cancelled)))
+        })?;
+        let (invocation, permit, cancelled) = match prepared {
+            Ok(prepared) => prepared,
+            Err(e) => return Ok(Err(e)),
+        };
+        // The store is given up while the callable runs, wherever it runs,
+        // so a callable of this worker runs as another task of this
+        // instance. Once the call this task runs for is cancelled, so is
+        // the invocation.
+        let answer = tokio::select! {
+            answer = invocation.run(permit) => answer,
             () = cancelled => return Ok(Err(CallFailure::Cancelled)),
         };
         accessor.with(|mut s| s.get().give_answer(answer))

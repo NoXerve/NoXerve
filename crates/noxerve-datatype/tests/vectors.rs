@@ -12,22 +12,15 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use noxerve_datatype::{CallableIndex, Error, Payload, Value};
+use noxerve_machine::hex;
 use serde_json::{Value as Json, json};
 
 fn vectors_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../spec/vectors/datatype.json")
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 fn unhex(s: &str) -> Vec<u8> {
-    assert!(s.len().is_multiple_of(2), "odd hex length");
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
-        .collect()
+    noxerve_machine::unhex(s).expect("hex")
 }
 
 /// The vectors' JSON notation for a value: a one-entry object naming the
@@ -225,6 +218,11 @@ fn generate_vectors() {
         ("text non-ASCII", Value::Text("grüße, 世界".into()), 0),
         ("bytes empty", Value::Bytes(vec![]), 0),
         ("bytes 01 02 ff", Value::Bytes(vec![1, 2, 255]), 0),
+        (
+            "bytes, 24 of them (a one-byte length)",
+            Value::Bytes((0..24).collect()),
+            0,
+        ),
         ("list empty", Value::List(vec![]), 0),
         (
             "list mixed",
@@ -341,6 +339,32 @@ fn generate_vectors() {
             0,
         ),
         ("bytes, as a byte string", cbor(&["a1", bytes, "420102"]), 0),
+        (
+            "bytes, indefinite-length byte string",
+            cbor(&["a1", bytes, "5f41014102ff"]),
+            0,
+        ),
+        (
+            "bytes, as an array of integers",
+            cbor(&["a1", bytes, "820102"]),
+            0,
+        ),
+        ("bytes, as an empty array", cbor(&["a1", bytes, "80"]), 0),
+        (
+            "bytes, under tag 24",
+            cbor(&["a1", bytes, "d818", "420102"]),
+            0,
+        ),
+        (
+            "bytes, under bignum tag 2",
+            cbor(&["a1", bytes, "c2", "420102"]),
+            0,
+        ),
+        (
+            "bytes, an indefinite-length chunk inside an indefinite-length byte string",
+            cbor(&["a1", bytes, "5f", "5f4101ff", "4102", "ff"]),
+            0,
+        ),
         (
             "list, indefinite length",
             cbor(&["a1", list, "9f", null, "ff"]),

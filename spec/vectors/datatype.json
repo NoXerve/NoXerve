@@ -141,6 +141,46 @@
     },
     {
       "callables": 0,
+      "data": "a16542797465735f41014102ff",
+      "name": "bytes, indefinite-length byte string",
+      "value": {
+        "bytes": "0102"
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a1654279746573820102",
+      "error": "decode",
+      "name": "bytes, as an array of integers"
+    },
+    {
+      "callables": 0,
+      "data": "a165427974657380",
+      "error": "decode",
+      "name": "bytes, as an empty array"
+    },
+    {
+      "callables": 0,
+      "data": "a1654279746573d818420102",
+      "error": "decode",
+      "name": "bytes, under tag 24"
+    },
+    {
+      "callables": 0,
+      "data": "a1654279746573c2420102",
+      "error": "decode",
+      "name": "bytes, under bignum tag 2"
+    },
+    {
+      "callables": 0,
+      "data": "a16542797465735f5f4101ff4102ff",
+      "name": "bytes, an indefinite-length chunk inside an indefinite-length byte string",
+      "value": {
+        "bytes": "0102"
+      }
+    },
+    {
+      "callables": 0,
       "data": "a1644c6973749f644e756c6cff",
       "name": "list, indefinite length",
       "value": {
@@ -512,7 +552,7 @@
     },
     {
       "callables": 0,
-      "data": "a165427974657380",
+      "data": "a165427974657340",
       "name": "bytes empty",
       "value": {
         "bytes": ""
@@ -520,10 +560,18 @@
     },
     {
       "callables": 0,
-      "data": "a165427974657383010218ff",
+      "data": "a1654279746573430102ff",
       "name": "bytes 01 02 ff",
       "value": {
         "bytes": "0102ff"
+      }
+    },
+    {
+      "callables": 0,
+      "data": "a16542797465735818000102030405060708090a0b0c0d0e0f1011121314151617",
+      "name": "bytes, 24 of them (a one-byte length)",
+      "value": {
+        "bytes": "000102030405060708090a0b0c0d0e0f1011121314151617"
       }
     },
     {
@@ -624,7 +672,7 @@
     },
     {
       "callables": 2,
-      "data": "a1644c69737482a1634d6170a16868616e646c657273a1644c69737482a1634d6170a2686f6e2d636c6f7365a16843616c6c61626c65006a6f6e2d6d657373616765a16843616c6c61626c6501a16843616c6c61626c6501a16542797465738218ca18fe",
+      "data": "a1644c69737482a1634d6170a16868616e646c657273a1644c69737482a1634d6170a2686f6e2d636c6f7365a16843616c6c61626c65006a6f6e2d6d657373616765a16843616c6c61626c6501a16843616c6c61626c6501a165427974657342cafe",
       "name": "callable used twice, deep",
       "value": {
         "list": [

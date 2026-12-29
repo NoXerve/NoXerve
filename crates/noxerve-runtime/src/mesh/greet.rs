@@ -38,7 +38,8 @@ impl Mesh {
             &self.credential,
             &self.detail.lock().expect("detail lock"),
         );
-        // A link opened before the worker listens speaks as a client's.
+        // A link opened before the worker listens names no address, so
+        // that it is no link between members.
         hello.listen = self.listen.get().filter(|_| link.named).cloned();
         if let Some(secret) = &self.secret {
             let side = Side::of(link.opened);

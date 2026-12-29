@@ -11,7 +11,7 @@ interface shop {
     /// Law: once.
     charge: func(order: string) -> u64;
 
-    /// Law: idempotent.
+    /// Law: once.
     restock: async func(item: string) -> result<u64, failure>;
 }
 

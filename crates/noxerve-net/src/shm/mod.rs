@@ -5,7 +5,7 @@
 //!
 //! A connection starts on a Unix socket, at the path in the `shm:///path`
 //! address, with the signed-challenge handshake of the Unix-socket driver
-//! (header `NXS1`). So `peer_id()` is authenticated and the admission hook
+//! (header `NXM1`). So `peer_id()` is authenticated and the admission hook
 //! decides, exactly as on that driver. Then:
 //!
 //! 1. The connecting side sends the capacity of the ring it will send on
@@ -81,7 +81,7 @@ use crate::{
 use region::{Consumer, FRAME_HEADER, MAX_RING, MIN_RING, Pop, Producer};
 
 /// The handshake header of the shared-memory link.
-const HEADER: [u8; 4] = *b"NXS1";
+const HEADER: [u8; 4] = *b"NXM1";
 /// The first byte of the message that carries the region.
 const REGION_MESSAGE: u8 = b'M';
 /// The connecting side's answer once it has mapped the region.

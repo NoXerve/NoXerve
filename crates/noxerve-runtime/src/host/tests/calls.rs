@@ -20,6 +20,7 @@ use crate::worker::{Wasm, Worker};
 
 mod deadlines;
 mod ending;
+mod laws;
 mod one;
 mod sdk;
 
@@ -53,7 +54,7 @@ imports = []
 "test:calls/probe@0.1.0#spray" = "read-only"
 "test:calls/probe@0.1.0#bomb" = "read-only"
 "test:calls/probe@0.1.0#within" = "read-only"
-"test:calls/probe@0.1.0#commit" = "read-only"
+"test:calls/probe@0.1.0#commit" = "once"
 "test:calls/probe@0.1.0#caller" = "read-only"
 "test:calls/probe@0.1.0#relayed" = "read-only"
 "test:calls/probe@0.1.0#spin" = "read-only"
@@ -62,6 +63,18 @@ imports = []
 "test:calls/probe@0.1.0#nests" = "read-only"
 "test:calls/probe@0.1.0#gathered" = "read-only"
 "test:calls/probe@0.1.0#peered" = "read-only"
+"test:calls/probe@0.1.0#lend" = "idempotent"
+"test:calls/probe@0.1.0#lend-reading" = "read-only"
+"test:calls/probe@0.1.0#apply" = "read-only"
+"test:calls/probe@0.1.0#apply-changing" = "idempotent"
+"test:calls/probe@0.1.0#mint" = "idempotent"
+"test:calls/probe@0.1.0#lend-routed" = "idempotent"
+"test:calls/probe@0.1.0#lend-started" = "idempotent"
+"test:calls/probe@0.1.0#recur" = "idempotent"
+"test:calls/probe@0.1.0#deepen" = "idempotent"
+"test:calls/probe@0.1.0#reinvoke" = "idempotent"
+"test:calls/probe@0.1.0#keep" = "once"
+"test:calls/probe@0.1.0#scribble" = "read-only"
 "#;
 
 /// What the guest's waits and notes left, for the test to look at.

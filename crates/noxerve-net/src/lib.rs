@@ -180,9 +180,14 @@ pub trait Listener: Send + Sync {
     async fn accept(&self) -> Result<Box<dyn Connection>, LinkError>;
 
     /// Stops listening, closes the connections accepted here, and returns
-    /// once the address is free for another listener. The connections must
-    /// have no other use left. Dropping a listener stops it too, but leaves
-    /// the connections open, and the address taken while they are.
+    /// once the address is free for another listener. By then the driver's
+    /// own socket is closed, on its drop, not after a wait. The connections
+    /// must have no other use left. Dropping a listener stops it too, but
+    /// leaves the connections open, and the address taken while they are.
+    /// The QUIC driver dials from sockets of one family each, so none of
+    /// its own sockets takes the port meanwhile. On macOS, a socket bound
+    /// to `[::]` for both families can be given a port that a socket on an
+    /// IPv4 address holds, and keep it after that socket is closed.
     async fn release(self: Box<Self>) {}
 }
 

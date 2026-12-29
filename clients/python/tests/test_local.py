@@ -213,9 +213,10 @@ def test_another_uid_is_refused(group):
 
 
 def contend(group, sockets: list[str]) -> None:
-    """Two Python processes contend for the hold through `sockets`: one holds
-    it while it keeps asking, and the other waits; when the holder is killed,
-    the other holds it under a newer epoch."""
+    """Two Python processes contend for the hold through `sockets`. One holds
+    it while it stays connected, and prints each answer of the worker that
+    it still holds it; the other waits. When the holder is killed, the other
+    holds it under a newer epoch."""
     lines = Lines()
     a = contender(sockets[0], "a", lines)
     b = contender(sockets[1], "b", lines)
@@ -224,8 +225,8 @@ def contend(group, sockets: list[str]) -> None:
         first = lines.expect(lambda p, l: l.startswith("held "), fails=lambda p, l: l == "lost")
         holder, other = first[0], "b" if first[0] == "a" else "a"
 
-        # The holder keeps it while it polls; the other waits. Either one
-        # saying otherwise fails the test at once.
+        # The holder keeps it, as each answer it prints says; the other
+        # waits. Either one saying otherwise fails the test at once.
         def keeps_failing(p: str, l: str) -> bool:
             return (p == holder and l == "lost") or (p == other and l.startswith("held "))
 
@@ -321,32 +322,24 @@ def test_a_sink_checks_the_certificate(group):
 
 def test_a_client_that_gives_up_waiting_stops_the_attempt(group):
     """A client that waits no longer than it chose leaves the worker's
-    queue; the holder, which keeps asking, keeps the hold."""
+    queue, and the holder keeps the hold. Once the holder releases it, a
+    third client is granted it. Had the one that gave up still waited
+    ahead of it, the worker would have lent the hold to that one, and the
+    third would give up at its own deadline."""
     from noxerve import HoldTimeout
 
     w1 = group["workers"]["w1"]["socket"]
-    with Client.connect_unix(w1) as a, Client.connect_unix(w1) as b:
+    with Client.connect_unix(w1) as a, Client.connect_unix(w1) as b, Client.connect_unix(w1) as c:
         with a.hold(HOLD) as hold:
-            outcome: list = []
-
-            def wait_briefly():
-                try:
-                    b.hold(HOLD, wait=0.5)
-                    outcome.append("held")
-                except HoldTimeout:
-                    outcome.append("gave up")
-
-            waiting = threading.Thread(target=wait_briefly)
-            waiting.start()
-            # The holder keeps asking while the other waits.
-            while waiting.is_alive():
-                assert hold.held()
-                time.sleep(0.02)
-            assert outcome == ["gave up"]
+            with pytest.raises(HoldTimeout):
+                b.hold(HOLD, wait=0.5)
             assert hold.held()
-        # Released: b is granted it, under a newer epoch.
-        with b.hold(HOLD) as taken:
+        with c.hold(HOLD, wait=10.0) as taken:
             assert taken.token > hold.token
+            seen_by_c = c.holder(HOLD)
+            assert seen_by_c is not None and seen_by_c.yours
+            seen_by_b = b.holder(HOLD)
+            assert seen_by_b is not None and not seen_by_b.yours
 
 
 def test_a_client_hands_the_hold_on(group):

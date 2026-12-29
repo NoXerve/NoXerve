@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use biscuit_auth::builder::Algorithm;
 use biscuit_auth::{Biscuit, BlockBuilder, PrivateKey, UnverifiedBiscuit};
 use noxerve_credential::*;
+use noxerve_machine::hex;
 use serde_json::{Value as Json, json};
 
 #[path = "vectors/crafted.rs"]
@@ -40,16 +41,8 @@ fn load() -> Json {
     serde_json::from_str(&text).expect("valid JSON")
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 fn unhex(text: &str) -> Vec<u8> {
-    let pairs = text.as_bytes().as_chunks::<2>().0;
-    pairs
-        .iter()
-        .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap())
-        .collect()
+    noxerve_machine::unhex(text).expect("hex")
 }
 
 fn key32(text: &str) -> [u8; 32] {
@@ -93,6 +86,16 @@ fn restrictions_json(r: &Restrictions) -> Json {
         out.insert(
             "targets".into(),
             json!(ts.iter().map(Target::as_str).collect::<Vec<_>>()),
+        );
+    }
+    if let Some(gs) = &r.grants {
+        let grant = |g: &Grant| {
+            let targets: Vec<&str> = g.targets.iter().map(Target::as_str).collect();
+            json!({ "action": g.action.as_str(), "targets": targets })
+        };
+        out.insert(
+            "grants".into(),
+            json!(gs.iter().map(grant).collect::<Vec<_>>()),
         );
     }
     if let Some(h) = &r.hints {
@@ -171,6 +174,20 @@ fn make_all() -> Vec<Made> {
     );
     issue(
         &mut out,
+        "worker-paired",
+        "issuer-a",
+        Claims::new("worker-42", EPOCH)
+            .groups(["workers"])
+            .restrictions(
+                Restrictions::none()
+                    .peers([WORKER_PEER])
+                    .grant(Action::Admit, [t("org.x.kv")])
+                    .grant(Action::Connect, [t("org.y.files")]),
+            ),
+        30,
+    );
+    issue(
+        &mut out,
         "carol",
         "issuer-a",
         Claims::new("carol", EPOCH).groups(["ops"]).subject_epoch(3),
@@ -246,6 +263,7 @@ fn request_from(j: &Json) -> Request {
         "manage" => Request::manage(service),
         "grant" => Request::grant(service, function),
         "admit" => Request::admit(service),
+        "connect" => Request::connect(service),
         other => panic!("no action {other}"),
     };
     match j["peer"].as_str() {
@@ -456,6 +474,8 @@ fn generate_vectors() {
         Rule::subject("bob", Action::Call, Target::any()),
         Rule::subject("bob", Action::Manage, Target::any()),
         Rule::group("workers", Action::Admit, Target::any()),
+        Rule::group("workers", Action::Connect, Target::any()),
+        Rule::group("staff", Action::Connect, t("org.x.kv")),
         Rule::group("root", Action::Manage, Target::any()),
     ]);
     let get = Request::call("org.x.kv", "store.get", CallHint::ReadOnly);
@@ -463,6 +483,7 @@ fn generate_vectors() {
     let drop = Request::call("org.x.kv", "store.drop", CallHint::Destructive);
     let other_get = Request::call("org.x.other", "store.get", CallHint::ReadOnly);
     let admit = Request::admit("org.x.kv");
+    let connect = Request::connect("org.x.kv");
 
     // (name, credential, issuers, revoked issuers, revoked credentials, request, epoch)
     type Case<'a> = (
@@ -708,6 +729,60 @@ fn generate_vectors() {
             vec![],
             vec![],
             get.clone().with_peer(WORKER_PEER),
+            EPOCH,
+        ),
+        (
+            "a client connects by a rule for connect",
+            "alice",
+            a(),
+            vec![],
+            vec![],
+            connect.clone().with_peer([0x43; 32]),
+            EPOCH,
+        ),
+        (
+            "a rule for connect does not admit to the group",
+            "alice",
+            a(),
+            vec![],
+            vec![],
+            admit.clone().with_peer([0x43; 32]),
+            EPOCH,
+        ),
+        (
+            "a worker's admission credential does not connect",
+            "worker",
+            a(),
+            vec![],
+            vec![],
+            connect.clone().with_peer(WORKER_PEER),
+            EPOCH,
+        ),
+        (
+            "a grant of admit joins its own group",
+            "worker-paired",
+            a(),
+            vec![],
+            vec![],
+            admit.clone().with_peer(WORKER_PEER),
+            EPOCH,
+        ),
+        (
+            "a grant of connect connects to another service",
+            "worker-paired",
+            a(),
+            vec![],
+            vec![],
+            Request::connect("org.y.files").with_peer(WORKER_PEER),
+            EPOCH,
+        ),
+        (
+            "a grant of connect does not join that service's group",
+            "worker-paired",
+            a(),
+            vec![],
+            vec![],
+            Request::admit("org.y.files").with_peer(WORKER_PEER),
             EPOCH,
         ),
         (

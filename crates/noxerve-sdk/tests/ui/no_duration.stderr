@@ -24,4 +24,4 @@ error[E0599]: no method named `by` found for struct `noxerve::Call<L>` in the cu
   --> tests/ui/no_duration.rs:13:32
    |
 13 |     let _ = GET.call_any(args).by(noxerve::Deadline::after(Duration::from_secs(1)));
-   |                                ^^ method not found in `noxerve::Call<ReadOnly>`
+   |                                ^^ method not found in `noxerve::Call<Reads>`

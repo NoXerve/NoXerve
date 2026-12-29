@@ -2,10 +2,10 @@
 // law allows, so no call sets a hedge.
 use std::time::Duration;
 
-use noxerve::law::ReadOnly;
+use noxerve::law::Reads;
 use noxerve::{Function, Payload, Value};
 
-const GET: Function<ReadOnly> = noxerve::__private::function("notes.get");
+const GET: Function<Reads> = noxerve::__private::function("notes.get");
 
 fn main() {
     let args = Payload::encode(&Value::List(vec![])).unwrap();

@@ -11,7 +11,6 @@ thread_local! {
 
 #[noxerve::service]
 impl Greeter {
-    #[read_only]
     pub fn greet(&self, name: String) -> String {
         KEPT.set(Some(*self));
         format!("Hello, {name}.")
