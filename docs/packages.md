@@ -43,6 +43,14 @@ imports = ["example:auth/verify@1.0.0"]      # other services it calls: also its
 "example:hello/greet@0.1.0#[method]session.greet" = "once"        # never repeated
 "example:pay/billing@1.0.0#charge" = { law = "once", effect-key = "order-id" }
 
+[combiners.longest]     # optional: a function that combines two values, with its laws
+combine = "example:hello/greet@0.1.0#longest"                     # read-only, (a: T, b: T) -> T
+laws = ["associative", "commutative", "idempotent"]               # checked when packing
+nondeterministic = false   # default; true when its bits may differ with the order of its parts
+
+[unchecked]             # optional: the law checks packing leaves out, each with its reason
+"example:hello/greet@0.1.0#greeter" = "each call mints a new callable; two are as good as one"
+
 [access]                # optional: who may call, by caller credential; default: anyone
 "*" = ["authenticated"]                                           # every other function
 "example:hello/greet@0.1.0#echo" = ["anyone"]                     # with or without one
@@ -98,6 +106,12 @@ Unknown keys are rejected, so typos fail loudly.
 An entry is the law, or a table `{ law = "...", effect-key = "..." }`. Only a `once` function names an `effect-key`, which must be one of its parameters: the value that names the call's effect, such as an order id. The callee's NoXerve takes each key once, so callers may retry such a function ([sdk.md](sdk.md#declaring-laws)).
 
 There is no default: a function without a law is refused, as are unknown laws and laws for functions the component does not export. NoXerve, on the node that runs the service, reads the laws from the package and retries or hedges a call only when the function's law allows it; nothing the caller sends overrides that. [sdk.md](sdk.md#declaring-laws) explains how a Rust service declares and uses them, and why they live here rather than in a file beside the WIT: the package carries the manifest, not the WIT sources, so the laws travel with the code they describe and are checked against the component in one place.
+
+### Combiners
+
+`[combiners.<name>]` declares a combiner, a function the component exports that takes two values of one type and gives one of that type, with its law `read-only` in `[laws]`, and the laws it keeps of `associative`, `commutative` and `idempotent`. A combiner with all three is a merge, and one with neither order law is combined in a fixed order, by key or by worker rank. `nondeterministic = true` says that its results may differ in their bits with the order of its parts, as a sum of floats does. A combiner that names a function the component does not export, one of another shape, or one whose law is not `read-only` is refused.
+
+`cargo noxerve pack` checks the laws of every exported function that reads or is idempotent, and of every combiner, on the component, and refuses one that breaks a law, with the inputs that break it ([sdk-next.md](sdk-next.md#law-checks-at-pack-time)). It refuses as well when a law cannot be checked, as for a resource's function, a result that holds a new callable, or a call that never ends. `[unchecked]` is the one escape. It takes a function, keyed as `[laws]` keys it, or `combiners.<name>`, with the written reason why its laws are not checked, and the package keeps it, so `cargo noxerve inspect` and every host show it. An entry without a reason, or one that names a `once` function or nothing the component exports, is refused.
 
 `[access]` says who may call each function, by the caller credential a call presents: `anyone`, `authenticated`, `group:<name>` or `subject:<name>`, keyed as `[laws]` is, with `*` for every function without an entry. A call that no entry admits runs only if the root cluster's policy allows it, and fails with `denied` otherwise; without `[access]`, every function is open to anyone. An entry for a function the component does not export is refused. See [sdk.md](sdk.md#who-may-call) and [protocol.md](protocol.md#149-credentials-on-calls).
 
@@ -260,11 +274,12 @@ error: the package may not follow the previous version:
 
 ## Build tools
 
-`cargo noxerve` is a Cargo subcommand for service authors (`cargo install --path crates/cargo-noxerve`). It builds and reads packages; it runs nothing:
+`cargo noxerve` is a Cargo subcommand for service authors (`cargo install --path crates/cargo-noxerve`). It builds and reads packages. Only `pack` runs the component, on a worker of its own that admits no peer, to check the laws it declares ([sdk-next.md](sdk-next.md#law-checks-at-pack-time)):
 
 ```sh
 cargo noxerve pack <dir> [-o <out-dir>] [--sign <key-file>] [--previous <package>]
-                                       # dir contains manifest.toml + component; --previous checks evolution
+                                       # dir contains manifest.toml + component; checks the laws it declares;
+                                       # --previous checks evolution
 cargo noxerve inspect <package> [--previous <package>]
                                        # manifest, interfaces, laws, files, digest, signer; what changed
 cargo noxerve keygen <key-file>            # a new Ed25519 key; prints its public key

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::access::Who;
 use super::archive::safe_relative;
+use super::combiner::Combiner;
 use super::law::{FunctionLaw, Law};
 use super::state::{Assign, Hold, HoldScope, State, StateKind, Storage};
 use super::{Error, component};
@@ -60,6 +61,14 @@ pub struct Manifest {
     /// Without either, a function is open to every admitted caller.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub access: BTreeMap<String, Vec<Who>>,
+    /// The combiners the service declares, by name, with their laws
+    /// (`[combiners.<name>]`), which packing checks on the component.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub combiners: BTreeMap<String, Combiner>,
+    /// The law checks packing leaves out, each with its written reason
+    /// (`[unchecked]`), keyed as `[laws]` is, or `combiners.<name>`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unchecked: BTreeMap<String, String>,
 }
 
 /// The `[access]` key that applies to every function without an entry of
@@ -413,7 +422,15 @@ impl Manifest {
                 self.check_function_key("access", key)?;
             }
         }
-        Ok(())
+        for (name, c) in &self.combiners {
+            self.check_function_key(&format!("combiners.{name}"), &c.combine)?;
+        }
+        for key in self.unchecked.keys() {
+            if !key.starts_with("combiners.") {
+                self.check_function_key("unchecked", key)?;
+            }
+        }
+        super::combiner::check_manifest(self).map_err(Error::Manifest)
     }
 
     /// Checks a function key of `[laws]` or `[access]` against the

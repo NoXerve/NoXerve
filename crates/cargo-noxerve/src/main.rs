@@ -3,8 +3,10 @@
 //! * `cargo noxerve pack <dir>`: packs a service directory (`manifest.toml` and
 //!   the component) into a `.nox` package, after checking the component
 //!   against the manifest; it refuses a component that exports a function
-//!   without a law in `[laws]`, and with `--previous <package>` a version
-//!   that may not follow the previous one (see `noxerve_pkg::evolution`);
+//!   without a law in `[laws]`, one that breaks a law it declares when the
+//!   packer runs it (the `laws` module), and with `--previous <package>` a
+//!   version that may not follow the previous one (see
+//!   `noxerve_pkg::evolution`);
 //! * `cargo noxerve inspect <package>`: shows a package's manifest, its mode
 //!   (a component imports the kernel interfaces only in kernel mode), the
 //!   law of each exported function, files, digest and signer, and with
@@ -30,6 +32,7 @@
 //! `cargo noxerve`. Running and calling services is the work of programs that
 //! embed the runtime library, such as a service manager and a shell.
 
+mod laws;
 mod threshold;
 mod used;
 
@@ -61,7 +64,8 @@ struct Noxerve {
 #[derive(Subcommand)]
 enum Command {
     /// Pack a service directory (manifest.toml and the component) into a
-    /// .nox package.
+    /// .nox package, once the component keeps the laws it declares when
+    /// the packer runs it.
     Pack {
         /// The directory that holds manifest.toml.
         dir: PathBuf,
@@ -218,14 +222,22 @@ fn run(command: Command) -> Result<(), Error> {
         } => {
             // Read the key first, so that a bad key file writes nothing.
             let key = sign.as_deref().map(read_key).transpose()?;
-            let path = match previous {
+            // Packed in a scratch folder, and moved to `out` only once the
+            // component keeps its laws, so a refusal writes nothing.
+            let scratch = tempfile::tempdir()?;
+            let packed = match previous {
                 Some(previous) => {
-                    let (path, evolution) = noxerve_pkg::pack_after(&dir, &out, &previous)?;
+                    let (path, evolution) =
+                        noxerve_pkg::pack_after(&dir, scratch.path(), &previous)?;
                     print_evolution(&evolution);
                     path
                 }
-                None => noxerve_pkg::pack(&dir, &out)?,
+                None => noxerve_pkg::pack(&dir, scratch.path())?,
             };
+            print_checks(&laws::check(&packed)?);
+            std::fs::create_dir_all(&out)?;
+            let path = out.join(packed.file_name().expect("a package file"));
+            std::fs::copy(&packed, &path)?;
             println!("{}", path.display());
             if let Some(key) = key {
                 let (sig, _) = noxerve_pkg::sign(&path, &key)?;
@@ -353,6 +365,29 @@ fn inspect(package: &Path, previous: Option<&Path>) -> Result<(), Error> {
             .unwrap_or_default();
         println!("  {function}: {}{key}", law.law);
     }
+    if !info.manifest.combiners.is_empty() {
+        println!("combiners:");
+        for (name, c) in &info.manifest.combiners {
+            let laws: Vec<&str> = c.laws.iter().map(|l| l.as_str()).collect();
+            let order = if laws.is_empty() {
+                "in a fixed order".to_string()
+            } else {
+                laws.join(", ")
+            };
+            let flag = if c.nondeterministic {
+                ", nondeterministic"
+            } else {
+                ""
+            };
+            println!("  {name}: {} ({order}{flag})", c.combine);
+        }
+    }
+    if !info.manifest.unchecked.is_empty() {
+        println!("unchecked:");
+        for (what, reason) in &info.manifest.unchecked {
+            println!("  {what}: {reason}");
+        }
+    }
     println!("files:");
     for f in &info.files {
         println!("  {f}");
@@ -363,6 +398,26 @@ fn inspect(package: &Path, previous: Option<&Path>) -> Result<(), Error> {
         evolution.into_result()?;
     }
     Ok(())
+}
+
+/// What the law checks of `pack` did, on stderr, so that stdout stays the
+/// package's path. It shows the seed, then each function and combiner checked,
+/// that declares no laws, and left out, with why.
+fn print_checks(report: &laws::Report) {
+    eprintln!(
+        "law checks: seed {}, {} calls",
+        report.seed_hex(),
+        report.calls
+    );
+    for (what, laws) in &report.checked {
+        eprintln!("  checked {what}: {laws}");
+    }
+    for what in &report.no_laws {
+        eprintln!("  no laws {what}: none declared, so NoXerve combines it in a fixed order");
+    }
+    for (what, reason) in &report.unchecked {
+        eprintln!("  unchecked {what}: {reason}");
+    }
 }
 
 /// What changed since the previous version, as `pack` and `inspect` show

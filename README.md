@@ -56,7 +56,7 @@ Parallelism carries through every level: across nodes by placement, across the c
 
 Every exported function declares its law in the manifest, and packing refuses one that does not; the callee's law alone decides whether a call may be sent again. The Rust SDK refuses, at compile time, code that relies on a law it was not given: a call from an `idempotent` function to an unkeyed `once` one, a reduction over parts in arrival order with a combiner not declared commutative, a read-modify-write on state that merges. A call has no retry or hedge setting, and ends by the deadline of the call it runs for; one made in `start`, which runs for no call, does not compile without a bound of its own. The parts of a spread or a join run at once, and a failure or a satisfied gather cancels the rest. Streams are planned. Parallel work is never free: work that waits for every part runs at the pace of the slowest, so every wait says how many answers it needs and by when. This is NoXerve's second [design principle](docs/README.md#design-principles); the laws are in [docs/foundations.md](docs/foundations.md), and the building blocks that use them in [docs/primitives.md](docs/primitives.md).
 
-**Enforced by:** `#[noxerve::service]` and `cargo noxerve pack`, which refuse a function without a law; the SDK's compile-fail tests, one for each refusal above; the law tests of the runtime primitives; and, for repetition, NoXerve's own law tests and the laws of effect keys. Restraint for every reordering and regrouping is not yet enforced ([hardening list](docs/security.md#hardening-list)).
+**Enforced by:** `#[noxerve::service]` and `cargo noxerve pack`, which refuse a function without a law, and one that breaks the law it declares when the packer runs it; the SDK's compile-fail tests, one for each refusal above; the law tests of the runtime primitives; and, for repetition, NoXerve's own law tests and the laws of effect keys. Restraint for every reordering and regrouping is not yet enforced ([hardening list](docs/security.md#hardening-list)).
 
 ## What it is
 
@@ -187,7 +187,7 @@ crates/
   noxerve-sdk             the Rust SDK hosted services use (`#[noxerve::service]`; see docs/sdk.md)
   noxerve-sim             scale simulations, deterministic by seed: placement, balance, fan-out, relays, membership and failure detection under stress
   noxerve-bench           benchmarks of the hot paths, counted in instructions and held to a committed baseline
-  cargo-noxerve           `cargo noxerve`: build tools for service authors: packing, inspecting, signing, threshold keys and placement
+  cargo-noxerve           `cargo noxerve`: build tools for service authors: packing with law checks, inspecting, signing, threshold keys and placement
 clients/
   python                  today's client for Python: calls and holds through NoXerve on the same node; the client component replaces it
 examples/

@@ -25,6 +25,7 @@
 
 mod access;
 mod archive;
+mod combiner;
 pub mod component;
 pub mod describe;
 pub mod evolution;
@@ -37,6 +38,7 @@ pub use access::Who;
 pub use archive::{
     Inspection, inspect, pack, pack_after, read_signature, sign, signature_path, unpack, unpack_tar,
 };
+pub use combiner::{Combiner, CombinerLaw, unchecked_combiner};
 pub use component::Interfaces as ComponentInterfaces;
 pub use describe::Description;
 pub use law::{FunctionLaw, Law};
