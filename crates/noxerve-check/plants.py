@@ -210,6 +210,13 @@ PLANTS |= {
             f"    kept.round() <= new.round() && (probe(kept) || !probe(new) || {on('a-probe-takes-a-kept-place')})\n",
         )
     ],
+    "a-moved-release-keeps-its-old-id": [
+        (
+            HOLD,
+            "self.last_release.as_mut().filter(|(r, _)| *r == before)",
+            f"self.last_release.as_mut().filter(|(r, _)| *r == before && !{on('a-moved-release-keeps-its-old-id')})",
+        )
+    ],
     "no-rewatch": [
         (
             RUNTIME + "mesh/limbo.rs",
@@ -707,6 +714,7 @@ TESTS = {
     "counts-an-older-back-as-kept": "hold::tests::handover::a_contender_keeps_its_epoch_for_a_handover_after_a_back_of_an_older_one",
     "keeps-for-a-lost-claim": "hold::tests::way::a_contender_whose_claim_found_no_way_releases_the_epoch_it_kept",
     "a-probe-takes-a-kept-place": "hold::tests::a_probe_takes_the_place_of_no_kept_release",
+    "a-moved-release-keeps-its-old-id": "hold::tests::moves::a_release_moved_to_a_new_set_goes_again_to_a_voter_out_of_reach",
     "forgets-a-pre-vote-let-go": "hold::tests::waits::a_late_pre_vote_of_a_member_told_it_holds_waits_nowhere",
     "drops-a-copy-of-a-round-let-go": "hold::tests::waits::a_copy_of_a_pre_vote_let_go_answered_waits_as_it_is_answered",
     "names-past-a-new-grant": "hold::tests::waits::a_voter_names_nobody_once_a_member_that_released_holds_again",
