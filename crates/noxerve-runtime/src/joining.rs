@@ -34,14 +34,14 @@ use crate::incarnation::{self, KnownStarts, passes};
 use crate::machines::join::{self, ASK_TICKS, ATTEMPTS, Join, PAUSE_TICKS};
 use crate::mesh::limbo::Limbo;
 use crate::mesh::starts;
-use crate::secret::{SharedSecret, Side};
+use crate::secret::{Secrets, Side};
 use crate::serve::worker_id;
 use crate::wire::{self, Admitted, Frame, Hello, Joining, RefusedReason, Report, Start};
 use crate::worker::{Admit, Decision, Founder, Founding, JoinError, WorkerError};
 
 mod gate;
 mod replayed;
-pub(crate) use gate::{Gate, other_version};
+pub(crate) use gate::{Decided, Gate, other_version};
 use replayed::Replayed;
 
 /// The frames that may wait for one worker that asked before its link is
@@ -56,7 +56,7 @@ pub(crate) struct Config {
     pub(crate) hello: Hello,
     pub(crate) peer: PeerId,
     pub(crate) admit: Admit,
-    pub(crate) secret: Option<SharedSecret>,
+    pub(crate) secret: Option<Secrets>,
     pub(crate) credentials: Option<Credentials>,
     pub(crate) founding: Founding,
     /// The addresses to join through.
@@ -80,22 +80,32 @@ impl Config {
             credentials: self.credentials.as_ref(),
             secret: self.secret.as_ref(),
             peer_side,
+            toward: None,
             named: true,
         }
     }
 
-    /// The worker's hello on `side` of `conn`: with the proof of its
-    /// shared secret, if it has one, which is good on that connection only,
-    /// and the one question the link is opened for, if any.
+    /// The worker's hello on `side` of `conn`, with the proof of a shared
+    /// secret, which is good on that connection only, and the one question
+    /// the link is opened for, if any. On a link it opened, toward its own
+    /// service, it proves the secret set for that service. On one it
+    /// accepted, it proves the secret that `theirs`, the peer's proof,
+    /// proves.
     fn hello_on(
         &self,
         conn: &dyn Connection,
         side: Side,
         asks: Option<wire::Asks>,
+        theirs: &[u8],
     ) -> Result<Hello, LinkError> {
         let mut hello = self.hello.clone();
         hello.asks = asks;
-        if let Some(secret) = &self.secret {
+        let service = self.hello.service.as_deref().unwrap_or_default();
+        let secret = self.secret.as_ref().and_then(|s| match side {
+            Side::Opened => s.toward(service, service),
+            Side::Accepted => s.answer(conn, theirs),
+        });
+        if let Some(secret) = secret {
             hello.proof = secret.prove(conn, side, &self.peer)?;
         }
         Ok(hello)
@@ -266,6 +276,8 @@ struct Taken {
     /// Reads the next frame, if one is wanted.
     reader: Option<Running<()>>,
     stage: Stage,
+    /// The proof its hello carried, which the answer matches.
+    proof: Vec<u8>,
 }
 
 /// The task behind a [`Door`].
@@ -593,6 +605,7 @@ impl Task {
                 writer,
                 reader: None,
                 stage: Stage::Hello,
+                proof: Vec::new(),
             },
         );
         self.read(link);
@@ -618,7 +631,7 @@ impl Task {
         let Some(l) = self.links.get(&link) else {
             return;
         };
-        match self.config.hello_on(&*l.conn, Side::Accepted, None) {
+        match (self.config).hello_on(&*l.conn, Side::Accepted, None, &l.proof) {
             Ok(hello) => self.post(link, &Frame::Hello(hello)),
             Err(_) => self.hang_up(link),
         }
@@ -694,6 +707,7 @@ impl Task {
                     }
                     (member, Decision::Allow) => {
                         l.stage = Stage::Admitted(member);
+                        l.proof = hello.proof.clone();
                         // A client's calls wait for the worker to run.
                         if hello.service.is_some() {
                             self.read(link);
@@ -768,7 +782,7 @@ pub(crate) async fn ask(config: &Config, addr: &str, answered: impl Fn(Answer)) 
             return Ok((conn, None, Ok(own)));
         }
         let mut unsent = None;
-        let hello = (config.hello_on(&*conn, Side::Opened, Some(wire::Asks::Join)))
+        let hello = (config.hello_on(&*conn, Side::Opened, Some(wire::Asks::Join), &[]))
             .map_err(|e| e.to_string())?;
         for frame in [Frame::Hello(hello), Frame::Join(wire::Join { id: 1 })] {
             let bytes = wire::encode(&frame).map_err(|f| f.message)?;

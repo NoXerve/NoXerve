@@ -33,8 +33,8 @@ pub struct Hello {
     /// peer. Whoever receives the hello reads the credential's claims.
     #[serde(default, skip_serializing_if = "Vec::is_empty", with = "plain_bytes")]
     pub credential: Vec<u8>,
-    /// The proof that the sender holds the group's shared secret, good on
-    /// this connection only ([`SharedSecret`](crate::SharedSecret)): 32
+    /// The proof that the sender holds a shared secret, good on this
+    /// connection only ([`SharedSecret`](crate::SharedSecret)), of 32
     /// bytes, or empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty", with = "plain_bytes")]
     pub proof: Vec<u8>,

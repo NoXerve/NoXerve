@@ -236,8 +236,16 @@ pub(super) fn alone_checking(
     key: Arc<PeerKey>,
     credentials: Credentials,
 ) -> (Arc<Mesh>, mpsc::UnboundedReceiver<Job>) {
+    alone_checking_by(key, credentials, Arc::new(crate::admit_by_credential))
+}
+
+/// The same, with the admission decision `admit`.
+pub(super) fn alone_checking_by(
+    key: Arc<PeerKey>,
+    credentials: Credentials,
+    admit: Admit,
+) -> (Arc<Mesh>, mpsc::UnboundedReceiver<Job>) {
     let driver = crate::driver::Driver::os(key.clone());
-    let admit: Admit = Arc::new(crate::admit_by_credential);
     let checking = (driver, admit, Some(credentials));
     alone_full(key, BTreeMap::new(), Arc::default(), checking)
 }

@@ -138,17 +138,20 @@ fn denied() -> WitError {
     WitError::Denied("this worker's host did not grant it kernel mode".into())
 }
 
-/// Sends `function` to one of the workers at `addrs` and waits for the
-/// answer, by `deadline`. A worker whose link does not open is skipped,
-/// since nothing was sent to it; a call that was sent is sent again, to
-/// the next worker, only if the callee's function may repeat (its law
-/// allows it, or it names an effect key) and it failed with
+/// Sends `function` to one of the workers of `service` at `addrs` and
+/// waits for the answer, by `deadline`. With no `service`, as for the
+/// service manager a host program names by its addresses alone, the links
+/// open as toward this worker's own service. A worker whose link does not open
+/// is skipped, since nothing was sent to it; a call that was sent is sent
+/// again, to the next worker, only if the callee's function may repeat
+/// (its law allows it, or it names an effect key) and it failed with
 /// `unavailable` or `timeout`. Returns the answer, the link that gave it,
 /// and how many times the call was sent. The callables in `handles` go
 /// with the call; they stay there if it was never sent.
 #[allow(clippy::too_many_arguments)]
 async fn send(
     mesh: &Arc<Mesh>,
+    service: Option<&str>,
     addrs: &[String],
     function: &str,
     args: Vec<Value>,
@@ -179,7 +182,11 @@ async fn send(
                 sent,
             );
         }
-        let link = match mesh.dial(addr).await {
+        let dialed = match service {
+            Some(service) => mesh.dial_service(addr, service).await,
+            None => mesh.dial(addr).await,
+        };
+        let link = match dialed {
             Ok(link) => link,
             Err(f) => {
                 last = Err(f);
@@ -471,6 +478,7 @@ impl WorkerState {
                 let (pedigree, _root, _) = self.begin(DESCRIBE, &[]);
                 let (answer, _, _) = send(
                     &mesh,
+                    Some(&entry.id),
                     &entry.addrs,
                     DESCRIBE,
                     Vec::new(),
@@ -535,6 +543,7 @@ impl WorkerState {
         let (pedigree, _root, _) = self.begin(function, &args);
         let (mut answer, mut link, sent) = send(
             &mesh,
+            Some(&entry.id),
             &entry.addrs,
             function,
             args.clone(),
@@ -552,6 +561,7 @@ impl WorkerState {
             let entry = self.entry(service).await?;
             (answer, link, _) = send(
                 &mesh,
+                Some(&entry.id),
                 &entry.addrs,
                 function,
                 args,

@@ -8,21 +8,24 @@
 //! ([`Functions`]) or by a hosted WebAssembly component ([`Wasm`]).
 //!
 //! ```no_run
-//! use noxerve_runtime::{Event, Functions, SharedSecret, Worker, Reply, Value};
+//! use noxerve_runtime::{Event, Functions, Grants, SharedSecret, Worker, Reply, Value};
 //!
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 //! let functions = Functions::new().add("greet.echo", |req| async move {
 //!     Ok(Reply::new(req.arg(0)?.clone()))
 //! });
-//! // 32 random bytes that every worker of the group, and each client it
-//! // admits, has in this file.
+//! // 32 random bytes that every worker of the group has in this file.
 //! let secret = SharedSecret::new(std::fs::read("greeter.secret")?)?;
+//! // Other random bytes, for the clients, who connect and never join.
+//! let clients = SharedSecret::new(std::fs::read("greeter-clients.secret")?)?;
 //! let worker = Worker::builder("org.example.greeter")
 //!     .key_file("greeter.key")
 //!     .listen("quic://0.0.0.0:43100")
 //!     .advertise("quic://192.168.1.11:43100")
 //!     .join("quic://192.168.1.10:43100")
-//!     .admit_shared_secret(secret)
+//!     .shared_secret(secret, Grants::ADMIT)
+//!     .shared_secret(clients, Grants::CONNECT)
+//!     .admit_shared_secret()
 //!     .detail("name", "office")
 //!     .map("visitors")
 //!     .on_event(|e| {
@@ -89,7 +92,7 @@ use crate::mesh::leave::Handover;
 use crate::mesh::relay::RelayLimits;
 use crate::mesh::{Answer, CALL_DEADLINE, Events, Mesh, MeshConfig, Origin};
 use crate::packages::Installed;
-use crate::secret::SharedSecret;
+use crate::secret::{Grants, Secrets, SharedSecret};
 use crate::serve::{self, Job};
 use crate::starts::{self, Claim, Kept};
 use crate::storage::{OfStart, StoragePath};
@@ -103,7 +106,9 @@ mod founder;
 mod stop;
 
 pub(crate) use admission::Admit;
-pub use admission::{Decision, Presented, Role, admit_by_credential, admit_by_shared_secret};
+pub use admission::{
+    Asked, Decision, Presented, Role, admit_by_credential, admit_by_shared_secret,
+};
 pub use callable::Callable;
 pub use error::{JoinError, WorkerError};
 pub use founder::{Founder, Founding};
@@ -587,7 +592,7 @@ pub struct WorkerBuilder {
     founding: Founding,
     founder: Founder,
     credential: Vec<u8>,
-    secret: Option<SharedSecret>,
+    secret: Option<Secrets>,
     detail: Detail,
     replicas: usize,
     loads: LoadConfig,
@@ -598,6 +603,8 @@ pub struct WorkerBuilder {
     data_dir: Option<PathBuf>,
     admit: Option<Admit>,
     admit_credentials: bool,
+    /// The decision is [`admit_shared_secret`](Self::admit_shared_secret).
+    admit_secrets: bool,
     credentials: Option<Credentials>,
     relay_limits: RelayLimits,
     on_event: Option<OnEvent>,
@@ -713,7 +720,7 @@ impl WorkerBuilder {
     /// service check it for the action `admit`, and those of any other
     /// service it calls for `connect`. A peer reads its claims before
     /// it is admitted. A secret the group shares goes to
-    /// [`admit_shared_secret`](Self::admit_shared_secret) instead: the
+    /// [`shared_secret`](Self::shared_secret) instead: the
     /// worker does not start with bytes that are no credential here.
     pub fn credential(mut self, credential: impl Into<Vec<u8>>) -> Self {
         self.credential = credential.into();
@@ -823,6 +830,7 @@ impl WorkerBuilder {
     pub fn admit(mut self, f: impl Fn(&Presented<'_>) -> Decision + Send + Sync + 'static) -> Self {
         self.admit = Some(Arc::new(f));
         self.admit_credentials = false;
+        self.admit_secrets = false;
         self
     }
 
@@ -859,16 +867,60 @@ impl WorkerBuilder {
         b
     }
 
-    /// Admits the peers that prove they hold `secret`, the secret the
-    /// group and its clients share, and no others: see
-    /// [`admit_by_shared_secret`]. The worker proves it to its peers in
-    /// turn. Only proofs cross the links, each good for one connection
-    /// (docs/protocol.md, section 9.7). A decision given later with
-    /// [`admit`](Self::admit) replaces this one and still sees
-    /// [`Presented::shared_secret`].
-    pub fn admit_shared_secret(self, secret: SharedSecret) -> Self {
+    /// Adds `secret`, which lets in the peers that prove it for the
+    /// actions it `grants`. A hello that names this worker's service needs
+    /// a secret that grants `admit`, and every other hello, a client's or
+    /// a worker's of another service, one that grants `connect`. Give it
+    /// once for each secret. The group's secret, which its workers hold,
+    /// grants `admit`, and only one secret may; whoever holds it may join
+    /// the group. A deployment whose clients, or the workers of other
+    /// services, hold a secret gives them another, which grants
+    /// [`Grants::CONNECT`] alone.
+    ///
+    /// It adds a secret and never chooses the admission decision, which
+    /// sees in [`Presented::shared_secret`] whether a peer proved one, for
+    /// what it is [`asked`](Presented::asked), and
+    /// [`admit_shared_secret`](Self::admit_shared_secret) is the decision
+    /// that admits exactly those peers. Only proofs cross the links, each
+    /// good for one connection (docs/protocol.md, section 9.7).
+    pub fn shared_secret(mut self, secret: SharedSecret, grants: Grants) -> Self {
+        self.secret.get_or_insert_default().add(secret, grants);
+        self
+    }
+
+    /// Sets `secret` as the one this worker proves on the links it opens
+    /// toward a worker of `service`, another service, which grants this
+    /// worker `connect` there. It admits nobody. Without one, the worker
+    /// proves no secret toward that service, and its workers admit it by
+    /// its admission credential, if anything. A worker given one toward
+    /// its own service does not start.
+    ///
+    /// On a link it opens, a worker proves the secret set for the service
+    /// it opens it toward, and toward its own service the group's. It
+    /// admits the answer only as the callee it dialed ([`Asked::Callee`]),
+    /// and [`admit_shared_secret`](Self::admit_shared_secret) only if the
+    /// answer proves that same secret and names that service. The callee
+    /// calls this worker on the link only if this worker also admits it
+    /// as a caller, by its own secrets.
+    ///
+    /// The answer proves only that the callee holds the secret. Every
+    /// holder of a secret that grants `connect` can pose as the service to
+    /// the other holders, so a worker that must know which worker answers
+    /// names the expected peer ID, or admits by admission credentials.
+    pub fn connect_secret(mut self, service: impl Into<String>, secret: SharedSecret) -> Self {
+        self.secret
+            .get_or_insert_default()
+            .add_toward(service.into(), secret);
+        self
+    }
+
+    /// Admits the peers that prove a shared secret of this worker's that
+    /// grants the action their hello asks, and no others, by
+    /// [`admit_by_shared_secret`]. It needs a
+    /// [`shared_secret`](Self::shared_secret).
+    pub fn admit_shared_secret(self) -> Self {
         let mut b = self.admit(admit_by_shared_secret);
-        b.secret = Some(secret);
+        b.admit_secrets = true;
         b
     }
 
@@ -1000,8 +1052,28 @@ impl WorkerBuilder {
         {
             return Err(WorkerError::Invalid(
                 "the credential is no admission credential: a shared secret goes to \
-                 WorkerBuilder::admit_shared_secret, and never in a hello"
+                 WorkerBuilder::shared_secret, and never in a hello"
                     .into(),
+            ));
+        }
+        if self.secret.as_ref().is_some_and(|s| s.admitting() > 1) {
+            return Err(WorkerError::Invalid(
+                "only one shared secret grants admit, the group's, which the worker proves".into(),
+            ));
+        }
+        if self
+            .secret
+            .as_ref()
+            .is_some_and(|s| s.toward_set(&self.service))
+        {
+            return Err(WorkerError::Invalid(
+                "a connect secret is for another service, and toward its own a worker proves the group's".into(),
+            ));
+        }
+        let admits_by_secret = self.secret.as_ref().is_some_and(|s| s.admits_by_any());
+        if self.admit_secrets && !admits_by_secret {
+            return Err(WorkerError::Invalid(
+                "admitting by shared secret needs WorkerBuilder::shared_secret".into(),
             ));
         }
         if self.admit_credentials && self.credentials.is_none() {
@@ -1503,6 +1575,7 @@ impl Worker {
             data_dir: None,
             admit: None,
             admit_credentials: false,
+            admit_secrets: false,
             credentials: None,
             relay_limits: RelayLimits::default(),
             on_event: None,

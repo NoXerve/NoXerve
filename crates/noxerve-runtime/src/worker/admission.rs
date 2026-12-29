@@ -29,6 +29,9 @@ pub struct Presented<'a> {
     pub worker: WorkerId,
     /// What it says it is.
     pub role: &'a Role,
+    /// What the decision is asked about the peer, which the side that
+    /// opened the link sets.
+    pub asked: Asked,
     /// The admission credential it presented; empty if none.
     pub credential: &'a [u8],
     /// The credential, checked as an admission credential against the
@@ -40,9 +43,21 @@ pub struct Presented<'a> {
     /// worker checks it again and asks for the decision again, and refuses
     /// the link if the answer is now no (section 14.10).
     pub admission: Option<&'a Result<Allowed, Refusal>>,
-    /// Whether the peer proved, on this link, that it holds the worker's
-    /// shared secret ([`WorkerBuilder::admit_shared_secret`](crate::WorkerBuilder::admit_shared_secret)).
-    /// `None` when the worker has none.
+    /// Whether the peer's hello proves a shared secret, by the rule for
+    /// what the decision is [`asked`](Self::asked) (docs/protocol.md,
+    /// section 9.7). Asked whether the peer is a
+    /// [`Caller`](Asked::Caller), it is whether the hello proves a secret
+    /// this worker admits by
+    /// ([`WorkerBuilder::shared_secret`](crate::WorkerBuilder::shared_secret))
+    /// that grants the one action of this worker's service that its
+    /// [`Role`] says, as [`admission`](Self::admission) is checked for,
+    /// which is `admit` when the hello names this worker's service and
+    /// `connect` otherwise. A secret that grants only the other action
+    /// proves nothing. Asked whether it is the [`Callee`](Asked::Callee),
+    /// it is whether the answer proves the secret this worker proved on
+    /// the link and names the service it opened the link toward, and
+    /// `None` if this worker proved none there. `None` also when the
+    /// worker has no secret.
     pub shared_secret: Option<bool>,
     /// The detail it presented.
     pub detail: &'a Detail,
@@ -59,6 +74,7 @@ impl std::fmt::Debug for Presented<'_> {
             .field("peer", &self.peer)
             .field("worker", &self.worker)
             .field("role", &self.role)
+            .field("asked", &self.asked)
             .field("credential", &Redacted(self.credential))
             .field("admission", &self.admission)
             .field("shared_secret", &self.shared_secret)
@@ -68,25 +84,48 @@ impl std::fmt::Debug for Presented<'_> {
     }
 }
 
+/// What the admission decision is asked about a peer. A peer may call a
+/// worker only if the worker admits it as a caller, whichever side opened
+/// the link. On a link a worker opened, it first asks whether the peer is
+/// the callee it dialed, which lets the peer answer the worker's calls,
+/// and then whether it is also a caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Asked {
+    /// Whether the peer may call this worker, and join its group if its
+    /// hello names this worker's service. Asked on every link. On a link
+    /// the peer opened, a peer refused as a caller is refused the link.
+    Caller,
+    /// Whether the peer, on a link this worker opened, is the worker it
+    /// dialed. A callee that is no caller sends replies to this worker's
+    /// calls, and invokes the callables this worker lent it on the link,
+    /// and nothing else is served on the link. A callee refused is refused
+    /// the link.
+    Callee,
+}
+
 /// What a peer says it is, read from the service its hello names, and so
-/// what its admission credential was checked for.
+/// what its admission credential was checked for, and its shared secret
+/// when the decision is asked whether it is a caller.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Role {
     /// A worker, of this service or of another one, listening or not. Its
-    /// credential was checked for `admit` of this worker's service when
-    /// `service` is that service, and for `connect` of it otherwise.
+    /// credential, and its secret when it is asked about as a caller, were
+    /// checked for `admit` of this worker's service when `service` is that
+    /// service, and for `connect` of it otherwise.
     Worker {
         /// The service it runs.
         service: String,
         /// Whether it runs this service, with the same package digest, at
         /// an address it listens on, and this worker listens too, so that
         /// it is a member of this worker's group. Before either listens,
-        /// it is false, and the credential was still checked for `admit`.
+        /// it is false, and the credential and the secret were still
+        /// checked for `admit`.
         same_group: bool,
     },
     /// A client, a program that calls workers but is not one, whose hello
-    /// names no service. Its credential was checked for `connect` of this
-    /// worker's service.
+    /// names no service. Its credential and its secret were checked for
+    /// `connect` of this worker's service.
     Client,
 }
 
@@ -109,9 +148,17 @@ pub fn admit_by_credential(peer: &Presented<'_>) -> Decision {
     }
 }
 
-/// Admits a peer that proved, on this link, that it holds the worker's
-/// shared secret. Refuses every other peer, and tells it no more than
-/// that. It is the decision of
+/// Admits a peer whose hello proves a shared secret, as
+/// [`Presented::shared_secret`] says for what the decision is
+/// [`asked`](Presented::asked). Asked about a [`Caller`](Asked::Caller),
+/// on either side of a link, that is a secret of the worker's that grants
+/// the action its [`Role`] says, `admit` to join the group and `connect`
+/// for every other hello. Asked about the [`Callee`](Asked::Callee) of a
+/// link the worker opened, it is the secret the worker proved there, and a
+/// callee that is no caller only answers. Refuses every other peer, and
+/// tells it no more than that. A secret
+/// that lets a peer connect never lets it join the group. It is the
+/// decision of
 /// [`WorkerBuilder::admit_shared_secret`](crate::WorkerBuilder::admit_shared_secret),
 /// and a part a program can combine with its own.
 pub fn admit_by_shared_secret(peer: &Presented<'_>) -> Decision {

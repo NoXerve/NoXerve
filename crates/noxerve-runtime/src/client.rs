@@ -59,8 +59,10 @@ pub use crate::wire::{
 use crate::worker::Detail;
 
 /// How a client connects. `Debug` shows the credential by its length
-/// only.
+/// only. Built from [`Connect::new`] and its `with_` methods, so that a
+/// later field breaks no program.
 #[derive(Clone, Default)]
+#[non_exhaustive]
 pub struct Connect {
     /// Only connect to the worker with this peer ID. Without it, whoever
     /// answers at the address receives the client's hello.
@@ -71,11 +73,62 @@ pub struct Connect {
     /// section 14.8), bound to its peer ID. The worker checks it for the
     /// action `connect` of its service.
     pub credential: Vec<u8>,
-    /// The secret the worker's group shares with its clients: the client
-    /// proves it holds it, and the worker must prove it in turn.
+    /// A secret the worker admits by, which lets the client in only if it
+    /// grants `connect`. The client proves it holds it, and the worker
+    /// must prove it in turn. That proves only that the worker holds the
+    /// secret, so a client that must know which worker answers names its
+    /// [`peer`](Self::peer), or at least its [`service`](Self::service).
     pub secret: Option<SharedSecret>,
+    /// The service the client expects the worker to run. With it, the
+    /// client waits for the worker's hello and goes on only if it names
+    /// that service.
+    pub service: Option<String>,
     /// Facts about the client, for the worker's admission decision.
     pub detail: Detail,
+}
+
+impl Connect {
+    /// No options, so a new key for each connection, and no credential,
+    /// secret, service or detail.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets [`peer`](Self::peer).
+    pub fn with_peer(mut self, peer: PeerId) -> Self {
+        self.peer = Some(peer);
+        self
+    }
+
+    /// Sets [`key`](Self::key).
+    pub fn with_key(mut self, key: Arc<PeerKey>) -> Self {
+        self.key = Some(key);
+        self
+    }
+
+    /// Sets [`credential`](Self::credential).
+    pub fn with_credential(mut self, credential: impl Into<Vec<u8>>) -> Self {
+        self.credential = credential.into();
+        self
+    }
+
+    /// Sets [`secret`](Self::secret).
+    pub fn with_secret(mut self, secret: SharedSecret) -> Self {
+        self.secret = Some(secret);
+        self
+    }
+
+    /// Sets [`service`](Self::service).
+    pub fn with_service(mut self, service: impl Into<String>) -> Self {
+        self.service = Some(service.into());
+        self
+    }
+
+    /// Sets [`detail`](Self::detail).
+    pub fn with_detail(mut self, detail: Detail) -> Self {
+        self.detail = detail;
+        self
+    }
 }
 
 impl std::fmt::Debug for Connect {
@@ -85,6 +138,7 @@ impl std::fmt::Debug for Connect {
             .field("key", &self.key)
             .field("credential", &Redacted(&self.credential))
             .field("secret", &self.secret)
+            .field("service", &self.service)
             .field("detail", &self.detail)
             .finish()
     }
@@ -229,8 +283,9 @@ impl Client {
 
     /// A client on an open connection, presenting the credential, the
     /// proof of the shared secret and the detail of `options`, as the peer
-    /// of its `key`, which a secret needs. Sends the hello; with a secret,
-    /// waits for the worker's and checks its proof.
+    /// of its `key`, which a secret needs. Sends the hello, and with a
+    /// secret or a service waits for the worker's and checks its proof and
+    /// the service it names.
     pub async fn with(conn: Box<dyn Connection>, options: &Connect) -> Result<Self, ClientError> {
         if !options.credential.is_empty()
             && noxerve_credential::Credential::from_bytes(&options.credential).is_err()
@@ -267,24 +322,36 @@ impl Client {
             credential: None,
             credential_sent: false,
         };
-        if let Some(secret) = &options.secret {
-            client.proven(secret).await?;
+        if options.secret.is_some() || options.service.is_some() {
+            client.answered(options).await?;
         }
         Ok(client)
     }
 
     /// Waits for the worker's hello, which comes once it has admitted this
-    /// client, and checks that the worker proved it holds `secret`.
-    async fn proven(&mut self, secret: &SharedSecret) -> Result<(), ClientError> {
+    /// client, and checks that the worker proved it holds the secret of
+    /// `options` and names its service, of those `options` has.
+    async fn answered(&mut self, options: &Connect) -> Result<(), ClientError> {
         let bytes = self.conn.recv().await?.ok_or(ClientError::Closed)?;
         match wire::decode(&bytes).map_err(|f| ClientError::Protocol(f.message))? {
-            Frame::Hello(hello) if secret.verify(&*self.conn, Side::Accepted, &hello.proof) => {
+            Frame::Hello(hello) => {
+                let proven = |s: &SharedSecret| s.verify(&*self.conn, Side::Accepted, &hello.proof);
+                if !options.secret.as_ref().is_none_or(proven) {
+                    return Err(ClientError::Protocol(
+                        "the worker did not prove that it holds the shared secret".into(),
+                    ));
+                }
+                if let Some(service) = &options.service
+                    && hello.service.as_deref() != Some(service)
+                {
+                    return Err(ClientError::Protocol(format!(
+                        "the worker runs {:?}, not {service}",
+                        hello.service
+                    )));
+                }
                 self.hello = Some(hello);
                 Ok(())
             }
-            Frame::Hello(_) => Err(ClientError::Protocol(
-                "the worker did not prove that it holds the shared secret".into(),
-            )),
             Frame::Refused(refused) => Err(ClientError::Refused {
                 reason: refused.reason,
                 message: refused.message,

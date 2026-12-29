@@ -225,8 +225,9 @@ Each example's README has the full commands and output.
 ### Two workers
 
 ```sh
-cargo run -p noxerve-example-pair -- --name ada --secret s3cret --listen quic://127.0.0.1:43100
-cargo run -p noxerve-example-pair -- --name bob --secret s3cret --listen quic://127.0.0.1:43101 --join quic://127.0.0.1:43100
+SECRET=$(openssl rand -hex 16)
+cargo run -p noxerve-example-pair -- --name ada --secret "$SECRET" --listen quic://127.0.0.1:43100
+cargo run -p noxerve-example-pair -- --name bob --secret "$SECRET" --listen quic://127.0.0.1:43101 --join quic://127.0.0.1:43100
 ```
 
 ```console

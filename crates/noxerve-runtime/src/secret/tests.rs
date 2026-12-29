@@ -4,7 +4,7 @@ use noxerve_net::PeerId;
 
 use super::*;
 use crate::wire::{Hello, VERSION};
-use crate::worker::{Presented, Role};
+use crate::worker::{Asked, Presented, Role};
 
 const SECRET: &[u8] = b"sixteen bytes or more";
 
@@ -59,6 +59,7 @@ fn debug_shows_no_secret_credential_or_proof() {
         peer: PeerId([1; 32]),
         worker: 1,
         role: &Role::Client,
+        asked: Asked::Caller,
         credential: b"credential bytes",
         admission: None,
         shared_secret: Some(true),
@@ -71,3 +72,5 @@ fn debug_shows_no_secret_credential_or_proof() {
         "{shown}"
     );
 }
+
+mod toward;
