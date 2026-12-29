@@ -17,7 +17,14 @@ pub(crate) fn store_voter(
     voters: &[WorkerId],
     epoch: u64,
 ) {
-    store(data_dir, me, name, Some(voters.to_vec()), Vec::new(), epoch);
+    store(
+        data_dir,
+        me,
+        name,
+        Some(voters.to_vec()),
+        (Vec::new(), Vec::new()),
+        epoch,
+    );
 }
 
 /// Leaves in `data_dir` the state of a voter of hold `name` on worker `me`
@@ -30,7 +37,8 @@ pub(crate) fn store_dropped_voter(
     dropped: &[WorkerId],
     epoch: u64,
 ) {
-    store(data_dir, me, name, None, vec![dropped.to_vec()], epoch);
+    let dropped = vec![dropped.to_vec()];
+    store(data_dir, me, name, None, (dropped.clone(), dropped), epoch);
 }
 
 fn store(
@@ -38,7 +46,7 @@ fn store(
     me: WorkerId,
     name: &str,
     voters: Option<Vec<WorkerId>>,
-    refused: Vec<Vec<WorkerId>>,
+    (refused, dropped): (Vec<Vec<WorkerId>>, Vec<Vec<WorkerId>>),
     epoch: u64,
 ) {
     let stored = Stored {
@@ -56,6 +64,7 @@ fn store(
         recovered: Vec::new(),
         named: Vec::new(),
         refused,
+        dropped,
     };
     let file = voter_file(data_dir, name).unwrap();
     voted_marker(&file).write(&[]).unwrap();

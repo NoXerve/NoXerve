@@ -784,3 +784,30 @@ async fn a_request_that_comes_during_a_drop_is_decided_after_it() {
     assert!(matches!(d, Decision::NotYet), "{d:?}");
     assert_eq!(desk.pinned(), None);
 }
+
+/// A voter not pinned that refuses a first set beside the one in use it
+/// stands on dropped no pin, so its worker does not hear the others again
+/// at each start. A voter that dropped its pin did, and its stored state
+/// says so (voter set, rule 7).
+#[tokio::test(flavor = "current_thread")]
+async fn a_voter_that_only_refused_a_set_dropped_no_pin() {
+    let kept = Arc::new(Kept::default());
+    let stored = || -> Stored { wire::from_cbor(kept.0.lock().unwrap().last().unwrap()).unwrap() };
+    let desk = Desk::new(7, Some(kept.clone()), None);
+    desk.in_use(Some(vec![5, 7, 9]));
+    let d = vote(&desk, 10, &[7, 8, 9], &grant(1, 1), Some(&[7, 8, 9])).await;
+    assert!(
+        matches!(&d, Decision::Voters(set) if *set == vec![5, 7, 9]),
+        "{d:?}"
+    );
+    assert!(desk.refuses(&[7, 8, 9]) && !desk.dropped());
+    assert!(!Desk::new(7, None, stored().loaded()).dropped());
+    let loaded = Loaded {
+        pinned: Some(vec![7, 8, 9]),
+        ..Loaded::default()
+    };
+    let desk = Desk::new(7, Some(kept.clone()), Some(loaded));
+    assert!(desk.drop_pin(&os(), &[7, 8, 9]).await.unwrap());
+    assert!(desk.refuses(&[7, 8, 9]) && desk.dropped());
+    assert!(Desk::new(7, None, stored().loaded()).dropped());
+}

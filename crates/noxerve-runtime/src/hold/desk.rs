@@ -114,6 +114,8 @@ struct DeskState {
     /// those it dropped. It never pins one of them (docs/protocol.md,
     /// voter set, rule 7).
     refused: Vec<Vec<WorkerId>>,
+    /// Of those, the first sets it was pinned to and dropped.
+    dropped: Vec<Vec<WorkerId>>,
     /// The set a holder showed this worker a certificate of, in this
     /// start: the voter pins it also if it refused it.
     shown: Option<Vec<WorkerId>>,
@@ -200,6 +202,7 @@ impl Desk {
             recorded,
             named,
             refused,
+            dropped,
         } = stored.unwrap_or_default();
         Self {
             me,
@@ -213,6 +216,7 @@ impl Desk {
                 recorded,
                 named,
                 refused,
+                dropped,
                 shown: None,
                 in_use: None,
             }),
@@ -244,13 +248,13 @@ impl Desk {
         }
     }
 
-    /// Whether the voter dropped its first pin, as it is pinned to no set
-    /// and refused one, which only a pinned voter does. Its stored state says
-    /// so, so a start after a crash knows it as the drop did
+    /// Whether the voter dropped its first pin and is pinned to no set
+    /// since. Its stored state marks each set it dropped, apart from those
+    /// it only refused, so a start after a crash knows it as the drop did
     /// (docs/protocol.md, voter set, rule 7).
     pub(crate) fn dropped(&self) -> bool {
         let st = self.lock();
-        st.pinned.is_none() && !st.refused.is_empty()
+        st.pinned.is_none() && !st.dropped.is_empty()
     }
 
     /// Whether the voter lost its state and has not recovered yet.
@@ -285,13 +289,13 @@ impl Desk {
         moving: &MoveDurable,
     ) -> Vec<u8> {
         let awaits = st.awaits.clone().filter(|_| pinned.is_none());
-        let refused = match moving.moves.is_empty() {
-            true => st.refused.as_slice(),
-            false => &[],
+        let (refused, dropped) = match moving.moves.is_empty() {
+            true => (st.refused.as_slice(), st.dropped.as_slice()),
+            false => (&[][..], &[][..]),
         };
         wire::to_cbor(
             &Stored::new(self.me, durable, pinned, moving)
-                .refused(refused)
+                .refused(refused, dropped)
                 .awaits(awaits)
                 .lost(st.lost, &st.named)
                 .recovered(recorded),
@@ -522,6 +526,9 @@ impl Desk {
             if !st.refused.iter().any(|r| r == set) {
                 st.refused.push(set.to_vec());
             }
+            if !st.dropped.iter().any(|r| r == set) {
+                st.dropped.push(set.to_vec());
+            }
             (self.bytes(&st, durable, None, voter.moving()), voter)
         };
         let store = store.clone();
@@ -582,7 +589,9 @@ impl Desk {
     /// worker joined, or that it lost. A voter that is not pinned yet is
     /// pinned to a first set (`from` empty), and awaits the moves to one
     /// that a move made: its name says nothing of the epochs granted before
-    /// that. Returns whether that is stored.
+    /// that. A first set it refused, which a drop may have stored since its
+    /// worker read the set, it is not pinned to. Returns whether what it
+    /// takes is stored.
     pub(crate) async fn learn(
         &self,
         driver: &Driver,
@@ -596,7 +605,8 @@ impl Desk {
         let (bytes, pinned, awaits) = {
             let mut st = self.lock();
             let newer = |(known, _): &NamedSet| !from.is_empty() && precedes(known, &set);
-            if st.pinned.is_some() || st.awaits.as_ref().is_some_and(|a| !newer(a)) {
+            let refused = from.is_empty() && st.refuses(&set);
+            if st.pinned.is_some() || refused || st.awaits.as_ref().is_some_and(|a| !newer(a)) {
                 return true;
             }
             let (pinned, awaits) = match from.is_empty() {
@@ -649,21 +659,20 @@ impl Desk {
     /// Decides on `request` from `from`, which names `voters`; stores the
     /// change, if any, before it returns the answer. A candidate sends a
     /// request again while it has no answer: a copy of one that still waits
-    /// here is dropped, as its answer is on the way. One that came on
-    /// another link is answered too: the first link may have closed, and the
-    /// first answer is lost with it. `agreed` gives the set placement over
-    /// this worker's base gives, which a voter not pinned yet requires, or
-    /// `None` while it cannot vote ([`Decision::NotYet`]), as while its
-    /// worker catches up, or has not heard again a worker that may name a
-    /// set in use. It is told whether the voter is not pinned, for which
-    /// alone a worker not heard again keeps it from voting. The voter
-    /// reads it under its turn, so that a drop of its pin under way is
-    /// stored by then, and its worker hears the others again before
-    /// ([`Desk::drop_pin`]). `proves` says whether the request carries a
-    /// valid certificate, for a voter on the set it is given, that the moves it is
-    /// given led to ([`HoldRequest::proves`]). `reaches` says whether this
-    /// worker sees a path to it from a member: it votes for the successor of
-    /// a handover only if it sees one
+    /// here is dropped, as its answer is on the way. One that came on another
+    /// link is answered too: the first link may have closed, and the first
+    /// answer is lost with it. `agreed` gives the set placement over this
+    /// worker's base gives, which a voter not pinned yet requires, or `None`
+    /// while it cannot vote ([`Decision::NotYet`]), as while its worker catches
+    /// up, or has not heard again a worker that may name a set in use. It is
+    /// told whether the voter is not pinned, for which alone a worker not heard
+    /// again keeps it from voting. The voter reads it under its turn, so that a
+    /// drop of its pin under way is stored by then, and its worker hears the
+    /// others again before ([`Desk::drop_pin`]). `proves` says whether the
+    /// request carries a valid certificate, for a voter on the set it is given,
+    /// that the moves it is given led to ([`HoldRequest::proves`]). `reaches`
+    /// says whether this worker sees a path to it from a member: it votes for
+    /// the successor of a handover only if it sees one
     /// ([`HoldVoter::vote_seeing`](noxerve_replication::hold::HoldVoter::vote_seeing)).
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn vote(

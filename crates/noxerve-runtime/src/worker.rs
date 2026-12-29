@@ -1592,14 +1592,15 @@ impl Worker {
         self.mesh().state.unresolved(self.mesh())
     }
 
-    /// The workers that this one knew of and has not heard since it lost
-    /// its state, sorted. Each keeps every key from a first set it may know
-    /// another set beside. Those a hold's voter hears again after it
-    /// dropped its pin keep that hold alone, and are not listed. One of them may be the only one that still knows
-    /// of a key that this worker held, so this worker answers nothing for a
-    /// key that nobody named yet and whose replicas they would be. Each is
-    /// asked when it comes back. One that never will is replaced by a
-    /// worker started with its peer key and an empty data directory.
+    /// The workers that this one knew of and has not heard since it lost its
+    /// state, sorted. Each keeps every key from a first set it may know another
+    /// set beside. Those a hold's voter hears again after it dropped its pin
+    /// keep that hold alone, and are not listed. One of them may be the only
+    /// one that still knows of a key that this worker held, so this worker
+    /// answers nothing for a key that nobody named yet and whose replicas they
+    /// would be. Each is asked when it comes back. One that never will is
+    /// replaced by a worker started with its peer key and an empty data
+    /// directory.
     pub fn unheard(&self) -> Vec<WorkerId> {
         self.mesh().pins(crate::machines::pins::Pins::unheard)
     }

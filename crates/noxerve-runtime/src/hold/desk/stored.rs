@@ -81,6 +81,10 @@ pub(crate) struct Stored {
     /// those it dropped. It never pins one of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) refused: Vec<Vec<WorkerId>>,
+    /// Of those, the first sets it was pinned to and dropped. Not pinned,
+    /// a voter with one hears the others again at each start.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) dropped: Vec<Vec<WorkerId>>,
 }
 
 /// An open tenure as stored.
@@ -149,11 +153,13 @@ impl Stored {
             recovered: Vec::new(),
             named: Vec::new(),
             refused: Vec::new(),
+            dropped: Vec::new(),
         }
     }
 
-    pub(super) fn refused(mut self, refused: &[Vec<WorkerId>]) -> Self {
+    pub(super) fn refused(mut self, refused: &[Vec<WorkerId>], dropped: &[Vec<WorkerId>]) -> Self {
         self.refused = refused.to_vec();
+        self.dropped = dropped.to_vec();
         self
     }
 
@@ -186,6 +192,7 @@ impl Stored {
             recorded: self.recovered.iter().copied().collect(),
             named: self.named.iter().cloned().collect(),
             refused: self.refused.clone(),
+            dropped: self.dropped.clone(),
         })
     }
 
@@ -236,4 +243,6 @@ pub(crate) struct Loaded {
     pub(crate) named: BTreeSet<NamedSet>,
     /// The first sets it refused or dropped.
     pub(crate) refused: Vec<Vec<WorkerId>>,
+    /// The first sets it dropped.
+    pub(crate) dropped: Vec<Vec<WorkerId>>,
 }

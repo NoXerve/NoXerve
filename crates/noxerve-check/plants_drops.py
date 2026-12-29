@@ -1,8 +1,8 @@
 """The bugs that plants.py plants in the drop of a hold voter's first pin
-(docs/protocol.md, voter set, rule 7): a voter that reads whom its worker
-heard before its turn, so before the drop it waits for is stored, and a
-worker that forgets at a start that its voter dropped, so it does not hear
-the others again. Each entry names the file, the text there, and the text
+(docs/protocol.md, voter set, rule 7). One is a voter that reads whom its
+worker heard before its turn, so before the drop it waits for is stored.
+The other is a worker that forgets at a start that its voter dropped, so it
+does not hear the others again. Each entry names the file, the text there, and the text
 that plants the bug. All are in the runtime, and each test of TESTS fails
 with its bug."""
 

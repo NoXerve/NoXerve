@@ -73,11 +73,11 @@ from plants_paths import (
 import plants_admission
 import plants_answers
 import plants_credential
+import plants_drops
 import plants_ends
 import plants_host
 import plants_lists
 import plants_register
-import plants_drops
 import plants_starts
 from plants_links import PLANTS as LINK_PLANTS
 from plants_replication import PLANTS as REPLICATION_PLANTS

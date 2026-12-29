@@ -1795,9 +1795,9 @@ impl HoldRt {
     }
 
     /// Pins the voter to the voter set the workers in scope named as this
-    /// worker caught up, if they named one, or has it await the moves to
-    /// that set if a move made it; returns whether that is stored. Run by [`crate::replicas::Replicas::catch_up`] before it
-    /// ends.
+    /// worker caught up, if they named one, or has it await the moves to that
+    /// set if a move made it; returns whether that is stored. Run by
+    /// [`crate::replicas::Replicas::catch_up`] before it ends.
     pub(crate) async fn learned(&self, mesh: &Mesh) -> bool {
         // A voter that lost its state keeps knowing it once the worker's
         // data directory no longer says so, which is after this.
@@ -1813,11 +1813,16 @@ impl HoldRt {
         if !self.desk.learn(driver, learned.0, learned.1).await {
             return false;
         }
+        // A drop stored between the read and the turn: the set is dead.
+        if from.is_empty() && self.desk.refuses(&set) {
+            return true;
+        }
         self.learn_name(&mut self.lock(), set, from);
         true
     }
 
-    /// The set the workers in scope named as it caught up, unless its voter refused it since.
+    /// The set the workers in scope named as it caught up, unless its voter
+    /// refused it since.
     fn listed(&self, mesh: &Mesh) -> Option<PinnedSet> {
         let near = self.in_scope(mesh);
         mesh.pins(|p| p.hold_set(&self.name, near))

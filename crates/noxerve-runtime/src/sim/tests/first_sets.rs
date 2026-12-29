@@ -375,8 +375,8 @@ enum Fourth {
     Dropped,
 }
 
-/// Leaves the second-majority world in the machines' data directories:
-/// the workers sorted, with their machines, and the set in use.
+/// Leaves the second-majority world in the machines' data directories, and
+/// returns the workers sorted, with their machines, and the set in use.
 fn second_majority_world(world: &World, fourth: Fourth) -> (Vec<(WorkerId, u64)>, Vec<WorkerId>) {
     let mut ids: Vec<(WorkerId, u64)> = (1..=4)
         .map(|m| (crate::serve::worker_id(&World::key(m).peer_id()), m))
@@ -497,9 +497,10 @@ struct Watched {
     /// For each epoch, the sets whose voters a holder told that a quorum
     /// of them granted it, with its certificate.
     held: BTreeMap<u64, BTreeSet<Vec<WorkerId>>>,
-    /// The sets that a move made, as certificates show. The checks are of
-    /// first sets, as epochs go on from one set of a lineage to the next.
-    moved: BTreeSet<Vec<WorkerId>>,
+    /// The first set that each set a move made grew from, as certificates
+    /// show. Epochs go on from one set of a lineage to the next, so the
+    /// checks are of lineages.
+    moved: BTreeMap<Vec<WorkerId>, Vec<WorkerId>>,
 }
 
 impl Watched {
@@ -509,17 +510,18 @@ impl Watched {
     /// on two sets.
     fn broken(&self) -> Vec<String> {
         let mut broken = self.reused.clone();
-        let first = |set: &Vec<WorkerId>| !self.moved.contains(set);
+        let lineage = |set: &Vec<WorkerId>| self.moved.get(set).unwrap_or(set).clone();
         for (epoch, sets) in &self.votes {
-            let firsts = sets.iter().filter(|(set, _)| first(set));
-            let mut quorate = firsts.filter(|(set, by)| by.len() > set.len() / 2);
-            if let (Some(one), Some(two)) = (quorate.next(), quorate.next()) {
+            let mut quorate = sets.iter().filter(|(set, by)| by.len() > set.len() / 2);
+            let one = quorate.next();
+            let two = one.and_then(|(a, _)| quorate.find(|(b, _)| lineage(a) != lineage(b)));
+            if let (Some(one), Some(two)) = (one, two) {
                 broken.push(format!("epoch {epoch}: {one:?} and {two:?}"));
             }
         }
         for (epoch, sets) in &self.held {
-            let sets: Vec<_> = sets.iter().filter(|set| first(set)).collect();
-            if sets.len() > 1 {
+            let lineages: BTreeSet<_> = sets.iter().map(lineage).collect();
+            if lineages.len() > 1 {
                 broken.push(format!("epoch {epoch} held on {sets:?}"));
             }
         }
@@ -568,8 +570,10 @@ fn watch(world: &World) -> Arc<Mutex<Watched>> {
                 voters: Some(voters),
                 ..
             } => {
-                if !certificate.moves.is_empty() {
-                    w.moved.insert(voters.clone());
+                if let Some(first) = certificate.moves.first() {
+                    for m in &certificate.moves {
+                        w.moved.insert(m.to.clone(), first.from.clone());
+                    }
                 }
                 let sets = w.held.entry(token.epoch).or_default();
                 sets.insert(voters.clone());
