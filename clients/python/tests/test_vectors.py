@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from noxerve import ProtocolError, Refused, datatype, link
+from noxerve import client as client_module
 from noxerve.client import (
     ACCEPT,
     DIAL,
@@ -213,24 +214,21 @@ def test_datatype_decode(case):
         assert datatype.same(datatype.decode(data, n), value_from_json(case["value"]))
 
 
-def test_invoke_as_the_client_sends_it():
-    """No root and no mark: the invocation opens a root of the worker."""
+@pytest.fixture
+def still(monkeypatch):
+    """A clock that stands still, so that a request tells the worker its
+    whole deadline as the time left of it, as the vectors have it."""
+    monkeypatch.setattr(client_module, "_clock", lambda: 100.0)
 
-    class Sends(Client):
-        def __init__(self):
-            self.sent = []
 
-        def _new_id(self):
-            return 7
-
-        def _request(self, kind, body, wait):
-            self.sent.append({kind: body})
-            return "reply", {"id": 7, "result": {"Ok": {"value": {"Text": "done"}}}}
-
-    client = Sends()
+def test_invoke_as_the_client_sends_it(still):
+    """No root and no mark. The invocation opens a root of the worker."""
+    done = datatype.dumps({"reply": {"id": 7, "result": {"Ok": {"value": {"Text": "done"}}}}})
+    worker = _Worker({7: [done]})
+    client = _Numbered(worker, 7)
     assert client.invoke(Callable(3, 1, 2), "hello", deadline=5.0) == "done"
-    frame = INVOKE["invoke from a client, by the export id"]
-    assert [datatype.dumps(f) for f in client.sent] == [frame]
+    client.close()
+    assert worker.sent[1:] == [INVOKE["invoke from a client, by the export id"]]
 
 
 def test_invoke_between_workers_reads_with_its_root():
@@ -301,7 +299,7 @@ def _ok(id: int) -> bytes:
     return datatype.dumps({"reply": {"id": id, "result": {"Ok": {"value": "Null"}}}})
 
 
-def test_calls_as_the_client_sends_them():
+def test_calls_as_the_client_sends_them(still):
     worker = _Worker({8: [_ok(8)], 9: [_ok(9)]})
     client = _Numbered(worker, 8, call_credential=bytes([0xC5]) * 8)
     lent = Callable(3, 1, 2)

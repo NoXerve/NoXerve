@@ -3,7 +3,7 @@
 # (cargo-fuzz, libFuzzer) runs for about a minute, from corpora seeded from
 # spec/vectors and the corpus of the night before. A crash fails the job
 # and uploads the input that caused it; reproduce it with
-#   cargo +nightly fuzz run <target> fuzz/artifacts/<target>/<file>
+#   cargo +nightly-2026-12-28 fuzz run <target> fuzz/artifacts/<target>/<file>
 name: Fuzz
 
 on:
@@ -38,8 +38,10 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
+      # A pinned nightly, so a rustc change cannot break the build unseen; move it forward on purpose.
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: nightly-2026-12-28
           components: rustfmt
       - uses: Swatinem/rust-cache@v2
         with:

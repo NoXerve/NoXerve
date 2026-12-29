@@ -32,14 +32,13 @@ pub struct Presented<'a> {
     /// The admission credential it presented; empty if none.
     pub credential: &'a [u8],
     /// The credential, checked as an admission credential against the
-    /// worker's [`Credentials`](crate::Credentials): for the action
-    /// `admit`, the service the peer runs (for a client, this worker's
-    /// service) and the peer ID the link proved (docs/protocol.md, section
-    /// 14.8). `None` when the worker has no credentials, or the peer
-    /// presented none. When a change of the trust set touches the
-    /// credential, or the policy changes, the worker checks it again and
-    /// asks for the decision again, and refuses the link if the answer is
-    /// now no (section 14.10).
+    /// worker's [`Credentials`](crate::Credentials), for the peer ID the
+    /// link proved and the one action of this worker's service that its
+    /// [`Role`] says (docs/protocol.md, section 14.8). `None` when the
+    /// worker has no credentials, or the peer presented none. When a change
+    /// of the trust set touches the credential, or the policy changes, the
+    /// worker checks it again and asks for the decision again, and refuses
+    /// the link if the answer is now no (section 14.10).
     pub admission: Option<&'a Result<Allowed, Refusal>>,
     /// Whether the peer proved, on this link, that it holds the worker's
     /// shared secret ([`WorkerBuilder::admit_shared_secret`](crate::WorkerBuilder::admit_shared_secret)).
@@ -69,29 +68,38 @@ impl std::fmt::Debug for Presented<'_> {
     }
 }
 
-/// What a peer says it is.
+/// What a peer says it is, read from the service its hello names, and so
+/// what its admission credential was checked for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Role {
-    /// A worker, of this service or of another one.
+    /// A worker, of this service or of another one, listening or not. Its
+    /// credential was checked for `admit` of this worker's service when
+    /// `service` is that service, and for `connect` of it otherwise.
     Worker {
         /// The service it runs.
         service: String,
-        /// Whether it runs this service, with the same package digest, so
-        /// that it can be a member of this worker's group.
+        /// Whether it runs this service, with the same package digest, at
+        /// an address it listens on, and this worker listens too, so that
+        /// it is a member of this worker's group. Before either listens,
+        /// it is false, and the credential was still checked for `admit`.
         same_group: bool,
     },
-    /// A client: a program that calls workers but is not one.
+    /// A client, a program that calls workers but is not one, whose hello
+    /// names no service. Its credential was checked for `connect` of this
+    /// worker's service.
     Client,
 }
 
 /// The admission decision a program gives a worker.
 pub(crate) type Admit = Arc<dyn Fn(&Presented<'_>) -> Decision + Send + Sync>;
 
-/// Admits a peer that presented a valid admission credential: one the
-/// trust set vouches for, bound to the peer's ID, for the action `admit`
-/// on the peer's service (a client's on this worker's), and that the
-/// deployment's policy allows. Refuses every other peer. It is the
-/// decision of [`WorkerBuilder::admit_credentials`](crate::WorkerBuilder::admit_credentials),
+/// Admits a peer that presented a valid admission credential, one the
+/// trust set vouches for, bound to the peer's ID, for the action its
+/// [`Role`] says, and that the deployment's policy allows. Refuses every
+/// other peer. A credential that lets a peer connect never lets it join
+/// the group, and one to join a group never lets it talk to another. It
+/// is the decision of
+/// [`WorkerBuilder::admit_credentials`](crate::WorkerBuilder::admit_credentials),
 /// and a part a program can combine with its own.
 pub fn admit_by_credential(peer: &Presented<'_>) -> Decision {
     match peer.admission {

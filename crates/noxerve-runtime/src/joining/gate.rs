@@ -1,5 +1,6 @@
 //! What a worker checks the hello of a peer by, whether it joins or runs.
 
+use noxerve_credential::Request;
 use noxerve_net::Connection;
 use noxerve_placement::WorkerId;
 
@@ -24,8 +25,9 @@ pub(crate) struct Gate<'a> {
     pub(crate) secret: Option<&'a SharedSecret>,
     /// The peer's side of the link, which its proof names.
     pub(crate) peer_side: Side,
-    /// Whether this worker's own hello on the link names its address: else
-    /// it spoke as a client.
+    /// Whether this worker's own hello on the link names its address, as
+    /// it does once it listens. Before, it names its service and no
+    /// address, and so is no member of the peer's group.
     pub(crate) named: bool,
 }
 
@@ -52,23 +54,30 @@ impl Gate<'_> {
             && hello.digest.as_deref() == Some(self.digest)
             && hello.listen.is_some()
             && worker != self.me;
-        let role = match (&hello.service, &hello.listen) {
-            (Some(service), Some(_)) => Role::Worker {
+        // What the hello asks of this worker's service (docs/protocol.md,
+        // section 14.8). A hello that names it asks to join its group, also
+        // before it listens. Every other hello, a client's, which names no
+        // service, or a worker's of another service, asks to connect to it.
+        // The role the program sees is read from the same field.
+        let joins = hello.service.as_deref() == Some(self.service);
+        let role = match &hello.service {
+            Some(service) => Role::Worker {
                 service: service.clone(),
                 same_group: member,
             },
-            _ => Role::Client,
+            None => Role::Client,
         };
-        // The hello's credential, checked as an admission credential, for
-        // the peer's service, or for a client this worker's, from the peer
-        // ID the link proved.
+        // The hello's credential, checked as an admission credential from
+        // the peer ID the link proved, for that one action. Neither action
+        // stands in for the other.
         let (admission, keyed) = match self.credentials {
             Some(c) if !hello.credential.is_empty() => {
-                let service = match &role {
-                    Role::Worker { service, .. } => service.as_str(),
-                    Role::Client => self.service,
+                let ask: fn(&str) -> Request = if joins {
+                    Request::admit
+                } else {
+                    Request::connect
                 };
-                let request = noxerve_credential::Request::admit(service).with_peer(peer.0);
+                let request = ask(self.service).with_peer(peer.0);
                 let checked = c.admission(&hello.credential, &request);
                 let keyed = (!checked.keys.is_empty()).then_some((checked.keys, checked.version));
                 (Some(checked.result), keyed)
