@@ -10,7 +10,7 @@ async fn a_callable_of_an_instance_that_ended_reaches_nothing_of_the_next() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let host = Host::new(None).unwrap();
+    let host = crate::host::tests::test_host();
     let manifest = Manifest::parse(HELLO_MANIFEST).unwrap();
     let mut w = spawn_on(
         &host,
@@ -29,7 +29,7 @@ async fn a_callable_of_an_instance_that_ended_reaches_nothing_of_the_next() {
     assert!(w.invoke(old_id, &Value::Null).await.unwrap().is_ok());
     w.store.data_mut().next_session = 7;
 
-    w.renew(&host).await.unwrap();
+    let mut w = w.renew(&host).await.unwrap();
     w.start(&mut None).await.unwrap().unwrap();
     // The new instance numbers its callables as the old one did; the ids
     // the host gives them name the instance.

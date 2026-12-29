@@ -32,7 +32,7 @@ imports = []
 /// A host whose level-1 guests reach `witness`: `note` goes to `park`'s
 /// notes, and `released` reads `released`.
 fn host(park: &Arc<Park>, released: &Arc<AtomicBool>) -> Arc<Host> {
-    let mut host = Host::new(None).unwrap();
+    let mut host = crate::host::tests::test_host();
     let mut linker = host
         .user_linker(noxerve_version::ApiLevel::new(1).unwrap())
         .instance("test:one/witness@0.1.0")

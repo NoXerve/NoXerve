@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 use noxerve_pkg::describe::Ty;
 use noxerve_pkg::{Law, Manifest, unchecked_combiner};
-use noxerve_runtime::host::Host;
+use noxerve_runtime::host::{Host, NodeMemory};
 use noxerve_runtime::kernel::{Kernel, Services};
 use noxerve_runtime::{CALL_DEADLINE, Decision, Value, Wasm, Worker};
 
@@ -120,7 +120,16 @@ impl Scratch {
                 .into()
         };
         std::fs::create_dir_all(root)?;
-        let host = Arc::new(Host::new(None).map_err(|e| failed(&e))?);
+        // A node of its own, with room for this one worker.
+        let memory = NodeMemory::open(
+            root.join("node-memory"),
+            u64::from(manifest.limits.memory_mb),
+        )
+        .map_err(|e| failed(&e))?;
+        let host = Host::new(None)
+            .and_then(|h| h.node_memory(memory, "law-checks", 1))
+            .map_err(|e| failed(&e))?;
+        let host = Arc::new(host);
         let mut hosted =
             Wasm::new(host, wasm, manifest.clone(), digest, root).map_err(|e| failed(&e))?;
         if manifest.service.mode == noxerve_pkg::Mode::Kernel {

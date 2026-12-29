@@ -85,12 +85,36 @@ pub(super) async fn instantiate(
     place: &Place,
     carried: Option<Carried>,
 ) -> Result<(Store<WorkerState>, Instance), HostError> {
+    let linker = linker(host, manifest, place)?;
+    let mut store = store(host, manifest, mesh, place, carried)?;
+    let instance = linker.instantiate_async(&mut store, component).await?;
+    Ok((store, instance))
+}
+
+/// The linker for a worker of `manifest` at `place`, the kernel world's if
+/// the place grants kernel mode, and the user world's otherwise.
+fn linker<'h>(
+    host: &'h Host,
+    manifest: &Manifest,
+    place: &Place,
+) -> Result<&'h wasmtime::component::Linker<WorkerState>, HostError> {
     let level = host.at(manifest.service.min_level)?;
-    let linker = if place.kernel.is_some() {
+    Ok(if place.kernel.is_some() {
         &level.kernel
     } else {
         &level.user
-    };
+    })
+}
+
+/// A store for a worker of `manifest`, with no instance in it yet.
+fn store(
+    host: &Host,
+    manifest: &Manifest,
+    mesh: &Arc<Mesh>,
+    place: &Place,
+    carried: Option<Carried>,
+) -> Result<Store<WorkerState>, HostError> {
+    let level = host.at(manifest.service.min_level)?;
     let (wasi, spaces) = sandbox(&manifest.storage, &place.root, place.assets.as_deref())?;
     // The manifest's memory is the worker's, for all its memories and
     // tables together.
@@ -140,8 +164,7 @@ pub(super) async fn instantiate(
     } else {
         store.epoch_deadline_async_yield_and_update(1);
     }
-    let instance = linker.instantiate_async(&mut store, component).await?;
-    Ok((store, instance))
+    Ok(store)
 }
 
 impl Hosted {
@@ -149,7 +172,14 @@ impl Hosted {
     /// component in its place, which `lifecycle.start` has yet to start.
     /// The worker keeps its membership, its holds and the calls queued for
     /// it; the new instance hears of the assigned holds it has, once each.
-    pub(crate) async fn renew(&mut self, host: &Host) -> Result<(), HostError> {
+    /// Nothing runs in an instance that ended, so its store goes before
+    /// the new instance is made, and the new one runs in the room the
+    /// worker holds in the node's memory. A renewal takes no room of its
+    /// own, so a node whose memory is full never takes a worker out of its
+    /// group. It takes the worker and gives it back renewed, so a renewal
+    /// that fails leaves no worker half made, and its room frees as the
+    /// worker drops.
+    pub(crate) async fn renew(mut self, host: &Host) -> Result<Self, HostError> {
         let old = self.store.data();
         let generation = old.generation + 1;
         if generation >= GENERATIONS {
@@ -162,24 +192,20 @@ impl Hosted {
             generation,
             next_session: old.next_session,
         };
-        let (store, instance) = instantiate(
-            host,
-            &self.component,
-            &self.manifest,
-            &self.mesh,
-            &self.place,
-            Some(carried),
-        )
-        .await?;
-        self.store = store;
-        self.instance = instance;
+        let linker = linker(host, &self.manifest, &self.place)?;
+        let fresh = store(host, &self.manifest, &self.mesh, &self.place, Some(carried))?;
+        // The old store, and the memory of the instance that ended, go here.
+        self.store = fresh;
+        self.instance = linker
+            .instantiate_async(&mut self.store, &self.component)
+            .await?;
         // What came for the old instance is told again from what holds
         // now; news that comes meanwhile is told once ([`WorkerState::told`]).
         while self.hold_news.try_recv().is_ok() {}
         for news in holds::held_now(&self.mesh) {
             let _ = self.news.send(news);
         }
-        Ok(())
+        Ok(self)
     }
 }
 
