@@ -460,15 +460,20 @@ class _HoldWorker(_SilentLink):
         self.answer_all("release", "done")
 
 
-def _signal_waits(monkeypatch, signal) -> None:
+def _signal_waits(monkeypatch, signal, client=None) -> None:
     """Sets `signal` each time a request starts to wait for an event that
-    has not happened yet."""
+    has not happened yet; with `client`, only for the answer to an earlier
+    request of that client that changes a hold."""
     from noxerve import client as client_module
 
     real = client_module._wait
 
+    def claimed(event) -> bool:
+        with client._lock:
+            return any(event in open.values() for open in client._open.values())
+
     def wait(event, end):
-        if not event.is_set():
+        if not event.is_set() and (client is None or claimed(event)):
             signal.set()
         return real(event, end)
 
@@ -509,6 +514,13 @@ def _hold_after_a_late_release(monkeypatch) -> list:
         again, outcome = _in_thread(lambda: client.hold("leader"))
         link.came.wait()
         seen = list(link.requests)
+        if len(seen) == 2:
+            # The acquire's answer alone lets nothing out, as the release
+            # is still unanswered, and the next hold waits again.
+            link.came.clear()
+            link.answer_all("acquire", "not-held")
+            link.came.wait()
+            assert link.requests == seen
         link.answer_release()
         again.join()
         assert outcome == [NotHeld]
@@ -584,15 +596,18 @@ def test_an_answer_that_comes_as_the_deadline_passes_is_the_answer(monkeypatch):
         client.close()
 
 
-def test_a_hold_won_for_a_request_given_up_is_released_at_once():
+def test_a_hold_won_for_a_request_given_up_is_released_at_once(monkeypatch):
     # The release overtook the acquire at the worker, which answered it
     # first and then won the hold for the acquire. The client releases the
-    # hold as soon as the answer says it holds it.
+    # hold as soon as the answer says it holds it, and its next hold goes
+    # out only once that release is answered.
+    import threading
+
+    from noxerve import HoldTimeout, NotHeld
+
     link = _HoldWorker()
     client = Client(link)
     try:
-        from noxerve import HoldTimeout
-
         with pytest.raises(HoldTimeout):
             client.hold("leader", wait=0.2)
         held = {"held": {"token": {"epoch": 5, "sequence": 0}, "certificate": b""}}
@@ -603,6 +618,15 @@ def test_a_hold_won_for_a_request_given_up_is_released_at_once():
         assert client.holder("leader") is None
         ops = [op for op, _ in link.requests if op != "holder"]
         assert ops == ["acquire", "release", "release"]
+        waits = threading.Event()
+        _signal_waits(monkeypatch, waits, client)
+        again, outcome = _in_thread(lambda: client.hold("leader"))
+        waits.wait()
+        assert [op for op, _ in link.requests if op != "holder"] == ops
+        link.answer_release()
+        again.join()
+        assert outcome == [NotHeld]
+        assert [op for op, _ in link.requests if op != "holder"] == ops + ["acquire"]
     finally:
         client.close()
 
@@ -636,7 +660,7 @@ def test_closing_wakes_a_request_that_waits_for_an_earlier_one(monkeypatch):
     first, first_outcome = _in_thread(lambda: client.hold("leader"))
     link.acquired.wait()
     waits = threading.Event()
-    _signal_waits(monkeypatch, waits)
+    _signal_waits(monkeypatch, waits, client)
     second, second_outcome = _in_thread(lambda: client.hold("leader"))
     waits.wait()
     client.close()

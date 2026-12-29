@@ -306,8 +306,8 @@ class Client:
         decision; the worker also learns this process's user, group and
         process id from the kernel. With `secret`, the secret the worker's
         group shares, the hello carries a proof that this client holds it,
-        good on this connection only, and the worker must prove it in turn:
-        the secret itself is never sent.
+        good on this connection only, and the worker must prove it in turn.
+        The secret itself is never sent.
         `call_credential` is the caller credential that calls present, as
         with :meth:`present`.
 
@@ -518,8 +518,10 @@ class Client:
         hold `name` is unanswered, then counts request `id` as open. A
         worker need not apply two requests of one connection in the order it
         read them, so a client sends one such request about a hold at a
-        time; questions go out at once. Only the answers, the end of the
-        connection or the deadline `end` end the wait."""
+        time, except the release that ends a request given up on
+        (:meth:`_open_release`); questions go out at once. Only the
+        answers, the end of the connection or the deadline `end` end the
+        wait."""
         while True:
             with self._lock:
                 if self._error is not None:
@@ -550,11 +552,12 @@ class Client:
     def _post_release(self, id: int, name: str) -> None:
         """Sends the release `id` that :meth:`_open_release` opened, and
         waits for nothing. Nothing it meets is raised, as the connection's
-        end ends the lending all the same."""
+        end ends the lending all the same. A release carries no credential,
+        so it does not take the send lock of calls; the link keeps each
+        frame whole."""
         frame = {"local-hold": _ordered("local-hold", {"id": id, "name": name, "op": "release"})}
         try:
-            with self._sending:
-                self._link.send(datatype.dumps(frame))
+            self._link.send(datatype.dumps(frame))
         except (NoxerveError, OSError):
             with self._lock:
                 self._answered(id)
