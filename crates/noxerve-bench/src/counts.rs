@@ -52,6 +52,27 @@ pub struct Declared {
     pub why: String,
     /// What has to change before the promise holds, if it is known not to.
     pub known: Option<String>,
+    /// Of bytes that may grow, the count whose one item they measure.
+    pub item: Option<Item>,
+}
+
+/// The count that bytes measure one item of. One item of the bytes is their
+/// number over `scale` × `metric`, as one item of `list bytes` is the bytes
+/// over the `lists`, or of bytes per pair the bytes over the `lists per 100
+/// pairs` ÷ 100.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Item {
+    /// The count, such as `frames` or `lists`, of the same cost.
+    pub metric: String,
+    /// How many items one of the count is.
+    pub scale: f64,
+}
+
+/// Whether a metric counts bytes, such as `bytes`, `list bytes` or
+/// `catch-up/list bytes per worker`.
+pub fn is_bytes(metric: &str) -> bool {
+    let last = metric.rsplit('/').next().unwrap_or(metric);
+    last.split(' ').any(|word| word == "bytes")
 }
 
 /// Costs by name and size.
@@ -211,6 +232,12 @@ impl Counts {
                 if let Some(known) = &d.known {
                     entry["known"] = known.clone().into();
                 }
+                if let Some(item) = &d.item {
+                    entry["item"] = item.metric.clone().into();
+                    if item.scale != 1.0 {
+                        entry["item scale"] = item.scale.into();
+                    }
+                }
                 entry
             })
             .collect();
@@ -346,7 +373,7 @@ fn declarations(list: &Value) -> Result<Vec<Declared>, String> {
     };
     list.iter()
         .map(|v| {
-            Ok(Declared {
+            let declared = Declared {
                 cost: text(v, "cost")?,
                 metric: text(v, "metric")?,
                 bound: match (v["at most"].as_f64(), v["from"].as_u64(), v["to"].as_u64()) {
@@ -357,9 +384,36 @@ fn declarations(list: &Value) -> Result<Vec<Declared>, String> {
                 },
                 why: text(v, "why")?,
                 known: v["known"].as_str().map(str::to_string),
-            })
+                item: v["item"].as_str().map(|metric| Item {
+                    metric: metric.to_string(),
+                    scale: v["item scale"].as_f64().unwrap_or(1.0),
+                }),
+            };
+            itemized(&declared).map(|()| declared)
         })
         .collect()
+}
+
+/// Whether a declaration names the count of its bytes as it must: bytes
+/// that may grow name a count, so that the judge knows one item of them,
+/// and nothing else names one.
+fn itemized(declared: &Declared) -> Result<(), String> {
+    let Declared { cost, metric, .. } = declared;
+    let grows = matches!(declared.bound, Bound::Grows(_));
+    match &declared.item {
+        None if grows && is_bytes(metric) => Err(format!(
+            "{cost}: {metric} may grow, and names no count that its bytes measure one item of"
+        )),
+        Some(item) if !grows || !is_bytes(metric) => Err(format!(
+            "{cost}: {metric} names a count, {}, and only bytes that may grow name one",
+            item.metric
+        )),
+        Some(item) if is_bytes(&item.metric) || item.scale <= 0.0 => Err(format!(
+            "{cost}: {metric} names {} × {}, which is no count",
+            item.scale, item.metric
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// The numbers in a tree, each named by its path.
@@ -496,6 +550,42 @@ mod tests {
         assert_eq!(at.as_deref(), Some("4, 1, 2 (seeds 1, 2, 3)"));
         // One seed is no spread.
         assert_eq!(seeds_at(&found, "a call", "frames", 30), None);
+    }
+
+    /// Bytes that may grow name the count whose one item they measure, in
+    /// the committed counts as in every declaration read; nothing else
+    /// names one.
+    #[test]
+    fn every_byte_promise_that_may_grow_names_its_count() {
+        let committed = Counts::read(include_str!("../counts.json")).unwrap();
+        let bytes = (committed.declared.iter())
+            .filter(|d| matches!(d.bound, Bound::Grows(_)) && is_bytes(&d.metric));
+        for declared in bytes {
+            assert!(declared.item.is_some(), "{declared:?}");
+        }
+        let promise = |metric: &str, bound: Value, item: Option<&str>| {
+            let mut promise = json!({"cost": "a call", "metric": metric, "why": "it does"});
+            let key = if bound.is_string() {
+                "grows"
+            } else {
+                "at most"
+            };
+            promise[key] = bound;
+            if let Some(item) = item {
+                promise["item"] = item.into();
+            }
+            declarations(&json!([promise]))
+        };
+        let grows = || json!("log n");
+        assert!(promise("bytes", grows(), Some("frames")).is_ok());
+        assert!(promise("catch-up/list bytes per worker", grows(), None).is_err());
+        assert!(promise("bytes", grows(), None).is_err());
+        assert!(promise("bytes", json!(2.0), None).is_ok());
+        assert!(promise("bytes", json!(2.0), Some("frames")).is_err());
+        assert!(promise("frames", grows(), Some("rounds")).is_err());
+        assert!(promise("bytes", grows(), Some("list bytes")).is_err());
+        assert!(!is_bytes("busiest/frames"));
+        assert!(is_bytes("balance/bytes") && is_bytes("list bytes per pair"));
     }
 
     #[test]

@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::counts::{BySeed, Counts, Declared, SEEDS, of_a_kind, seeds_at, spread_of};
+use crate::counts::{BySeed, Counts, Declared, Item, SEEDS, of_a_kind, seeds_at, spread_of};
 use crate::graph::short;
 use crate::growth::Tolerance;
 use crate::instructions::METRIC;
@@ -21,45 +21,44 @@ pub const SEEDED: f64 = 0.10;
 /// Changes below this are none: a tenth of a frame in a round.
 const LEAST: f64 = 0.1;
 
-/// What a count of rounds may be above its bound on top of its share: one
-/// round. Rounds pass in whole protocol periods (a probe, a verdict, a
-/// gossip hop take one each), so one draw moves a median by about a round,
-/// and the rule over three sizes multiplies that: an improvement of one
-/// round at 300 workers lowers what 1,000 may count by 1 + 0.52 rounds
-/// under log n. Less than a round above the bound is no evidence that the
-/// rounds grow faster than declared; a growth that is, shows by more than a
-/// round once the sizes are ten times apart.
-pub const ROUND: f64 = 1.0;
-
-/// One frame, what a count of frames may be above its bound on top of its
-/// share, and how far it may move from its committed count where its share
-/// is less. Frames are whole, so a median of a few seeds moves in steps of a
-/// frame or a part of one, and a tenth of a cost near 9 frames leaves less
-/// room than one step. A frame above the bound is no evidence that the
-/// frames grow faster than declared; a growth that is, shows by more than a
-/// frame once the sizes are ten times apart.
+/// One frame, how far a count of frames may move from its committed count
+/// where its share is less. Frames are whole, so a median of a few seeds
+/// moves in steps of a frame or a part of one, and a tenth of a cost near 9
+/// frames leaves less room than one step.
 pub const FRAME: f64 = 1.0;
 
-/// The tolerance of a declared cost.
-pub fn tolerance(declared: &Declared) -> Tolerance {
-    match declared.metric.as_str() {
-        METRIC => Tolerance::share(INSTRUCTIONS),
-        m if is_rounds(m) => Tolerance {
-            share: SEEDED,
-            least: ROUND,
-        },
-        m if is_frames(m) => Tolerance {
-            share: SEEDED,
-            least: FRAME,
-        },
-        _ => Tolerance::share(SEEDED),
+/// The tolerance of a declared cost at `n` workers: its share, and one item
+/// of what it counts there ([`item`]).
+pub fn tolerance(counts: &Counts, declared: &Declared, n: u64) -> Tolerance {
+    let share = match declared.metric.as_str() {
+        METRIC => INSTRUCTIONS,
+        _ => SEEDED,
+    };
+    Tolerance {
+        share,
+        least: item(counts, declared, n),
     }
 }
 
-/// Whether a metric counts rounds, such as `rounds`, `rounds/known` or
-/// `rounds after whole`.
-fn is_rounds(metric: &str) -> bool {
-    metric == "rounds" || metric.starts_with("rounds/") || metric.starts_with("rounds ")
+/// One item of what a declared cost counts, at `n` workers. Of a count, such
+/// as frames, rounds or lists, it is one. Counts are whole, so one draw
+/// moves a median by about one, and less than one above the bound is no
+/// evidence of a faster growth, while a growth that is faster shows by more
+/// once the sizes are ten times apart. Of bytes, it is the bytes of one item
+/// of the count that the declaration names, at that size, which is the
+/// bytes over that count, so that one list more is the bytes of one list. A
+/// count of none measures no bytes, so that its item is none too.
+pub fn item(counts: &Counts, declared: &Declared, n: u64) -> f64 {
+    let Some(Item { metric, scale }) = &declared.item else {
+        return 1.0;
+    };
+    let metrics = counts.costs.get(&declared.cost).and_then(|s| s.get(&n));
+    let at = |m: &str| metrics.and_then(|ms| ms.get(m)).copied().unwrap_or(0.0);
+    let items = at(metric) * scale;
+    if items == 0.0 {
+        return 0.0;
+    }
+    at(&declared.metric) / items
 }
 
 /// Whether a metric counts frames, such as `frames`, `asked/frames` or
@@ -147,6 +146,8 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+    use crate::docs::{Verdict, judge};
+    use crate::growth::{Bound, Growth};
 
     fn counts(frames: f64, kind: f64) -> Counts {
         let metrics = [
@@ -242,36 +243,112 @@ mod tests {
         assert!(missing(&old, &Counts::default(), &BTreeSet::from([300])).is_empty());
     }
 
-    #[test]
-    fn rounds_may_be_a_round_above() {
-        let declared = |metric: &str| Declared {
-            cost: "a crash".into(),
+    /// A promise on `metric` of a group forming, of bytes if `item` names
+    /// their count.
+    fn declared(metric: &str, bound: Bound, item: Option<(&str, f64)>) -> Declared {
+        Declared {
+            cost: "a group forms".into(),
             metric: metric.into(),
-            bound: crate::growth::Bound::AtMost(1.0),
+            bound,
             why: String::new(),
             known: None,
-        };
-        for metric in ["rounds", "rounds/known", "rounds after whole"] {
-            assert_eq!(tolerance(&declared(metric)).most(10.0), 12.0, "{metric}");
+            item: item.map(|(metric, scale)| Item {
+                metric: metric.into(),
+                scale,
+            }),
         }
-        assert_eq!(tolerance(&declared("roundsome")).most(10.0), 11.0);
+    }
+
+    /// Counts of `a group forms` by size: each a metric and its value.
+    fn formed(sizes: &[(u64, &[(&str, f64)])], declared: Vec<Declared>) -> Counts {
+        let mut by_size = BTreeMap::new();
+        for &(n, metrics) in sizes {
+            let metrics = metrics.iter().map(|&(m, v)| (m.to_string(), v));
+            by_size.insert(n, metrics.collect::<BTreeMap<String, f64>>());
+        }
+        Counts {
+            costs: BTreeMap::from([("a group forms".to_string(), by_size)]),
+            declared,
+            ..Counts::default()
+        }
+    }
+
+    /// Whether each promise of `counts` is broken.
+    fn broken(counts: &Counts) -> Vec<bool> {
+        let judged = judge(counts, tolerance);
+        let broken = judged
+            .iter()
+            .map(|j| matches!(j.verdict, Verdict::Broken(_)));
+        broken.collect()
     }
 
     #[test]
-    fn frames_may_be_a_frame_above() {
-        let declared = |metric: &str| Declared {
-            cost: "a crash".into(),
-            metric: metric.into(),
-            bound: crate::growth::Bound::AtMost(1.0),
-            why: String::new(),
-            known: None,
+    fn a_count_may_be_one_item_above_and_its_share() {
+        let counts = Counts::default();
+        for metric in ["rounds", "rounds/known", "frames", "lists", "rumors"] {
+            let declared = declared(metric, Bound::AtMost(1.0), None);
+            let tolerance = tolerance(&counts, &declared, 30);
+            let near = |is: f64, to: f64| (is - to).abs() < 1e-9;
+            assert!(near(tolerance.most(10.0, 1.0), 12.1), "{metric}");
+            assert!(near(tolerance.most(10.0, 2.0), 13.2), "{metric}");
+        }
+        let declared = declared(METRIC, Bound::AtMost(1.0), None);
+        assert_eq!(tolerance(&counts, &declared, 30).share, INSTRUCTIONS);
+    }
+
+    /// One item of bytes is the bytes of one item of their count at that
+    /// size, and none where that count is none, since a count of none
+    /// measures no bytes.
+    #[test]
+    fn one_item_of_bytes_is_the_bytes_of_one_of_their_count() {
+        let bytes = declared("list bytes", Bound::AtMost(1.0), Some(("lists", 1.0)));
+        let per_pair = Some(("lists per 100 pairs", 0.01));
+        let per_pair = declared("list bytes per pair", Bound::AtMost(1.0), per_pair);
+        let counts = formed(
+            &[
+                (30, &[("lists", 0.0), ("list bytes", 0.0)]),
+                (300, &[("lists", 2.0), ("list bytes", 243.0)]),
+                (
+                    1_000,
+                    &[("lists per 100 pairs", 50.0), ("list bytes per pair", 17.0)],
+                ),
+            ],
+            vec![],
+        );
+        assert_eq!(item(&counts, &bytes, 30), 0.0);
+        assert_eq!(item(&counts, &bytes, 300), 121.5);
+        assert_eq!(item(&counts, &bytes, 3), 0.0, "nothing counted");
+        assert_eq!(item(&counts, &per_pair, 1_000), 34.0);
+    }
+
+    /// A count of none at 30 workers is one of less than one item, so that
+    /// a few at 300 keep a growth, of a count as of its bytes; a cost that
+    /// grows faster than declared from a count above none still breaks it.
+    #[test]
+    fn a_few_items_after_none_keep_a_growth_and_a_square_does_not() {
+        let leaves = Bound::Grows(Growth::named("log (n ÷ 16)").unwrap());
+        let verdicts = |sizes: &[(u64, &[(&str, f64)])]| {
+            let promises = vec![
+                declared("lists", leaves, None),
+                declared("list bytes", leaves, Some(("lists", 1.0))),
+            ];
+            broken(&formed(sizes, promises))
         };
-        for metric in ["frames", "asked/frames", "busiest/frames"] {
-            assert_eq!(tolerance(&declared(metric)).most(10.0), 12.0, "{metric}");
-        }
-        for metric in ["balance/frames", "bytes", "framesome"] {
-            assert_eq!(tolerance(&declared(metric)).most(10.0), 11.0, "{metric}");
-        }
+        let few = verdicts(&[
+            (3, &[("lists", 0.0), ("list bytes", 0.0)]),
+            (30, &[("lists", 0.0), ("list bytes", 0.0)]),
+            (300, &[("lists", 2.0), ("list bytes", 243.0)]),
+        ]);
+        assert_eq!(few, [false, false]);
+        let square = verdicts(&[
+            (30, &[("lists", 2.0), ("list bytes", 243.0)]),
+            (300, &[("lists", 200.0), ("list bytes", 24_300.0)]),
+        ]);
+        assert_eq!(square, [true, true]);
+    }
+
+    #[test]
+    fn frames_move_by_a_frame_or_their_share() {
         // A count of a few frames may move by one; a large one by its share.
         let small = drift(&counts(3.0, 1.0), &counts(4.0, 1.0), &BySeed::new());
         assert!(small.is_empty(), "{small:?}");

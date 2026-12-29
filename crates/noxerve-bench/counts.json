@@ -2307,6 +2307,7 @@
     {
       "cost": "call, by key",
       "grows": "constant",
+      "item": "frames",
       "metric": "bytes",
       "why": "the same"
     },
@@ -2319,6 +2320,7 @@
     {
       "cost": "call, with an effect key",
       "grows": "constant",
+      "item": "frames",
       "metric": "bytes",
       "why": "the same"
     },
@@ -2338,6 +2340,7 @@
     {
       "cost": "register, read",
       "grows": "constant",
+      "item": "frames",
       "metric": "bytes",
       "why": "the same"
     },
@@ -2350,6 +2353,7 @@
     {
       "cost": "register, write",
       "grows": "constant",
+      "item": "frames",
       "metric": "bytes",
       "why": "the same"
     },
@@ -2369,6 +2373,7 @@
     {
       "cost": "register, compare-and-set",
       "grows": "constant",
+      "item": "frames",
       "metric": "bytes",
       "why": "the same"
     },
@@ -2611,6 +2616,7 @@
     {
       "cost": "blob, put of 1 MiB",
       "grows": "constant",
+      "item": "frames",
       "metric": "bytes",
       "why": "the same"
     },
@@ -2661,12 +2667,15 @@
     {
       "cost": "a group forms",
       "grows": "n",
+      "item": "catch-up pairs/lists per 100 pairs",
+      "item scale": 0.01,
       "metric": "catch-up pairs/list bytes per pair",
       "why": "a fetch names the d workers by which the answerer's view and the asker's list differ, and in a mass join, views in flux, d is about 0.44 n (13 at 30 workers, 131 at 300), nearly all of them workers the answerer has not yet heard of, at about 34 bytes each"
     },
     {
       "cost": "a group forms",
       "grows": "n²",
+      "item": "catch-up/lists per worker",
       "metric": "catch-up/list bytes per worker",
       "why": "a worker that joins with all the others fetches a list once in each of its n pairs, and each names about 0.44 n workers, as views are in flux while the answers come"
     },
@@ -2691,12 +2700,14 @@
     {
       "cost": "one joins a formed group",
       "grows": "log (n ÷ 16)",
+      "item": "lists",
       "metric": "list bytes",
       "why": "the workers of a formed group give one digest of each list, which the joiner fetches once if at all; its list differs from the view in a few workers, and reaching them takes an exchange for each level of a tree that names a range of at most 16 workers whole"
     },
     {
       "cost": "a group forms",
       "grows": "n log n",
+      "item": "frames",
       "metric": "bytes",
       "why": "every worker learns the record of each other, passed on about log n times; the lists that catch-ups fetch are counted apart"
     },
@@ -2721,6 +2732,7 @@
     {
       "cost": "idle worker, each round",
       "grows": "log n",
+      "item": "frames",
       "metric": "bytes",
       "why": "news of members, each passed on about log n times"
     },
@@ -2753,6 +2765,7 @@
     {
       "cost": "idle worker, hold contested, each round",
       "grows": "log n",
+      "item": "frames",
       "metric": "bytes",
       "why": "as without a hold"
     },

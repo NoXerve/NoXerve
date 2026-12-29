@@ -136,6 +136,7 @@ impl Counted {
             "catch-up": {
                 "questions": asked.frames as f64,
                 "bytes": asked.bytes as f64,
+                "lists per worker": lists.frames as f64 / n,
                 "list bytes per worker": lists.bytes as f64 / n,
                 "not sent": unsent as f64,
                 "kept views": {

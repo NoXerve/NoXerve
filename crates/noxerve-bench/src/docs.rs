@@ -74,12 +74,17 @@ impl Judged<'_> {
     }
 }
 
-/// Judges every promise of `counts`, on the sizes that are not stale.
-pub fn judge(counts: &Counts, tolerance: impl Fn(&Declared) -> Tolerance) -> Vec<Judged<'_>> {
+/// Judges every promise of `counts`, on the sizes that are not stale, each
+/// with its tolerance at a size.
+pub fn judge(
+    counts: &Counts,
+    tolerance: impl Fn(&Counts, &Declared, u64) -> Tolerance,
+) -> Vec<Judged<'_>> {
     let judged = counts.declared.iter().map(|declared| {
         let series = counts.fresh(&declared.cost, &declared.metric);
         let stale = counts.stale_series(&declared.cost, &declared.metric);
-        let verdict = match excesses(&series, declared.bound, tolerance(declared)) {
+        let at = |n| tolerance(counts, declared, n);
+        let verdict = match excesses(&series, declared.bound, at) {
             None => Verdict::Unknown,
             Some(found) if found.is_empty() => Verdict::Holds,
             Some(found) => Verdict::Broken(found),
@@ -538,6 +543,7 @@ mod tests {
             bound,
             why: "it does".into(),
             known: known.then(|| "a task".into()),
+            item: None,
         };
         let metrics = |n: u64| {
             let n = n as f64;
@@ -556,7 +562,7 @@ mod tests {
     }
 
     fn faults(counts: &Counts) -> usize {
-        let judged = judge(counts, |_| Tolerance::share(0.1));
+        let judged = judge(counts, |_, _, _| Tolerance::share(0.1));
         judged.iter().filter_map(Judged::fault).count()
     }
 
@@ -587,7 +593,7 @@ mod tests {
         assert_eq!(faults(&counts), 2);
         counts.stale.insert("a call".into(), [1000].into());
         assert_eq!(faults(&counts), 0);
-        let judged = judge(&counts, |_| Tolerance::share(0.1));
+        let judged = judge(&counts, |_, _, _| Tolerance::share(0.1));
         let tables = tables(&counts, &judged, &BTreeMap::new());
         let measured = "2; 2; 2; 1 M (stale) at 3; 30; 300; 1,000";
         assert!(
@@ -601,7 +607,7 @@ mod tests {
     #[test]
     fn fills_a_table_twice_the_same() {
         let counts = counts(true);
-        let judged = judge(&counts, |_| Tolerance::share(0.1));
+        let judged = judge(&counts, |_, _, _| Tolerance::share(0.1));
         let workloads = [("a.n_30".into(), 1_234_567), ("a.n_3".into(), 12)];
         let tables = tables(&counts, &judged, &workloads.into());
         let sizes = "12 (n = 3); 1,234,567 (n = 30)";

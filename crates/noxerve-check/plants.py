@@ -68,11 +68,13 @@ from plants_paths import (
     FAILS_ON_SEED_1,
     CREDENTIAL,
     DATATYPE,
+    BENCH,
     on,
     on_runtime,
 )
 import plants_admission
 import plants_answers
+import plants_costs
 import plants_credential
 import plants_datatype
 import plants_drops
@@ -885,6 +887,8 @@ PLANTS |= plants_credential.PLANTS
 CHECKS |= plants_credential.CHECKS
 PLANTS |= plants_datatype.PLANTS
 CHECKS |= plants_datatype.CHECKS
+PLANTS |= plants_costs.PLANTS
+CHECKS |= plants_costs.CHECKS
 TESTS |= plants_ends.TESTS
 PLANTS |= plants_drops.PLANTS
 TESTS |= plants_drops.TESTS
@@ -985,7 +989,7 @@ def main():
             if text.count(old) != 1:
                 sys.exit(f"{name}: {file} has its place {text.count(old)} times: {old!r}")
             texts[file] = text.replace(old, new)
-    roots = (REPLICATION, MEMBERSHIP, RUNTIME, PLACEMENT, CREDENTIAL, NET, DATATYPE)
+    roots = (REPLICATION, MEMBERSHIP, RUNTIME, PLACEMENT, CREDENTIAL, NET, DATATYPE, BENCH)
     for root in tuple(crate + "lib.rs" for crate in roots) + (TOOL + "main.rs",):
         texts[root] = (texts.get(root) or (ROOT / root).read_text()) + SWITCH
     for file, text in texts.items():
