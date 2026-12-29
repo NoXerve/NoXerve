@@ -88,7 +88,11 @@ mod wit;
 /// section that `cargo noxerve pack` reads into the package's manifest, as
 /// `read-only`, `once`, or `once` with its `effect-key`; the manifest then
 /// has no `[laws]` table. Each function's `self` opens declared state with
-/// `self.state(name)`, which only a function that changes may write. A function may be `async`, and is
+/// `self.state(name)`, which only a function that changes may write. The
+/// view's primitives, `state`, `invoke` and `manage`, are methods of the
+/// trait `noxerve::View`, which the attribute brings into scope, so every
+/// name on `self` is the service's, and a function of any name keeps it in
+/// the interface. A function may be `async`, and is
 /// then an `async func` of the interface, which may wait on the calls it
 /// makes, and one instance runs several of its calls at once. Functions
 /// marked `#[start]` and `#[stop]` are the `lifecycle` hooks, which take

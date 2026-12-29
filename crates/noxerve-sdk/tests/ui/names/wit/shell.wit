@@ -1,0 +1,21 @@
+// An interface written in WIT first, as a shell service's is. Its functions
+// have the names of the view's primitives, `state`, `invoke` and `manage`,
+// and of the names the SDK gives its own items on the view, `view` and
+// `start`, and each keeps its name.
+package example:names@0.1.0;
+
+interface shell {
+    use noxerve:platform/call@1.2.0.{failure};
+
+    state: func(session: string) -> string;
+    invoke: func(command: string) -> string;
+    manage: func(session: string, stop: bool) -> u32;
+    view: func(session: string) -> string;
+    start: func(session: string) -> string;
+    relay: async func(command: string) -> result<string, failure>;
+}
+
+world service {
+    include noxerve:platform/service-worker@1.2.0;
+    export shell;
+}
