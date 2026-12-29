@@ -410,7 +410,7 @@ Every value is one of nine kinds. Each kind except null is a CBOR map with exact
 
 The kind names are case-sensitive: `Null`, `Bool`, `Int`, `Float`, `Text`, `Bytes`, `List`, `Map`, `Callable`.
 
-Bytes are a byte string and nothing else. A receiver MUST refuse bytes given in another form, such as an array of integers.
+Bytes are an untagged byte string and nothing else. A receiver MUST refuse bytes given in another form, such as an array of integers or a byte string under a tag.
 
 Examples (vector `datatype.json`):
 
@@ -437,21 +437,23 @@ Every callable index in a value MUST be less than `n`, the length of the table. 
 
 ### 5.4 Decoding
 
-A receiver MUST accept the canonical encoding. The reference decoder is more lenient. Senders MUST NOT rely on any of the following; they are listed so that a second implementation can choose to match:
+A receiver MUST accept the canonical encoding. The reference decoder is more lenient. Senders MUST NOT rely on any of the following. They are listed so that a second implementation can choose to match, except the refusal of bytes in another form than an untagged byte string, which section 5.1 requires of every receiver.
 
 | Input | Reference decoder |
 |---|---|
 | null given as `{"Null": null}` | accepted |
 | non-shortest heads, indefinite-length strings, arrays and maps | accepted |
+| an indefinite-length string with a chunk that is itself indefinite-length | accepted, the chunks joined in order |
 | map entries out of order | accepted |
 | a map with a duplicate key | accepted; the last entry wins |
-| tags | skipped; tags 2 and 3 (bignums) are accepted for int if the value fits |
+| tags | skipped, but for bytes; tags 2 and 3 (bignums) are accepted for int if the value fits |
 | float as binary16, binary32 or binary64 | accepted |
 | bytes after the data item | ignored |
 | an unknown kind name, or a kind map with other than one entry | refused |
 | int outside the signed 64-bit range, int given as a float, float given as an integer | refused |
 | text that is not valid UTF-8, a map key that is not text | refused |
-| bytes given as an array of integers | refused |
+| bytes given as an array of integers | refused (section 5.1) |
+| bytes given as a byte string under a tag, also tag 2 or 3 | refused (section 5.1) |
 | callable index of `2^32` or more | refused |
 | empty `data` | refused |
 | 128 or more nested lists | refused (127 decode) |
@@ -2297,7 +2299,7 @@ The points below describe what the code does today where its behaviour looks acc
 1. **Frame size negotiation.** `M` is local and not negotiated (section 3.2). A sender with a larger `M` than its peer breaks the connection by sending a frame the peer refuses.
 2. **Unix link errors.** After an oversized frame, the Unix link stops reading but does not shut the socket down or tell the peer (section 4.3.5). A failed signature check closes the socket without a status byte, so the peer cannot tell why. On refusal the connecting side's error names its own peer ID.
 3. **No ALPN offered.** The behaviour when a client offers no ALPN at all is left to the TLS library.
-4. **NoxDataType form.** The payload is the externally tagged encoding of the reference implementation's value type rather than CBOR's own types: null is the text `"Null"`, every other value is a one-entry map naming its kind, and map keys follow string order instead of RFC 8949's deterministic order (section 5.2).
+4. **NoxDataType form.** The payload is the externally tagged encoding of the reference implementation's value type rather than CBOR's own types. Null is the text `"Null"`, every other value is a one-entry map naming its kind, and map keys follow string order instead of RFC 8949's deterministic order (section 5.2).
 5. **Lenient decoding.** The reference decoder ignores bytes after the data item, skips tags, accepts duplicate map keys (last wins) and non-canonical encodings (section 5.4). Two receivers that differ here can read the same payload differently.
 6. **Nesting asymmetry.** The encoder accepts any nesting depth, the decoder refuses 128 nested lists, so a value can encode and then fail to decode.
 7. **NaN.** Floats are kept bit for bit; NaNs with other payloads or signs encode as binary32 or binary64, and no canonical NaN is required.

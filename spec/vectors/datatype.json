@@ -161,6 +161,26 @@
     },
     {
       "callables": 0,
+      "data": "a1654279746573d818420102",
+      "error": "decode",
+      "name": "bytes, under tag 24"
+    },
+    {
+      "callables": 0,
+      "data": "a1654279746573c2420102",
+      "error": "decode",
+      "name": "bytes, under bignum tag 2"
+    },
+    {
+      "callables": 0,
+      "data": "a16542797465735f5f4101ff4102ff",
+      "name": "bytes, an indefinite-length chunk inside an indefinite-length byte string",
+      "value": {
+        "bytes": "0102"
+      }
+    },
+    {
+      "callables": 0,
       "data": "a1644c6973749f644e756c6cff",
       "name": "list, indefinite length",
       "value": {

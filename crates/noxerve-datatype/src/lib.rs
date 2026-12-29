@@ -97,10 +97,12 @@ impl<H> Payload<H> {
     }
 }
 
-/// `Vec<u8>` as a CBOR byte string (major type 2), and only as one: an
-/// array of integers is refused (docs/protocol.md, section 5.1).
+/// `Vec<u8>` as a CBOR byte string (major type 2), and only as an untagged
+/// one. An array of integers or a tagged byte string is refused
+/// (docs/protocol.md, section 5.1).
 mod byte_string {
-    use serde::de::{Deserializer, Error, Visitor};
+    use ciborium::tag::Captured;
+    use serde::de::{Deserialize, Deserializer, Error, Visitor};
     use serde::ser::Serializer;
 
     pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
@@ -108,11 +110,25 @@ mod byte_string {
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
-        d.deserialize_byte_buf(ByteString)
+        match Captured::<Buf>::deserialize(d)? {
+            Captured(None, Buf(bytes)) => Ok(bytes),
+            Captured(Some(tag), _) => Err(D::Error::custom(format!(
+                "bytes under tag {tag}, not an untagged byte string"
+            ))),
+        }
     }
 
-    /// Takes a byte string and nothing else: without `visit_seq`, an array
-    /// is an invalid type.
+    /// The byte string under a tag, if there is one.
+    struct Buf(Vec<u8>);
+
+    impl<'de> Deserialize<'de> for Buf {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            d.deserialize_byte_buf(ByteString).map(Buf)
+        }
+    }
+
+    /// Takes a byte string and nothing else. It has no `visit_seq`, so an
+    /// array is an invalid type.
     struct ByteString;
 
     impl Visitor<'_> for ByteString {
@@ -161,6 +177,27 @@ mod tests {
         ]));
         let payload = Payload::encode(&value, vec!["handle-a", "handle-b"]).unwrap();
         assert_eq!(payload.decode().unwrap(), value);
+    }
+
+    #[test]
+    fn bytes_decode_as_deep_as_any_value() {
+        // The tag check reads one level deeper than other kinds, and bytes
+        // still decode inside as many lists as null does.
+        let deepest = |inner: Value| {
+            let mut depth = 0;
+            loop {
+                let mut value = inner.clone();
+                for _ in 0..depth + 1 {
+                    value = Value::List(vec![value]);
+                }
+                let payload = Payload::encode(&value, Vec::<()>::new()).unwrap();
+                if payload.decode().is_err() {
+                    return depth;
+                }
+                depth += 1;
+            }
+        };
+        assert_eq!(deepest(Value::Bytes(vec![1, 2])), deepest(Value::Null));
     }
 
     #[test]

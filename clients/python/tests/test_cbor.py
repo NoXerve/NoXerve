@@ -54,8 +54,8 @@ def test_a_call_frame_embeds_its_arguments_as_they_are():
 
 def test_bytes_are_a_byte_string_in_a_value_and_in_a_frame():
     # Major type 2, with a one-byte length from 24 bytes on, under every
-    # cbor2 release: the value is written by the library, the frame around
-    # it by cbor2.
+    # cbor2 release. The library writes the value, and cbor2 the frame
+    # around it.
     data = bytes(range(250, 256)) + bytes(18)
     value = h("a1654279746573" "5818") + data
     assert encode(data) == value
@@ -70,6 +70,14 @@ def test_bytes_given_as_an_array_are_refused():
         datatype.decode(h("a1654279746573820102"))
     with pytest.raises(DecodeError):
         datatype.decode(h("a165427974657380"))
+
+
+def test_tagged_bytes_are_refused_in_a_value_and_read_in_a_frame():
+    for tag in ("c2", "c3", "c5", "d818"):
+        with pytest.raises(DecodeError):
+            datatype.decode(h("a1654279746573" + tag + "420102"))
+    for tag in ("c5", "d818"):
+        assert loads(h("a16163" + tag + "420102")) == {"c": b"\x01\x02"}
 
 
 def test_frame_scalars_byte_for_byte():
@@ -116,6 +124,10 @@ def test_frames_read_back():
         ("c349010000000000000000", -(2**64) - 1),
         ("d9d9f7c1d82001", 1),
         ("dbffffffffffffffff01", 1),
+        # A chunk inside an indefinite-length string may itself be one,
+        # as in the reference decoder.
+        ("5f5f4101ff4102ff", b"\x01\x02"),
+        ("7f7f6161ff6162ff", "ab"),
         # Bytes after the item are ignored.
         ("01ff", 1),
     ],
@@ -133,7 +145,6 @@ def test_items(data, item):
         "1c",  # reserved additional information
         "1f",  # an indefinite integer
         "5f6161ff",  # text inside indefinite bytes
-        "5f5f4101ffff",  # indefinite inside indefinite bytes
         "62ff",  # a string past the end
         "6261ff",  # invalid UTF-8
         "9a00010000",  # a length beyond the data

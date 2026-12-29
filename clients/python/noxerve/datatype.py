@@ -224,14 +224,21 @@ class _Reader:
     def string(self, major: int, n: int | None) -> bytes:
         if n is not None:
             return self.take(self.length(n))
+        # A chunk may itself be indefinite-length, as in the reference
+        # decoder, so each break ends one level.
         chunks = []
-        while True:
+        open_ = 1
+        while open_:
             chunk_major, _, m = self.head()
             if chunk_major == 7 and m is None:
-                return b"".join(chunks)
-            if chunk_major != major or m is None:
+                open_ -= 1
+            elif chunk_major != major:
                 raise DecodeError("an indefinite-length string with a bad chunk")
-            chunks.append(self.take(self.length(m)))
+            elif m is None:
+                open_ += 1
+            else:
+                chunks.append(self.take(self.length(m)))
+        return b"".join(chunks)
 
     def item(self, depth: int):
         major, info, n = self.head()
@@ -275,7 +282,9 @@ class _Reader:
                 raise DecodeError(f"tag {n} on {inner!r}, not a byte string")
             big = int.from_bytes(inner, "big")
             return big if n == 2 else -1 - big
-        return inner
+        # A frame reads a tagged byte string as bytes; a value's bytes
+        # must be untagged (section 5.1), so the tag is kept in the type.
+        return _TaggedBytes(inner) if isinstance(inner, bytes) else inner
 
     def at_break(self) -> bool:
         """Whether the next byte ends an indefinite-length item; reads it if so."""
@@ -296,6 +305,10 @@ class _Reader:
         if n is None:
             raise DecodeError("a break outside an indefinite-length item")
         raise DecodeError(f"simple value {n} is not part of the protocol")
+
+
+class _TaggedBytes(bytes):
+    """A byte string that came under a tag."""
 
 
 def _key(item):
@@ -340,7 +353,7 @@ def from_item(item, callables: int | None = None, depth: int = 0):
         return body
     if kind == "Text" and isinstance(body, str):
         return body
-    if kind == "Bytes" and isinstance(body, bytes):
+    if kind == "Bytes" and type(body) is bytes:
         return body
     if kind in ("List", "Map") and depth >= MAX_DEPTH:
         raise DecodeError(f"values nest more than {MAX_DEPTH} deep")

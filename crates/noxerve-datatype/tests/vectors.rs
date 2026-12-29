@@ -351,6 +351,21 @@ fn generate_vectors() {
         ),
         ("bytes, as an empty array", cbor(&["a1", bytes, "80"]), 0),
         (
+            "bytes, under tag 24",
+            cbor(&["a1", bytes, "d818", "420102"]),
+            0,
+        ),
+        (
+            "bytes, under bignum tag 2",
+            cbor(&["a1", bytes, "c2", "420102"]),
+            0,
+        ),
+        (
+            "bytes, an indefinite-length chunk inside an indefinite-length byte string",
+            cbor(&["a1", bytes, "5f", "5f4101ff", "4102", "ff"]),
+            0,
+        ),
+        (
             "list, indefinite length",
             cbor(&["a1", list, "9f", null, "ff"]),
             0,
