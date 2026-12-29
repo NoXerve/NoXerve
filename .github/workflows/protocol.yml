@@ -461,7 +461,7 @@ jobs:
           NOXERVE_SIM_FIRST=$(( ${DAY:-$(( $(date -u +%s) / 86400 ))} * 1000 )) NOXERVE_SIM_SEEDS=40 \
             each sim::growths
           # Groups that grow again from one worker, of three and of five, never split.
-          NOXERVE_SIM_FIRST=$(( ${DAY:-$(( $(date -u +%s) / 86400 ))} * 1000 )) NOXERVE_SIM_SEEDS=20 \
+          NOXERVE_SIM_FIRST=$(( ${DAY:-$(( $(date -u +%s) / 86400 ))} * 1000 )) NOXERVE_SIM_SEEDS=40 \
             peak "groups that grow again" --ignored --exact sim::tests::regrowth::groups_that_grow_again_never_split
       - name: Bursts of up to 1,000 joining workers, and what reconciliation sends
         if: ${{ matrix.check == 'reconcile model' }}
