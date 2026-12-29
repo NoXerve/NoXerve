@@ -49,8 +49,8 @@ PLANTS = {
     "certifies-its-own-set": [
         (
             RUNTIME + "hold.rs",
-            "        let ours = of.is_some_and(|of| st.voters.as_deref() == Some(of));\n",
-            "        let ours = of.is_some_and(|of| st.voters.as_deref() == Some(of))\n"
+            "        let ours = of.is_some_and(|of| st.cand_voters == of);\n",
+            "        let ours = of.is_some_and(|of| st.cand_voters == of)\n"
             f"            || {on_runtime('certifies-its-own-set')};\n",
         )
     ],
