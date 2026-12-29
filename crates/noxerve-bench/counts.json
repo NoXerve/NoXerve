@@ -2640,13 +2640,13 @@
       "cost": "a group forms",
       "grows": "constant",
       "metric": "catch-up pairs/questions per 100 pairs",
-      "why": "a worker that catches up asks each other once, and again only after a link to it closed: an answerer keeps the view its answer named, so a view that changed after is no reason to ask again"
+      "why": "a worker that catches up asks each other once, and again only after a link to it closed, as an answerer keeps the view its answer named, so a view that changed after is no reason to ask again"
     },
     {
       "at most": 102.0,
       "cost": "a group forms",
       "metric": "catch-up pairs/questions per 100 pairs",
-      "why": "a worker that catches up asks each other once, and again only after a link to it closed: an answerer keeps the view its answer named, so a view that changed after is no reason to ask again"
+      "why": "a worker that catches up asks each other once, and again only after a link to it closed, as an answerer keeps the view its answer named, so a view that changed after is no reason to ask again"
     },
     {
       "cost": "a group forms",
