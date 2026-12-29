@@ -75,6 +75,7 @@ import plants_credential
 import plants_datatype
 import plants_ends
 import plants_host
+import plants_reconcile
 import plants_register
 from plants_links import PLANTS as LINK_PLANTS
 from plants_replication import PLANTS as REPLICATION_PLANTS
@@ -803,6 +804,8 @@ IN_RUNTIME = {
     "an-old-start-wins",
 }
 
+PLANTS |= plants_reconcile.PLANTS
+CHECKS |= plants_reconcile.CHECKS
 PLANTS |= plants_register.PLANTS
 CHECKS |= plants_register.CHECKS
 TESTS |= plants_register.TESTS

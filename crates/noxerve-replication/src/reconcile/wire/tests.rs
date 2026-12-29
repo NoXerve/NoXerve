@@ -217,11 +217,10 @@ fn message() -> impl Strategy<Value = M> {
         }),
         prop::collection::vec(ask(), 1..4).prop_map(Message::Question),
         prop::collection::vec(reply(), 1..4).prop_map(Message::Answer),
-        (items(&Range::all()), prop::option::of(range()), checks())
-            .prop_filter("something given", |(items, rest, checks)| !items.is_empty()
-                || rest.is_some()
+        (items(&Range::all()), checks())
+            .prop_filter("something given", |(items, checks)| !items.is_empty()
                 || !checks.is_empty())
-            .prop_map(|(items, rest, checks)| Message::Give(items, rest, checks)),
+            .prop_map(|(items, checks)| Message::Give(items, checks)),
     ]
 }
 
@@ -300,13 +299,11 @@ fn what_no_copy_sends_is_refused() {
         cover: false,
         range: some(2, 9),
     };
-    let give = |entries, rest| Frame::Give {
-        rest,
+    let give = |entries| Frame::Give {
         checks: vec![],
         entries,
     };
     let checked = |checks: Vec<Span<u64>>| Frame::<u64, (u64, String)>::Give {
-        rest: None,
         checks: checks.into_iter().map(|r| (r, digest)).collect(),
         entries: vec![],
     };
@@ -350,11 +347,10 @@ fn what_no_copy_sends_is_refused() {
             Frame::Question(vec![ask(Claimed::Digest(digest)); most as usize + 1]),
             false,
         ),
-        (give(vec![text(2), text(8)], None), true),
-        (give(vec![], Some(some(2, 9))), true),
-        (give(vec![], None), false),
-        (give(vec![text(8), text(2)], None), false),
-        (give(vec![text(2), text(2)], None), false),
+        (give(vec![text(2), text(8)]), true),
+        (give(vec![]), false),
+        (give(vec![text(8), text(2)]), false),
+        (give(vec![text(2), text(2)]), false),
         (checked(vec![some(2, 4), some(4, 9)]), true),
         (checked(vec![some(4, 9), some(2, 4)]), false),
         (checked(vec![some(2, 5), some(4, 9)]), false),
@@ -389,7 +385,8 @@ fn what_no_copy_sends_is_refused() {
 #[test]
 fn a_message_has_one_encoding() {
     use ciborium::Value;
-    let message: M = Message::Give(vec![(2, Text("a".into()))], Some(Range::one(5)), vec![]);
+    let checks = vec![(Range::one(5), Digest::default())];
+    let message: M = Message::Give(vec![(2, Text("a".into()))], checks);
     let bytes = message.encode();
     assert_eq!(M::decode(&bytes), Some(message.clone()));
     let value: Value = ciborium::from_reader(bytes.as_slice()).expect("it decodes");
@@ -403,7 +400,7 @@ fn a_message_has_one_encoding() {
         .iter()
         .map(|(k, _)| k.as_text().unwrap_or("").to_string())
         .collect();
-    assert_eq!(keys, ["rest", "entries"], "shorter keys first");
+    assert_eq!(keys, ["checks", "entries"], "shorter keys first");
     let mut swapped = fields.clone();
     swapped.reverse();
     let mut other = Vec::new();
