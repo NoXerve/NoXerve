@@ -146,6 +146,17 @@ mod tests {
         };
         let a = start(None).await;
         let b = start(Some(a.addrs()[0].clone())).await;
+        // `b` names `a`'s callable, so it waits until `a` is in its view.
+        // It subscribes before it looks, so that no change is missed.
+        let mut events = b.events();
+        b.view_complete().await;
+        while b.peers().len() < 2 {
+            use tokio::sync::broadcast::error::RecvError;
+            match events.recv().await {
+                Ok(_) | Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => panic!("the worker stopped"),
+            }
+        }
         let callable = a
             .callable(|_| async { Ok(Reply::new(Value::Text("ran".into()))) })
             .unwrap();
