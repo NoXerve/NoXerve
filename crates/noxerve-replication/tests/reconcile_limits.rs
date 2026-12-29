@@ -204,10 +204,13 @@ fn flipped_bits_reach_each_refusal() {
     assert!(undecoded > 0 && refused > 0 && other_form > 0);
 }
 
-/// An answer of many small replies, as a copy whose coverage is fragmented
-/// gives: the copy that takes it gives in each, and checks each range it
-/// gave in. Neighbours join into their span, so the gift carries no more
-/// checks than a copy reads, and the other copy reads it.
+/// An answer of many small replies, each by rank. The copy that takes it
+/// gives in each, and checks each range it gave in. Neighbours join into
+/// their span, so the gift carries no more checks than a copy reads, and
+/// the other copy reads it. This is a guard against an answer that no live
+/// copy sends today, as a question names at most `parts` ranges and the
+/// pieces of an answer from a copy whose coverage is fragmented carry
+/// items, not ranks.
 #[test]
 fn a_gift_after_a_fragmented_answer_carries_few_checks() {
     use noxerve_replication::reconcile::{Body, Cover, Reply};
@@ -257,13 +260,14 @@ fn a_gift_after_a_fragmented_answer_carries_few_checks() {
     assert!(ends.windows(2).all(|w| w[0].1 <= w[1].0), "{ends:?}");
 }
 
-/// A joining copy takes from its source an answer of many small replies, as
-/// a source whose coverage is fragmented gives, and one of them cuts its
-/// range into parts, which the copy asks about next. It checks the ranges it
+/// A joining copy takes from its source an answer of many small replies,
+/// and one of them cuts its range into parts, which the copy asks about next. It checks the ranges it
 /// gave in, neighbours joined into spans, and no span holds a name that it
 /// still asks about. Otherwise the source would compare that range with it
 /// while it asks about it, and an item could cross twice. Spans end before
 /// such a name, so the gift still carries no more checks than a copy reads.
+/// A guard, as the test before it is, against an answer that no live copy
+/// sends today.
 #[test]
 fn a_gift_checks_no_span_over_names_its_copy_still_asks_about() {
     use noxerve_replication::reconcile::{Body, Cover, Digest, Reply};

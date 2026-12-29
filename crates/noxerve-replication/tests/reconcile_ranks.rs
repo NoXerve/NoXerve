@@ -3,7 +3,8 @@
 //! and items of equal rank that differ are sent all the same, on each path
 //! where ranks are compared: an answer by rank to ranks, to names, or to a
 //! digest, alone or beside items that differ in rank, whether the copies
-//! are known to differ or not.
+//! are known to differ or not. And the checks that a gift after an answer by
+//! rank carries, which the other copy compares apart where they differ.
 mod reconcile_net;
 
 use std::collections::VecDeque;
@@ -398,4 +399,79 @@ proptest! {
             prop_assert_eq!(a.content().get(n), Some(item));
         }
     }
+}
+
+/// Checks that differ are compared apart. X asks Y about three ranges, and
+/// Y, written to meanwhile, answers the first and the last by rank and cuts
+/// the middle into parts. X gives in the first and the last, checks both,
+/// and asks about the middle's parts. Both checks differ at Y, written to
+/// in each range again, so Y compares both ranges with X, each on its own.
+/// Their span would hold the middle, which X still asks about, and the two
+/// exchanges could bring an item twice.
+#[test]
+fn checks_that_differ_are_compared_apart() {
+    let limits = Limits {
+        parts: 3,
+        eager: 0,
+        piece: 1000,
+        sources: 2,
+        kept: 4,
+    };
+    let (mut x, mut y) = (Copy::founded(limits), Copy::founded(limits));
+    step(&mut x, Input::Entered(1));
+    step(&mut y, Input::Entered(0));
+    for n in [10, 20, 30] {
+        step(&mut x, Input::Join(n, w(1)));
+        step(&mut y, Input::Join(n, w(0)));
+    }
+    let compare = Input::Compare {
+        with: 1,
+        range: Range::all(),
+        differs: true,
+    };
+    let one = |sent: Vec<Message<u64, Write>>| {
+        let [m] = sent.try_into().expect("one message");
+        m
+    };
+    let question = one(sends(&step(&mut x, compare), 1));
+    let parts = one(sends(&step(&mut y, Input::Received(0, question)), 0));
+    let question = one(sends(&step(&mut x, Input::Received(1, parts)), 1));
+    let Message::Question(asks) = &question else {
+        panic!("{question:?}");
+    };
+    assert_eq!(asks.len(), 3, "{asks:?}");
+    // The middle range, [20, 30), is written to before Y answers.
+    let middle = Range::new(Some(20), Some(30));
+    step(&mut y, Input::Join(25, w(0)));
+    let answer = one(sends(&step(&mut y, Input::Received(0, question)), 0));
+    // The first and the last are written to before X's gift comes.
+    step(&mut y, Input::Join(5, w(0)));
+    step(&mut y, Input::Join(35, w(0)));
+    let sent = sends(&step(&mut x, Input::Received(1, answer)), 1);
+    let [give @ Message::Give(_, checks), Message::Question(parts)] = sent.as_slice() else {
+        panic!("{sent:?}");
+    };
+    assert_eq!(checks.len(), 2, "{checks:?}");
+    assert!(parts.iter().all(|a| middle.covers(&a.range)), "{parts:?}");
+    let out = step(&mut y, Input::Received(0, give.clone()));
+    let asked: Vec<Range<u64>> = sends(&out, 0)
+        .into_iter()
+        .flat_map(|m| match m {
+            Message::Question(asks) => asks,
+            _ => Vec::new(),
+        })
+        .map(|a| a.range)
+        .collect();
+    assert_eq!(asked.len(), 2, "each check apart: {asked:?}");
+    for r in &asked {
+        assert!(r.meet(&middle).is_empty(), "{r:?} holds names X asks about");
+    }
+    // Then they end with the same.
+    let pending = vec![Output::Send(1, Message::Question(parts.clone()))];
+    settle(&mut [&mut x, &mut y], 0, pending);
+    settle(&mut [&mut x, &mut y], 1, out);
+    assert_eq!(
+        x.content().digest(&Range::all()),
+        y.content().digest(&Range::all())
+    );
 }

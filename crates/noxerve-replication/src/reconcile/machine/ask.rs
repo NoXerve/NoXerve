@@ -321,9 +321,9 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
         left.map(|left| Range::new(Some(left), range.to.clone()))
     }
 
-    /// The names that this copy still asks about, of any copy: in questions
-    /// under way, in ranges it is to ask about, and in those that any source
-    /// may be asked about.
+    /// The names that this copy still asks about, of any copy, in questions
+    /// under way, in ranges it is to ask about, in those that any source may
+    /// be asked about, and in comparisons that wait.
     fn asking(&self) -> Ranges<N> {
         let mut asking = Ranges::none();
         for peer in self.peers.values() {
@@ -334,6 +334,11 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
         }
         for task in &self.shared {
             asking.insert(task.range.clone());
+        }
+        for (_, ranges, _) in &self.later {
+            for range in ranges.iter() {
+                asking.insert(range.clone());
+            }
         }
         asking
     }
@@ -492,10 +497,10 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
     pub(super) fn close(&mut self, w: WorkerId) {
         self.kept.remove(&w);
         if let Some(peer) = self.peers.remove(&w) {
-            if let Some((range, differs)) = peer.comparing
+            if let Some((ranges, differs)) = peer.comparing
                 && self.view.contains(&w)
             {
-                self.wait(w, range, differs);
+                self.wait(w, ranges, differs);
             }
             // A question by name is one for this copy alone: another source
             // is asked about the whole range.

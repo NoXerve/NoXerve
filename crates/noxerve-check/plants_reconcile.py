@@ -40,9 +40,30 @@ PLANTS = {
             f"                            || {on('joins-across-an-asked-range')}\n",
         )
     ],
+    # A copy that waits to compare ranges with another joins them into
+    # their span, so two checks that differ, apart around a range that the
+    # other copy still asks about, start a comparison of that range too.
+    "joins-the-differing-checks": [
+        (
+            REPLICATION + "reconcile/machine.rs",
+            "                waits.insert(range.clone());\n"
+            "            }\n"
+            "            *known |= differs;\n",
+            "                waits.insert(range.clone());\n"
+            "            }\n"
+            f"            if {on('joins-the-differing-checks')}\n"
+            "                && let Some(span) = waits.span()\n"
+            "            {\n"
+            "                *waits = Ranges::of(span);\n"
+            "            }\n"
+            "            *known |= differs;\n",
+        )
+    ],
 }
 
 CHECKS = {
+    "joins-the-differing-checks": FAILS + "-p noxerve-replication --test reconcile_ranks "
+    "checks_that_differ_are_compared_apart -- --exact",
     "joins-across-an-asked-range": FAILS + "-p noxerve-replication --test reconcile_limits "
     "a_gift_checks_no_span_over_names_its_copy_still_asks_about -- --exact",
     "tells-the-other-to-ask": FAILS + "-p noxerve-replication --test laws "

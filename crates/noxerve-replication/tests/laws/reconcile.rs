@@ -687,10 +687,9 @@ fn sending_equal_items_breaks_the_law() {
 /// found once, shrunk (its seed is in `proptest-regressions/reconcile.txt`),
 /// with 4 parts, ranks claimed up to 46 bytes, pieces of 354 bytes, and the
 /// network's seed 0. Copy 1 asked about three ranges in one question, and
-/// its piece held only the first part of what it gave: it asked about the
+/// its piece held only the first part of what it gave. It asked about the
 /// first range again, by itself, and told copy 2 to compare the span of the
-/// other two, which held the first. Two exchanges
-/// then asked about names 3 to 23 at once, and item 3 crossed to copy 1
+/// other two, which held the first. Two exchanges then asked about names 3 to 23 at once, and item 3 crossed to copy 1
 /// twice. A copy now gives what does not fit once it asks again, so that
 /// exchange stays the only one, and the item crosses once.
 #[test]
