@@ -279,10 +279,13 @@ async fn accept_loop<F, Fut>(
         };
         let mut stream = match accepted {
             Ok((stream, _)) => stream,
-            // Out of file descriptors and the like: back off and retry.
+            // Out of file descriptors and the like: back off and retry,
+            // unless the listener is stopped meanwhile.
             Err(_) => {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                continue;
+                tokio::select! {
+                    _ = &mut stopped => break,
+                    () = tokio::time::sleep(Duration::from_millis(50)) => continue,
+                }
             }
         };
         let (tx, key, admission, upgrade) =

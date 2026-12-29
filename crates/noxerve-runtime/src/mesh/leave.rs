@@ -205,7 +205,7 @@ impl Mesh {
 
     /// Ends once membership declares `member` dead or gone; never for a
     /// peer that is no member.
-    pub(super) async fn verdict_on(&self, member: Option<WorkerId>) {
+    async fn verdict_on(&self, member: Option<WorkerId>) {
         let Some(id) = member else {
             return std::future::pending().await;
         };
@@ -287,17 +287,26 @@ impl Mesh {
         let _ = self.driver.block(move || mesh.state.close()).await;
     }
 
-    /// Stops listening, and returns once every address this start
-    /// listened on is free. A dial there finds nobody from then on, and a
-    /// later start may listen there.
-    async fn unlisten(&self) {
-        let listening = std::mem::take(&mut *self.listening.lock().expect("listening lock"));
-        let mut listeners = Vec::new();
-        for (stop, task) in listening {
-            drop(stop);
-            listeners.extend(task.join().await);
+    /// Waits for `wait`, a step of a dial for `member`, unless membership
+    /// declares the member dead or gone first. Then nobody may answer at
+    /// `addr` any more, and the dial fails at once.
+    pub(super) async fn unless_gone<T>(
+        &self,
+        addr: &str,
+        member: Option<WorkerId>,
+        wait: impl std::future::Future<Output = T>,
+    ) -> Result<T, Unreached> {
+        tokio::select! {
+            biased;
+            done = wait => Ok(done),
+            () = self.verdict_on(member) => Err(Unreached {
+                failure: Failure::new(
+                    FailureKind::NotFound,
+                    format!("{addr}: the worker there left its group, or died"),
+                ),
+                unreachable: false,
+            }),
         }
-        joining::release(&self.driver, listeners).await;
     }
 
     /// Whether this worker has left, and takes no link and acts on no

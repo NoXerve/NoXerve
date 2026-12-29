@@ -33,7 +33,15 @@ pub(super) struct Socket {
     state: UdpSocketState,
     /// The slot of each poller, for the close to empty, so that no wait
     /// keeps the socket open. A poller adds its slot once, as it is made.
-    slots: Mutex<Vec<Weak<Mutex<Option<Wait>>>>>,
+    slots: Mutex<Slots>,
+}
+
+/// The slots of the pollers, among them those of pollers gone.
+#[derive(Default)]
+struct Slots {
+    all: Vec<Weak<Mutex<Option<Wait>>>>,
+    /// How many were left after the last time the gone were taken out.
+    kept: usize,
 }
 
 impl std::fmt::Debug for Socket {
@@ -67,7 +75,7 @@ impl Socket {
         // A poller takes the socket for a wait under the lock of its slot,
         // and from here on finds none, so every wait that holds it is in
         // one of these slots.
-        let slots = self.slots.lock().expect("slots lock").clone();
+        let slots = self.slots.lock().expect("slots lock").all.clone();
         for slot in slots.iter().filter_map(Weak::upgrade) {
             let wait = slot.lock().expect("slot lock").take();
             drop(wait);
@@ -81,8 +89,13 @@ impl AsyncUdpSocket for Socket {
         let slot = Slot::default();
         {
             let mut slots = self.slots.lock().expect("slots lock");
-            slots.retain(|s| s.strong_count() > 0);
-            slots.push(Arc::downgrade(&slot));
+            // The gone are taken out once they could be half the list, so
+            // that each poller made costs the same on average.
+            if slots.all.len() >= 2 * slots.kept.max(1) {
+                slots.all.retain(|s| s.strong_count() > 0);
+                slots.kept = slots.all.len();
+            }
+            slots.all.push(Arc::downgrade(&slot));
         }
         Box::pin(Poller { socket: self, slot })
     }
@@ -147,6 +160,16 @@ struct Poller {
 impl std::fmt::Debug for Poller {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Poller").finish_non_exhaustive()
+    }
+}
+
+/// The wait goes under the lock of its slot, so that a close that finds
+/// the slot finds it empty or waits for this, and one that does not find
+/// it any more comes after this.
+impl Drop for Poller {
+    fn drop(&mut self) {
+        let mut slot = self.slot.lock().expect("slot lock");
+        *slot = None;
     }
 }
 

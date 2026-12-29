@@ -152,8 +152,9 @@ fn a_worker_cut_off_from_every_other_leaves() {
     });
 }
 
-/// A dial for a member ends on the member's goodbye. Nothing answers the
-/// dial, and the dialer's pacer is held, so that the dial's own deadline
+/// A dial for a member ends on the member's goodbye, and so does a second
+/// one that waits for its turn at the same address. Nothing answers the
+/// first, and the dialer's pacer is held, so that the dial's own deadline
 /// cannot end it either. The goodbye is the one event left.
 #[test]
 fn a_dial_for_a_member_ends_on_its_goodbye() {
@@ -169,21 +170,30 @@ fn a_dial_for_a_member_ends_on_its_goodbye() {
         let mesh = group.worker(2).unwrap().mesh().clone();
         world.darken(9);
         mesh.driver.hold(true);
-        let (tell, told) = tokio::sync::oneshot::channel();
-        let dialer = mesh.clone();
-        world.spawn(async move {
-            let dialed = dialer.reach("quic://127.0.0.1:9", Some(leaver)).await;
-            let _ = tell.send(dialed.err().map(|u| u.failure));
-        });
-        // The dial is under way before the worker leaves.
+        let dial = || {
+            let (tell, told) = tokio::sync::oneshot::channel();
+            let dialer = mesh.clone();
+            world.spawn(async move {
+                let dialed = dialer.reach("quic://127.0.0.1:9", Some(leaver)).await;
+                let _ = tell.send(dialed.err().map(|u| u.failure));
+            });
+            told
+        };
+        let first = dial();
+        // The first dial is under way, and the second waits for its turn,
+        // before the worker leaves.
+        world.sleep(millis(100)).await;
+        let second = dial();
         world.sleep(millis(100)).await;
         assert!(group.stop(1).await.is_some());
-        let failed = told.await.unwrap().expect("the dial opened a link");
-        assert_eq!(
-            failed.kind,
-            crate::wire::FailureKind::NotFound,
-            "{failed:?}"
-        );
+        for told in [first, second] {
+            let failed = told.await.unwrap().expect("the dial opened a link");
+            assert_eq!(
+                failed.kind,
+                crate::wire::FailureKind::NotFound,
+                "{failed:?}"
+            );
+        }
         mesh.driver.hold(false);
     });
 }

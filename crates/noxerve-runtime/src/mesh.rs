@@ -42,6 +42,7 @@ mod invoke;
 pub(crate) mod leave;
 pub(crate) mod limbo;
 mod lineage;
+mod listening;
 mod pool;
 pub(crate) mod post;
 mod ranking;
@@ -72,7 +73,7 @@ use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 use crate::blob::BlobRt;
 use crate::callables::{Counts, ExportTarget, Exports, Handle, Imports, Route};
 use crate::credentials::{self, Access, Asked, Caller, Credentials, Held, Presenting, Sent};
-use crate::driver::{Deadline, DialError, Driver, Moment, Running};
+use crate::driver::{Deadline, DialError, Driver, Moment};
 use crate::effects::{self, EFFECTS, EffectKey, Effects};
 use crate::hold::HoldRt;
 use crate::incarnation::KnownStarts;
@@ -183,9 +184,6 @@ pub(crate) struct MeshConfig {
     pub driver: Arc<Driver>,
 }
 
-/// A task that accepts on a listener, with what stops it.
-type Accepting = (oneshot::Sender<()>, Running<Box<dyn Listener>>);
-
 /// One worker's networking state. See the module documentation.
 pub(crate) struct Mesh {
     me: WorkerId,
@@ -232,7 +230,7 @@ pub(crate) struct Mesh {
     tasks: Mutex<Vec<crate::driver::Task>>,
     /// The tasks that accept on the listeners. Each gives its listener
     /// back once stopped, for the end of this start to release.
-    listening: Mutex<Vec<Accepting>>,
+    listening: Mutex<Vec<listening::Accepting>>,
     /// The driver: the pacer, and the interfaces through which the worker
     /// acts on the process.
     pub(crate) driver: Arc<Driver>,
@@ -696,39 +694,7 @@ impl Mesh {
         }
         self.step_view_then(view::Input::Join(join), || self.in_group.notify_waiters());
 
-        for listener in listeners {
-            let mesh = Arc::downgrade(self);
-            let (stop, mut stopped) = oneshot::channel::<()>();
-            let task = self.driver.run(async move {
-                loop {
-                    let accepted = tokio::select! {
-                        biased;
-                        _ = &mut stopped => break,
-                        accepted = listener.accept() => accepted,
-                    };
-                    let Some(m) = mesh.upgrade() else { break };
-                    match accepted {
-                        // A worker that leaves takes no new link. The peer
-                        // hears at once that it closed, before any hello, so
-                        // its dial fails as one not answered now, and the
-                        // address does not count as unreachable.
-                        Ok(conn) if m.driver.stopped() || m.refuses_direct(&conn.peer_id()) => {
-                            conn.abort();
-                        }
-                        Ok(conn) => {
-                            m.accept(conn);
-                        }
-                        Err(LinkError::Closed) => break,
-                        Err(_) => {}
-                    }
-                }
-                listener
-            });
-            self.listening
-                .lock()
-                .expect("listening lock")
-                .push((stop, task));
-        }
+        self.accept_on(listeners);
         self.pace();
         for hold in self.holds.values() {
             let task = self.driver.spawn(hold.clone().drive(Arc::downgrade(self)));
@@ -1147,7 +1113,9 @@ impl Mesh {
     /// As [`dial`](Self::dial), and says whether a failure means that the
     /// address cannot be reached. A dial for `member` also ends once
     /// membership declares it dead or gone, as on its goodbye, since
-    /// nobody may answer at its address any more.
+    /// nobody may answer at its address any more. The verdict ends only
+    /// the waits of this dial for that member. A dial that others share
+    /// runs to its own end, as one by address alone does.
     pub(crate) async fn reach(
         self: &Arc<Self>,
         addr: &str,
@@ -1169,15 +1137,7 @@ impl Mesh {
             .entry(addr.to_string())
             .or_default()
             .clone();
-        let gone = || {
-            let why = format!("{addr}: the worker there left its group, or died");
-            not_now(Failure::new(FailureKind::NotFound, why))
-        };
-        let _turn = tokio::select! {
-            biased;
-            turn = gate.lock() => turn,
-            () = self.verdict_on(member) => return Err(gone()),
-        };
+        let _turn = self.unless_gone(addr, member, gate.lock()).await?;
         // It may have left while it waited for its turn.
         self.may_dial().map_err(not_now)?;
         if let Some(link) = self.pooled_at(addr) {
@@ -1191,12 +1151,8 @@ impl Mesh {
         let parsed: LinkAddr = addr
             .parse()
             .map_err(|e| unreachable(unavailable(format!("{addr}: {e}"))))?;
-        let dialed = tokio::select! {
-            biased;
-            dialed = self.driver.dial(&parsed) => dialed,
-            () = self.verdict_on(member) => return Err(gone()),
-        };
-        let conn = match dialed {
+        let dialed = self.unless_gone(addr, member, self.driver.dial(&parsed));
+        let conn = match dialed.await? {
             Ok(conn) if self.hangs_direct(&conn.peer_id()) => {
                 // Hangs until the worker leaves, or whoever waits gives up.
                 conn.abort();
