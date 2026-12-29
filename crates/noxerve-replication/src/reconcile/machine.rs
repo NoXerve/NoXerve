@@ -46,8 +46,9 @@ pub enum Input<N, I> {
     /// comparisons start one at a time, in the order they were asked for, at
     /// the step that ends the exchange before. Comparisons with one worker
     /// that wait become one, of their ranges, joined only where they touch,
-    /// which knows that the copies differ if any of them did, and keeps the
-    /// place of the first. Started knowing that the copies differ, it asks
+    /// except when a gift brings checks beyond what was lent, which knows
+    /// that the copies differ if any of them did, and keeps the place of the
+    /// first. Started knowing that the copies differ, it asks
     /// about each of its ranges, never about the names between them, which
     /// this copy may be asked about meanwhile; else it compares their span.
     /// [`Output::Compared`] says when they ended. A comparison with a worker
@@ -271,15 +272,17 @@ where
     /// than `kept`, less the ranges that wait or are compared with that
     /// copy. Checks that a gift brings beyond what was lent, such as those
     /// of a gift that a second link to that copy brought late, or one sent
-    /// before that copy left the view and came back, are never dropped.
-    /// Those that differ wait as one range that covers them, and all that
-    /// waits for that copy becomes one range if it would be more than
-    /// `kept`. So the ranges that wait or are compared with one copy are at
-    /// most `kept` beyond what the program asks to compare, in any order,
-    /// and those lent stay apart until such checks come. Once they are that
-    /// many, this copy answers
-    /// that copy with items, which bring no check, until a comparison with
-    /// it ends.
+    /// before that copy left the view and came back, are not read, so they
+    /// cost no more than what was lent, and one range that covers them
+    /// waits, not known to differ. All that waits for that copy becomes one
+    /// range if it and what is compared with it would be more than `kept`.
+    /// So the ranges that wait or are compared with one copy are at most
+    /// `kept` beyond what the program asks to compare, in any order, or one
+    /// covering range more while `kept` of them are compared, and those
+    /// lent stay apart until such checks come. Once they are that many,
+    /// this copy answers that copy with items, which bring no check, until
+    /// a comparison with it ends. A gift that comes while its giver is
+    /// outside the view is dropped, as nothing is compared with it.
     lent: BTreeMap<WorkerId, usize>,
     /// Per asker, ranges to answer once this copy covers them.
     kept: BTreeMap<WorkerId, Ranges<N>>,
@@ -491,13 +494,16 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
     }
 
     /// Lets `span`, which covers checks beyond what was lent to `with`,
-    /// wait to be compared with it, and joins all that waits for that copy
-    /// into one range if it would be more than `kept`.
+    /// wait to be compared with it, not known to differ, and joins all that
+    /// waits for that copy into one range if it and what is compared with
+    /// that copy would be more than `kept`.
     fn fold(&mut self, with: WorkerId, span: Range<N>) {
-        self.wait(with, Ranges::of(span), true);
+        self.wait(with, Ranges::of(span), false);
+        let compared = self.peers.get(&with).and_then(|p| p.comparing.as_ref());
+        let compared = compared.map_or(0, |(ranges, _)| ranges.len());
         let kept = self.limits.kept;
         if let Some((_, waits, _)) = self.later.iter_mut().find(|(w, ..)| *w == with)
-            && waits.len() > kept
+            && waits.len() + compared > kept
             && let Some(all) = waits.span()
         {
             *waits = Ranges::of(all);
@@ -654,10 +660,11 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
                 // that this copy took them, holds items of equal rank that
                 // differ, and is compared in a comparison that waits, as
                 // others do. Not with a worker outside the view, which
-                // can't be compared with. Those it lent wait apart, and the
-                // rest as one range that covers them. A gift without checks,
-                // such as one for an answer it kept, takes nothing that was
-                // lent.
+                // can't be compared with. Those it lent wait apart. The rest
+                // it does not read, so a copy that sends more only slows
+                // itself, and one range that covers them waits. A gift
+                // without checks, such as one for an answer it kept, takes
+                // nothing that was lent.
                 let lent = if checks.is_empty() {
                     0
                 } else {
@@ -666,16 +673,15 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
                 if !self.view.contains(&from) {
                     return;
                 }
-                let mut beyond = Ranges::none();
-                for (at, (range, theirs)) in checks.into_iter().enumerate() {
-                    if self.check_range(&range, &BTreeSet::new()) == theirs {
-                        continue;
-                    }
-                    if at < lent {
+                let mut checks = checks.into_iter();
+                for (range, theirs) in checks.by_ref().take(lent) {
+                    if self.check_range(&range, &BTreeSet::new()) != theirs {
                         self.wait(from, Ranges::of(range), true);
-                    } else {
-                        beyond.insert(range);
                     }
+                }
+                let mut beyond = Ranges::none();
+                for (range, _) in checks {
+                    beyond.insert(range);
                 }
                 if let Some(span) = beyond.span() {
                     self.fold(from, span);

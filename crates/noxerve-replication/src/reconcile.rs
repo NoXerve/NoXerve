@@ -238,8 +238,8 @@ pub struct Limits {
     /// them. Above that it keeps one range that spans them all: the asker
     /// then hears more than it asked for, and misses nothing. It bounds too
     /// the ranges it compares with one copy, or waits to, that the checks
-    /// of that copy's gifts add, which it holds back beyond it and never
-    /// joins.
+    /// of that copy's gifts add, which it holds back beyond it, joining them
+    /// only when a gift brings checks beyond what it lent.
     pub kept: usize,
 }
 

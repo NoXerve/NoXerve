@@ -90,8 +90,47 @@ PLANTS = {
     "takes-unlent-checks": [
         (
             REPLICATION + "reconcile/machine.rs",
-            "                    if at < lent {\n",
-            f"                    if at < lent || {on('takes-unlent-checks')} {{\n",
+            "                for (range, theirs) in checks.by_ref().take(lent) {\n",
+            f"                let lent = if {on('takes-unlent-checks')} {{\n"
+            "                    usize::MAX\n"
+            "                } else {\n"
+            "                    lent\n"
+            "                };\n"
+            "                for (range, theirs) in checks.by_ref().take(lent) {\n",
+        )
+    ],
+    # A copy reads the checks it never lent, hashing each range, and lets
+    # the range that covers those that differ wait as known to differ, so a
+    # copy that sends many makes it work for each.
+    "hashes-unlent-checks": [
+        (
+            REPLICATION + "reconcile/machine.rs",
+            "                for (range, _) in checks {\n"
+            "                    beyond.insert(range);\n"
+            "                }\n",
+            "                let mut known = false;\n"
+            "                for (range, theirs) in checks {\n"
+            f"                    if {on('hashes-unlent-checks')} {{\n"
+            "                        if self.check_range(&range, &BTreeSet::new()) == theirs {\n"
+            "                            continue;\n"
+            "                        }\n"
+            "                        known = true;\n"
+            "                    }\n"
+            "                    beyond.insert(range);\n"
+            "                }\n"
+            "                if known && let Some(span) = beyond.span() {\n"
+            "                    self.wait(from, Ranges::of(span), true);\n"
+            "                }\n",
+        )
+    ],
+    # A copy lets the ranges that wait for another grow past `kept` as
+    # checks beyond what was lent come, instead of joining them into one.
+    "skips-the-join": [
+        (
+            REPLICATION + "reconcile/machine.rs",
+            "            && waits.len() + compared > kept\n",
+            "            && waits.len() + compared > kept\n"
+            f"            && !{on('skips-the-join')}\n",
         )
     ],
     # A copy drops the checks of a gift beyond what it lent, so a gift that
@@ -122,6 +161,10 @@ PLANTS = {
 }
 
 CHECKS = {
+    "hashes-unlent-checks": FAILS + "-p noxerve-replication --test reconcile_ranks "
+    "unlent_checks_wait_as_one_range -- --exact",
+    "skips-the-join": FAILS + "-p noxerve-replication --test reconcile_ranks "
+    "unlent_checks_join_what_waits_past_kept -- --exact",
     "takes-unlent-checks": FAILS + "-p noxerve-replication --test reconcile_ranks "
     "unlent_checks_wait_as_one_range -- --exact",
     "drops-checks-past-lent": FAILS + "-p noxerve-replication --test reconcile_ranks "
