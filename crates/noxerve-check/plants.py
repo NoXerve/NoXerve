@@ -514,6 +514,16 @@ PLANTS |= {
             f"let seen = !{on('nonce-reuse')} && text.lines()",
         )
     ],
+    # The law checks of `cargo noxerve pack` take every two outcomes for
+    # the same, so they pass whatever the component does.
+    "law-checks-always-pass": [
+        (
+            TOOL + "laws/same.rs",
+            "pub(crate) fn same(a: &Value, b: &Value) -> bool {\n",
+            "pub(crate) fn same(a: &Value, b: &Value) -> bool {\n"
+            f"if {on('law-checks-always-pass')} {{ return true; }}\n",
+        )
+    ],
 }
 
 # The build of the sim before its run, so that a check whose planted build
@@ -682,6 +692,10 @@ CHECKS = {
     "tests::a_call_that_waits_for_news_that_never_comes_ends_at_its_deadline -- --exact",
     "nonce-reuse": FAILS + "-p cargo-noxerve --test nonces "
     "nonces_that_come_back_are_refused_after_a_restart -- --exact",
+    # Its test packs the laws guest, which laws-guest.sh builds first.
+    "law-checks-always-pass": "crates/noxerve-check/laws-guest.sh " + FAILS
+    + "-p cargo-noxerve --test laws "
+    "pack_refuses_a_read_only_function_that_answers_two_ways -- --exact",
 }
 
 # By name: the test that finds the bug, a library test of

@@ -1,0 +1,29 @@
+package test:laws@0.1.0;
+
+/// Counts by name in the declared map `tallies`, and combiners of numbers,
+/// texts and floats.
+interface tally {
+    /// The count under `name`, 0 if there is none.
+    count: func(name: string) -> s64;
+    /// Sets the count under `name` to `value`.
+    set: func(name: string, value: s64);
+    /// Adds one to the count under `name`.
+    bump: func(name: string);
+    /// A number that each call draws anew.
+    roll: func() -> u32;
+    /// The larger of `a` and `b`.
+    most: func(a: s64, b: s64) -> s64;
+    /// `a`, then `b`.
+    join: func(a: string, b: string) -> string;
+    /// `a` less `b`, wrapping.
+    less: func(a: s64, b: s64) -> s64;
+    /// `a` plus `b`, wrapping.
+    plus: func(a: s64, b: s64) -> s64;
+    /// `a` plus `b`, as floats.
+    fsum: func(a: f64, b: f64) -> f64;
+}
+
+world guest {
+    include noxerve:platform/service-worker@0.1.0;
+    export tally;
+}

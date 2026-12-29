@@ -1,6 +1,6 @@
 [package]
 name = "cargo-noxerve"
-description = "Build tools for NoXerve services: cargo noxerve pack, inspect, sign, verify, place, and threshold key ceremonies"
+description = "Build tools for NoXerve services: cargo noxerve pack, with its law checks, inspect, sign, verify, place, and threshold key ceremonies"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -21,7 +21,11 @@ clap = { version = "4", features = ["derive"] }
 noxerve-credential.workspace = true
 noxerve-pkg.workspace = true
 noxerve-placement.workspace = true
+# The law checks run the packed component on a worker of the runtime library.
+noxerve-runtime.workspace = true
 rand_core = { version = "0.6", features = ["getrandom"] }
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread"] }
 
 [dev-dependencies]
 tempfile = "3"

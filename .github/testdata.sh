@@ -16,7 +16,8 @@ target="$root/target/testdata"
 
 pinned="$(cat crates/noxerve-sdk/tests/ui/rustc-version)"
 rustup toolchain install "$pinned" --profile minimal --target wasm32-wasip2
-for manifest in examples/hello examples/files examples/pi crates/noxerve-runtime/tests/level-one-guest; do
+for manifest in examples/hello examples/files examples/pi crates/noxerve-runtime/tests/level-one-guest \
+  crates/cargo-noxerve/tests/laws-guest; do
   CARGO_TARGET_DIR="$target" cargo "+$pinned" build --locked --release --target wasm32-wasip2 \
     --manifest-path "$manifest/Cargo.toml"
 done
@@ -27,4 +28,5 @@ built="$target/wasm32-wasip2/release"
   echo "NOXERVE_FILES_WASM=$built/noxerve_example_files.wasm"
   echo "NOXERVE_PI_WASM=$built/noxerve_example_pi.wasm"
   echo "NOXERVE_LEVEL_ONE_WASM=$built/noxerve_level_one_guest.wasm"
+  echo "NOXERVE_LAWS_GUEST=$built/noxerve_laws_guest.wasm"
 } >> "${GITHUB_ENV:?}"
