@@ -2710,10 +2710,22 @@ impl HoldRt {
         };
         // A voter without a pin grants nothing while this worker catches
         // up or cannot store its universe, nor on a set that those it has
-        // not heard since it lost its state may know.
-        let quiet = mesh.pins(|p| p.is_catching_up() || p.withholds(voters));
+        // not heard since it lost its state may know, nor while a worker
+        // of the hold's scope in its view is not heard since its voter
+        // dropped its pin: that one may be pinned to a set in use, beside
+        // which its vote would make a second majority (docs/protocol.md,
+        // voter set, rule 7).
+        let scope = self.scoped(mesh);
+        let unheard = |p: &crate::machines::pins::Pins| {
+            first.is_some() && p.has_unheard(scope.members().iter().copied())
+        };
+        let quiet = mesh.pins(|p| p.is_catching_up() || p.withholds(voters) || unheard(p));
         let unstored = !quiet && first.is_some() && !mesh.state.keeps_lists(mesh);
         let silent = quiet || unstored;
+        // What it heard names the first set in use it stands on (rule 1).
+        if !silent && first.is_some() {
+            self.look_for_two(mesh, &mut self.lock());
+        }
         let agreed = (!silent).then(|| self.placed(mesh, voters));
         let agreed = agreed.as_ref().map(|a| a.as_deref().unwrap_or_default());
         // A voter that lost its state and is not pinned recovers on the

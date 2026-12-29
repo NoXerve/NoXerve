@@ -188,7 +188,8 @@ PLANTS |= {
 # it goes on from the old candidate, under a round its voters saw, or
 # that counts a voter out of the set it asks on a late answer to another,
 # or that goes on asking a set its own voter dropped, or one a voter named,
-# beside the one first set in use it knows.
+# beside the one first set in use it knows, or whose voter, its pin dropped,
+# grants a set before it has heard the others again.
 # And membership
 # (crates/noxerve-membership/src/): a member not in the group yet that
 # gives its list.
@@ -257,6 +258,15 @@ PLANTS |= {
             "            && st.moves.is_empty()\n"
             f"            && (on_pin || !{on_runtime('asks-a-set-its-voter-dropped')})\n"
             "        {\n",
+        )
+    ],
+    "takes-a-named-set-unchecked": [
+        (
+            RUNTIME + "hold/refusals.rs",
+            "            mesh.step_pins(crate::machines::pins::Input::Hear(scope));\n",
+            f"            if !{on_runtime('takes-a-named-set-unchecked')} {{\n"
+            "                mesh.step_pins(crate::machines::pins::Input::Hear(scope));\n"
+            "            }\n",
         )
     ],
     "a-moved-release-keeps-its-old-id": [
@@ -722,6 +732,7 @@ TESTS = {
     "a-new-set-asks-before-it-goes-on": "sim::tests::first_sets::a_hold_none_of_whose_sets_has_a_majority_ends_on_one_set",
     "abstains-on-an-answer-to-another-set": "sim::tests::first_sets::a_hold_none_of_whose_sets_has_a_majority_ends_on_one_set",
     "asks-a-set-its-voter-dropped": "sim::tests::first_sets::a_worker_whose_voter_dropped_its_pin_asks_the_set_in_use",
+    "takes-a-named-set-unchecked": "sim::tests::first_sets::a_voter_that_dropped_its_pin_makes_no_second_majority",
     "a-moved-release-keeps-its-old-id": "hold::tests::moves::a_release_moved_to_a_new_set_goes_again_to_a_voter_out_of_reach",
     "forgets-a-pre-vote-let-go": "hold::tests::waits::a_late_pre_vote_of_a_member_told_it_holds_waits_nowhere",
     "drops-a-copy-of-a-round-let-go": "hold::tests::waits::a_copy_of_a_pre_vote_let_go_answered_waits_as_it_is_answered",
@@ -820,6 +831,7 @@ IN_RUNTIME = {
     "a-new-set-asks-before-it-goes-on",
     "abstains-on-an-answer-to-another-set",
     "asks-a-set-its-voter-dropped",
+    "takes-a-named-set-unchecked",
 }
 
 PLANTS |= plants_register.PLANTS

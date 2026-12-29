@@ -187,7 +187,7 @@ impl HoldRt {
         }
     }
 
-    fn look_for_two(&self, mesh: &Arc<Mesh>, st: &mut RtState) {
+    pub(super) fn look_for_two(&self, mesh: &Arc<Mesh>, st: &mut RtState) {
         let near = self.in_scope(mesh);
         let learned = mesh.pins(|p| p.hold_pins(&self.name, near));
         let voters: usize = st.firsts.named.values().map(BTreeSet::len).sum();

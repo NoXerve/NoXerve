@@ -776,6 +776,11 @@ impl Desk {
             None if agreed != voters || st.refuses(voters) => {
                 return Decided::Now(Decision::Disagree);
             }
+            // The set in use that it stands on, but refused for good: it
+            // keeps its promise, and grants no other set either (rule 7).
+            Some(_) if st.pinned.is_none() && st.refuses(voters) => {
+                return Decided::Now(Decision::Disagree);
+            }
             _ => {}
         }
         let proven = proves(voters, &st.voter.moving().moves);

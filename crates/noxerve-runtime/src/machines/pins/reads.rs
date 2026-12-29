@@ -69,6 +69,12 @@ impl Pins {
         self.named.get(name).map_or(&[], Vec::as_slice)
     }
 
+    /// Whether this worker has not heard one of `workers` since it lost its
+    /// state, or since a voter of its own dropped its pin.
+    pub(crate) fn has_unheard(&self, workers: impl IntoIterator<Item = WorkerId>) -> bool {
+        workers.into_iter().any(|w| self.unheard.contains(&w))
+    }
+
     /// The workers this one has not heard since it lost its state, sorted.
     pub(crate) fn unheard(&self) -> Vec<WorkerId> {
         self.unheard.iter().copied().collect()

@@ -99,6 +99,11 @@
 //! ([`Input::Left`]). One that still owes a complete answer says no
 //! goodbye, and is waited for as one that is down.
 //!
+//! A hold's voter that dropped its first pin is in the place of a worker
+//! that lost its state: it pins nothing it would not pin with every pin in
+//! the group known. So its worker hears the workers of the hold's scope
+//! again, the same way ([`Input::Hear`]).
+//!
 //! **After a loss.** A worker that lost its state may have held a pin that
 //! only a worker that is down knows as well. So it keeps the workers it
 //! knows of and has not **heard** since the loss, those whose complete
@@ -189,6 +194,10 @@ pub(crate) enum Input {
     /// The driver stored the pins that this worker named
     /// ([`Output::Told`]).
     Took(WorkerId),
+    /// A voter of this worker dropped its first pin (docs/protocol.md,
+    /// voter set, rule 7): it hears these workers again, as one that lost
+    /// its state does once it has caught up.
+    Hear(Vec<WorkerId>),
     /// The question to `worker` was not sent: no link took it.
     Unsent(WorkerId),
     /// A relay that had no place for a stream of this worker has one now,
@@ -779,6 +788,16 @@ impl Machine for Pins {
             Input::Incomplete { asker, start, lost } => {
                 self.pushes.insert(asker, (start, lost));
                 self.push(out);
+            }
+            Input::Hear(workers) => {
+                let me = self.me;
+                let new: BTreeSet<WorkerId> = (workers.into_iter())
+                    .filter(|&w| w != me && self.unheard.insert(w))
+                    .collect();
+                if !new.is_empty() {
+                    out.push(Output::Unheard(self.unheard()));
+                    self.ask_unheard(&new, out);
+                }
             }
             Input::Took(worker) => {
                 if self.unheard.remove(&worker) {

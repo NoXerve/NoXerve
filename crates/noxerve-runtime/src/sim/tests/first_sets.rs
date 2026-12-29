@@ -325,6 +325,67 @@ fn a_worker_whose_voter_dropped_its_pin_asks_the_set_in_use() {
 /// in use in 1,907.
 const DROPPED_ITS_PIN: &[u64] = &[0, 2, 3, 4, 5, 6];
 
+/// Two voters of a set pinned to it, the voter of a third member of it
+/// pinned to a set with the fourth worker, and the fourth pinned to a set
+/// of its own, which the others refuse, none certified. The fourth drops
+/// its pin on their answers. Were its voter to grant the set the third
+/// asks at once, that set would have a majority beside the set in use, and
+/// the two sets two holders. It hears the others first, learns the set in
+/// use, and stands on it; so both contenders hold on that set, one after
+/// the other (docs/protocol.md, voter set, rule 7).
+#[test]
+fn a_voter_that_dropped_its_pin_makes_no_second_majority() {
+    for &seed in SECOND_MAJORITY {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        let mut ids: Vec<(WorkerId, u64)> = (1..=4)
+            .map(|m| (crate::serve::worker_id(&World::key(m).peer_id()), m))
+            .collect();
+        ids.sort_unstable();
+        let w = |i: usize| ids[i].0;
+        let in_use = vec![w(0), w(1), w(2)];
+        let own = vec![w(0), w(1), w(3)];
+        let dropped = vec![w(1), w(2), w(3)];
+        let pins = [&in_use, &own, &in_use, &dropped];
+        for (i, &(me, machine)) in ids.iter().enumerate() {
+            let home = world.home(machine, &World::key(machine));
+            let data = crate::storage::StoragePath::new(Arc::new(home), "data");
+            crate::replicas::Replicas::store_caught_up(&data, me, &["sum", "marks"]);
+            crate::hold::store_voter(&data, "lead", me, pins[i], 7);
+        }
+        let watched = watch(&world);
+        world.run(async move {
+            for machine in 1..=4 {
+                group.start(machine).await;
+            }
+            group.whole().await;
+            let contend = |i: usize| {
+                let hold = group.worker(ids[i].1).unwrap().hold("lead").unwrap();
+                async move {
+                    let got = hold.acquire().await;
+                    let first_sets = hold.first_sets();
+                    got.unwrap_or_else(|e| {
+                        panic!("seed {seed}, worker {i}: {e:?}, {first_sets:?}")
+                    });
+                    let voters = hold.voters();
+                    hold.release().await.unwrap();
+                    voters
+                }
+            };
+            let (second, first) = tokio::join!(contend(1), contend(0));
+            assert_eq!(second.as_ref(), Some(&in_use), "seed {seed}");
+            assert_eq!(first.as_ref(), Some(&in_use), "seed {seed}");
+        });
+        let broken = watched.lock().expect("watched lock").broken();
+        assert!(broken.is_empty(), "seed {seed}: {broken:?}");
+    }
+}
+
+/// Seeds of that world in which the third worker held on the set the
+/// fourth's voter granted at once after its drop, beside the set in use:
+/// searched December 2026.
+const SECOND_MAJORITY: &[u64] = &[44, 103, 153];
+
 /// What [`watch`] saw of the hold's requests and votes.
 #[derive(Default)]
 struct Watched {

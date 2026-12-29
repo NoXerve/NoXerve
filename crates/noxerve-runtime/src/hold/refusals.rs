@@ -125,8 +125,10 @@ impl HoldRt {
     }
 
     /// Drops the voter's first pin `pinned`, in a task, since the voter
-    /// stores first; then uses what voter `from` named, as a voter that is
-    /// not pinned does (docs/protocol.md, voter set, rule 7).
+    /// stores first; then its worker hears the workers of the hold's scope
+    /// again, and its voter grants no first set until each in its view
+    /// answered; and its candidate uses what voter `from` named, as one
+    /// whose voter is not pinned does (docs/protocol.md, voter set, rule 7).
     pub(super) fn drop_pin(
         &self,
         mesh: &Arc<Mesh>,
@@ -153,6 +155,10 @@ impl HoldRt {
                 }
             }
             mesh.publish_meta();
+            // It hears the workers of the hold's scope again, and its voter
+            // grants no first set until each in its view answered (rule 7).
+            let scope = rt.scoped(&mesh).members().to_vec();
+            mesh.step_pins(crate::machines::pins::Input::Hear(scope));
             let mut st = rt.lock();
             st.dropping = None;
             // The candidate lets the dropped set go, whatever it takes next
