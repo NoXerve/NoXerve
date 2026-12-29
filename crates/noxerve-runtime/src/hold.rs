@@ -189,7 +189,7 @@ use noxerve_replication::hold::{
     MoveSeal, Mover, OpenTenure, Output, PeerMessage, RecoveryAnswer, RoundId, Scheme, Sealed,
     SealedState, Signature, SignedReply, SignedVote, Signer, StopReason, Tenure, Verdict, VoteSeal,
     VoterDurable, VoterKey, VoterRecovery, Wish, answered_once_recovered, follow, recovering,
-    succession, worker_of_key,
+    succession, takes_the_place, worker_of_key,
 };
 pub use noxerve_replication::hold::{
     Certificate, CertificateError, Fence, FenceRefusal, Proof, Refusal, SinkFence, SinkRefusal,
@@ -3520,18 +3520,6 @@ fn most_named(named: impl Iterator<Item = (WorkerId, Vec<WorkerId>)>) -> Vec<Vec
     counts.into_iter().map(|(s, _)| s).collect()
 }
 
-/// Whether `new`, of the candidate whose `kept` request a voter keeps,
-/// takes its place: one of a later round does, but a probe for the
-/// voter's key takes the place of no request other than a probe. A probe
-/// waits nowhere and counts toward nothing, while the round of a release
-/// or a confirm kept here ends only with this voter's answer: the
-/// candidate asks it once, and a probe of a later round, as a link to the
-/// voter opens, must not drop it.
-fn takes_the_place(kept: &HoldRequest, new: &HoldRequest) -> bool {
-    let probe = |r: &HoldRequest| matches!(r, HoldRequest::PreVote { probe: true, .. });
-    kept.round() <= new.round() && (probe(kept) || !probe(new))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3557,37 +3545,6 @@ mod tests {
         assert_eq!(most_telling(&told), Some(held(2)));
         assert_eq!(most_telling(&told[..1]), Some(Refusal::Recovering));
         assert_eq!(most_telling(&[]), None);
-    }
-
-    /// A voter that cannot vote yet keeps a candidate's release; the
-    /// candidate's probe of a later round does not take its place, and a
-    /// pre-vote of a later attempt does.
-    #[test]
-    fn a_probe_takes_the_place_of_no_kept_release() {
-        let round = |seq| RoundId {
-            incarnation: 7,
-            seq,
-        };
-        let pre_vote = |seq, probe| HoldRequest::PreVote {
-            round: round(seq),
-            version: 0,
-            probe,
-        };
-        let release = HoldRequest::Release {
-            round: round(4),
-            token: Token {
-                epoch: 1,
-                sequence: 0,
-            },
-            successor: None,
-            version: 0,
-            waits: false,
-        };
-        assert!(!takes_the_place(&release, &pre_vote(6, true)));
-        assert!(takes_the_place(&release, &pre_vote(6, false)));
-        assert!(takes_the_place(&pre_vote(3, true), &pre_vote(6, true)));
-        assert!(takes_the_place(&pre_vote(3, true), &release));
-        assert!(!takes_the_place(&pre_vote(6, true), &release));
     }
 
     #[test]

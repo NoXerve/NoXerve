@@ -431,6 +431,19 @@ pub fn answered_once_recovered(request: &HoldRequest) -> bool {
     )
 }
 
+/// Whether `new`, of the candidate whose `kept` request a voter keeps,
+/// takes its place. One of a later round does, but a probe for the voter's
+/// key takes the place of no request other than a probe. A probe waits
+/// nowhere and counts toward nothing, while the round of a release or a
+/// confirm kept here ends only with this voter's answer. The candidate asks
+/// it once, and a probe of a later round, as a link to the voter opens,
+/// must not drop it. The runtime's voter keeps requests so, and the move
+/// model calls it too.
+pub fn takes_the_place(kept: &HoldRequest, new: &HoldRequest) -> bool {
+    let probe = |r: &HoldRequest| matches!(r, HoldRequest::PreVote { probe: true, .. });
+    kept.round() <= new.round() && (probe(kept) || !probe(new))
+}
+
 // ---------------------------------------------------------------------------
 // Voter
 // ---------------------------------------------------------------------------

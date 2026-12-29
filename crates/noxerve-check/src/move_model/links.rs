@@ -25,7 +25,7 @@
 //! A voter takes in no set named by one cut off from it. As the cut heals,
 //! the link opens again.
 
-use noxerve_replication::hold::{answered_once_recovered, recovering};
+use noxerve_replication::hold::{answered_once_recovered, recovering, takes_the_place};
 
 use super::*;
 
@@ -85,9 +85,8 @@ impl MoveModel {
         true
     }
 
-    /// Voter `to` keeps `request` of candidate `from`, on `set`, as the
-    /// runtime's voter does: a later round takes the place of the one kept,
-    /// but a probe for the voter's key only that of a probe.
+    /// Voter `to` keeps `request` of candidate `from`, on `set`, where it
+    /// takes the place of the one kept ([`takes_the_place`]).
     fn keep(
         w: &mut World,
         (from, to): (WorkerId, WorkerId),
@@ -95,10 +94,8 @@ impl MoveModel {
         request: &HoldRequest,
         refused: bool,
     ) {
-        let probe = |r: &HoldRequest| matches!(r, HoldRequest::PreVote { probe: true, .. });
-        let newer = |(_, kept, _): &(Vec<WorkerId>, HoldRequest, bool)| {
-            kept.round() <= request.round() && (probe(kept) || !probe(request))
-        };
+        let newer =
+            |(_, kept, _): &(Vec<WorkerId>, HoldRequest, bool)| takes_the_place(kept, request);
         if w.kept.get(&(to, from)).is_none_or(newer) {
             w.kept
                 .insert((to, from), (set.to_vec(), request.clone(), refused));

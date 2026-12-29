@@ -205,9 +205,9 @@ PLANTS |= {
     ],
     "a-probe-takes-a-kept-place": [
         (
-            RUNTIME + "hold.rs",
+            HOLD,
             "    kept.round() <= new.round() && (probe(kept) || !probe(new))\n",
-            f"    kept.round() <= new.round() && (probe(kept) || !probe(new) || {on_runtime('a-probe-takes-a-kept-place')})\n",
+            f"    kept.round() <= new.round() && (probe(kept) || !probe(new) || {on('a-probe-takes-a-kept-place')})\n",
         )
     ],
     "no-rewatch": [
@@ -801,7 +801,6 @@ IN_RUNTIME = {
     "tombstone-forgets-the-start",
     "seeds-any-start",
     "an-old-start-wins",
-    "a-probe-takes-a-kept-place",
 }
 
 PLANTS |= plants_register.PLANTS

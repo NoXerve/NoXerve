@@ -280,6 +280,36 @@ fn pre_vote(seq: u64) -> HoldRequest {
     }
 }
 
+/// A voter that cannot vote yet keeps a candidate's release; the
+/// candidate's probe of a later round does not take its place, and a
+/// pre-vote of a later attempt does.
+#[test]
+fn a_probe_takes_the_place_of_no_kept_release() {
+    let pre_vote = |seq, probe| HoldRequest::PreVote {
+        round: RoundId {
+            incarnation: 7,
+            seq,
+        },
+        version: 0,
+        probe,
+    };
+    let release = HoldRequest::Release {
+        round: RoundId {
+            incarnation: 7,
+            seq: 4,
+        },
+        token: token(1),
+        successor: None,
+        version: 0,
+        waits: false,
+    };
+    assert!(!takes_the_place(&release, &pre_vote(6, true)));
+    assert!(takes_the_place(&release, &pre_vote(6, false)));
+    assert!(takes_the_place(&pre_vote(3, true), &pre_vote(6, true)));
+    assert!(takes_the_place(&pre_vote(3, true), &release));
+    assert!(!takes_the_place(&pre_vote(6, true), &release));
+}
+
 fn refusal(reply: &HoldReply) -> Option<Refusal> {
     match reply {
         HoldReply::PreVote { refusal, .. } => *refusal,
