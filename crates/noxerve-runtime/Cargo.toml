@@ -45,6 +45,10 @@ rustix = { version = "1.1", default-features = false, features = ["std"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
 
 [dev-dependencies]
+# A credential spliced from the blocks of others, in the token library's
+# own schema, for a test that a revocation lifts nothing by one.
+biscuit-auth = { version = "7", default-features = false, features = ["pem", "unsafe-protobuf-access"] }
+prost = { version = "0.14", default-features = false, features = ["std"] }
 # Fixed keys sign the hold frames of the test vectors.
 ed25519-dalek = "3"
 serde_json = "1"

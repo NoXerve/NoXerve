@@ -1914,6 +1914,7 @@ dependencies = [
  "frost-core",
  "frost-ed25519",
  "proptest",
+ "prost",
  "rand_chacha",
  "rand_core 0.6.4",
  "serde_json",
@@ -2085,6 +2086,7 @@ name = "noxerve-runtime"
 version = "0.1.0-dev"
 dependencies = [
  "async-trait",
+ "biscuit-auth",
  "bytes",
  "cap-fs-ext",
  "cap-std",
@@ -2100,6 +2102,7 @@ dependencies = [
  "noxerve-placement",
  "noxerve-replication",
  "noxerve-version",
+ "prost",
  "ring",
  "rustix",
  "serde",

@@ -1,0 +1,152 @@
+"""The bugs that plants.py plants in credentials, their check and what a
+change of the trust set lifts (docs/security.md). Each entry names the
+file, the text there, and the text that plants the bug, and each check
+ends well only if a test finds it."""
+
+from plants_paths import CREDENTIAL, FAILS, RUNTIME, on
+
+PLANTS = {}
+
+# A credential whose subject epoch is below its subject's floor is
+# revoked, also one without a subject epoch, whose issued block
+# holds no check that a floor fails (docs/protocol.md, section 14.7).
+PLANTS |= {
+    "floor-ignored": [
+        (
+            CREDENTIAL + "check.rs",
+            ".below_floor(&verified.subject, verified.subject_epoch())\n        {",
+            f".below_floor(&verified.subject, verified.subject_epoch()) && !{on('floor-ignored')}\n        {{",
+        )
+    ],
+}
+
+# A worker checks again, at its next use, a credential it checked before
+# once a raised floor or a revoked id touches it (docs/protocol.md, section
+# 14.10).
+PLANTS |= {
+    "stale-results": [
+        (
+            RUNTIME + "credentials/change.rs",
+            "        after(self.floors.get(verified.subject()))\n            || verified",
+            f"        !{on('stale-results')} && after(self.floors.get(verified.subject()))\n            || !{on('stale-results')} && verified",
+        )
+    ],
+}
+
+# A revoked issuer key never leaves the trust set, since a key may come
+# back among the issuers (docs/protocol.md, section 14.5).
+PLANTS |= {
+    "unrevoke-allowed": [
+        (
+            CREDENTIAL + "check.rs",
+            "return Some(Lifted::IssuerKey(*key));",
+            f"if !{on('unrevoke-allowed')} {{ return Some(Lifted::IssuerKey(*key)); }}",
+        )
+    ],
+}
+
+# A revoked id leaves the trust set only once the set refuses, by its epoch
+# or a floor, every credential its scope covers, and its scope changes only
+# to one that covers all the scope held covered (docs/protocol.md, section
+# 14.5).
+PLANTS |= {
+    "uncovered-lift": [
+        (
+            CREDENTIAL + "check.rs",
+            "self.refuses_all(held) || scope.is_some_and(|s| held.within(s))",
+            f"self.refuses_all(held) || scope.is_some_and(|s| held.within(s)) || {on('uncovered-lift')}",
+        )
+    ],
+}
+
+# A scope covers another only if it is of the same subject with a subject
+# epoch and an epoch at least the other's, so that a revocation or a trust
+# set may widen a scope and never narrow it (docs/protocol.md, section
+# 14.5).
+PLANTS |= {
+    "within-reversed": [
+        (
+            CREDENTIAL + "check.rs",
+            "other.holds(&self.subject, self.subject_epoch, self.epoch)",
+            f"if {on('within-reversed')} {{ self.holds(&other.subject, other.subject_epoch, other.epoch) }} "
+            "else { other.holds(&self.subject, self.subject_epoch, self.epoch) }",
+        )
+    ],
+}
+
+# A revoked id refuses only the credentials its scope covers, so that a
+# scope naming another subject can lift nothing (docs/protocol.md, section
+# 14.7).
+PLANTS |= {
+    "scope-unchecked": [
+        (
+            CREDENTIAL + "check.rs",
+            ".is_some_and(|entry| entry.covers(verified))",
+            f".is_some_and(|entry| entry.covers(verified) || {on('scope-unchecked')})",
+        )
+    ],
+}
+
+# The checker reads the epoch of an issued block from its encoding, never
+# from the text the token library prints, which writes strings as they are
+# (docs/protocol.md, section 14.7).
+PLANTS |= {
+    "printed-epoch": [
+        (
+            CREDENTIAL + "check.rs",
+            "Ok((subject, epoch, issued_epoch(issued)))",
+            f"Ok((subject, epoch, if {on('printed-epoch')} {{ token.print_block_source(0).unwrap_or_default()"
+            ".lines().filter_map(|l| l.trim().strip_prefix(\"check if epoch($e), $e <= \")?"
+            ".strip_suffix(';')?.parse::<u64>().ok()).min().unwrap_or(u64::MAX) } "
+            "else { issued_epoch(issued) }))",
+        )
+    ],
+}
+
+# A string of an issued block that holds a control character or a `"`
+# makes the block malformed, since the text the token library prints of it
+# would not read as what it is (docs/protocol.md, section 14.7).
+PLANTS |= {
+    "unplain-accepted": [
+        (
+            CREDENTIAL + "check.rs",
+            "if issued.unplain().is_some() {",
+            f"if issued.unplain().is_some() && !{on('unplain-accepted')} {{",
+        )
+    ],
+}
+
+# Only the checker states the request, so a block of any kind that states
+# a request predicate, by a fact or a rule, is malformed, and an issued
+# block's own epoch fact cannot pass its epoch check (docs/protocol.md,
+# section 14.7).
+PLANTS |= {
+    "request-facts": [
+        (
+            CREDENTIAL + "check.rs",
+            "if read.iter().any(blocks::Block::states_request) {",
+            f"if read.iter().any(blocks::Block::states_request) && !{on('request-facts')} {{",
+        )
+    ],
+}
+
+CHECKS = {
+    "floor-ignored": FAILS + "-p noxerve-credential --test floors "
+    "a_credential_below_its_subjects_floor_is_revoked -- --exact",
+    "stale-results": FAILS + "-p noxerve-runtime --lib "
+    "credentials::tests::a_raised_floor_revokes_its_subject_at_the_next_use -- --exact",
+    "unrevoke-allowed": FAILS + "-p noxerve-runtime --lib "
+    "credentials::tests::a_revoked_issuer_key_never_leaves -- --exact",
+    "uncovered-lift": FAILS + "-p noxerve-runtime --lib "
+    "credentials::tests::a_revoked_id_leaves_once_its_scope_is_refused -- --exact",
+    "within-reversed": FAILS + "-p noxerve-runtime --lib "
+    "credentials::tests::a_revocation_and_a_trust_set_change_a_scope_by_one_rule -- --exact",
+    "scope-unchecked": FAILS + "-p noxerve-credential --test revoked "
+    "a_scope_of_another_subject_lifts_nothing -- --exact",
+    "printed-epoch": FAILS + "-p noxerve-credential --test revoked "
+    "an_epoch_is_read_from_the_encoding_not_the_print -- --exact",
+    "unplain-accepted": FAILS + "-p noxerve-credential --test revoked "
+    "a_string_that_prints_as_more_is_malformed -- --exact",
+    "request-facts": FAILS + "-p noxerve-credential --test revoked "
+    "only_the_checker_states_a_request_fact -- --exact",
+}
