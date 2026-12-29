@@ -1025,7 +1025,9 @@ struct RtState {
     /// last choice.
     rechoose: bool,
     candidate: Option<HoldCandidate>,
-    /// The voter set the candidate was built with.
+    /// The voter set the candidate was built with, or that moves took it
+    /// to: the set its requests and announcements name, and the one its
+    /// certificate is of, whatever set `voters` came to name since.
     cand_voters: Vec<WorkerId>,
     /// The rank that the last `back` to each member carried.
     told: told::Told,
@@ -1898,7 +1900,7 @@ impl HoldRt {
                     {
                         st.told.asks(round);
                     }
-                    let voters = st.voters.clone().unwrap_or_default();
+                    let voters = st.cand_voters.clone();
                     let first = st.moves.is_empty();
                     st.firsts.sent(request.round(), &voters, first);
                     if to == self.me {
@@ -1928,7 +1930,7 @@ impl HoldRt {
                         }
                     } else {
                         let claims = matches!(message, PeerMessage::Back { claims: true, .. });
-                        let voters = st.voters.clone().unwrap_or_default();
+                        let voters = st.cand_voters.clone();
                         let message = HoldMessage::Peer {
                             voters,
                             from: st.grew_from(),
@@ -2497,7 +2499,7 @@ impl HoldRt {
         {
             return;
         }
-        let ours = of.is_some_and(|of| st.voters.as_deref() == Some(of));
+        let ours = of.is_some_and(|of| st.cand_voters == of);
         self.remember(mesh, st, certificate.clone(), ours);
         if let Some(c) = st.candidate_mut() {
             let out = c.observe_certified(&certificate);
@@ -2507,13 +2509,15 @@ impl HoldRt {
 
     /// Keeps `certificate`, already checked, among those of recent epochs;
     /// one for an epoch that another certificate gave another holder
-    /// convicts the voters that signed both. It certifies this worker's
-    /// voter set if `ours`: this worker held on it, or the holder named it.
+    /// convicts the voters that signed both. It certifies the set of this
+    /// worker's candidate, which the certificate checks against, if `ours`:
+    /// this worker held on it, or the holder named it.
     /// A quorum of another set may share a quorum with it, as a vote names
     /// no set, so a certificate that only checks against it certifies
     /// nothing of it (docs/protocol.md, voter set, rule 4).
     fn remember(&self, mesh: &Arc<Mesh>, st: &mut RtState, certificate: Certificate, ours: bool) {
-        if let Some(voters) = st.voters.as_ref().filter(|_| ours) {
+        let voters = &st.cand_voters;
+        if ours && !voters.is_empty() {
             self.desk.shown(voters);
             let mut certified = self.certified.lock().expect("certified lock");
             if certified.as_ref() != Some(voters) {
@@ -2608,7 +2612,7 @@ impl HoldRt {
                 st.calls.granted(token);
                 self.remember(mesh, st, certificate.clone(), true);
                 let _ = self.events.send(HoldEvent::Held(token));
-                let voters = st.voters.clone().unwrap_or_default();
+                let voters = st.cand_voters.clone();
                 self.announce(mesh, token, Some((&certificate, &voters)));
             }
             MachineEvent::Confirmed { token } => {
@@ -2617,11 +2621,12 @@ impl HoldRt {
                 // A confirm on a set that a move made brings a certificate
                 // that no member has seen: it is told to all once, as an
                 // acquisition is. Other confirms tell nobody.
-                let fresh = st.voters != *self.certified.lock().expect("certified lock");
+                let fresh = Some(&st.cand_voters)
+                    != self.certified.lock().expect("certified lock").as_ref();
                 let certificate = st.candidate.as_ref().and_then(|c| c.certificate().cloned());
                 if let Some(certificate) = certificate.filter(|_| fresh) {
                     self.remember(mesh, st, certificate.clone(), true);
-                    let voters = st.voters.clone().unwrap_or_default();
+                    let voters = st.cand_voters.clone();
                     self.announce(mesh, token, Some((&certificate, &voters)));
                 }
             }

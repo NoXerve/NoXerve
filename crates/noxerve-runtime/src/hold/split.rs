@@ -165,10 +165,11 @@ impl HoldRt {
     /// Looks at the first sets in use that this worker knows: its voter's
     /// pin, the sets voters answered with, those its catch-up learned, and
     /// those certified, which a member advertises or this worker held on.
-    /// One it asks before its own first pin, and its voter stands on it. Once it
-    /// knows two, it wants the hold no more, and lets go of one it holds,
-    /// and every call of its program is told
-    /// ([`super::HoldError::FirstSets`]).
+    /// One it asks before any other first set, whatever brought it there:
+    /// its own voter's first pin, a set its voter dropped, or one a voter
+    /// named; and its voter stands on it. Once it knows two, it wants the
+    /// hold no more, and lets go of one it holds, and every call of its
+    /// program is told ([`super::HoldError::FirstSets`]).
     pub(super) fn look_in_use(&self, mesh: &Arc<Mesh>, st: &mut RtState) {
         if let Some(two) = &st.firsts.two {
             st.first_sets.get_or_insert_with(|| two.clone());
@@ -178,13 +179,9 @@ impl HoldRt {
         let Some(one) = st.firsts.one.clone().filter(|_| st.awaits.is_none()) else {
             return;
         };
-        // It comes before its own voter's first pin that is not in use.
-        let pin = self
-            .desk
-            .pinned_moves()
-            .filter(|(_, moves)| moves.is_empty());
-        let on_pin = pin.is_some_and(|(p, _)| st.voters.as_ref() == Some(&p));
-        if on_pin && st.voters.as_ref() != Some(&one) && st.moves.is_empty() {
+        // It comes before every first set that is not in use: one that a
+        // move made is no first set.
+        if st.voters.as_ref() != Some(&one) && st.moves.is_empty() {
             st.voters = Some(one);
             st.chosen = false;
         }

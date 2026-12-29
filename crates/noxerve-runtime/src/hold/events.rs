@@ -90,7 +90,7 @@ impl HoldRt {
             let mut st = self.lock();
             st.told.forget(worker);
             self.asks_back(mesh, &mut st, worker);
-            st.voters.clone().unwrap_or_default()
+            st.cand_voters.clone()
         };
         if let Some(certificate) = self.certificate()
             && self.scoped(mesh).contains(worker)

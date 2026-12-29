@@ -32,9 +32,9 @@ impl HoldRt {
     /// voter, if pinned to it, drops it on the same answers; if it refused
     /// it, or this worker is no voter of it and places it again, the
     /// program hears that this worker cannot get the hold
-    /// ([`super::HoldError::FirstSets`]). Else the set is one a voter
-    /// named, or one placed over a universe that has grown since: it places
-    /// again.
+    /// ([`super::HoldError::FirstSets`]), unless it knows a first set in
+    /// use, which it asks then (rule 3). Else the set is one a voter named,
+    /// or one placed over a universe that has grown since: it places again.
     pub(super) fn refusal(
         &self,
         mesh: &Arc<Mesh>,
@@ -43,7 +43,10 @@ impl HoldRt {
         set: &[WorkerId],
         asked: &[WorkerId],
     ) {
-        let first = st.moves.is_empty() && st.voters.as_deref() == Some(asked);
+        // Only answers to the set the candidate asks now count, and only
+        // while it is the set this worker uses.
+        let first =
+            st.moves.is_empty() && st.voters.as_deref() == Some(asked) && st.cand_voters == asked;
         if !first || !asked.contains(&from) || set == asked {
             return;
         }
@@ -75,6 +78,13 @@ impl HoldRt {
                 st.place_again();
                 self.wake.notify_one();
             }
+            return;
+        }
+        // A first set in use that it knows it asks instead (rule 3): it is
+        // told it cannot get the hold only if it knows none.
+        self.look_in_use(mesh, st);
+        if st.voters.as_deref() != Some(asked) {
+            self.go_on(mesh, st);
             return;
         }
         let instead = st

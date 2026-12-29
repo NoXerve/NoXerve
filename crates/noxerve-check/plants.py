@@ -186,7 +186,9 @@ PLANTS |= {
 # that stays silent when it cannot come to vote with the workers in reach;
 # and a hold candidate whose set changes that asks with the new set before
 # it goes on from the old candidate, under a round its voters saw, or
-# that counts a voter out of the set it asks on a late answer to another.
+# that counts a voter out of the set it asks on a late answer to another,
+# or that goes on asking a set its own voter dropped, or one a voter named,
+# beside the one first set in use it knows.
 # And membership
 # (crates/noxerve-membership/src/): a member not in the group yet that
 # gives its list.
@@ -243,6 +245,18 @@ PLANTS |= {
             RUNTIME + "hold/refusals.rs",
             "            && st.cand_voters == asked\n",
             f"            && (st.cand_voters == asked || {on_runtime('abstains-on-an-answer-to-another-set')})\n",
+        )
+    ],
+    "asks-a-set-its-voter-dropped": [
+        (
+            RUNTIME + "hold/split.rs",
+            "        if st.voters.as_ref() != Some(&one) && st.moves.is_empty() {\n",
+            "        let pin = self.desk.pinned_moves().filter(|(_, moves)| moves.is_empty());\n"
+            "        let on_pin = pin.is_some_and(|(p, _)| st.voters.as_ref() == Some(&p));\n"
+            "        if st.voters.as_ref() != Some(&one)\n"
+            "            && st.moves.is_empty()\n"
+            f"            && (on_pin || !{on_runtime('asks-a-set-its-voter-dropped')})\n"
+            "        {\n",
         )
     ],
     "a-moved-release-keeps-its-old-id": [
@@ -707,6 +721,7 @@ TESTS = {
     "a-probe-takes-a-kept-place": "hold::tests::a_probe_takes_the_place_of_no_kept_release",
     "a-new-set-asks-before-it-goes-on": "sim::tests::first_sets::a_hold_none_of_whose_sets_has_a_majority_ends_on_one_set",
     "abstains-on-an-answer-to-another-set": "sim::tests::first_sets::a_hold_none_of_whose_sets_has_a_majority_ends_on_one_set",
+    "asks-a-set-its-voter-dropped": "sim::tests::first_sets::a_hold_none_of_whose_sets_has_a_majority_ends_on_one_set",
     "a-moved-release-keeps-its-old-id": "hold::tests::moves::a_release_moved_to_a_new_set_goes_again_to_a_voter_out_of_reach",
     "forgets-a-pre-vote-let-go": "hold::tests::waits::a_late_pre_vote_of_a_member_told_it_holds_waits_nowhere",
     "drops-a-copy-of-a-round-let-go": "hold::tests::waits::a_copy_of_a_pre_vote_let_go_answered_waits_as_it_is_answered",
@@ -804,6 +819,7 @@ IN_RUNTIME = {
     "an-old-start-wins",
     "a-new-set-asks-before-it-goes-on",
     "abstains-on-an-answer-to-another-set",
+    "asks-a-set-its-voter-dropped",
 }
 
 PLANTS |= plants_register.PLANTS
