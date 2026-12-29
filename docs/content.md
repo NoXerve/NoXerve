@@ -252,12 +252,13 @@ Content is paid for by users.md's rule for shared stored data, with no rule of i
 
 ## Chunks
 
-A content package's chunks differ from those of a `blob` state object today ([replication.md](replication.md#blob-coordination-free)), in five ways. These are planned changes to the `blob` mechanism, kept beside its current form, never a second mechanism.
+A content package's chunks differ from those of a `blob` state object today ([replication.md](replication.md#blob-coordination-free)), in six ways. These are planned changes to the `blob` mechanism, kept beside its current form, never a second mechanism.
 
 - **Boundaries by content.** The packer cuts each file where a rolling hash of the last few dozen bytes meets a mask, with a stricter mask before the average size and a looser one after it, so that chunk sizes cluster near the average. The minimum, average and maximum are 16, 64 and 256 KiB, and cutting starts again at the start of each file. Today a blob's chunks are 1 MiB each, so its chunk list need not give lengths and a chunk's offset follows from its index. With boundaries by content, an edit moves only the chunks around it, where a fixed 1 MiB grid would change every chunk after an insertion. So the file entry lists each chunk with its length, which costs about 16,000 entries per GB, and the chunk list of a `blob` gains a second form that lists lengths, hashed under its own context. A very large pack may choose an average up to 128 KiB, still within the 256 KiB cap, without any change to the format.
 - **Compression per chunk.** Each chunk is compressed with zstd on its own, after it is cut, and is stored and sent compressed ([Signed lengths and caps](#signed-lengths-and-caps)). Its hash is over the uncompressed bytes, so two copies of the same bytes are one chunk within a compartment whatever compressed them. Today a blob's items are sent as they are. Publishers should not compress files before packing, since compressed inputs share no chunks.
 - **Deltas as chunk sets.** Moving to a new release fetches only the chunks of its tree that the worker does not already hold in the same compartment, from any package or version. No publisher builds a patch for each pair of versions, and a chunk that is missing is simply fetched. Prebuilt binary deltas are left out for now.
 - **Replica sets per chunk.** A blob today has one replica set. A package's blob places each chunk's replica set on the chunk's store id, among the workers of the consuming group, with the group's `replicas`, so a chunk that two packages of one compartment share has one set.
+- **Pins that carry replicas and can be refused.** A `Pin` names the replicas it pays for, so a change of `replicas` is a pin again at the new number, and may be refused for `quota`, so an install waits instead of keeping what its ledger cannot pay.
 - **Bytes in each worker, once per compartment.** A worker keeps each chunk it holds once, by its store id, however many of its packages and versions use it ([below](#chunks-in-each-workers-own-storage)).
 
 What stays is everything that decides. Placement on the store id is the one placement rule for content, for every chunk of every file. Workers pin, pull and repair as the `blob` protocol says, every chunk is checked on arrival and on every read, and a 64 KiB chunk travels as one piece on the link's bulk queue.
@@ -571,9 +572,9 @@ A job that resumes at any phase before the tentative switch first checks again t
 
 These are gaps of the blob pins and credits that content reuses, for [users.md](users.md#shared-stored-data) and [replication.md](replication.md#blob-coordination-free) to close.
 
-- A pin whose pinning worker died, who keeps sending it and who ends it.
-- A pinner shared by the workers of an installation, where `pin_as` names are each worker's own.
-- A pin refused for `quota`, which `Pin` cannot answer today.
-- A change of a pin's replicas, which `Pin` does not carry.
-- Collection after a grace period counted in ticks, which the hardening list marks to move to pin versions.
-- Exactly-once charges and returns of a pin under ambiguous outcomes and wrong death verdicts.
+- A pin's outcome counts a lost answer as answered, as `WriterOnly` does, so an install could commit with no replica confirming ([replication.md](replication.md#blob-coordination-free)).
+- A dead pinner's pins have no owner to send them again or end them ([users.md](users.md#shared-stored-data)).
+- `pin_as` names are each worker's own, while users.md names a pin by its payer and its pinner ([replication.md](replication.md#blob-coordination-free)).
+- A blob is collected after a grace period, while users.md says collection needs no time margin ([users.md](users.md#shared-stored-data)).
+- Credit returned to a row reaches a worker short of credit by no event, since offers go only to workers that ask ([users.md](users.md#how-credits-move)).
+- No rule takes a pin's charge exactly once when a new worker of the same ledger sends the pin again ([users.md](users.md#shared-stored-data)).
