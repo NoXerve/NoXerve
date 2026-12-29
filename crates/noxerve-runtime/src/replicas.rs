@@ -820,10 +820,11 @@ impl Replicas {
                 self.keeps_lists(mesh);
                 self.note_restored(mesh);
                 // A worker heard since may end what a replica or a voter
-                // withheld.
+                // withheld, and name a hold's set in use.
                 self.answer_waiting(mesh, None);
                 for hold in mesh.holds.values() {
                     hold.answer_waiting(mesh);
+                    hold.heard_again();
                 }
             }
             pins::Output::Push(asker) => Self::push(mesh, asker),

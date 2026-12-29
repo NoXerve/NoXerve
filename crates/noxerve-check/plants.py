@@ -189,7 +189,8 @@ PLANTS |= {
 # that counts a voter out of the set it asks on a late answer to another,
 # or that goes on asking a set its own voter dropped, or one a voter named,
 # beside the one first set in use it knows, or whose voter, its pin dropped,
-# grants a set before it has heard the others again.
+# grants a set before it has heard the others again, or tells its program it
+# cannot get the hold before it has.
 # And membership
 # (crates/noxerve-membership/src/): a member not in the group yet that
 # gives its list.
@@ -267,6 +268,13 @@ PLANTS |= {
             f"            if !{on_runtime('takes-a-named-set-unchecked')} {{\n"
             "                mesh.step_pins(crate::machines::pins::Input::Hear(scope));\n"
             "            }\n",
+        )
+    ],
+    "tells-a-dead-set-unheard": [
+        (
+            RUNTIME + "hold/refusals.rs",
+            "        if self.unheard(mesh) {\n",
+            f"        if self.unheard(mesh) && !{on_runtime('tells-a-dead-set-unheard')} {{\n",
         )
     ],
     "a-moved-release-keeps-its-old-id": [
@@ -733,6 +741,7 @@ TESTS = {
     "abstains-on-an-answer-to-another-set": "sim::tests::first_sets::a_hold_none_of_whose_sets_has_a_majority_ends_on_one_set",
     "asks-a-set-its-voter-dropped": "sim::tests::first_sets::a_worker_whose_voter_dropped_its_pin_asks_the_set_in_use",
     "takes-a-named-set-unchecked": "sim::tests::first_sets::a_voter_that_dropped_its_pin_makes_no_second_majority",
+    "tells-a-dead-set-unheard": "sim::tests::first_sets::a_voter_that_dropped_its_pin_makes_no_second_majority",
     "a-moved-release-keeps-its-old-id": "hold::tests::moves::a_release_moved_to_a_new_set_goes_again_to_a_voter_out_of_reach",
     "forgets-a-pre-vote-let-go": "hold::tests::waits::a_late_pre_vote_of_a_member_told_it_holds_waits_nowhere",
     "drops-a-copy-of-a-round-let-go": "hold::tests::waits::a_copy_of_a_pre_vote_let_go_answered_waits_as_it_is_answered",
@@ -832,6 +841,7 @@ IN_RUNTIME = {
     "abstains-on-an-answer-to-another-set",
     "asks-a-set-its-voter-dropped",
     "takes-a-named-set-unchecked",
+    "tells-a-dead-set-unheard",
 }
 
 PLANTS |= plants_register.PLANTS

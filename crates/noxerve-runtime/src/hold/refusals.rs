@@ -80,11 +80,30 @@ impl HoldRt {
             }
             return;
         }
-        // A first set in use that it knows it asks instead (rule 3): it is
-        // told it cannot get the hold only if it knows none.
+        self.tell_dead(mesh, st, asked, outside);
+    }
+
+    /// The first set `asked` is dead to this worker (rule 7). A first set
+    /// in use that it knows it asks instead (rule 3): it is told it cannot
+    /// get the hold only if it knows none, and only once it has heard each
+    /// worker of the hold's scope in its view that it hears again since
+    /// its voter dropped its pin, as one of those may name the set in use.
+    /// Until then it waits, and [`refresh`](Self::refresh) decides again
+    /// once it has heard them.
+    pub(super) fn tell_dead(
+        &self,
+        mesh: &Arc<Mesh>,
+        st: &mut RtState,
+        asked: &[WorkerId],
+        outside: bool,
+    ) {
         self.look_in_use(mesh, st);
         if st.voters.as_deref() != Some(asked) {
             self.go_on(mesh, st);
+            return;
+        }
+        if self.unheard(mesh) {
+            st.dead_unheard = Some((asked.to_vec(), outside));
             return;
         }
         let instead = st

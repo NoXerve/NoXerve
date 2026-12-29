@@ -332,10 +332,11 @@ const DROPPED_ITS_PIN: &[u64] = &[0, 2, 3, 4, 5, 6];
 /// asks at once, that set would have a majority beside the set in use, and
 /// the two sets two holders. It hears the others first, learns the set in
 /// use, and stands on it; so both contenders hold on that set, one after
-/// the other (docs/protocol.md, voter set, rule 7).
+/// the other, and neither is told it cannot get the hold before it heard
+/// the others (docs/protocol.md, voter set, rule 7).
 #[test]
 fn a_voter_that_dropped_its_pin_makes_no_second_majority() {
-    for &seed in SECOND_MAJORITY {
+    for &seed in SECOND_MAJORITY.iter().chain(TOLD_TOO_SOON) {
         let world = World::new(seed);
         let group = Group::new(seed, &world);
         let mut ids: Vec<(WorkerId, u64)> = (1..=4)
@@ -385,6 +386,11 @@ fn a_voter_that_dropped_its_pin_makes_no_second_majority() {
 /// fourth's voter granted at once after its drop, beside the set in use:
 /// searched December 2026.
 const SECOND_MAJORITY: &[u64] = &[44, 103, 153];
+
+/// Seeds of that world in which the third worker, whose voter dropped its
+/// pin, was told it cannot get the hold before it heard the others again,
+/// one of which named the set in use: searched December 2026.
+const TOLD_TOO_SOON: &[u64] = &[716];
 
 /// What [`watch`] saw of the hold's requests and votes.
 #[derive(Default)]

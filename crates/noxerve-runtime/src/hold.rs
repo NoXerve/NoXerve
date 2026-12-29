@@ -1073,6 +1073,10 @@ struct RtState {
     /// and its voter refused too, and another set that others hold on or a
     /// voter is pinned to.
     first_sets: Option<(Vec<WorkerId>, Vec<WorkerId>)>,
+    /// A first set dead to this worker that it is told of once it has heard
+    /// the workers it hears again ([`HoldRt::tell_dead`]), and whether it asked
+    /// it as no voter of it.
+    dead_unheard: Option<(Vec<WorkerId>, bool)>,
     /// `first_sets` names a dead set that this worker, no voter of it, was
     /// told of because its own placement gave it: one it places again, as
     /// its universe grows, may give another set.
@@ -1156,6 +1160,7 @@ impl RtState {
     fn recount(&mut self) {
         self.refusing = Default::default();
         self.first_sets = None;
+        self.dead_unheard = None;
         self.dead_placed = false;
     }
 
@@ -1357,6 +1362,7 @@ impl HoldRt {
                 elsewhere: Default::default(),
                 refusing: Default::default(),
                 first_sets: None,
+                dead_unheard: None,
                 dead_placed: false,
                 dropping: None,
                 firsts: Default::default(),
@@ -1649,6 +1655,14 @@ impl HoldRt {
     /// is known, and keeps the candidate in line with the set and the view.
     fn refresh(&self, mesh: &Arc<Mesh>, st: &mut RtState) {
         self.look_in_use(mesh, st);
+        // A dead set it was not told of while it heard the others again.
+        if st.dead_unheard.is_some()
+            && !self.unheard(mesh)
+            && let Some((dead, outside)) = st.dead_unheard.take()
+            && st.voters.as_ref() == Some(&dead)
+        {
+            self.tell_dead(mesh, st, &dead, outside);
+        }
         // A set of its own choice that no voter named yet follows what this
         // worker learns, between attempts: the candidate counts votes for
         // the set its requests name.
@@ -1841,6 +1855,21 @@ impl HoldRt {
         let near = self.in_scope(mesh);
         mesh.pins(|p| p.hold_set(&self.name, near))
             .filter(|p| !self.desk.refuses(&p.set))
+    }
+
+    /// Whether this worker has not heard again a worker of the hold's
+    /// scope in its view since its voter dropped its pin, or since it lost
+    /// its state (docs/protocol.md, voter set, rule 7).
+    fn unheard(&self, mesh: &Mesh) -> bool {
+        let scope = self.scoped(mesh);
+        mesh.pins(|p| p.has_unheard(scope.members().iter().copied()))
+    }
+
+    /// Tells the hold that its worker heard again a worker it had not heard
+    /// since its voter dropped its pin, or since it lost its state: a dead
+    /// set it was not told of yet is decided again.
+    pub(crate) fn heard_again(&self) {
+        self.wake.notify_one();
     }
 
     /// Tells the hold that the `pins` state machine settled, or that the
@@ -2715,11 +2744,8 @@ impl HoldRt {
         // dropped its pin: that one may be pinned to a set in use, beside
         // which its vote would make a second majority (docs/protocol.md,
         // voter set, rule 7).
-        let scope = self.scoped(mesh);
-        let unheard = |p: &crate::machines::pins::Pins| {
-            first.is_some() && p.has_unheard(scope.members().iter().copied())
-        };
-        let quiet = mesh.pins(|p| p.is_catching_up() || p.withholds(voters) || unheard(p));
+        let unheard = first.is_some() && self.unheard(mesh);
+        let quiet = unheard || mesh.pins(|p| p.is_catching_up() || p.withholds(voters));
         let unstored = !quiet && first.is_some() && !mesh.state.keeps_lists(mesh);
         let silent = quiet || unstored;
         // What it heard names the first set in use it stands on (rule 1).
