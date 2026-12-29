@@ -11,13 +11,15 @@
 //!
 //! A worker also notes the connections on which its next hop refused it
 //! with `busy`. A stream it opened on one of those that ends frees a place
-//! there, which is the event its refused questions wait on.
+//! there, which is the event its refused questions wait on. So does one
+//! that ended after the refused open went: the next hop refused it before
+//! it heard of that end.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use tokio::sync::oneshot;
 
-use super::{MAX_STREAMS, MAX_STREAMS_PER_LINK, Streams};
+use super::{Key, MAX_STREAMS, MAX_STREAMS_PER_LINK, Streams};
 
 /// The opens that wait for a place, and the connections a next hop
 /// refused with `busy`.
@@ -37,6 +39,11 @@ pub(super) struct Places {
     busy: BTreeSet<u64>,
     /// Those of them on which a stream this worker opened ended since.
     freed: Vec<u64>,
+    /// How many streams this worker opened ended, by connection.
+    ends: BTreeMap<u64, u64>,
+    /// The opens of this worker under way, each with how many of its
+    /// streams had ended on its connection as it went.
+    opens: BTreeMap<Key, u64>,
     /// The places of one connection, and of some connections, if a test
     /// sets fewer.
     #[cfg(test)]
@@ -175,14 +182,34 @@ impl Streams {
         }
     }
 
-    /// The next hop refused an open of this worker on `link` with `busy`.
-    pub(super) fn refused_busy(&mut self, link: u64) {
-        self.places.busy.insert(link);
+    /// Open `key` of this worker goes to the next hop.
+    pub(super) fn opens(&mut self, key: Key) {
+        let ended = self.places.ends.get(&key.0).copied().unwrap_or(0);
+        self.places.opens.insert(key, ended);
+    }
+
+    /// Open `key` of this worker was answered, or given up.
+    pub(super) fn opened(&mut self, key: Key) -> Option<u64> {
+        self.places.opens.remove(&key)
+    }
+
+    /// The next hop refused open `key` of this worker with `busy`. If a
+    /// stream of this worker on that connection ended after the open went,
+    /// a place there is free already.
+    pub(super) fn refused_busy(&mut self, key: Key) {
+        let went = self.opened(key);
+        let ended = self.places.ends.get(&key.0).copied().unwrap_or(0);
+        if went.is_some_and(|went| went < ended) {
+            self.places.freed.push(key.0);
+        } else {
+            self.places.busy.insert(key.0);
+        }
     }
 
     /// A stream or an open of this worker on `link` ended: a place there
     /// came free, if the next hop had none.
     pub(super) fn ended_on(&mut self, link: u64) {
+        *self.places.ends.entry(link).or_default() += 1;
         if self.places.busy.remove(&link) {
             self.places.freed.push(link);
         }
@@ -191,6 +218,8 @@ impl Streams {
     /// Link `link` closed: no place is awaited on it any more.
     pub(super) fn forget_busy(&mut self, link: u64) {
         self.places.busy.remove(&link);
+        self.places.ends.remove(&link);
+        self.places.opens.retain(|key, _| key.0 != link);
     }
 
     /// The connections that a place came free on since this was last

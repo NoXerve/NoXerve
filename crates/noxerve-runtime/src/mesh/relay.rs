@@ -1143,6 +1143,7 @@ impl Mesh {
             let mut streams = self.relays.streams.lock().expect("streams lock");
             streams.opening.insert(key, tx);
             streams.held.insert(key, held);
+            streams.opens(key);
         }
         let open = Frame::RelayOpen(RelayOpen {
             stream,
@@ -1252,9 +1253,14 @@ impl Mesh {
         let waiter = streams.opening.remove(&key);
         streams.held.remove(&key);
         match &answer {
-            Err((RelayRefusal::Busy, _)) => streams.refused_busy(key.0),
-            Err(_) => streams.ended_on(key.0),
-            Ok(_) => {}
+            Err((RelayRefusal::Busy, _)) => streams.refused_busy(key),
+            Err(_) => {
+                streams.opened(key);
+                streams.ended_on(key.0);
+            }
+            Ok(_) => {
+                streams.opened(key);
+            }
         }
         if waiter.is_some() && answer.is_ok() {
             // Opened, it waits for whoever opened it to take it, and a
@@ -2481,6 +2487,27 @@ mod tests {
         for m in [c, b, a] {
             m.worker.shutdown().await;
         }
+    }
+
+    /// The next hop refuses an open with `busy` while a stream of the
+    /// opener holds the last place there, and that stream ends before the
+    /// refusal comes: the place is free already, so the refusal frees it.
+    #[test]
+    fn a_busy_refusal_that_an_end_overtook_frees_a_place() {
+        let mut streams = Streams::new(RelayLimits::new());
+        let (link, first, second) = (7, (7, 1, true), (7, 2, true));
+        streams.opens(first);
+        streams.refused_busy(first);
+        assert!(streams.take_freed().is_empty());
+        streams.opens(second);
+        streams.ended_on(link);
+        assert_eq!(streams.take_freed(), vec![link]);
+        streams.refused_busy(second);
+        assert_eq!(streams.take_freed(), vec![link]);
+        // One that went after the end waits for the next.
+        streams.opens((link, 3, true));
+        streams.refused_busy((link, 3, true));
+        assert!(streams.take_freed().is_empty());
     }
 
     #[test]

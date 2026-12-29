@@ -302,6 +302,7 @@ impl Drop for Opening<'_> {
         let mut streams = self.mesh.relays.streams.lock().expect("streams lock");
         streams.opening.remove(&self.key);
         streams.held.remove(&self.key);
+        streams.opened(self.key);
         if !self.answered {
             streams.ended_on(self.key.0);
             // An answer that came as it was given up is taken by nobody.

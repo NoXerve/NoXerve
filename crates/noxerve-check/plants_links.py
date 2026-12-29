@@ -198,6 +198,15 @@ PLANTS |= {
             f"            if !{on('busy-without-event')} {{ mesh.step_pins(crate::machines::pins::Input::Freed); }}\n",
         )
     ],
+    # A busy refusal of an open that went before a stream of the opener on
+    # that connection ended waits for a place that came free already.
+    "busy-overtaken": [
+        (
+            RUNTIME + "mesh/relay/places.rs",
+            "        if went.is_some_and(|went| went < ended) {\n",
+            f"        if !{on('busy-overtaken')} && went.is_some_and(|went| went < ended) {{\n",
+        )
+    ],
     "leave-without-register-handover": [
         (
             RUNTIME + "mesh/leave.rs",
