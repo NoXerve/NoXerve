@@ -809,7 +809,8 @@ fn a_call_on_a_new_link_is_recorded_under_its_callers_root() {
 
 /// A peer that takes connections and never says hello is one that does not
 /// answer: the dial ends after its counted ticks, the connection closes,
-/// and the next dials fail at once, while calls and joins go on.
+/// and the callers that shared the dial fail with it, while calls and
+/// joins go on.
 #[test]
 fn a_peer_that_never_says_hello_holds_nothing_up() {
     let world = World::new(1);
@@ -869,8 +870,7 @@ fn a_peer_that_never_says_hello_holds_nothing_up() {
         world.sleep(began + tick * (ticks + 20) - world.now()).await;
         let ended = ended.lock().unwrap().clone();
         let kinds: Vec<FailureKind> = ended.iter().map(|e| e.1).collect();
-        let (timeout, refused) = (FailureKind::Timeout, FailureKind::Unavailable);
-        assert_eq!(kinds, [timeout, refused, refused], "{ended:?}");
+        assert_eq!(kinds, [FailureKind::Timeout; 3], "{ended:?}");
         assert!(ended[2].0 - ended[0].0 < tick, "{ended:?}");
         assert_eq!(*closed.lock().unwrap(), 1);
     });
