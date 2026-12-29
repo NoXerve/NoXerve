@@ -2705,7 +2705,6 @@
     {
       "cost": "a group forms",
       "grows": "n log n",
-      "known": "a worker announces a new record of itself each time a new link ranks above one of the workers that it lists as links to it",
       "metric": "bytes",
       "why": "every worker learns the record of each other, passed on about log n times; the lists that catch-ups fetch are counted apart"
     },
@@ -2730,7 +2729,6 @@
     {
       "cost": "idle worker, each round",
       "grows": "log n",
-      "known": "workers exchange whole member lists",
       "metric": "bytes",
       "why": "news of members, each passed on about log n times"
     },
@@ -2763,7 +2761,6 @@
     {
       "cost": "idle worker, hold contested, each round",
       "grows": "log n",
-      "known": "workers exchange whole member lists",
       "metric": "bytes",
       "why": "as without a hold"
     },
@@ -2806,5 +2803,73 @@
       "metric": "rounds",
       "why": "a probe, the wait for others' progress, then gossip"
     }
-  ]
+  ],
+  "stale": {
+    "a group forms": [
+      1000
+    ],
+    "blob, put of 1 MiB": [
+      1000
+    ],
+    "blob, put of 4 KiB": [
+      1000
+    ],
+    "call, any worker": [
+      1000
+    ],
+    "call, by key": [
+      1000
+    ],
+    "call, with an effect key": [
+      1000
+    ],
+    "effect key, kept, each round": [
+      1000
+    ],
+    "hold, acquire": [
+      1000
+    ],
+    "hold, confirm": [
+      1000
+    ],
+    "hold, first use until every worker knows the voters": [
+      1000
+    ],
+    "hold, handover": [
+      1000
+    ],
+    "hold, replaced after a crash": [
+      1000
+    ],
+    "hold, replaced after a power loss": [
+      1000
+    ],
+    "hold, replaced by plan": [
+      1000
+    ],
+    "idle worker, each round": [
+      1000
+    ],
+    "idle worker, hold contested, each round": [
+      1000
+    ],
+    "map, write until every worker has it": [
+      1000
+    ],
+    "register, compare-and-set": [
+      1000
+    ],
+    "register, compare-and-set that finds another value": [
+      1000
+    ],
+    "register, first write of a key": [
+      1000
+    ],
+    "register, read": [
+      1000
+    ],
+    "register, write": [
+      1000
+    ]
+  }
 }
