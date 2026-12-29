@@ -212,7 +212,8 @@ fn a_worker_that_lost_its_state_recovers_on_the_first_set_in_use() {
 /// next worker's program would be told while its voter still pins it.
 #[test]
 fn a_hold_none_of_whose_sets_has_a_majority_ends_on_one_set() {
-    for seed in seeds().0.chain(SHOWN_ANOTHER_SET.iter().copied()) {
+    let pinned = SHOWN_ANOTHER_SET.iter().chain(SET_CHANGED_MID_ROUND);
+    for seed in seeds().0.chain(pinned.copied()) {
         let world = World::new(seed);
         let group = Group::new(seed, &world);
         let mut ids: Vec<(WorkerId, u64)> = (1..=4)
@@ -271,3 +272,11 @@ fn a_hold_none_of_whose_sets_has_a_majority_ends_on_one_set() {
 /// 2026, with the worker that takes it as one of its own set told it
 /// cannot get the hold.
 const SHOWN_ANOTHER_SET: &[u64] = &[6, 28, 49];
+
+/// A seed in which the first worker's candidate changes its set while it
+/// asks, again and again, and its own voter grants it an epoch on one set
+/// before the set changes back: 1 of the first 1,500, searched December
+/// 2026. A candidate made for the new set that started its round before it
+/// continued from the old one asked under a round id its voter had seen,
+/// and that voter never answered.
+const SET_CHANGED_MID_ROUND: &[u64] = &[403];
