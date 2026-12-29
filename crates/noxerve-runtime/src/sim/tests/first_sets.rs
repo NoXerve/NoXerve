@@ -127,6 +127,41 @@ impl Group {
         assert_eq!(pinned(2), 3, "seed {}", self.seed);
     }
 
+    /// Worker 3 catches up while worker 1 holds its answers back, and
+    /// cannot store whom it asks once worker 4 starts: it holds its
+    /// question to worker 4 back and says it is degraded. Once its disk
+    /// works again, it stores whom it asks on its next round of membership,
+    /// asks worker 4, and catches up.
+    async fn a_full_disk_while_asking(self) {
+        let world = &self.world;
+        self.start_wide(1).await;
+        self.start_wide(2).await;
+        self.see(&[1, 2], 2).await;
+        self.know_the_pins(&[1, 2]).await;
+        let slow = self.worker(1).unwrap().mesh().state.slow_answers.clone();
+        slow.send_replace(true);
+        let three = self.start_wide(3).await;
+        let asking = |file: &std::path::Path| {
+            let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            name.starts_with("catching-up")
+        };
+        world.fail_writes(move |machine, file| machine == 3 && asking(file));
+        self.start_wide(4).await;
+        self.see(&[1, 2, 3, 4], 4).await;
+        assert!(three.is_catching_up(), "seed {}", self.seed);
+        self.until("worker 3 says it is degraded", || {
+            three.health() == Health::Degraded
+        })
+        .await;
+        world.fail_writes(|_, _| false);
+        slow.send_replace(false);
+        self.know_the_pins(&[1, 2, 3, 4]).await;
+        self.until("worker 3 serves again", || {
+            three.health() == Health::Serving
+        })
+        .await;
+    }
+
     /// Waits until each of `machines` has caught up.
     async fn know_the_pins(&self, machines: &[u64]) {
         let knows = |m: &u64| self.worker(*m).is_some_and(|w| !w.is_catching_up());
@@ -142,6 +177,16 @@ fn a_worker_that_cannot_store_whom_it_knows_accepts_no_first_set() {
         let world = World::new(seed);
         let group = Group::new(seed, &world);
         world.run(group.a_full_disk());
+    }
+}
+
+#[test]
+fn a_worker_that_cannot_store_whom_it_asks_asks_once_it_can() {
+    let (seeds, _) = seeds();
+    for seed in seeds {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(group.a_full_disk_while_asking());
     }
 }
 

@@ -125,6 +125,8 @@ const UNIVERSE: &str = "universe";
 /// The store of the workers known, and of those not heard since a loss,
 /// as [`Mesh::stores`] names it.
 pub(crate) const KNOWN: &str = "the workers known";
+/// The store of the workers a catch-up asks.
+const ASKED: &str = "the workers a catch-up asks";
 
 /// The file, among the registers' state, that records that this worker
 /// lost its state once: replicas it makes recover first.
@@ -772,20 +774,7 @@ impl Replicas {
             pins::Output::Store(_) => {
                 self.keeps_lists(mesh);
             }
-            pins::Output::Ask { id, to, after, all } => {
-                // Whom a catch-up asks is stored first, with all it asks in
-                // the same step.
-                if let Err(e) = self.store_asked(mesh, to) {
-                    mesh.fault(format!("cannot store the workers this catch-up asks: {e}"));
-                    return;
-                }
-                // A catch-up asks every worker it hears of
-                // (`Mesh::question_link`).
-                let query = self.pins_query(mesh, id, after, all);
-                #[cfg(test)]
-                (mesh.pins_asked.lock().expect("asked lock")).push((crate::sim::order(), to));
-                mesh.send_question(to, Frame::Pins(query), unsent(mesh, to));
-            }
+            pins::Output::Ask { id, to, after, all } => self.ask(mesh, (id, to, after, all), false),
             pins::Output::AskWorkers {
                 id,
                 to,
@@ -1059,6 +1048,36 @@ impl Replicas {
 
     /// Stores, before the catch-up asks `to`, the workers it began to wait
     /// for since the last such store, `to` among them.
+    /// Asks `to` for its pins, once whom a catch-up asks is stored, with
+    /// all it asks in the same step. A store that fails holds the question
+    /// back, as an answer is held back until the workers known are stored,
+    /// and it is asked once the store succeeds, tried again on each round
+    /// of membership. `told` says whether the failure was reported.
+    fn ask(&self, mesh: &Arc<Mesh>, asked: (u64, WorkerId, Option<pins::Place>, bool), told: bool) {
+        let (id, to, after, all) = asked.clone();
+        if let Err(e) = self.store_asked(mesh, to) {
+            if !told {
+                mesh.fault(format!("cannot store the workers this catch-up asks: {e}"));
+            }
+            mesh.stores.failed(ASKED, |mesh| mesh.stores.stored(ASKED));
+            let weak = Arc::downgrade(mesh);
+            let again = Box::new(move || {
+                if let Some(mesh) = weak.upgrade() {
+                    mesh.state.ask(&mesh, asked, true);
+                }
+            });
+            if let Some(again) = mesh.stores.hold_back(ASKED, again) {
+                again();
+            }
+            return;
+        }
+        // A catch-up asks every worker it hears of (`Mesh::question_link`).
+        let query = self.pins_query(mesh, id, after, all);
+        #[cfg(test)]
+        (mesh.pins_asked.lock().expect("asked lock")).push((crate::sim::order(), to));
+        mesh.send_question(to, Frame::Pins(query), unsent(mesh, to));
+    }
+
     fn store_asked(&self, mesh: &Mesh, to: WorkerId) -> std::io::Result<()> {
         let mut kept = self.storing.lock().expect("storing lock");
         let since = kept.awaited;
