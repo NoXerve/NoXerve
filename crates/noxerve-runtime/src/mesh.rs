@@ -42,6 +42,7 @@ mod invoke;
 pub(crate) mod leave;
 pub(crate) mod limbo;
 mod lineage;
+mod listening;
 mod pool;
 pub(crate) mod post;
 mod ranking;
@@ -237,6 +238,9 @@ pub(crate) struct Mesh {
     /// The frames to every worker that no link took.
     pub(crate) unsent: post::Unsent,
     tasks: Mutex<Vec<crate::driver::Task>>,
+    /// The tasks that accept on the listeners. Each gives its listener
+    /// back once stopped, for the end of this start to release.
+    listening: Mutex<Vec<listening::Accepting>>,
     /// The driver: the pacer, and the interfaces through which the worker
     /// acts on the process.
     pub(crate) driver: Arc<Driver>,
@@ -313,6 +317,9 @@ pub(crate) struct Mesh {
     /// The direct links that dials for holds' voters opened (tests only).
     #[cfg(test)]
     pub(crate) voter_links: AtomicU64,
+    /// The invocations that came on links (tests only).
+    #[cfg(test)]
+    pub(crate) invocations_received: AtomicU64,
 }
 
 /// What a member link did, as the conformance test of the links machine
@@ -406,6 +413,7 @@ impl Mesh {
             unsent: post::Unsent::default(),
             events: config.events,
             tasks: Mutex::new(Vec::new()),
+            listening: Mutex::new(Vec::new()),
             driver: config.driver.clone(),
             replicas: config.replicas.max(1),
             started: config.driver.moment(),
@@ -450,6 +458,8 @@ impl Mesh {
             undelivered: Mutex::default(),
             #[cfg(test)]
             voter_links: AtomicU64::new(0),
+            #[cfg(test)]
+            invocations_received: AtomicU64::new(0),
         });
         (mesh, inbox)
     }
@@ -730,8 +740,9 @@ impl Mesh {
         let addrs = listeners.iter().skip(1).map(|l| l.local_addr().to_string());
         *self.addrs.lock().expect("addrs lock") = addrs.collect();
         {
-            // A link opened before now said hello as a client's: calls to
-            // a member open another.
+            // A link opened before now said hello without an address, so it
+            // is no link between members, and calls to a member open
+            // another.
             let mut pool = self.pool.lock().expect("pool lock");
             let _ = self.listen.set(addr.clone());
             pool.retain(|l| l.named);
@@ -750,33 +761,7 @@ impl Mesh {
         }
         self.step_view_then(view::Input::Join(join), || self.in_group.notify_waiters());
 
-        for listener in listeners {
-            let mesh = Arc::downgrade(self);
-            let task = self.driver.spawn(async move {
-                loop {
-                    let accepted = listener.accept().await;
-                    let Some(m) = mesh.upgrade() else { break };
-                    match accepted {
-                        // A dial that hangs (tests only) is held open until
-                        // the dialer ends it: ended here first, it could
-                        // fail the dial before it hangs.
-                        Ok(conn) if m.hangs_direct(&conn.peer_id()) => {
-                            m.driver
-                                .spawn(async move { while let Ok(Some(_)) = conn.recv().await {} });
-                        }
-                        Ok(conn) if m.refuses_direct(&conn.peer_id()) => {
-                            conn.abort();
-                        }
-                        Ok(conn) => {
-                            m.accept(conn);
-                        }
-                        Err(LinkError::Closed) => break,
-                        Err(_) => {}
-                    }
-                }
-            });
-            self.tasks.lock().expect("tasks lock").push(task);
-        }
+        self.accept_on(listeners);
         self.pace();
         for hold in self.holds.values() {
             let task = self.driver.spawn(hold.clone().drive(Arc::downgrade(self)));
@@ -1289,7 +1274,7 @@ impl Mesh {
     /// says nothing for a whole round of membership after this worker's
     /// hello went out is one that did not answer.
     pub(crate) async fn dial(self: &Arc<Self>, addr: &str) -> Result<Arc<Link>, Failure> {
-        self.reach(addr).await.map_err(|u| u.failure)
+        self.reach(addr, None).await.map_err(|u| u.failure)
     }
 
     /// How many dials to member `id` are under way (tests only): those
@@ -1304,17 +1289,16 @@ impl Mesh {
     }
 
     /// As [`dial`](Self::dial), and says whether a failure means that the
-    /// address cannot be reached.
-    pub(crate) async fn reach(self: &Arc<Self>, addr: &str) -> Result<Arc<Link>, Unreached> {
-        let unavailable = |why: String| Failure::new(FailureKind::Unavailable, why);
-        let not_now = |failure| Unreached {
-            failure,
-            unreachable: false,
-        };
-        let unreachable = |failure| Unreached {
-            failure,
-            unreachable: true,
-        };
+    /// address cannot be reached. A dial for `member` also ends once
+    /// membership declares it dead or gone, as on its goodbye, since
+    /// nobody may answer at its address any more. The verdict ends only
+    /// the waits of this dial for that member. A dial that others share
+    /// runs to its own end, as one by address alone does.
+    pub(crate) async fn reach(
+        self: &Arc<Self>,
+        addr: &str,
+        member: Option<WorkerId>,
+    ) -> Result<Arc<Link>, Unreached> {
         let gate = self
             .dials
             .lock()
@@ -1324,19 +1308,48 @@ impl Mesh {
             .clone();
         // One dial at a time per address, shared: one that comes while
         // another is under way takes that one's outcome, and dials nothing.
-        let (_turn, shared) = match gate.try_lock() {
-            Ok(turn) => (turn, false),
-            Err(_) => (gate.lock().await, true),
+        let Ok(turn) = gate.clone().try_lock_owned() else {
+            let _turn = self.unless_gone(addr, member, gate.lock()).await?;
+            // It may have left while it waited for its turn.
+            self.may_dial().map_err(Unreached::not_now)?;
+            return self.pooled_at(addr).ok_or_else(|| {
+                Unreached::not_now(Failure::new(
+                    FailureKind::Unavailable,
+                    format!("the dial to {addr} under way failed"),
+                ))
+            });
         };
-        // It may have left while it waited for its turn.
+        let mesh = self.clone();
+        let at = addr.to_string();
+        let mut dialing = Box::pin(async move { mesh.dial_turn(&at, turn).await });
+        match self.unless_gone(addr, member, &mut dialing).await {
+            Ok(reached) => reached,
+            Err(gone) => {
+                self.driver.spawn(async move {
+                    let _ = dialing.await;
+                });
+                Err(gone)
+            }
+        }
+    }
+
+    /// The dial to `addr` of [`reach`](Self::reach), in the `turn` that
+    /// is the address's, held until the dial ends.
+    async fn dial_turn(
+        self: &Arc<Self>,
+        addr: &str,
+        turn: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<Arc<Link>, Unreached> {
+        let _turn = turn;
+        let unavailable = |why: String| Failure::new(FailureKind::Unavailable, why);
+        let not_now = Unreached::not_now;
+        let unreachable = |failure| Unreached {
+            failure,
+            unreachable: true,
+        };
         self.may_dial().map_err(not_now)?;
         if let Some(link) = self.pooled_at(addr) {
             return Ok(link);
-        }
-        if shared {
-            return Err(not_now(unavailable(format!(
-                "the dial to {addr} under way failed"
-            ))));
         }
         #[cfg(test)]
         let _counted = Reaching::new(&self.reaching, addr);
@@ -1955,8 +1968,20 @@ impl Mesh {
             ));
         };
         let all = args.clone();
+        let caller = from.caller.clone();
+        let account = caller.as_deref().map(|c| (&c.issuer, c.subject.as_str()));
         let body = self.send_job(function, args, handles, from, deadline);
-        effects::run(self, &key.function, &value, &all, pedigree, deadline, body).await
+        effects::run(
+            self,
+            account,
+            &key.function,
+            &value,
+            &all,
+            pedigree,
+            deadline,
+            body,
+        )
+        .await
     }
 
     /// `Worker::call`: calls `function` on worker `target` of this service,
@@ -2252,6 +2277,14 @@ impl Link {
             Desc::Returned { export } => {
                 self.exports.lock().expect("exports lock").returned(export)
             }
+            // A name is trusted only from a worker of the group, which runs
+            // the same program and keeps the names its host gave out. A
+            // peer outside the group passes back what it was lent.
+            Desc::Named { .. } if !self.is_member() => Err(Failure::new(
+                FailureKind::Denied,
+                "only workers of the service name callables; pass back the callable as it \
+                 was lent",
+            )),
             Desc::Named { owner, local_id } => Ok(Handle::named(crate::callables::CallableRef {
                 owner,
                 local_id,
@@ -2540,6 +2573,16 @@ pub(crate) struct Unreached {
     /// opened, or none in time. A peer that answered and turned the link
     /// down, or a dial not tried just now, is not.
     pub(crate) unreachable: bool,
+}
+
+impl Unreached {
+    /// A failure that says nothing of whether the address can be reached.
+    fn not_now(failure: Failure) -> Self {
+        Self {
+            failure,
+            unreachable: false,
+        }
+    }
 }
 
 fn remaining_ms(driver: &Driver, deadline: Deadline) -> u64 {

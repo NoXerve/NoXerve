@@ -130,6 +130,45 @@ PLANTS |= {
     ],
 }
 
+# A hello asks one action of the receiver's own service. One that names
+# that service asks `admit`, to join its group, and every other, a
+# client's or a worker's of another service, asks `connect`. So a
+# credential that lets a peer connect never lets it join, and one to join
+# connects only where a rule grants `connect` (docs/protocol.md, section
+# 14.8). The first plant asks every hello `admit`, the second asks a
+# worker of the group `connect`.
+PLANTS |= {
+    "client-asked-admit": [
+        (
+            RUNTIME + "joining/gate.rs",
+            "let joins = hello.service.as_deref() == Some(self.service);",
+            f"let joins = hello.service.as_deref() == Some(self.service) || {on('client-asked-admit')};",
+        )
+    ],
+    "worker-asked-connect": [
+        (
+            RUNTIME + "joining/gate.rs",
+            "let ask: fn(&str) -> Request = if joins {",
+            f"let ask: fn(&str) -> Request = if joins && !{on('worker-asked-connect')} {{",
+        )
+    ],
+}
+
+# A grant holds its action to its own targets, so that a worker that may
+# join its own group and connect to other services joins none of theirs
+# (docs/protocol.md, section 14.3). The plant checks grants as the product
+# of their actions and targets.
+PLANTS |= {
+    "restrictions-checked-as-product": [
+        (
+            CREDENTIAL + "credential.rs",
+            "let targets: Vec<&Target> = grant.targets.iter().collect();",
+            f"let targets: Vec<&Target> = if {on('restrictions-checked-as-product')} "
+            "{ grants.iter().flat_map(|g| &g.targets).collect() } else { grant.targets.iter().collect() };",
+        )
+    ],
+}
+
 CHECKS = {
     "floor-ignored": FAILS + "-p noxerve-credential --test floors "
     "a_credential_below_its_subjects_floor_is_revoked -- --exact",
@@ -149,4 +188,10 @@ CHECKS = {
     "a_string_that_prints_as_more_is_malformed -- --exact",
     "request-facts": FAILS + "-p noxerve-credential --test revoked "
     "only_the_checker_states_a_request_fact -- --exact",
+    "client-asked-admit": FAILS + "-p noxerve-runtime --lib "
+    "mesh::admitted::tests::an_admit_credential_connects_only_where_the_policy_grants_connect -- --exact",
+    "worker-asked-connect": FAILS + "-p noxerve-runtime --lib "
+    "mesh::admitted::tests::a_client_credential_cannot_join_as_a_worker -- --exact",
+    "restrictions-checked-as-product": FAILS + "-p noxerve-credential --test credentials "
+    "a_grant_holds_its_action_to_its_own_targets -- --exact",
 }

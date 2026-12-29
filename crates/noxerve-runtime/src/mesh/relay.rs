@@ -624,6 +624,8 @@ impl Mesh {
     /// after a relayed one replaces it by the pool's usual rule. Dials to
     /// one address and relayed opens to one member are each shared by
     /// every caller meanwhile, so there is at most one of each per member.
+    /// A dial under way ends once membership declares the worker dead or
+    /// gone, and the call fails then.
     pub(crate) async fn member_link(self: &Arc<Self>, id: WorkerId) -> Result<Arc<Link>, Failure> {
         if let Some(link) = self.pool.lock().expect("pool lock").open(id) {
             return Ok(link);
@@ -979,7 +981,7 @@ impl Mesh {
             })
             .flatten();
         let addr = addr.ok_or_else(|| not_now(not_in_view(id)))?;
-        let link = self.reach(&addr).await?;
+        let link = self.reach(&addr, Some(id)).await?;
         if link.worker != id {
             return Err(not_now(Failure::new(
                 FailureKind::Unavailable,

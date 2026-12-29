@@ -139,3 +139,70 @@ async fn sends_outside_any_call_leave_no_count_behind() {
     state.set_outside(tasks::Context::default());
     assert_eq!(state.groups.lock().unwrap().outside_attempts(), 0);
 }
+
+#[tokio::test]
+async fn own_callables_are_handed_back_to_a_component_of_level_one() {
+    if crate::testdata::skip() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut w = hello(dir.path()).await;
+    let state = w.store.data_mut();
+    let empty = || WitPayload {
+        data: noxerve_datatype::Payload::<()>::encode(&Value::Null, vec![])
+            .unwrap()
+            .data,
+        callables: vec![],
+    };
+
+    // A component of level 2 invokes its own callables through
+    // `call.invoke`, and level 1's import refuses it one of its own.
+    let own = types::HostCallable::new(state, 5).await.unwrap();
+    let answer = types::HostCallable::call(state, own, empty())
+        .await
+        .unwrap();
+    assert!(
+        matches!(&answer, Err(WitError::Invalid(m))
+            if m.starts_with(crate::host::guest::OWN_AT_LEVEL_TWO) && m.contains("call.invoke")),
+        "{answer:?}"
+    );
+
+    // A component of level 1 calls a handle to its own callable 5 through
+    // that import, which holds the store. The host cannot enter the worker
+    // again, so it tells the component to run it.
+    state.set_level_two(false);
+    let own = types::HostCallable::new(state, 5).await.unwrap();
+    let answer = types::HostCallable::call(state, own, empty())
+        .await
+        .unwrap();
+    assert!(
+        matches!(&answer, Err(WitError::Invalid(m)) if *m == format!("{OWN_CALLABLE}5")),
+        "{answer:?}"
+    );
+
+    // With callables in the arguments, it refuses: they went to the
+    // host with the call.
+    let own = types::HostCallable::new(state, 5).await.unwrap();
+    let arg = types::HostCallable::new(state, 6).await.unwrap();
+    let mut args = empty();
+    args.callables.push(arg);
+    let answer = types::HostCallable::call(state, own, args).await.unwrap();
+    let Err(WitError::Invalid(message)) = answer else {
+        panic!("refusal expected: {answer:?}");
+    };
+    assert!(!message.starts_with(OWN_CALLABLE), "{message}");
+
+    // Another worker's callable, named as in state: its owner is not
+    // in the view.
+    let theirs = state
+        .table
+        .push(Handle::named(CallableRef {
+            owner: 8,
+            local_id: 5,
+        }))
+        .unwrap();
+    let answer = types::HostCallable::call(state, theirs, empty())
+        .await
+        .unwrap();
+    assert!(matches!(answer, Err(WitError::Unavailable(_))));
+}

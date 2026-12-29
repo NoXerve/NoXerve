@@ -36,6 +36,8 @@ fn checker(epoch: u64) -> Checker {
             Rule::subject("alice", Action::Manage, t("org.x.kv")),
             Rule::subject("bob", Action::Call, t("*")),
             Rule::group("workers", Action::Admit, t("*")),
+            Rule::group("workers", Action::Connect, t("*")),
+            Rule::group("staff", Action::Connect, t("org.x.kv")),
         ]),
     )
 }
@@ -44,15 +46,16 @@ fuzz_target!(|data: &[u8]| {
     let Some((&which, credential)) = data.split_first() else {
         return;
     };
-    let request = match which % 6 {
+    let request = match which % 7 {
         0 => Request::call("org.x.kv", "store.get", CallHint::ReadOnly),
         1 => Request::call("org.x.kv", "store.put", CallHint::Idempotent),
         2 => Request::manage("org.x.kv"),
         3 => Request::grant("org.x.kv", Some("store.get")),
         4 => Request::admit("org.x.kv").with_peer([which; 32]),
+        5 => Request::connect("org.x.kv").with_peer([which; 32]),
         _ => Request::call("org.y.files", "files.delete", CallHint::Destructive),
     };
-    let epoch = EPOCH + u64::from(which / 6) % 4;
+    let epoch = EPOCH + u64::from(which / 7) % 4;
     let checker = checker(epoch);
     let checked = checker.check(credential, &request);
     // Verifying once and authorizing per request is the same check.

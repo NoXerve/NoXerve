@@ -104,26 +104,25 @@ A service scales by its workers: each stack in the graph is several workers of o
 
 Each node is a machine. From top to bottom it holds the services' workers, each a service over its own NoXerve and WebAssembly VM, and the operating system with the files they share; the thin host that gives them links, files and clock is mechanism, and the picture leaves it out. Every worker on the node links the same compiled NoXerve, and none shares memory or state with another, so a fault in one component stops that worker only. Workers of a service talk to each other directly, through NoXerve, over QUIC with mutual TLS between nodes; the host runs QUIC and TLS as machine code, and NoXerve decides which peers to accept. A worker keeps its link to each worker it has talked to while both stay in the view, so in a long-running group every worker tends to hold a link to every other.
 
-A service is plain code against its own API. This one stores notes in a replicated map that its manifest declares, and the laws of `put` and `get` are in the manifest too:
+A service is plain code against its own API. This one stores notes in a replicated map that its manifest declares. Each function's receiver is its law, `&self` if it reads and `&mut self` if it changes something, so NoXerve knows which calls it may run again:
 
 ```rust
-use exports::example::notes::notes::Guest;
-use noxerve::{State, Value};
+use noxerve::Value;
 
-noxerve::service!(Notes);
-
+#[noxerve::service]
 struct Notes;
 
-impl noxerve::Service for Notes {}
-
-impl Guest for Notes {
-    fn put(key: String, text: String) -> Result<(), String> {
-        State::open("notes")?.put(&key, &Value::Text(text))?;
+#[noxerve::service]
+impl Notes {
+    /// Stores `text` under `key`.
+    pub fn put(&mut self, key: String, text: String) -> Result<(), String> {
+        self.state("notes")?.put(&key, &Value::Text(text))?;
         Ok(())
     }
 
-    fn get(key: String) -> Result<Option<String>, String> {
-        match State::open("notes")?.get(&key)? {
+    /// The text under `key`, if any.
+    pub fn get(&self, key: String) -> Result<Option<String>, String> {
+        match self.state("notes")?.get(&key)? {
             Some(Value::Text(text)) => Ok(Some(text)),
             Some(other) => Err(format!("not text: {other:?}")),
             None => Ok(None),
@@ -132,15 +131,7 @@ impl Guest for Notes {
 }
 ```
 
-A hold grants epochs, each to one worker that acts for the group under it. Each grant names a newer epoch and carries the certificate of its grant, the signed votes of a majority of the voters, which the worker sends with its effects, so that a sink refuses a former holder's and any epoch nobody granted:
-
-```rust
-let leader = noxerve::hold::Holding::open("leader", None)?;   // declared as [holds.leader]
-if let Ok(token) = leader.try_acquire() {
-    run_one_job(token.stamp(), token.certificate())?;        // a sink checks both
-    leader.release(&token)?;
-}
-```
+A hold grants epochs, each to one worker that acts for the group under it. Each grant names a newer epoch and carries the certificate of its grant, the signed votes of a majority of the voters, which the worker sends with its effects, so that a sink refuses a former holder's and any epoch nobody granted. A Rust service is to use holds through keyed objects, one live copy per key, which NoXerve keeps under a hold of its own; until objects land, the hold API is in `noxerve::interim`, which goes away then ([sdk.md](docs/sdk.md#holds)).
 
 Programs that only call services, such as command-line tools, are clients. Every client language is to load one WebAssembly client component through its own WebAssembly runtime, so that clients too share one implementation. Today Python has a client of its own, [`clients/python`](clients/python), which calls services and has a hold through NoXerve on its node, over a Unix socket:
 

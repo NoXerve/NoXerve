@@ -32,6 +32,11 @@ pub struct Invoke {
     /// As in [`Call::mark`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mark: Option<u64>,
+    /// Whether the call that invokes it reads. The owner then runs only a
+    /// callable minted in a call that reads, and refuses any other as
+    /// `invalid`, with a message that starts `read-only`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reads: bool,
 }
 
 /// The callable an [`Invoke`] names.

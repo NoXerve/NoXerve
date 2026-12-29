@@ -45,10 +45,14 @@ pub enum Input<N, I> {
     /// rests ([`Input::Closed`]); answering others doesn't count. Waiting
     /// comparisons start one at a time, in the order they were asked for, at
     /// the step that ends the exchange before. Comparisons with one worker
-    /// that wait become one, of the span of their ranges, which knows that
-    /// the copies differ if any of them did, and keeps the place of the
-    /// first. [`Output::Compared`] says when they ended. A comparison with a
-    /// worker outside the view ([`Input::Entered`]) ends at once, unfinished.
+    /// that wait become one, of their ranges, joined only where they touch,
+    /// except when a gift brings checks beyond what was lent, which knows
+    /// that the copies differ if any of them did, and keeps the place of the
+    /// first. Started knowing that the copies differ, it asks
+    /// about each of its ranges, never about the names between them, which
+    /// this copy may be asked about meanwhile; else it compares their span.
+    /// [`Output::Compared`] says when they ended. A comparison with a worker
+    /// outside the view ([`Input::Entered`]) ends at once, unfinished.
     Compare {
         /// The other worker.
         with: WorkerId,
@@ -195,9 +199,9 @@ struct Peer<N> {
     /// Its link closed, and since then no link to it opened, no message came
     /// from it, and it did not enter the view again.
     resting: bool,
-    /// The comparison that this exchange runs, if it runs one: its range,
-    /// and whether the copies were known to differ there.
-    comparing: Option<(Range<N>, bool)>,
+    /// The ranges of the comparison that this exchange runs, if it runs
+    /// one, and whether the copies were known to differ there.
+    comparing: Option<(Ranges<N>, bool)>,
 }
 
 impl<N> Default for Peer<N> {
@@ -257,9 +261,29 @@ where
     shared: VecDeque<Task<N>>,
     peers: BTreeMap<WorkerId, Peer<N>>,
     /// Comparisons that wait, in the order they were asked for: the other
-    /// copy, the range, and whether the copies are known to differ there.
-    /// One for each other copy at most.
-    later: VecDeque<(WorkerId, Range<N>, bool)>,
+    /// copy, the ranges, and whether the copies are known to differ there.
+    /// One for each other copy at most, with the ranges it was asked for.
+    /// What gifts add to them is bounded by `kept` for each other copy, in
+    /// any order of the gifts, as `lent` says.
+    later: VecDeque<(WorkerId, Ranges<N>, bool)>,
+    /// Per asker, how many ranges its next gift with checks may ask this
+    /// copy to compare apart, one for each answer by rank in the last
+    /// answer to it, as only those bring checks. An answer lends no more
+    /// than `kept`, less the ranges that wait or are compared with that
+    /// copy. Checks that a gift brings beyond what was lent, such as those
+    /// of a gift that a second link to that copy brought late, or one sent
+    /// before that copy left the view and came back, are not read, so they
+    /// cost no more than what was lent, and one range that covers them
+    /// waits, not known to differ. All that waits for that copy becomes one
+    /// range if it and what is compared with it would be more than `kept`.
+    /// So the ranges that wait or are compared with one copy are at most
+    /// `kept` beyond what the program asks to compare, in any order, or one
+    /// covering range more while `kept` of them are compared, and those
+    /// lent stay apart until such checks come. Once they are that many,
+    /// this copy answers that copy with items, which bring no check, until
+    /// a comparison with it ends. A gift that comes while its giver is
+    /// outside the view is dropped, as nothing is compared with it.
+    lent: BTreeMap<WorkerId, usize>,
     /// Per asker, ranges to answer once this copy covers them.
     kept: BTreeMap<WorkerId, Ranges<N>>,
     waits: BTreeMap<u64, Range<N>>,
@@ -294,6 +318,7 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
             shared: VecDeque::new(),
             peers: BTreeMap::new(),
             later: VecDeque::new(),
+            lent: BTreeMap::new(),
             kept: BTreeMap::new(),
             waits: BTreeMap::new(),
             degraded: false,
@@ -455,19 +480,33 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
         }
     }
 
-    /// Lets a comparison with `with` wait, or joins it to the one that
-    /// waits for that copy.
-    fn wait(&mut self, with: WorkerId, range: Range<N>, differs: bool) {
+    /// Lets a comparison with `with` wait, or joins its ranges to those of
+    /// the one that waits for that copy, where they touch and nowhere else.
+    fn wait(&mut self, with: WorkerId, ranges: Ranges<N>, differs: bool) {
         if let Some((_, waits, known)) = self.later.iter_mut().find(|(w, ..)| *w == with) {
-            let mut both = Ranges::none();
-            both.insert(waits.clone());
-            both.insert(range);
-            if let Some(span) = both.span() {
-                *waits = span;
+            for range in ranges.iter() {
+                waits.insert(range.clone());
             }
             *known |= differs;
         } else {
-            self.later.push_back((with, range, differs));
+            self.later.push_back((with, ranges, differs));
+        }
+    }
+
+    /// Lets `span`, which covers checks beyond what was lent to `with`,
+    /// wait to be compared with it, not known to differ, and joins all that
+    /// waits for that copy into one range if it and what is compared with
+    /// that copy would be more than `kept`.
+    fn fold(&mut self, with: WorkerId, span: Range<N>) {
+        self.wait(with, Ranges::of(span), false);
+        let compared = self.peers.get(&with).and_then(|p| p.comparing.as_ref());
+        let compared = compared.map_or(0, |(ranges, _)| ranges.len());
+        let kept = self.limits.kept;
+        if let Some((_, waits, _)) = self.later.iter_mut().find(|(w, ..)| *w == with)
+            && waits.len() + compared > kept
+            && let Some(all) = waits.span()
+        {
+            *waits = Ranges::of(all);
         }
     }
 
@@ -483,30 +522,43 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
         self.later.iter().any(|(w, ..)| *w == with)
     }
 
+    /// How many more ranges a gift from `with` may ask this copy to
+    /// compare, which is `kept` less those that wait or are compared with
+    /// it.
+    fn credit(&self, with: WorkerId) -> usize {
+        let waiting = self.later.iter().find(|(w, ..)| *w == with);
+        let waiting = waiting.map_or(0, |(_, ranges, _)| ranges.len());
+        let compared = self.peers.get(&with).and_then(|p| p.comparing.as_ref());
+        let compared = compared.map_or(0, |(ranges, _)| ranges.len());
+        self.limits.kept.saturating_sub(waiting + compared)
+    }
+
     /// Starts the first comparison that waits, while this copy asks
     /// nothing: one at a time.
     fn start_later(&mut self, out: &mut Vec<Output<N, I>>) {
         if !self.is_idle() {
             return;
         }
-        let free = |(w, ..): &(WorkerId, Range<N>, bool)| !self.peers.contains_key(w);
+        let free = |(w, ..): &(WorkerId, Ranges<N>, bool)| !self.peers.contains_key(w);
         let Some(at) = self.later.iter().position(free) else {
             return;
         };
-        let Some((with, range, differs)) = self.later.remove(at) else {
+        let Some((with, ranges, differs)) = self.later.remove(at) else {
             return;
         };
         let peer = self.peers.entry(with).or_default();
-        peer.comparing = Some((range.clone(), differs));
-        if differs {
-            peer.tasks.push_back(Task::new(range, None));
-            self.ask_all(out);
-        } else {
+        let span = ranges.span().filter(|_| !differs);
+        peer.comparing = Some((ranges.clone(), differs));
+        if let Some(range) = span {
             // The other copy always answers: until then, this one asks.
             peer.open = vec![(Task::new(range.clone(), None), false)];
             let digest = self.content.digest(&range);
             let unsure = self.unsure(with, &range);
             out.push(Output::Send(with, Message::Compare(range, digest, unsure)));
+        } else {
+            let tasks = ranges.iter().map(|r| Task::new(r.clone(), None));
+            peer.tasks.extend(tasks);
+            self.ask_all(out);
         }
     }
 
@@ -547,7 +599,9 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
             Message::Compare(range, digest, unsure) => {
                 if self.content.digest(&range) == digest {
                     // It always answers, so that the other copy knows when
-                    // the comparison ended.
+                    // the comparison ended. It answers nothing by rank, so
+                    // it lends nothing.
+                    self.lent.remove(&from);
                     let covers = self.covers(&range);
                     let mut replies = vec![Reply {
                         range: range.clone(),
@@ -584,7 +638,7 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
                     out.push(Output::Send(from, Message::Answer(replies)));
                 } else {
                     let claim = Claim::Digest(digest);
-                    let replies = self.replies(vec![(range, Some(&claim))], Vec::new());
+                    let replies = self.answer_to(from, vec![(range, Some(&claim))], Vec::new());
                     out.push(Output::Send(from, Message::Answer(replies)));
                 }
             }
@@ -600,24 +654,37 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
                 }
             }
             Message::Answer(replies) => self.take_answer(from, replies, changed, out),
-            Message::Give(items, rest, checks) => {
+            Message::Give(items, checks) => {
                 self.take(items, changed);
                 // A range whose items are not what the sender holds, now
                 // that this copy took them, holds items of equal rank that
-                // differ; and where the sender holds more, it is to be
-                // asked. Both are comparisons that wait, as others do.
-                // Not with a worker outside the view, which can't be compared
-                // with.
+                // differ, and is compared in a comparison that waits, as
+                // others do. Not with a worker outside the view, which
+                // can't be compared with. Those it lent wait apart. The rest
+                // it does not read, so a copy that sends more only slows
+                // itself, and one range that covers them waits. A gift
+                // without checks, such as one for an answer it kept, takes
+                // nothing that was lent.
+                let lent = if checks.is_empty() {
+                    0
+                } else {
+                    self.lent.remove(&from).unwrap_or(0)
+                };
                 if !self.view.contains(&from) {
                     return;
                 }
-                for (range, theirs) in checks {
+                let mut checks = checks.into_iter();
+                for (range, theirs) in checks.by_ref().take(lent) {
                     if self.check_range(&range, &BTreeSet::new()) != theirs {
-                        self.wait(from, range, true);
+                        self.wait(from, Ranges::of(range), true);
                     }
                 }
-                if let Some(rest) = rest {
-                    self.wait(from, rest, true);
+                let mut beyond = Ranges::none();
+                for (range, _) in checks {
+                    beyond.insert(range);
+                }
+                if let Some(span) = beyond.span() {
+                    self.fold(from, span);
                 }
             }
         }
@@ -705,7 +772,7 @@ impl<N: Name, I: Item<N>> Machine for Reconciler<N, I> {
                 differs,
             } => {
                 if self.view.contains(&with) {
-                    self.wait(with, range, differs);
+                    self.wait(with, Ranges::of(range), differs);
                 } else {
                     out.push(Output::Compared {
                         with,

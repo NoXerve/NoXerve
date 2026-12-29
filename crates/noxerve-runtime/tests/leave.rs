@@ -1,15 +1,24 @@
 //! A worker that leaves: what a program can still do through a handle it
-//! kept, and who holds the state the worker had.
+//! kept, and who holds the state the worker had. Once it left, nothing of
+//! it listens on its addresses.
 
 // The tests act as programs do: they wait on the clock.
 #![allow(clippy::disallowed_methods)]
 
+use std::net::UdpSocket;
 use std::time::Duration;
 
-use noxerve_runtime::{FailureKind, Functions, Handover, Reply, Value, Worker, WorkerBuilder};
+use noxerve_runtime::net::{Link, LinkAddr, QuicLink};
+use noxerve_runtime::{
+    FailureKind, Functions, Handover, PeerKey, Reply, Value, Worker, WorkerBuilder,
+};
 use tokio::io::AsyncReadExt;
+use tokio::time::timeout;
 
 const SERVICE: &str = "org.example.leave";
+
+/// Far longer than anything here takes, for a wait that must end.
+const LONG: Duration = Duration::from_secs(60);
 
 fn builder() -> WorkerBuilder {
     Worker::builder(SERVICE)
@@ -297,4 +306,77 @@ async fn wait_for(
             Err(RecvError::Closed) => panic!("the worker stopped while the test waited"),
         }
     }
+}
+
+/// The port of the member address of `worker`, which listens on QUIC.
+fn port_of(worker: &Worker) -> u16 {
+    let at = worker.addrs()[0].parse::<LinkAddr>();
+    let Ok(LinkAddr::Quic { port, .. }) = at else {
+        panic!("not a QUIC address");
+    };
+    port
+}
+
+/// Once its shutdown returns, a worker's address is free, also when
+/// another worker linked to it there and the program kept a handle of it,
+/// and the worker starts again on it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_that_left_frees_its_address() {
+    let a = builder().start().await.unwrap();
+    let b = builder().join(a.addrs()[0].clone()).start().await.unwrap();
+    b.view_complete().await;
+    let (port, kept) = (port_of(&a), a.clone());
+    timeout(LONG, a.shutdown())
+        .await
+        .expect("the shutdown ends");
+    // Bound here, the port stays this test's until the worker takes it.
+    let socket = UdpSocket::bind(("127.0.0.1", port)).expect("the address is free");
+    let again = builder().listen_socket(socket).join(b.addrs()[0].clone());
+    let again = timeout(LONG, again.start()).await.expect("the start ends");
+    let again = again.unwrap();
+    again.view_complete().await;
+    assert_eq!(port_of(&again), port);
+    for w in [again, b] {
+        w.shutdown().await;
+    }
+    drop(kept);
+}
+
+/// A dial to a worker that left fails, since nothing of the worker takes
+/// it. On QUIC nobody answers it, so it ends at the dialer's handshake
+/// deadline. A guard, since a worker that dropped its listeners passed it
+/// too, once the dial's deadline came.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dial_to_a_worker_that_left_fails() {
+    let a = builder().start().await.unwrap();
+    let b = builder().join(a.addrs()[0].clone()).start().await.unwrap();
+    b.view_complete().await;
+    let at: LinkAddr = a.addrs()[0].parse().unwrap();
+    a.shutdown().await;
+    let dialer = QuicLink::new(&PeerKey::generate().unwrap()).unwrap();
+    let dialed = timeout(LONG, dialer.connect(&at, None)).await;
+    let dialed = dialed.expect("the dial ends");
+    assert!(dialed.is_err(), "the worker that left took a link");
+    b.shutdown().await;
+}
+
+/// The same on a Unix socket, where the dial fails at once. The socket
+/// file is gone, and a listener takes the path again. A guard, since a
+/// dropped listener removed its file too.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_that_left_frees_its_unix_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("w.sock");
+    let w = builder().listen(format!("unix://{}", path.display()));
+    let w = w.start().await.unwrap();
+    w.shutdown().await;
+    let key = std::sync::Arc::new(PeerKey::generate().unwrap());
+    let dialer = noxerve_runtime::net::UnixLink::new(key);
+    let dialed = timeout(LONG, dialer.connect(&LinkAddr::unix(path.clone()), None)).await;
+    assert!(
+        dialed.expect("the dial ends").is_err(),
+        "the worker took a link"
+    );
+    std::os::unix::net::UnixListener::bind(&path).expect("the path is free");
 }

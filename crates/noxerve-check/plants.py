@@ -67,16 +67,19 @@ from plants_paths import (
     FAILS,
     FAILS_ON_SEED_1,
     CREDENTIAL,
+    DATATYPE,
     on,
     on_runtime,
 )
 import plants_admission
 import plants_answers
 import plants_credential
+import plants_datatype
 import plants_drops
 import plants_ends
 import plants_host
 import plants_lists
+import plants_reconcile
 import plants_register
 import plants_starts
 from plants_links import PLANTS as LINK_PLANTS
@@ -847,6 +850,8 @@ IN_RUNTIME = {
     "tells-a-dead-set-unheard",
 }
 
+PLANTS |= plants_reconcile.PLANTS
+CHECKS |= plants_reconcile.CHECKS
 PLANTS |= plants_register.PLANTS
 PLANTS |= plants_starts.PLANTS
 PLANTS |= plants_admission.PLANTS
@@ -862,6 +867,8 @@ PLANTS |= plants_lists.PLANTS
 CHECKS |= plants_lists.CHECKS
 PLANTS |= plants_credential.PLANTS
 CHECKS |= plants_credential.CHECKS
+PLANTS |= plants_datatype.PLANTS
+CHECKS |= plants_datatype.CHECKS
 TESTS |= plants_ends.TESTS
 PLANTS |= plants_drops.PLANTS
 TESTS |= plants_drops.TESTS
@@ -962,7 +969,7 @@ def main():
             if text.count(old) != 1:
                 sys.exit(f"{name}: {file} has its place {text.count(old)} times: {old!r}")
             texts[file] = text.replace(old, new)
-    roots = (REPLICATION, MEMBERSHIP, RUNTIME, PLACEMENT, CREDENTIAL, NET)
+    roots = (REPLICATION, MEMBERSHIP, RUNTIME, PLACEMENT, CREDENTIAL, NET, DATATYPE)
     for root in tuple(crate + "lib.rs" for crate in roots) + (TOOL + "main.rs",):
         texts[root] = (texts.get(root) or (ROOT / root).read_text()) + SWITCH
     for file, text in texts.items():

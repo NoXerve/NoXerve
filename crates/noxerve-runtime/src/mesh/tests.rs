@@ -336,8 +336,20 @@ pub(super) fn link_via(
     mesh: &Arc<Mesh>,
     peer: PeerId,
     hello: Hello,
-    (opened, hop): (bool, Option<relay::Hop>),
+    opening: (bool, Option<relay::Hop>),
 ) -> (Arc<Fed>, mpsc::UnboundedSender<Bytes>) {
+    let (fed, tx, _) = link_adopted(mesh, peer, hello, opening);
+    (fed, tx)
+}
+
+/// [`link_via`], and the link `mesh` adopted, which a refusal of the hello
+/// may take out of its links before the caller looks there.
+pub(super) fn link_adopted(
+    mesh: &Arc<Mesh>,
+    peer: PeerId,
+    hello: Hello,
+    (opened, hop): (bool, Option<relay::Hop>),
+) -> (Arc<Fed>, mpsc::UnboundedSender<Bytes>, Arc<Link>) {
     let (tx, rx) = mpsc::unbounded_channel();
     let fed = Arc::new(Fed {
         peer,
@@ -370,10 +382,10 @@ pub(super) fn link_via(
             self.0.export(label)
         }
     }
-    mesh.adopt_with(Box::new(Shared(fed.clone())), opened, hop);
+    let link = mesh.adopt_with(Box::new(Shared(fed.clone())), opened, hop);
     tx.send(wire::encode(&Frame::Hello(hello)).unwrap())
         .unwrap();
-    (fed, tx)
+    (fed, tx, link)
 }
 
 /// A worker that restarts under its key is admitted at once, and the
@@ -513,6 +525,7 @@ async fn a_call_whose_root_does_not_fit_its_sender_is_refused() {
             request: request.then(|| vec![1; 16]),
             root,
             mark,
+            reads: false,
         })
     };
     let refused = |fed: &Arc<Fed>, id| {
@@ -571,9 +584,100 @@ async fn a_call_whose_root_does_not_fit_its_sender_is_refused() {
     mesh.leave().await;
 }
 
-/// A link opened before the worker listens said hello as a client's:
-/// neither end takes it for one between members, and no call to a
-/// member goes over it once the worker listens.
+/// A callable's id carries the law it was minted with, and only workers
+/// of the group, which run the same program, name a callable by its id. A
+/// peer outside the group that names one, its law bit cleared or not, is
+/// refused before anything runs, and is lent what it may hold instead.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_outside_the_group_names_no_callable() {
+    let (mesh, mut jobs) = alone(Arc::new(PeerKey::generate().unwrap()));
+    mesh.set_functions(vec!["n.f".into()], vec![], vec![]);
+    mesh.set_access(Access::new([], vec![noxerve_pkg::Who::Anyone]));
+    let listener = crate::serve::listen(
+        Arc::new(PeerKey::generate().unwrap()),
+        &"quic://127.0.0.1:0".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let at = listener.local_addr().to_string();
+    mesh.start(vec![listener], at, (vec![], None), None, Default::default());
+    let minted_reading = (1 << 63) | 1;
+    let cleared = 1;
+    let named = |local_id| Desc::Named {
+        owner: mesh.me(),
+        local_id,
+    };
+    let call = |id, local_id| {
+        Frame::Call(Call {
+            id,
+            function: "n.f".into(),
+            args: vec![],
+            callables: vec![named(local_id)],
+            key: None,
+            deadline_ms: 10_000,
+            idempotent: false,
+            any: false,
+            credential: None,
+            credential_ref: None,
+            caller_peer: None,
+            request: None,
+            root: None,
+            mark: None,
+        })
+    };
+    let invoke = |id, local_id| {
+        Frame::Invoke(Invoke {
+            id,
+            target: Target::Named(local_id),
+            args: Value::Null,
+            callables: vec![],
+            deadline_ms: 10_000,
+            request: None,
+            root: None,
+            mark: None,
+            reads: true,
+        })
+    };
+    let (client, tx) = link_of_client(&mesh);
+    let frames = [
+        call(1, minted_reading),
+        call(2, cleared),
+        invoke(3, minted_reading),
+        invoke(4, cleared),
+    ];
+    for frame in &frames {
+        tx.send(wire::encode(frame).unwrap()).unwrap();
+    }
+    let denied = |id| {
+        let sent = client.sent.lock().unwrap();
+        sent.iter().any(|f| {
+            matches!(f, Frame::Reply(r) if r.id == id
+                && matches!(&r.result, Err(f) if f.kind == FailureKind::Denied))
+        })
+    };
+    until("each is denied", || (1..=4).all(&denied)).await;
+    while let Ok(job) = jobs.try_recv() {
+        let ran = matches!(job, Job::Call { .. } | Job::Invoke { .. });
+        assert!(!ran, "a refused call ran");
+    }
+
+    // A handle by name goes to that peer lent, not named.
+    let link = (mesh.links.lock().unwrap().values())
+        .find(|l| !l.is_member())
+        .cloned()
+        .unwrap();
+    let name = crate::callables::CallableRef {
+        owner: mesh.me(),
+        local_id: minted_reading,
+    };
+    let descs = link.export_all(vec![Handle::named(name)]);
+    assert!(matches!(descs[..], [Desc::Lent { local_id, .. }] if local_id == minted_reading));
+    mesh.leave().await;
+}
+
+/// A link opened before the worker listens said hello without an
+/// address, so neither end takes it for one between members, and no call
+/// to a member goes over it once the worker listens.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_link_opened_before_the_worker_listens_is_a_clients() {
     let start = async |mesh: &Arc<Mesh>| {
@@ -760,6 +864,7 @@ async fn two_workers_route_calls_lend_callables_and_replicate_state() {
             None,
             deadline,
             pedigree,
+            false,
         )
         .await;
     assert!(

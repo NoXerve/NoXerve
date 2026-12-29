@@ -3,7 +3,8 @@
 //! and items of equal rank that differ are sent all the same, on each path
 //! where ranks are compared: an answer by rank to ranks, to names, or to a
 //! digest, alone or beside items that differ in rank, whether the copies
-//! are known to differ or not.
+//! are known to differ or not. And the checks that a gift after an answer by
+//! rank carries, which the other copy compares apart where they differ.
 mod reconcile_net;
 
 use std::collections::VecDeque;
@@ -11,7 +12,7 @@ use std::collections::VecDeque;
 use noxerve_machine::Machine;
 use noxerve_placement::WorkerId;
 use noxerve_replication::reconcile::{
-    Cover, Input, Item, Limits, Message, Output, Range, Reconciler,
+    Ask, Body, Claim, Cover, Digest, Input, Item, Limits, Message, Output, Range, Reconciler, Reply,
 };
 use proptest::prelude::*;
 use reconcile_net::{Copy, Write};
@@ -398,4 +399,455 @@ proptest! {
             prop_assert_eq!(a.content().get(n), Some(item));
         }
     }
+}
+
+/// Checks that differ are compared apart. X asks Y about three ranges, and
+/// Y, written to meanwhile, answers the first and the last by rank and cuts
+/// the middle into parts. X gives in the first and the last, checks both,
+/// and asks about the middle's parts. Both checks differ at Y, written to
+/// in each range again, so Y compares both ranges with X, each on its own.
+/// Their span would hold the middle, which X still asks about, and the two
+/// exchanges could bring an item twice.
+#[test]
+fn checks_that_differ_are_compared_apart() {
+    let limits = Limits {
+        parts: 3,
+        eager: 0,
+        piece: 1000,
+        sources: 2,
+        kept: 4,
+    };
+    let (mut x, mut y) = (Copy::founded(limits), Copy::founded(limits));
+    step(&mut x, Input::Entered(1));
+    step(&mut y, Input::Entered(0));
+    for n in [10, 20, 30] {
+        step(&mut x, Input::Join(n, w(1)));
+        step(&mut y, Input::Join(n, w(0)));
+    }
+    let compare = Input::Compare {
+        with: 1,
+        range: Range::all(),
+        differs: true,
+    };
+    let one = |sent: Vec<Message<u64, Write>>| {
+        let [m] = sent.try_into().expect("one message");
+        m
+    };
+    let question = one(sends(&step(&mut x, compare), 1));
+    let parts = one(sends(&step(&mut y, Input::Received(0, question)), 0));
+    let question = one(sends(&step(&mut x, Input::Received(1, parts)), 1));
+    let Message::Question(asks) = &question else {
+        panic!("{question:?}");
+    };
+    assert_eq!(asks.len(), 3, "{asks:?}");
+    // The middle range, [20, 30), is written to before Y answers.
+    let middle = Range::new(Some(20), Some(30));
+    step(&mut y, Input::Join(25, w(0)));
+    let answer = one(sends(&step(&mut y, Input::Received(0, question)), 0));
+    // The first and the last are written to before X's gift comes.
+    step(&mut y, Input::Join(5, w(0)));
+    step(&mut y, Input::Join(35, w(0)));
+    let sent = sends(&step(&mut x, Input::Received(1, answer)), 1);
+    let [give @ Message::Give(_, checks), Message::Question(parts)] = sent.as_slice() else {
+        panic!("{sent:?}");
+    };
+    assert_eq!(checks.len(), 2, "{checks:?}");
+    assert!(parts.iter().all(|a| middle.covers(&a.range)), "{parts:?}");
+    let out = step(&mut y, Input::Received(0, give.clone()));
+    let asked: Vec<Range<u64>> = sends(&out, 0)
+        .into_iter()
+        .flat_map(|m| match m {
+            Message::Question(asks) => asks,
+            _ => Vec::new(),
+        })
+        .map(|a| a.range)
+        .collect();
+    assert_eq!(asked.len(), 2, "each check apart: {asked:?}");
+    for r in &asked {
+        assert!(r.meet(&middle).is_empty(), "{r:?} holds names X asks about");
+    }
+    // Then they end with the same.
+    let pending = vec![Output::Send(1, Message::Question(parts.clone()))];
+    settle(&mut [&mut x, &mut y], 0, pending);
+    settle(&mut [&mut x, &mut y], 1, out);
+    assert_eq!(
+        x.content().digest(&Range::all()),
+        y.content().digest(&Range::all())
+    );
+}
+
+/// What waits to be compared with one copy is bounded by `kept`, and held
+/// back beyond it, not joined, as the gifts come in order. Y asks Z,
+/// which answers only at the end, so what Y is to compare meanwhile waits.
+/// X asks Y about five ranges, two more than Y's `kept` of 2 lends. Y
+/// answers two by rank, the most it lends, cuts the one it was written to
+/// in into parts, and answers the last two with its items, which bring no
+/// check. X's gift checks those two ranges, which differ at Y, written to
+/// again, and wait apart. Now Y lends nothing, so X's question about the
+/// parts hears no answer by rank. Once Z answers, Y compares the two
+/// ranges with X, each apart, and both end with the same.
+#[test]
+fn a_copy_that_names_more_ranges_than_the_limit_is_held_back() {
+    let limits = Limits {
+        parts: 5,
+        eager: 0,
+        piece: 1000,
+        sources: 2,
+        kept: 2,
+    };
+    let (mut x, mut y, mut z) = (
+        Copy::founded(limits),
+        Copy::founded(limits),
+        Copy::founded(limits),
+    );
+    for (copy, others) in [(&mut x, [1, 2]), (&mut y, [0, 2]), (&mut z, [0, 1])] {
+        for other in others {
+            step(copy, Input::Entered(other));
+        }
+    }
+    for n in [10, 20, 30, 40, 50] {
+        step(&mut x, Input::Join(n, w(1)));
+        step(&mut y, Input::Join(n, w(0)));
+    }
+    let one = |sent: Vec<Message<u64, Write>>| {
+        let [m] = sent.try_into().expect("one message");
+        m
+    };
+    let compare = |with| Input::Compare {
+        with,
+        range: Range::all(),
+        differs: true,
+    };
+    let to_z = one(sends(&step(&mut y, compare(2)), 2));
+    let question = one(sends(&step(&mut x, compare(1)), 1));
+    let parts = one(sends(&step(&mut y, Input::Received(0, question)), 0));
+    let question = one(sends(&step(&mut x, Input::Received(1, parts)), 1));
+    let Message::Question(asks) = &question else {
+        panic!("{question:?}");
+    };
+    assert_eq!(asks.len(), 5, "{asks:?}");
+    let middle = Range::new(Some(20), Some(30));
+    step(&mut y, Input::Join(25, w(0)));
+    let answer = one(sends(&step(&mut y, Input::Received(0, question)), 0));
+    let by_rank = |m: &Message<u64, Write>| match m {
+        Message::Answer(replies) => replies
+            .iter()
+            .filter(|r| matches!(r.body, Body::Ranks(_)))
+            .map(|r| r.range.clone())
+            .collect(),
+        _ => Vec::new(),
+    };
+    let ranked: Vec<Range<u64>> = by_rank(&answer);
+    let apart = vec![Range::new(None, Some(20)), Range::new(Some(30), Some(40))];
+    assert_eq!(ranked, apart, "held back: {answer:?}");
+    step(&mut y, Input::Join(5, w(0)));
+    step(&mut y, Input::Join(35, w(0)));
+    let sent = sends(&step(&mut x, Input::Received(1, answer)), 1);
+    let [give @ Message::Give(_, checks), Message::Question(asks)] = sent.as_slice() else {
+        panic!("{sent:?}");
+    };
+    let checked: Vec<Range<u64>> = checks.iter().map(|(r, _)| r.clone()).collect();
+    assert_eq!(checked, apart, "{checks:?}");
+    assert!(asks.iter().all(|a| middle.covers(&a.range)), "{asks:?}");
+    let question = Message::Question(asks.clone());
+    assert_eq!(
+        sends(&step(&mut y, Input::Received(0, give.clone())), 0),
+        []
+    );
+    // Two ranges wait for X, so Y lends it nothing more.
+    let answer = one(sends(&step(&mut y, Input::Received(0, question)), 0));
+    assert_eq!(by_rank(&answer), [], "lent beyond the limit: {answer:?}");
+    let out = step(&mut x, Input::Received(1, answer));
+    settle(&mut [&mut x, &mut y, &mut z], 0, out);
+    // Once Z answers, Y compares the two ranges with X, apart.
+    let answer = one(sends(&step(&mut z, Input::Received(1, to_z)), 1));
+    let out = step(&mut y, Input::Received(2, answer));
+    let asked = asked_of(&out, 0);
+    assert_eq!(asked, apart, "joined: {asked:?}");
+    settle(&mut [&mut x, &mut y, &mut z], 1, out);
+    assert!(x.is_idle() && y.is_idle());
+    assert_eq!(
+        x.content().digest(&Range::all()),
+        y.content().digest(&Range::all())
+    );
+}
+
+/// The ranges that a copy asks `of` about in `out`.
+fn asked_of(out: &[Output<u64, Write>], of: WorkerId) -> Vec<Range<u64>> {
+    sends(out, of)
+        .into_iter()
+        .flat_map(|m| match m {
+            Message::Question(asks) => asks,
+            _ => Vec::new(),
+        })
+        .map(|a| a.range)
+        .collect()
+}
+
+/// A question about `ranges` from a copy that holds `holds`, which claims
+/// its digest of each.
+fn question(holds: &Copy, ranges: &[Range<u64>]) -> Message<u64, Write> {
+    let asks = ranges.iter().map(|r| Ask {
+        range: r.clone(),
+        claim: Claim::Digest(holds.content().digest(r)),
+        cover: false,
+    });
+    Message::Question(asks.collect())
+}
+
+/// A gift that checks `ranges` as `holds` holds them.
+fn checks(holds: &Copy, ranges: &[Range<u64>]) -> Message<u64, Write> {
+    let checks = ranges
+        .iter()
+        .map(|r| (r.clone(), holds.content().digest(r)));
+    Message::Give(Vec::new(), checks.collect())
+}
+
+/// Whether `sent` is one answer, with a reply by rank to each range asked.
+fn by_rank_alone(sent: &[Message<u64, Write>], asked: usize) -> bool {
+    let [Message::Answer(replies)] = sent else {
+        return false;
+    };
+    replies.len() == asked && replies.iter().all(|r| matches!(r.body, Body::Ranks(_)))
+}
+
+/// A holds 12@0 and 32@0. B is to hold 10@1 and 30@1.
+fn twelve_and_thirty_two(limits: Limits) -> Copy {
+    let mut a = Copy::founded(limits);
+    step(&mut a, Input::Join(12, w(0)));
+    step(&mut a, Input::Join(32, w(0)));
+    a
+}
+
+fn low() -> Range<u64> {
+    Range::new(Some(10), Some(20))
+}
+
+fn high() -> Range<u64> {
+    Range::new(Some(30), Some(40))
+}
+
+/// A gift without checks takes nothing that was lent. A asks B, which
+/// joins, about [0, 10) before B covers it, so B keeps the question. B then
+/// covers all, answers the kept question with its items, and answers A's
+/// next question, about [10, 20) and [30, 40), by rank. A's gift for the
+/// kept answer comes first and carries no check. The gift for the answers
+/// by rank checks both ranges, which differ at B, written to meanwhile, so
+/// B compares them with A, each apart, as both were lent.
+#[test]
+fn a_gift_for_a_kept_answer_takes_nothing_lent() {
+    let (a, c) = (0, 2);
+    let mut b = Copy::joining(limits());
+    for other in [a, c] {
+        step(&mut b, Input::Entered(other));
+    }
+    step(&mut b, Input::CatchUp(vec![c]));
+    let q0 = Message::Question(vec![Ask {
+        range: Range::new(Some(0), Some(10)),
+        claim: Claim::Digest(Digest::default()),
+        cover: true,
+    }]);
+    let sent = sends(&step(&mut b, Input::Received(a, q0)), a);
+    let [Message::Answer(replies)] = sent.as_slice() else {
+        panic!("{sent:?}");
+    };
+    assert!(replies.iter().all(|r| r.body == Body::Later), "{replies:?}");
+    // Its source answers. B covers all, and answers the kept question.
+    let whole = Message::Answer(vec![Reply {
+        range: Range::all(),
+        body: Body::Lacks(vec![(5, w(1)), (10, w(1)), (30, w(1))]),
+        covers: Cover::Yes,
+    }]);
+    let sent = sends(&step(&mut b, Input::Received(c, whole)), a);
+    assert!(b.is_whole());
+    assert_eq!(sent.len(), 1, "the kept answer: {sent:?}");
+    let mine = twelve_and_thirty_two(limits());
+    let both = [low(), high()];
+    let sent = sends(&step(&mut b, Input::Received(a, question(&mine, &both))), a);
+    assert!(by_rank_alone(&sent, 2), "{sent:?}");
+    // The gift for the kept answer, then writes, then the gift for the
+    // answers by rank.
+    let kept_gift = Message::Give(vec![(3, w(0))], Vec::new());
+    assert_eq!(sends(&step(&mut b, Input::Received(a, kept_gift)), a), []);
+    step(&mut b, Input::Join(17, w(0)));
+    step(&mut b, Input::Join(37, w(0)));
+    let out = step(&mut b, Input::Received(a, checks(&mine, &both)));
+    assert_eq!(asked_of(&out, a), both, "the checks were lent");
+}
+
+/// Y answers two questions of X by rank, one about [10, 20) and then one
+/// about [30, 40), while it asks Z. The gift for the second comes first,
+/// as a second link between them may bring it, and takes what the second
+/// answer lent. The gift for the first then finds nothing lent, and its
+/// check waits as a range that covers it. Once Z answers, Y compares both
+/// ranges with X, and they end with the same there.
+#[test]
+fn gifts_that_come_in_another_order_are_compared() {
+    let (mut x, mut y, mut z) = (
+        twelve_and_thirty_two(limits()),
+        Copy::founded(limits()),
+        Copy::founded(limits()),
+    );
+    for (copy, others) in [(&mut x, [1, 2]), (&mut y, [0, 2]), (&mut z, [0, 1])] {
+        for other in others {
+            step(copy, Input::Entered(other));
+        }
+    }
+    step(&mut y, Input::Join(10, w(1)));
+    step(&mut y, Input::Join(30, w(1)));
+    let compare = Input::Compare {
+        with: 2,
+        range: Range::all(),
+        differs: true,
+    };
+    let to_z = sends(&step(&mut y, compare), 2);
+    for range in [low(), high()] {
+        let sent = sends(&step(&mut y, Input::Received(0, question(&x, &[range]))), 0);
+        assert!(by_rank_alone(&sent, 1), "{sent:?}");
+    }
+    step(&mut y, Input::Join(15, w(0)));
+    step(&mut y, Input::Join(35, w(0)));
+    for range in [high(), low()] {
+        let out = step(&mut y, Input::Received(0, checks(&x, &[range])));
+        assert_eq!(asked_of(&out, 0), [], "Y asks Z first");
+    }
+    let [to_z] = to_z.try_into().expect("one question");
+    let answer = sends(&step(&mut z, Input::Received(1, to_z)), 1);
+    let [answer] = answer.try_into().expect("one answer");
+    let out = step(&mut y, Input::Received(2, answer));
+    assert_eq!(asked_of(&out, 0), [low(), high()], "both are compared");
+    settle(&mut [&mut x, &mut y, &mut z], 1, out);
+    for range in [low(), high()] {
+        assert_eq!(x.content().digest(&range), y.content().digest(&range));
+    }
+}
+
+/// The ranges that a copy asks `of` to compare in `out`, by a digest.
+fn compared_of(out: &[Output<u64, Write>], of: WorkerId) -> Vec<Range<u64>> {
+    let compares = sends(out, of).into_iter().filter_map(|m| match m {
+        Message::Compare(range, ..) => Some(range),
+        _ => None,
+    });
+    compares.collect()
+}
+
+/// X leaves Y's view and comes back between Y's answer by rank and X's
+/// gift, which then finds nothing lent. Y does not read its check, and
+/// compares the range that covers it with X, by a digest, as it is not
+/// known to differ.
+#[test]
+fn a_gift_after_a_leave_and_a_return_is_compared() {
+    let x = twelve_and_thirty_two(limits());
+    let mut y = Copy::founded(limits());
+    step(&mut y, Input::Entered(0));
+    step(&mut y, Input::Join(10, w(1)));
+    let sent = sends(&step(&mut y, Input::Received(0, question(&x, &[low()]))), 0);
+    assert!(by_rank_alone(&sent, 1), "{sent:?}");
+    step(&mut y, Input::Join(15, w(0)));
+    step(&mut y, Input::Left(0));
+    step(&mut y, Input::Entered(0));
+    let out = step(&mut y, Input::Received(0, checks(&x, &[low()])));
+    assert_eq!(compared_of(&out, 0), [low()]);
+}
+
+/// A gift that comes while its giver is outside the view is dropped, as
+/// nothing is compared with a worker outside it. The program's next
+/// comparison after the giver enters again finds that range.
+#[test]
+fn a_gift_while_its_giver_is_outside_the_view_is_dropped() {
+    let mut x = twelve_and_thirty_two(limits());
+    let mut y = Copy::founded(limits());
+    step(&mut x, Input::Entered(1));
+    step(&mut y, Input::Entered(0));
+    step(&mut y, Input::Join(10, w(1)));
+    let sent = sends(&step(&mut y, Input::Received(0, question(&x, &[low()]))), 0);
+    assert!(by_rank_alone(&sent, 1), "{sent:?}");
+    step(&mut y, Input::Join(15, w(0)));
+    step(&mut y, Input::Left(0));
+    let out = step(&mut y, Input::Received(0, checks(&x, &[low()])));
+    assert_eq!(sends(&out, 0), [], "dropped");
+    assert_eq!(sends(&step(&mut y, Input::Entered(0)), 0), [], "dropped");
+    let compare = Input::Compare {
+        with: 0,
+        range: Range::all(),
+        differs: false,
+    };
+    let out = step(&mut y, compare);
+    settle(&mut [&mut x, &mut y], 1, out);
+    assert_eq!(x.content().digest(&low()), y.content().digest(&low()));
+}
+
+/// A copy takes apart no more checks than it lent, and does not read the
+/// rest. Y holds five names. A gift from X that checks five ranges apart,
+/// none of them lent, each of which differs, starts one comparison, by a
+/// digest, of the one range that covers them.
+#[test]
+fn unlent_checks_wait_as_one_range() {
+    let limits = Limits {
+        kept: 2,
+        ..limits()
+    };
+    let mut y = Copy::founded(limits);
+    step(&mut y, Input::Entered(0));
+    let names = [10, 20, 30, 40, 50];
+    for n in names {
+        step(&mut y, Input::Join(n, w(1)));
+    }
+    let ranges = names.map(|n| Range::new(Some(n), Some(n + 5)));
+    let checks: Vec<_> = ranges
+        .iter()
+        .map(|r| (r.clone(), Digest::default()))
+        .collect();
+    let out = step(
+        &mut y,
+        Input::Received(0, Message::Give(Vec::new(), checks)),
+    );
+    let covering = Range::new(Some(10), Some(55));
+    assert_eq!(asked_of(&out, 0), [], "not known to differ");
+    assert_eq!(compared_of(&out, 0), [covering], "one range");
+}
+
+/// With `kept` 2, Y waits to compare two ranges apart with X, both lent,
+/// while it asks Z. A late gift then checks a third range, beyond what was
+/// lent, and all that waits for X becomes one range. Once Z answers, Y
+/// asks X about that one range.
+#[test]
+fn unlent_checks_join_what_waits_past_kept() {
+    let limits = Limits {
+        kept: 2,
+        ..limits()
+    };
+    let (mut x, mut y, mut z) = (
+        twelve_and_thirty_two(limits),
+        Copy::founded(limits),
+        Copy::founded(limits),
+    );
+    for (copy, others) in [(&mut x, [1, 2]), (&mut y, [0, 2]), (&mut z, [0, 1])] {
+        for other in others {
+            step(copy, Input::Entered(other));
+        }
+    }
+    step(&mut y, Input::Join(10, w(1)));
+    step(&mut y, Input::Join(30, w(1)));
+    let compare = Input::Compare {
+        with: 2,
+        range: Range::all(),
+        differs: true,
+    };
+    let to_z = sends(&step(&mut y, compare), 2);
+    let both = [low(), high()];
+    let sent = sends(&step(&mut y, Input::Received(0, question(&x, &both))), 0);
+    assert!(by_rank_alone(&sent, 2), "{sent:?}");
+    step(&mut y, Input::Join(15, w(0)));
+    step(&mut y, Input::Join(35, w(0)));
+    let out = step(&mut y, Input::Received(0, checks(&x, &both)));
+    assert_eq!(asked_of(&out, 0), [], "Y asks Z first");
+    let late = checks(&x, &[Range::new(Some(50), Some(60))]);
+    assert_eq!(asked_of(&step(&mut y, Input::Received(0, late)), 0), []);
+    let [to_z] = to_z.try_into().expect("one question");
+    let answer = sends(&step(&mut z, Input::Received(1, to_z)), 1);
+    let [answer] = answer.try_into().expect("one answer");
+    let out = step(&mut y, Input::Received(2, answer));
+    let all = Range::new(Some(10), Some(60));
+    assert_eq!(asked_of(&out, 0), [all], "joined past kept");
 }

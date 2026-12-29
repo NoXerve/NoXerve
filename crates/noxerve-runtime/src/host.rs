@@ -56,9 +56,11 @@ mod tasks;
 pub(crate) use guest::MAX_WITHIN;
 pub use holds::{HoldingRef, TokenRef};
 pub use isolation::CLOCK_STEP;
-pub(crate) use isolation::push_all;
+pub(crate) use isolation::{coarse, push_all};
 pub use kernel::SessionRef;
 pub(crate) use tasks::in_place_path;
+#[cfg(test)]
+pub(crate) use tasks::{invocation, refusal, with_path};
 
 /// The bindings of the kernel world, which includes the user world: one
 /// set of types serves both, and the user linker takes only the user
@@ -102,14 +104,19 @@ pub(crate) use bindings::platform::call::Failure as CallFailure;
 /// process's other tasks at every tick.
 const EPOCH_TICK: Duration = Duration::from_millis(10);
 
-/// How the host answers a worker that calls one of its own callables
-/// through `callable.call`: the error `invalid("own-callable:<local-id>")`.
+/// How the host answers a component of level 1 that calls one of its own
+/// callables through `callable.call`, with the error
+/// `invalid("own-callable:<local-id>")`.
 ///
-/// The host cannot run the call itself, because a component cannot be
-/// entered again while it is running. The worker's SDK recognizes this
-/// answer and runs its own closure directly (see the SDK's
-/// `callables::call`). The host gives it only when the arguments hold no
-/// callables, since those were moved to the host with the call.
+/// That import holds the store while it waits, and a component cannot be
+/// entered again while it is running, so the host cannot run the call
+/// itself. A component of level 1 recognizes this answer and runs its own
+/// closure directly. The host gives it only when the arguments hold no
+/// callables, since those were moved to the host with the call. A
+/// component of level 2 never gets it. It invokes its own callables
+/// through `call.invoke`, which gives up the store while it waits, so the
+/// callable runs as another task of the instance, and `callable.call`
+/// refuses it one of its own with another `invalid`.
 pub const OWN_CALLABLE: &str = "own-callable:";
 
 /// How the `invalid` error begins that refuses a component's call with no
@@ -290,6 +297,7 @@ impl From<Failure> for CallFailure {
         match f.local {
             Some(crate::wire::Local::Refused(why)) => return CallFailure::Refused(why),
             Some(crate::wire::Local::Cycle(path)) => return CallFailure::Cycle(path),
+            Some(crate::wire::Local::ReadOnly(m)) => return CallFailure::ReadOnly(m),
             None => {}
         }
         match f.kind {
@@ -314,10 +322,8 @@ impl From<CallFailure> for Failure {
             CallFailure::Cancelled => Failure::new(FailureKind::Timeout, "cancelled"),
             CallFailure::Refused(m) => Failure::refused(m),
             CallFailure::Cycle(path) => Failure::cycle(path),
-            CallFailure::Fenced(token) => Failure::new(
-                FailureKind::Invalid,
-                format!("fenced: a newer token, {token}, is held"),
-            ),
+            // A refusal of a change in a call that reads is definite.
+            CallFailure::ReadOnly(m) => Failure::read_only_message(m),
         }
     }
 }
@@ -565,6 +571,8 @@ pub(crate) struct Hosted {
     store: Store<WorkerState>,
     instance: Instance,
     component: Component,
+    /// The component's `callables` export, level 2's or level 1's.
+    callables: &'static str,
     manifest: Manifest,
     mesh: Arc<Mesh>,
     inbox: mpsc::UnboundedReceiver<Job>,
@@ -636,6 +644,7 @@ impl Hosted {
             store,
             instance,
             component: component.clone(),
+            callables: calls::callables_of(component),
             manifest,
             mesh: config.mesh,
             inbox: config.inbox,

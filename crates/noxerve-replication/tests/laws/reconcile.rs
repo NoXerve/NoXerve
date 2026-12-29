@@ -619,12 +619,8 @@ fn message() -> impl Strategy<Value = Message<u64, Write>> {
             .prop_map(|(r, d, unsure)| Message::Compare(r, d, unsure)),
         prop::collection::vec(ask, 0..3).prop_map(Message::Question),
         prop::collection::vec(reply, 0..3).prop_map(Message::Answer),
-        (
-            held(),
-            prop::option::of(range()),
-            prop::collection::vec((range(), digest()), 0..2)
-        )
-            .prop_map(|(i, r, c)| Message::Give(i, r, c)),
+        (held(), prop::collection::vec((range(), digest()), 0..2))
+            .prop_map(|(i, c)| Message::Give(i, c)),
     ]
 }
 
@@ -685,4 +681,47 @@ fn sending_equal_items_breaks_the_law() {
         !same || in_vain > 0
     });
     assert!(found, "no case sent an equal item");
+}
+
+/// The case that `between_chains_an_item_crosses_only_toward_a_copy_that_lacks_it`
+/// found once, shrunk (its seed is in `proptest-regressions/reconcile.txt`),
+/// with 4 parts, ranks claimed up to 46 bytes, pieces of 354 bytes, and the
+/// network's seed 0. Copy 1 asked about three ranges in one question, and
+/// its piece held only the first part of what it gave. It asked about the
+/// first range again, by itself, and told copy 2 to compare the span of the
+/// other two, which held the first. Two exchanges then asked about names 3
+/// to 23 at once, and item 3 crossed to copy 1 twice. A copy now gives what
+/// does not fit once it asks again, so that exchange stays the only one,
+/// and the item crosses once.
+#[test]
+fn what_a_gift_cannot_hold_crosses_once() {
+    let w = |version, weight| Write { version, weight };
+    let one = [
+        (1, w(0, 46)),
+        (2, w(0, 40)),
+        (18, w(3, 62)),
+        (19, w(0, 103)),
+        (20, w(0, 74)),
+        (21, w(0, 115)),
+        (22, w(0, 83)),
+        (23, w(0, 46)),
+        (44, w(1, 46)),
+    ];
+    let two = [
+        (0, w(0, 40)),
+        (2, w(0, 40)),
+        (3, w(0, 40)),
+        (24, w(0, 40)),
+        (45, w(0, 40)),
+    ];
+    let pair = (one.into_iter().collect(), two.into_iter().collect());
+    let limits = Limits {
+        parts: 4,
+        eager: 46,
+        piece: 354,
+        ..Limits::default()
+    };
+    let (same, in_vain) = compared_whole(&pair, limits, 0, Plant::None);
+    assert!(same);
+    assert_eq!(in_vain, 0);
 }

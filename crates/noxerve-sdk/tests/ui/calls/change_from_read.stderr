@@ -1,0 +1,22 @@
+error[E0277]: a function that takes `&self` reads, and changes nothing, but this changes something
+  --> tests/ui/calls/change_from_read.rs:12:22
+   |
+12 |         let _ = self.charge(item);
+   |                      ^^^^^^ changes something
+   |
+   = help: the trait `MayChange` is not implemented for `Reads`
+   = note: take `&mut self` in the function that makes this call; its calls then run at most once, and exactly once when NoXerve derives effect keys
+help: the trait `MayChange` is implemented for `Changes`
+  --> src/law.rs
+   |
+   | impl MayChange for Changes {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = note: required for `Changes` to implement `CallableFrom<Reads>`
+note: required by a bound in `Shop::<'call, G>::charge`
+  --> tests/ui/calls/change_from_read.rs:9:1
+   |
+ 9 | #[noxerve::service]
+   | ^^^^^^^^^^^^^^^^^^^ required by this bound in `Shop::<'call, G>::charge`
+...
+16 |     pub fn charge(&mut self, order: String) -> u64 {
+   = note: this error originates in the attribute macro `noxerve::service` (in Nightly builds, run with -Z macro-backtrace for more info)

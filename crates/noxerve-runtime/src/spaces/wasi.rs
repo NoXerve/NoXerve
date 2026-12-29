@@ -74,6 +74,26 @@ pub(crate) struct SpacesView<'a> {
     pub ctx: &'a SpacesCtx,
     /// The store's resources.
     pub table: &'a mut ResourceTable,
+    /// Whether what the component runs now reads, so that every change to
+    /// a space is refused with `read-only`. A write stream keeps it, and
+    /// asks it at each write, whichever call it was opened in.
+    pub reading: Arc<dyn Reading>,
+}
+
+/// Says whether what the component runs at this moment reads. It is asked
+/// at the moment of each change, never cached, so a stream kept from one
+/// call and written in another sees the law of the call that writes.
+pub(crate) trait Reading: Send + Sync {
+    /// Whether what runs now reads.
+    fn reads(&self) -> bool;
+}
+
+/// A law the test sets by hand.
+#[cfg(test)]
+impl Reading for std::sync::atomic::AtomicBool {
+    fn reads(&self) -> bool {
+        self.load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 struct HasSpaces;
@@ -234,8 +254,18 @@ fn descriptor_type(kind: Kind) -> DescriptorType {
     }
 }
 
+/// A file's time as a guest learns it, in steps of the guest's clock, so
+/// that writing a byte and reading the file's time back, or a hash of it,
+/// is no finer a clock than the one the guest has.
+fn coarse_time(t: Option<SystemTime>) -> Option<Duration> {
+    Some(crate::host::coarse(
+        t?.duration_since(SystemTime::UNIX_EPOCH).ok()?,
+    ))
+}
+
+/// A file's time as a guest reads it, through [`coarse_time`].
 fn datetime(t: Option<SystemTime>) -> Option<Datetime> {
-    let d = t?.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+    let d = coarse_time(t)?;
     Some(Datetime {
         seconds: d.as_secs(),
         nanoseconds: d.subsec_nanos(),
@@ -272,11 +302,12 @@ fn set_time(t: NewTimestamp) -> FsResult<SetTime> {
 }
 
 /// A hash of an entry's identity, length and modification time, the same
-/// on every run: the hasher has fixed keys.
+/// on every run, since the hasher has fixed keys. The time goes in through
+/// [`coarse_time`], as a guest could otherwise search the hash for it.
 fn metadata_hash(s: &Stat) -> MetadataHashValue {
     let half = |salt: u8| {
         let mut h = DefaultHasher::new();
-        (salt, s.id, s.size, s.modified).hash(&mut h);
+        (salt, s.id, s.size, coarse_time(s.modified)).hash(&mut h);
         h.finish()
     };
     MetadataHashValue {
@@ -290,6 +321,15 @@ fn follows(flags: PathFlags) -> bool {
 }
 
 impl SpacesView<'_> {
+    /// Refuses a change in a call whose law is `read-only`, which changes
+    /// nothing, whatever space it names.
+    fn changes(&self) -> FsResult<()> {
+        if self.reading.reads() {
+            return Err(ErrorCode::ReadOnly.into());
+        }
+        Ok(())
+    }
+
     fn get(&self, fd: &Resource<Descriptor>) -> FsResult<&Descriptor> {
         Ok(self.table.get(fd)?)
     }
@@ -359,11 +399,13 @@ impl types::HostDescriptor for SpacesView<'_> {
         fd: Resource<Descriptor>,
         offset: Filesize,
     ) -> FsResult<Resource<DynOutputStream>> {
+        self.changes()?;
         let d = self.get(&fd)?;
         writable_file(d)?;
         let writer: DynOutputStream = Box::new(Writer {
             opened: d.0.clone(),
             position: Some(offset),
+            reading: self.reading.clone(),
         });
         Ok(self.table.push(writer)?)
     }
@@ -372,11 +414,13 @@ impl types::HostDescriptor for SpacesView<'_> {
         &mut self,
         fd: Resource<Descriptor>,
     ) -> FsResult<Resource<DynOutputStream>> {
+        self.changes()?;
         let d = self.get(&fd)?;
         writable_file(d)?;
         let writer: DynOutputStream = Box::new(Writer {
             opened: d.0.clone(),
             position: None,
+            reading: self.reading.clone(),
         });
         Ok(self.table.push(writer)?)
     }
@@ -423,6 +467,7 @@ impl types::HostDescriptor for SpacesView<'_> {
     }
 
     fn set_size(&mut self, fd: Resource<Descriptor>, size: Filesize) -> FsResult<()> {
+        self.changes()?;
         let d = self.get(&fd)?;
         Ok(d.spaces().set_size(d.handle(), size)?)
     }
@@ -433,6 +478,7 @@ impl types::HostDescriptor for SpacesView<'_> {
         accessed: NewTimestamp,
         modified: NewTimestamp,
     ) -> FsResult<()> {
+        self.changes()?;
         let d = self.get(&fd)?;
         let (a, m) = (set_time(accessed)?, set_time(modified)?);
         Ok(d.spaces().set_times(d.handle(), a, m)?)
@@ -456,6 +502,7 @@ impl types::HostDescriptor for SpacesView<'_> {
         buffer: Vec<u8>,
         offset: Filesize,
     ) -> FsResult<Filesize> {
+        self.changes()?;
         let d = self.get(&fd)?;
         let written = d.spaces().write(d.handle(), offset, &buffer)?;
         Ok(written as Filesize)
@@ -473,6 +520,7 @@ impl types::HostDescriptor for SpacesView<'_> {
     }
 
     fn create_directory_at(&mut self, fd: Resource<Descriptor>, path: String) -> FsResult<()> {
+        self.changes()?;
         let d = self.get(&fd)?;
         Ok(d.spaces().create_dir_at(d.handle(), &path)?)
     }
@@ -501,6 +549,7 @@ impl types::HostDescriptor for SpacesView<'_> {
         accessed: NewTimestamp,
         modified: NewTimestamp,
     ) -> FsResult<()> {
+        self.changes()?;
         let d = self.get(&fd)?;
         let (a, m) = (set_time(accessed)?, set_time(modified)?);
         Ok(d.spaces()
@@ -515,6 +564,7 @@ impl types::HostDescriptor for SpacesView<'_> {
         new_fd: Resource<Descriptor>,
         _new_path: String,
     ) -> FsResult<()> {
+        self.changes()?;
         let (spaces, old, new) = self.pair(&fd, &new_fd)?;
         Ok(spaces.link_at(old, new)?)
     }
@@ -536,6 +586,11 @@ impl types::HostDescriptor for SpacesView<'_> {
         ) {
             return Err(ErrorCode::Unsupported.into());
         }
+        if flags.contains(DescriptorFlags::WRITE)
+            || open_flags.intersects(OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::EXCLUSIVE)
+        {
+            self.changes()?;
+        }
         let d = self.get(&fd)?;
         let spaces = d.0.spaces.clone();
         let open = Open {
@@ -556,6 +611,7 @@ impl types::HostDescriptor for SpacesView<'_> {
     }
 
     fn remove_directory_at(&mut self, fd: Resource<Descriptor>, path: String) -> FsResult<()> {
+        self.changes()?;
         let d = self.get(&fd)?;
         Ok(d.spaces().remove_dir_at(d.handle(), &path)?)
     }
@@ -567,6 +623,7 @@ impl types::HostDescriptor for SpacesView<'_> {
         new_fd: Resource<Descriptor>,
         new_path: String,
     ) -> FsResult<()> {
+        self.changes()?;
         let (spaces, old, new) = self.pair(&fd, &new_fd)?;
         Ok(spaces.rename_at(old, &old_path, new, &new_path)?)
     }
@@ -577,11 +634,13 @@ impl types::HostDescriptor for SpacesView<'_> {
         old_path: String,
         new_path: String,
     ) -> FsResult<()> {
+        self.changes()?;
         let d = self.get(&fd)?;
         Ok(d.spaces().symlink_at(d.handle(), &old_path, &new_path)?)
     }
 
     fn unlink_file_at(&mut self, fd: Resource<Descriptor>, path: String) -> FsResult<()> {
+        self.changes()?;
         let d = self.get(&fd)?;
         Ok(d.spaces().unlink_at(d.handle(), &path)?)
     }
@@ -713,6 +772,9 @@ struct Writer {
     opened: Arc<Opened>,
     /// Where the next write goes; none to append.
     position: Option<u64>,
+    /// Whether what the component runs now reads. A stream kept from a
+    /// call that changed something writes nothing in a call that reads.
+    reading: Arc<dyn Reading>,
 }
 
 #[wasmtime_wasi_io::async_trait]
@@ -723,7 +785,13 @@ impl Pollable for Writer {
 
 #[wasmtime_wasi_io::async_trait]
 impl OutputStream for Writer {
+    // Each write runs inside the import that the component calls, while
+    // the call that calls it is the one the host runs, so asking `reading`
+    // here asks the law of the call that writes.
     fn write(&mut self, bytes: Bytes) -> StreamResult<()> {
+        if self.reading.reads() {
+            return Err(failed(Error::ReadOnly));
+        }
         let spaces = &self.opened.spaces;
         let handle = self.opened.handle;
         match &mut self.position {
@@ -744,5 +812,88 @@ impl OutputStream for Writer {
 
     fn check_write(&mut self) -> StreamResult<usize> {
         Ok(MAX_IO)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::super::memory::Memory;
+    use super::super::{ENTRY, Mode};
+    use super::*;
+
+    /// A write stream outlives the call that opened it, and checks at each
+    /// write whether what runs now reads, so one kept from a call that
+    /// changed something writes nothing in a call that reads.
+    #[test]
+    fn a_stream_kept_from_a_change_writes_nothing_in_a_call_that_reads() {
+        let memory = Arc::new(Memory::new(1));
+        let spaces = Arc::new(Spaces::new(Box::new(memory), &[Mode::Sized(64 * ENTRY)]).unwrap());
+        let root = spaces.root(0).unwrap();
+        let open = Open {
+            read: true,
+            write: true,
+            create: true,
+            ..Open::default()
+        };
+        let handle = spaces.open_at(root, "kept", false, open).unwrap();
+        let reading = Arc::new(AtomicBool::new(false));
+        let mut writer = Writer {
+            opened: Arc::new(Opened {
+                spaces: spaces.clone(),
+                handle,
+            }),
+            position: Some(0),
+            reading: reading.clone() as Arc<dyn Reading>,
+        };
+        assert!(writer.write(Bytes::from_static(b"ab")).is_ok());
+        reading.store(true, Ordering::Relaxed);
+        assert!(writer.write(Bytes::from_static(b"cd")).is_err());
+        reading.store(false, Ordering::Relaxed);
+        assert!(writer.write(Bytes::from_static(b"ef")).is_ok());
+        let mut read = Reader {
+            opened: writer.opened.clone(),
+            position: 0,
+        };
+        assert_eq!(&read.read(16).unwrap()[..], b"abef");
+    }
+
+    /// A file's times reach a guest in steps of its clock, never finer,
+    /// whether it reads them or a hash of them.
+    #[test]
+    fn a_file_time_is_read_in_steps() {
+        let at = |nanos| {
+            let t = SystemTime::UNIX_EPOCH + Duration::new(1_700_000_000, nanos);
+            Stat {
+                kind: Kind::File,
+                id: super::super::NodeId(1),
+                size: 1,
+                links: 1,
+                accessed: Some(t),
+                modified: Some(t),
+                changed: Some(t),
+            }
+        };
+        let fine = at(123_456_789);
+        let hash = |s: &Stat| {
+            let h = metadata_hash(s);
+            (h.lower, h.upper)
+        };
+        // Two times within one step hash alike, and two steps apart do not.
+        assert_eq!(hash(&fine), hash(&at(123_000_001)));
+        assert_ne!(hash(&fine), hash(&at(125_000_000)));
+        let stat = descriptor_stat(&fine);
+        let step = u32::try_from(crate::host::CLOCK_STEP.as_nanos()).unwrap();
+        for time in [
+            stat.data_access_timestamp,
+            stat.data_modification_timestamp,
+            stat.status_change_timestamp,
+        ] {
+            let time = time.unwrap();
+            assert_eq!(time.seconds, 1_700_000_000);
+            assert_eq!(time.nanoseconds % step, 0, "{}", time.nanoseconds);
+            assert!(123_456_789 - time.nanoseconds < step);
+        }
     }
 }
