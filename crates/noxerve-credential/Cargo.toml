@@ -12,13 +12,17 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
-biscuit-auth = { version = "7", default-features = false, features = ["pem"] }
+# The protobuf feature only makes the token's schema readable, so that the
+# check reads a block's checks and strings from its encoding, never from the
+# text the library prints for people.
+biscuit-auth = { version = "7", default-features = false, features = ["pem", "unsafe-protobuf-access"] }
 # Threshold keys: FROST(Ed25519, SHA-512), RFC 9591. Its signatures are
 # ordinary Ed25519 signatures, so verifiers need nothing new.
 curve25519-dalek = "4.1"
 frost-core = "3"
 frost-ed25519 = "3"
 noxerve-machine.workspace = true
+prost = { version = "0.14", default-features = false, features = ["std"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 sha2 = "0.10"
 thiserror = "2"

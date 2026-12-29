@@ -9,7 +9,6 @@ use biscuit_auth::public_keys::PublicKeys;
 use biscuit_auth::{Biscuit, PrivateKey, UnverifiedBiscuit};
 use noxerve_machine::Hex;
 
-use crate::issuance::{Field, fields_in};
 use crate::target::Form;
 use crate::{Action, CallHint, Error, Target};
 
@@ -465,8 +464,9 @@ impl Credential {
         claims: &Claims,
         next: &PrivateKey,
     ) -> Result<Vec<u8>, Error> {
-        if claims.subject.is_empty() || claims.groups.iter().any(String::is_empty) {
-            return Err(Error::InvalidName(String::new()));
+        let mut names = std::iter::once(&claims.subject).chain(&claims.groups);
+        if let Some(bad) = names.find(|n| n.is_empty()) {
+            return Err(Error::InvalidName(bad.clone()));
         }
         if let Some(epoch) = claims.subject_epoch.filter(|e| *e > MAX_SUBJECT_EPOCH) {
             return Err(Error::SubjectEpoch(epoch));
@@ -492,7 +492,17 @@ impl Credential {
             .root_key_id(key_id(issuer))
             .build_with_key_pair(signer, SymbolTable::default(), next)
             .map_err(|e| Error::Format(e.to_string()))?;
-        token.to_vec().map_err(|e| Error::Format(e.to_string()))
+        let bytes = token.to_vec().map_err(|e| Error::Format(e.to_string()))?;
+        // No string of the issued block, a name, a target or any other,
+        // holds a control character or a `"`, so that the text the token
+        // library prints of it, which signers read, reads as what it is.
+        // A checker refuses such a block as malformed, by the same rule.
+        let blocks = crate::blocks::read(&bytes)
+            .ok_or_else(|| Error::Format("the issued block cannot be read".into()))?;
+        if let Some(bad) = blocks[0].unplain() {
+            return Err(Error::InvalidName(bad.clone()));
+        }
+        Ok(bytes)
     }
 
     /// Parses a credential without checking it, for example to attenuate it.
@@ -585,7 +595,7 @@ impl Credential {
             .0
             .to_vec()
             .ok()
-            .and_then(|token| has_trust_scopes(&token, index))
+            .and_then(|token| crate::blocks::has_trust_scopes(&token, index))
             .unwrap_or(true);
         Some(BlockFeatures {
             trust_scopes,
@@ -622,71 +632,11 @@ impl BlockFeatures {
     }
 }
 
-/// Whether block `index` of the serialized token `token` has a trust scope,
-/// on the block or on one of its rules or checks, or `None` if its encoding
-/// cannot be read. Field numbers are those of Biscuit's schema. In a token,
-/// 2 is the authority block and 3 each later block; in a signed block, 1 is
-/// the block's bytes; in a block, 5 is a rule, 6 a check and 7 a scope; in a
-/// check, 1 is a query rule; in a rule, 4 is a scope.
-fn has_trust_scopes(token: &[u8], index: usize) -> Option<bool> {
-    fn inner(token: &[u8], field: &Field) -> Option<Vec<Field>> {
-        if field.wire != 2 {
-            return None;
-        }
-        fields_in(token, field.value.clone())
-    }
-    fn rule_scoped(token: &[u8], rule: &Field) -> Option<bool> {
-        Some(inner(token, rule)?.iter().any(|f| f.number == 4))
-    }
-    let top = fields_in(token, 0..token.len())?;
-    let signed = match index {
-        0 => top.iter().find(|f| f.number == 2)?,
-        i => top.iter().filter(|f| f.number == 3).nth(i - 1)?,
-    };
-    let block = inner(token, signed)?
-        .into_iter()
-        .find(|f| f.number == 1 && f.wire == 2)?;
-    let mut scoped = false;
-    for field in inner(token, &block)? {
-        match field.number {
-            5 => scoped |= rule_scoped(token, &field)?,
-            6 => {
-                for query in inner(token, &field)? {
-                    if query.number == 1 {
-                        scoped |= rule_scoped(token, &query)?;
-                    }
-                }
-            }
-            7 => scoped = true,
-            _ => {}
-        }
-    }
-    Some(scoped)
-}
-
 impl fmt::Debug for Credential {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Credential")
             .field("id", &self.id())
             .field("blocks", &self.blocks())
             .finish_non_exhaustive()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn unreadable_encodings_have_no_answer() {
-        for token in [&b""[..], &[0xff; 8], &[0x12, 0x05, 0x0a]] {
-            assert_eq!(has_trust_scopes(token, 0), None, "{token:?}");
-        }
-        // A scope field counts in any form.
-        let token = [0x12, 0x04, 0x0a, 0x02, 0x38, 0x01];
-        assert_eq!(has_trust_scopes(&token, 0), Some(true));
-        // A rule that is a varint, where the schema has a message, is not read.
-        let token = [0x12, 0x04, 0x0a, 0x02, 0x28, 0x01];
-        assert_eq!(has_trust_scopes(&token, 0), None);
     }
 }

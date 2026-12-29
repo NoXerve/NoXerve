@@ -12,7 +12,8 @@ use std::time::Duration;
 
 use noxerve_runtime::client::{Client, ClientError, Connect, Options};
 use noxerve_runtime::credential::{
-    Action, Claims, Credential, IssuerKey, Policy, Restrictions, Rule, Target, TrustSet,
+    Action, Checker, Claims, Credential, IssuerKey, Policy, Restrictions, Revoked, Rule, Target,
+    TrustSet,
 };
 use noxerve_runtime::{
     Credentials, FailureKind, Functions, JoinError, Law, PeerKey, RefusedReason, Reply, Value, Who,
@@ -250,7 +251,9 @@ async fn workers_admit_by_credential_and_check_every_call() {
     // Revoked by id: the copies with it, at once, on every worker.
     c.present(Some(reads.to_bytes()));
     let mut trust = creds.trust();
-    trust.revoked.insert(alice.id());
+    let checker = Checker::new(trust.clone(), Policy::default());
+    let scope = Revoked::of(&checker.verify(&alice.to_bytes()).unwrap());
+    trust.revoked.insert(alice.id(), scope);
     creds.set_trust(trust.clone()).unwrap();
     denied(who(&mut c, "ledger.read", &here).await, "revoked");
     denied(who(&mut c, "ledger.read", &there).await, "revoked");

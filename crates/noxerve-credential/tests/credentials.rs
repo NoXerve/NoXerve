@@ -44,6 +44,11 @@ fn checker() -> Checker {
     Checker::new(trust(), open_policy())
 }
 
+/// The scope a revocation of `credential`'s id covers.
+fn scope(credential: &Credential) -> Revoked {
+    Revoked::of(&checker().verify(&credential.to_bytes()).unwrap())
+}
+
 fn get() -> Request {
     Request::call("org.x.kv", "store.get", CallHint::ReadOnly)
 }
@@ -134,7 +139,7 @@ fn verify_once_authorize_per_request() {
     assert_eq!(checker.authorize(&verified, &put()), Err(Refusal::Action));
     // Authorizing reads the trust set as it is now.
     let mut later = checker.clone();
-    later.trust.revoked.insert(parent.id());
+    later.trust.revoked.insert(parent.id(), scope(&parent));
     assert_eq!(
         later.authorize(&verified, &get()),
         Err(Refusal::Revoked(parent.id()))
@@ -187,7 +192,7 @@ fn issuers_and_revocation() {
     assert_ne!(child.id(), c.id());
 
     let mut revoke_child = self::checker();
-    revoke_child.trust.revoked.insert(child.id());
+    revoke_child.trust.revoked.insert(child.id(), scope(&child));
     assert!(revoke_child.check(&c.to_bytes(), &get()).is_ok());
     assert_eq!(
         revoke_child.check(&child.to_bytes(), &get()),
@@ -195,7 +200,7 @@ fn issuers_and_revocation() {
     );
 
     let mut revoke_parent = self::checker();
-    revoke_parent.trust.revoked.insert(c.id());
+    revoke_parent.trust.revoked.insert(c.id(), scope(&c));
     assert_eq!(
         revoke_parent.check(&child.to_bytes(), &get()),
         Err(Refusal::Revoked(c.id()))
@@ -377,16 +382,18 @@ fn attenuation_cannot_widen() {
 
 #[test]
 fn holders_cannot_add_facts() {
-    // A holder appends a block that claims a group and an epoch of its own.
+    // A holder appends a block that claims a subject and a group of its
+    // own.
     let restricted = Checker::new(
         trust(),
         Policy::new(vec![Rule::group("root", Action::Manage, Target::any())]),
     );
-    let token = UnverifiedBiscuit::from(alice().to_bytes()).unwrap();
-    let block = BlockBuilder::new()
-        .code(r#"group("root"); subject("root"); epoch(0);"#)
-        .unwrap();
-    let forged = token.append(block).unwrap().to_vec().unwrap();
+    let appended = |code: &str| {
+        let token = UnverifiedBiscuit::from(alice().to_bytes()).unwrap();
+        let block = BlockBuilder::new().code(code).unwrap();
+        token.append(block).unwrap().to_vec().unwrap()
+    };
+    let forged = appended(r#"group("root"); subject("root");"#);
     let manage = Request::manage("org.x.kv");
     assert_eq!(
         restricted.check(&forged, &manage),
@@ -395,6 +402,19 @@ fn holders_cannot_add_facts() {
     let mut later = restricted.clone();
     later.trust.epoch = EPOCH + 1;
     assert_eq!(later.check(&forged, &manage), Err(Refusal::Epoch));
+    // Only the checker states the request, its epoch among it, so a block
+    // that states a request fact, or a rule that makes one, is malformed.
+    for code in [
+        "epoch(0);",
+        r#"action("manage");"#,
+        "floor($f) <- epoch($f);",
+    ] {
+        assert_eq!(
+            later.check(&appended(code), &manage),
+            Err(Refusal::Malformed),
+            "{code}"
+        );
+    }
 }
 
 #[test]
@@ -693,6 +713,22 @@ fn block_features_find_trusted_keys() {
     };
     assert_eq!(c.block_features(0), Some(BlockFeatures::default()));
     assert_eq!(c.block_features(1), Some(keys));
+}
+
+#[test]
+fn a_third_party_block_states_no_request_fact() {
+    // Only the checker states the request, whoever signs the block.
+    for code in ["epoch(0);", r#"action("manage") <- right("x");"#] {
+        let c = with_third_party_block(BlockBuilder::new().code(code).unwrap());
+        assert_eq!(
+            checker().check(&c.to_bytes(), &put()),
+            Err(Refusal::Malformed),
+            "{code}"
+        );
+    }
+    // Facts of other predicates are its own, and checked as Biscuit has it.
+    let c = with_third_party_block(BlockBuilder::new().code(r#"right("x");"#).unwrap());
+    assert!(checker().check(&c.to_bytes(), &put()).is_ok());
 }
 
 #[test]
