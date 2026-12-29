@@ -978,11 +978,19 @@ struct Unanswered {
     recovery: Option<(Weak<Link>, Vec<WorkerId>)>,
     /// A move's look.
     look: Option<MoveRequest>,
+    /// An ask for the moves the voter knows, with what it was pinned to,
+    /// and how many moves it knew, when it answered, if it was pinned: it
+    /// answers again once that changes (see the module `awaits`).
+    asks: Option<Told>,
     /// The newest request of its candidate that the voter could not vote
     /// on yet ([`desk::Decision::NotYet`]): decided once it can, against
     /// what it holds then.
     request: Option<Kept>,
 }
+
+/// What a voter answers an ask for moves with: the set it is pinned to and
+/// the number of moves it knows that led to it, if it is pinned.
+type Told = Option<(Vec<WorkerId>, usize)>;
 
 /// A request a voter decides once it can vote: the link it came on (0 for
 /// this worker's own candidate), and the set it named (docs/protocol.md,
@@ -1091,8 +1099,8 @@ struct RtState {
     /// set it grew from, while this worker knows no moves to it: its
     /// candidate waits for them (see the module `awaits`).
     awaits: Option<NamedSet>,
-    /// Rounds until it asks for them again.
-    ask_in: u64,
+    /// The asks for them (see the module `awaits`).
+    asks: awaits::Asks,
     /// The move of the voter set this worker runs, if any.
     mover: Option<Mover>,
     /// The largest ballot round of a move this worker used or was refused
@@ -1359,7 +1367,7 @@ impl HoldRt {
                 probe_in: 0,
                 moves,
                 awaits: None,
-                ask_in: 0,
+                asks: awaits::Asks::default(),
                 mover: None,
                 move_round: 0,
                 move_wait: 0,
@@ -1583,7 +1591,7 @@ impl HoldRt {
             self.probe(mesh, &mut st);
             self.move_round(mesh, &mut st);
             self.recovery_round(mesh, &mut st, None);
-            self.awaits_round(mesh, &mut st);
+            self.ask_for_moves(mesh, &mut st);
         }
         drop(st);
         self.ticked.notify_waiters();
@@ -2097,7 +2105,7 @@ impl HoldRt {
         let mut waiting = self.waiting.lock().expect("waiting lock");
         let of = waiting.entry(from).or_default();
         change(of);
-        if of.recovery.is_none() && of.look.is_none() && of.request.is_none() {
+        if of.recovery.is_none() && of.look.is_none() && of.request.is_none() && of.asks.is_none() {
             waiting.remove(&from);
         }
     }
@@ -2281,6 +2289,7 @@ impl HoldRt {
                 recovery,
                 look,
                 request,
+                asks,
             },
         ) in waiting
         {
@@ -2304,6 +2313,31 @@ impl HoldRt {
             if let Some(look) = look {
                 self.vote_move(mesh, from, look);
             }
+            if let Some(told) = asks {
+                self.waits(from, |w| w.asks = Some(told));
+            }
+        }
+        self.answer_asks(mesh);
+    }
+
+    /// What the voter answers an ask for moves with now.
+    fn told_now(&self) -> Told {
+        let pinned = self.desk.pinned_moves();
+        pinned.map(|(set, moves)| (set, moves.len()))
+    }
+
+    /// Answers again the asks for moves that the voter keeps whose answer
+    /// changed: it was pinned to no set and is pinned now, or to another
+    /// set, or knows more moves.
+    fn answer_asks(&self, mesh: &Arc<Mesh>) {
+        let now = self.told_now();
+        let asked: Vec<WorkerId> = (self.waiting.lock().expect("waiting lock").iter())
+            .filter(|(_, w)| w.asks.as_ref().is_some_and(|told| *told != now))
+            .map(|(&from, _)| from)
+            .collect();
+        for from in asked {
+            let chain = Vec::new();
+            self.vote_move(mesh, from, MoveRequest::Install { chain });
         }
     }
 
@@ -2721,6 +2755,8 @@ impl HoldRt {
                     if st.voters.as_ref() != Some(&set) {
                         st.voters = Some(set);
                     }
+                    drop(st);
+                    self.answer_asks(mesh);
                 }
                 reply
             }
@@ -3245,10 +3281,17 @@ impl HoldRt {
                 return;
             };
             // A voter that is pinned to nothing knows no moves to name: an
-            // answer without any would be taken for a first set.
+            // answer without any would be taken for a first set. A voter
+            // keeps each ask, one for each asker, and answers it once it is
+            // pinned and again as what it is pinned to changes.
             let asks = matches!(&request, MoveRequest::Install { chain } if chain.is_empty());
-            if asks && rt.desk.pinned().is_none() {
-                return;
+            if asks {
+                let told = rt.told_now();
+                let pinned = told.is_some();
+                rt.waits(from, |w| w.asks = Some(told));
+                if !pinned {
+                    return;
+                }
             }
             let looks = matches!(request, MoveRequest::Look { .. });
             // Pinned to a first set of another lineage, it takes no part,

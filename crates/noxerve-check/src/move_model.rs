@@ -103,6 +103,7 @@ use stateright::{Model, Property};
 
 use crate::{MODEL, ModelKey, Mutant, answer};
 
+mod asks;
 mod due;
 mod frozen;
 mod installs;
@@ -280,6 +281,11 @@ pub struct World {
     /// By voter and candidate, the request that the voter keeps, and
     /// whether it refused it already as `recovering` (`links`).
     kept: BTreeMap<(WorkerId, WorkerId), (Vec<WorkerId>, HoldRequest, bool)>,
+    /// By worker that awaits moves, its asks for them (`asks`).
+    asks: BTreeMap<WorkerId, asks::Asks>,
+    /// By voter and asker, an ask for moves the voter keeps, with what it
+    /// answered (`asks`).
+    kept_asks: BTreeMap<(WorkerId, WorkerId), asks::Told>,
     /// The lifetime that acquired each epoch.
     pub epochs: BTreeMap<Stamp, Holder>,
     /// Two lifetimes acquired one epoch.
@@ -811,6 +817,9 @@ impl MoveModel {
                 to: from,
                 msg: Msg::MoveReply(MoveReply::Ready, life, recorded),
             });
+            return;
+        }
+        if self.keeps_ask(w, v, from, request) {
             return;
         }
         let resolved = w.resolved.clone();

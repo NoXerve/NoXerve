@@ -21,6 +21,7 @@ impl HoldRt {
                 self.desk.verdict(id, start, Verdict::Dead);
                 // Nothing that start asked is decided later.
                 self.drop_kept(id, |kept| start.is_none_or(|s| kept.incarnation <= s));
+                self.waits(id, |w| w.asks = None);
                 self.answer_waiting(mesh);
                 let mut st = self.lock();
                 st.unranked.remove(&id);
@@ -43,10 +44,13 @@ impl HoldRt {
     /// one of the candidate's that waited at the voter on the other end.
     pub(crate) fn link_closed(&self, mesh: &Arc<Mesh>, worker: WorkerId, link: u64) {
         self.desk.link_closed((worker, link));
+        // An ask for moves it kept goes: the asker asks again.
+        self.waits(worker, |w| w.asks = None);
         {
             let mut st = self.lock();
             st.told.forget(worker);
             self.move_lost(mesh, &mut st, worker);
+            self.asks_closed(mesh, &mut st, worker);
         }
         self.answer_waiting(mesh);
         self.step(mesh, |c| c.link_closed(worker));
@@ -85,6 +89,7 @@ impl HoldRt {
         let voters = {
             let mut st = self.lock();
             st.told.forget(worker);
+            self.asks_back(mesh, &mut st, worker);
             st.voters.clone().unwrap_or_default()
         };
         if let Some(certificate) = self.certificate()

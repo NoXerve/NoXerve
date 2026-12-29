@@ -59,6 +59,8 @@ impl Model for MoveModel {
             newcomers: BTreeSet::new(),
             cut: BTreeSet::new(),
             kept: BTreeMap::new(),
+            asks: BTreeMap::new(),
+            kept_asks: BTreeMap::new(),
             epochs: BTreeMap::new(),
             shared: false,
             ousted: false,
@@ -291,6 +293,10 @@ impl Model for MoveModel {
     fn properties(&self) -> Vec<Property<Self>> {
         vec![
             Property::always("each epoch has one holder", |_, w: &World| !w.shared),
+            Property::always(
+                "a voter keeps no ask of a worker it has no link to",
+                |m: &MoveModel, w: &World| m.asks_kept_over_links(w),
+            ),
             Property::always("a holder that runs keeps its epoch", |_, w: &World| {
                 !w.ousted
             }),

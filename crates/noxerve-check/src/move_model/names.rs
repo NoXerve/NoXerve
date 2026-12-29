@@ -72,32 +72,6 @@ impl MoveModel {
         };
     }
 
-    /// One round of those that await moves: each asks the voters of the set,
-    /// and of the one before it.
-    pub(super) fn ask_for_moves(&self, w: &mut World) {
-        let mut asks: Vec<(WorkerId, BTreeSet<WorkerId>)> = Vec::new();
-        for (voter, &id) in w.voters.iter().zip(&self.voters) {
-            if let Voter::Awaiting { set, from, .. } = voter {
-                asks.push((id, set.iter().chain(from).copied().collect()));
-            }
-        }
-        for (node, &id) in w.candidates.iter().zip(&self.candidates) {
-            if let Some((set, from)) = &node.awaits {
-                asks.push((id, set.iter().chain(from).copied().collect()));
-            }
-        }
-        for (from, of) in asks {
-            for to in of.into_iter().filter(|to| *to != from) {
-                let chain = Vec::new();
-                w.net.insert(Envelope {
-                    from,
-                    to,
-                    msg: Msg::Move(MoveRequest::Install { chain }),
-                });
-            }
-        }
-    }
-
     /// Voter `from` told `to`, which awaits them, the moves it has.
     pub(super) fn told(
         &self,

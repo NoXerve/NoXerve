@@ -51,7 +51,7 @@ impl HoldRt {
 
     /// Sends `message`, and calls `failed`, if given, when no way to `to`
     /// takes it.
-    fn send_or(
+    pub(super) fn send_or(
         &self,
         mesh: &Arc<Mesh>,
         to: WorkerId,

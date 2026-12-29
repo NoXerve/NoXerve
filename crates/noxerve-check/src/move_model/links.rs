@@ -142,6 +142,7 @@ impl MoveModel {
     /// Voter `v` may be able to vote now: it decides each request it kept,
     /// as if it came now.
     pub(super) fn answer_kept(&self, w: &mut World, v: usize) {
+        self.answer_asks(w, v);
         if self.cannot_vote(w, v) {
             return;
         }
@@ -195,6 +196,7 @@ impl MoveModel {
             .0
             .retain(|(_, e, _)| (e.from.min(e.to), e.from.max(e.to)) != pair);
         self.closed(w, a, b);
+        self.asks_closed(w, a, b);
         self.refuse_kept(w);
     }
 
@@ -210,12 +212,14 @@ impl MoveModel {
             let out = w.candidates[c].candidate.voter_back(voter);
             self.outputs(w, c, out);
         }
+        self.asks_back(w, a, b);
     }
 
     /// `e` was lost: if it went between a candidate and a voter, their link
     /// closed.
     pub(super) fn lost(&self, w: &mut World, e: &Envelope) {
         self.closed(w, e.from, e.to);
+        self.asks_closed(w, e.from, e.to);
         self.movers_hear(w, |at| at == e.from, e.to);
         self.movers_hear(w, |at| at == e.to, e.from);
     }
@@ -273,6 +277,7 @@ impl MoveModel {
             self.outputs(w, c, out);
         }
         self.movers_hear(w, |_| true, id);
+        self.asks_of_voter(w, v, true);
         self.refuse_kept(w);
     }
 
@@ -282,6 +287,7 @@ impl MoveModel {
             let out = w.candidates[c].candidate.voter_back(self.voters[v]);
             self.outputs(w, c, out);
         }
+        self.asks_of_voter(w, v, false);
     }
 
     /// Candidate `c` starts again: the voters' links to it close, and what
@@ -289,6 +295,7 @@ impl MoveModel {
     pub(super) fn candidate_gone(&self, w: &mut World, c: usize) {
         let id = self.candidates[c];
         w.kept.retain(|&(_, from), _| from != id);
+        Self::asks_of_candidate_gone(w, id);
         for v in 0..w.voters.len() {
             if let Voter::Up(up, _) | Voter::Awaiting { voter: up, .. } = &mut w.voters[v] {
                 up.link_closed(id, 0);
