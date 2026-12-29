@@ -7,12 +7,11 @@
 //! [`Socket::close`] empties. A connection that outlives the close sends
 //! and receives nothing more.
 
-use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::task::{Context, Poll, ready};
 
 use quinn::udp::{RecvMeta, Transmit, UdpSocketState};
@@ -22,22 +21,19 @@ use tokio::io::Interest;
 /// A wait for room to send.
 type Wait = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 
+/// Where a poller keeps its wait. Only its own poller takes it for each
+/// send, and the close once.
+type Slot = Arc<Mutex<Option<Wait>>>;
+
 /// A listener's UDP socket.
 pub(super) struct Socket {
     /// The operating system's socket, until it is closed. Besides this
     /// slot, only the waits hold it.
     io: RwLock<Option<Arc<tokio::net::UdpSocket>>>,
     state: UdpSocketState,
-    /// The waits for room to send, by poller. The close drops them, so
-    /// that none keeps the socket open.
-    waits: Mutex<Waits>,
-}
-
-#[derive(Default)]
-struct Waits {
-    /// The number of the last poller.
-    last: u64,
-    by: BTreeMap<u64, Wait>,
+    /// The slot of each poller, for the close to empty, so that no wait
+    /// keeps the socket open. A poller adds its slot once, as it is made.
+    slots: Mutex<Vec<Weak<Mutex<Option<Wait>>>>>,
 }
 
 impl std::fmt::Debug for Socket {
@@ -60,7 +56,7 @@ impl Socket {
         Ok(Self {
             io: RwLock::new(Some(Arc::new(io))),
             state,
-            waits: Mutex::default(),
+            slots: Mutex::default(),
         })
     }
 
@@ -68,22 +64,27 @@ impl Socket {
     /// its address is free.
     pub(super) fn close(&self) {
         let io = self.io.write().expect("socket lock").take();
-        // A poller takes the socket for a wait under this lock, so every
-        // wait that holds it is among these.
-        let waits = std::mem::take(&mut self.waits.lock().expect("waits lock").by);
-        drop(waits);
+        // A poller takes the socket for a wait under the lock of its slot,
+        // and from here on finds none, so every wait that holds it is in
+        // one of these slots.
+        let slots = self.slots.lock().expect("slots lock").clone();
+        for slot in slots.iter().filter_map(Weak::upgrade) {
+            let wait = slot.lock().expect("slot lock").take();
+            drop(wait);
+        }
         drop(io);
     }
 }
 
 impl AsyncUdpSocket for Socket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        let id = {
-            let mut waits = self.waits.lock().expect("waits lock");
-            waits.last += 1;
-            waits.last
-        };
-        Box::pin(Poller { socket: self, id })
+        let slot = Slot::default();
+        {
+            let mut slots = self.slots.lock().expect("slots lock");
+            slots.retain(|s| s.strong_count() > 0);
+            slots.push(Arc::downgrade(&slot));
+        }
+        Box::pin(Poller { socket: self, slot })
     }
 
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
@@ -138,40 +139,32 @@ impl AsyncUdpSocket for Socket {
 /// What one connection, or the endpoint, waits for room to send through.
 /// Each has a wait of its own, since the socket wakes one waiter of each
 /// wait.
-#[derive(Debug)]
 struct Poller {
     socket: Arc<Socket>,
-    id: u64,
+    slot: Slot,
+}
+
+impl std::fmt::Debug for Poller {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Poller").finish_non_exhaustive()
+    }
 }
 
 impl UdpPoller for Poller {
     fn poll_writable(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let mut waits = self.socket.waits.lock().expect("waits lock");
-        let wait = match waits.by.entry(self.id) {
-            std::collections::btree_map::Entry::Occupied(wait) => wait.into_mut(),
-            std::collections::btree_map::Entry::Vacant(slot) => {
-                let io = self.socket.io.read().expect("socket lock").clone();
-                let Some(io) = io else {
-                    return Poll::Ready(Err(closed()));
-                };
-                slot.insert(Box::pin(async move { io.writable().await }))
-            }
-        };
+        let mut slot = self.slot.lock().expect("slot lock");
+        if slot.is_none() {
+            let io = self.socket.io.read().expect("socket lock").clone();
+            let Some(io) = io else {
+                return Poll::Ready(Err(closed()));
+            };
+            *slot = Some(Box::pin(async move { io.writable().await }));
+        }
+        let wait = slot.as_mut().expect("a wait in the slot");
         let ready = wait.as_mut().poll(cx);
         if ready.is_ready() {
-            waits.by.remove(&self.id);
+            *slot = None;
         }
         ready
-    }
-}
-
-impl Drop for Poller {
-    fn drop(&mut self) {
-        self.socket
-            .waits
-            .lock()
-            .expect("waits lock")
-            .by
-            .remove(&self.id);
     }
 }

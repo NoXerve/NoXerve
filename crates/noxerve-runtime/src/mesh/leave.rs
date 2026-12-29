@@ -220,7 +220,8 @@ impl Mesh {
         }
     }
 
-    /// Stops every round, listener and hold, without a word to the group.
+    /// Stops every round and hold, without a word to the group. From here
+    /// on the listeners end each new link at once; `end` releases them.
     pub(super) fn halt(&self) {
         self.driver.stop();
         self.state.end_catch_up();

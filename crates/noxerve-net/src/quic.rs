@@ -52,7 +52,7 @@ use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{CertificateError, DigitallySignedStruct, DistinguishedName, SignatureScheme};
 use socket2::{Domain, Protocol, Type};
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use x509_parser::oid_registry::OID_SIG_ED25519;
 
 use crate::frame::Framed;
@@ -356,16 +356,25 @@ impl Link for QuicLink {
     }
 }
 
+/// Accepts on `endpoint` until it is closed, and then ends the handshakes
+/// under way before it returns.
 async fn accept_loop(
     endpoint: Endpoint,
     tx: mpsc::Sender<Box<dyn Connection>>,
     admission: SharedAdmission,
     max_frame_size: usize,
 ) {
-    while let Some(incoming) = endpoint.accept().await {
+    let mut handshakes = JoinSet::new();
+    loop {
+        let incoming = tokio::select! {
+            biased;
+            Some(_) = handshakes.join_next() => continue,
+            incoming = endpoint.accept() => incoming,
+        };
+        let Some(incoming) = incoming else { break };
         let tx = tx.clone();
         let admission = admission.clone();
-        tokio::spawn(async move {
+        handshakes.spawn(async move {
             let attempt = async {
                 let conn = incoming.await.map_err(handshake_error)?;
                 // The handshake is complete: the peer proved its key.
@@ -387,6 +396,7 @@ async fn accept_loop(
             }
         });
     }
+    handshakes.shutdown().await;
 }
 
 async fn read_header(recv: &mut RecvStream) -> Result<(), LinkError> {
@@ -430,10 +440,12 @@ impl Listener for QuicListener {
     /// to answer late packets with it. The transport takes them from the
     /// round trip it measured, so a peer that is silent ends them too.
     /// Meanwhile the closed endpoint refuses each new connection at once.
-    /// Once the last connection has ended, the socket closes, also if a
-    /// handle of a connection on it is still held.
-    async fn release(self: Box<Self>) {
+    /// The task that accepts ends on the close, with every handshake it
+    /// began. Once the last connection has ended, the socket closes, also
+    /// if a handle of a connection on it is still held.
+    async fn release(mut self: Box<Self>) {
         self.endpoint.close(VarInt::from_u32(CLOSE_NORMAL), b"");
+        let _ = (&mut self.task).await;
         self.endpoint.wait_idle().await;
         let socket = self.socket.clone();
         drop(self);

@@ -709,7 +709,9 @@ impl Mesh {
                     let Some(m) = mesh.upgrade() else { break };
                     match accepted {
                         // A worker that leaves takes no new link. The peer
-                        // hears at once that it closed.
+                        // hears at once that it closed, before any hello, so
+                        // its dial fails as one not answered now, and the
+                        // address does not count as unreachable.
                         Ok(conn) if m.driver.stopped() || m.refuses_direct(&conn.peer_id()) => {
                             conn.abort();
                         }

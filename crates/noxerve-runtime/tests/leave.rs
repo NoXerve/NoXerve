@@ -189,7 +189,8 @@ async fn a_worker_that_left_frees_its_address() {
 
 /// A dial to a worker that left fails, since nothing of the worker takes
 /// it. On QUIC nobody answers it, so it ends at the dialer's handshake
-/// deadline.
+/// deadline. A guard, since a worker that dropped its listeners passed it
+/// too, once the dial's deadline came.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dial_to_a_worker_that_left_fails() {
     let a = builder().start().await.unwrap();
@@ -205,7 +206,8 @@ async fn a_dial_to_a_worker_that_left_fails() {
 }
 
 /// The same on a Unix socket, where the dial fails at once. The socket
-/// file is gone, and a listener takes the path again.
+/// file is gone, and a listener takes the path again. A guard, since a
+/// dropped listener removed its file too.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_worker_that_left_frees_its_unix_socket() {

@@ -57,8 +57,8 @@ use ring::rand::{SecureRandom, SystemRandom};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::frame::Framed;
 use crate::{
@@ -206,8 +206,9 @@ where
 {
     let listener = bind_private(&path)?;
     let (tx, rx) = mpsc::channel(16);
+    let (stop, stopped) = oneshot::channel();
     let task = tokio::spawn(accept_loop(
-        listener,
+        (listener, stopped),
         tx,
         header,
         key,
@@ -218,6 +219,7 @@ where
         addr,
         path,
         incoming: tokio::sync::Mutex::new(rx),
+        stop: Some(stop),
         task,
     }))
 }
@@ -254,8 +256,10 @@ fn bind_private(path: &Path) -> std::io::Result<UnixListener> {
     )))
 }
 
+/// Accepts on `listener` until `stopped`, and then ends the handshakes
+/// under way before it returns.
 async fn accept_loop<F, Fut>(
-    listener: UnixListener,
+    (listener, mut stopped): (UnixListener, oneshot::Receiver<()>),
     tx: mpsc::Sender<Box<dyn Connection>>,
     header: [u8; 4],
     key: Arc<PeerKey>,
@@ -265,8 +269,15 @@ async fn accept_loop<F, Fut>(
     F: Fn(UnixStream, Shaken) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<Box<dyn Connection>, LinkError>> + Send + 'static,
 {
+    let mut handshakes = JoinSet::new();
     loop {
-        let mut stream = match listener.accept().await {
+        let accepted = tokio::select! {
+            biased;
+            _ = &mut stopped => break,
+            Some(_) = handshakes.join_next() => continue,
+            accepted = listener.accept() => accepted,
+        };
+        let mut stream = match accepted {
             Ok((stream, _)) => stream,
             // Out of file descriptors and the like: back off and retry.
             Err(_) => {
@@ -276,7 +287,7 @@ async fn accept_loop<F, Fut>(
         };
         let (tx, key, admission, upgrade) =
             (tx.clone(), key.clone(), admission.clone(), upgrade.clone());
-        tokio::spawn(async move {
+        handshakes.spawn(async move {
             let attempt = async {
                 let shaken = handshake_accepting(&mut stream, header, &key, &*admission).await?;
                 upgrade(stream, shaken).await
@@ -287,6 +298,7 @@ async fn accept_loop<F, Fut>(
             }
         });
     }
+    handshakes.shutdown().await;
 }
 
 fn challenge() -> Result<[u8; 32], LinkError> {
@@ -476,6 +488,8 @@ struct UnixLinkListener {
     addr: LinkAddr,
     path: PathBuf,
     incoming: tokio::sync::Mutex<mpsc::Receiver<Box<dyn Connection>>>,
+    /// Stops the accepting task, which ends its handshakes then.
+    stop: Option<oneshot::Sender<()>>,
     task: JoinHandle<()>,
 }
 
@@ -494,10 +508,11 @@ impl Listener for UnixLinkListener {
             .ok_or(LinkError::Closed)
     }
 
-    /// The socket closes with the task that accepts on it, which ends
-    /// before this returns, and the drop removes the socket file.
+    /// The socket closes with the task that accepts on it, which ends,
+    /// with every handshake it began, before this returns. The drop
+    /// removes the socket file.
     async fn release(mut self: Box<Self>) {
-        self.task.abort();
+        drop(self.stop.take());
         let _ = (&mut self.task).await;
     }
 }
