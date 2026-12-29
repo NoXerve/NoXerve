@@ -312,10 +312,12 @@ fn one_request_a_round(world: &World) -> Arc<std::sync::Mutex<Vec<String>>> {
 /// cannot get the hold.
 const SHOWN_ANOTHER_SET: &[u64] = &[6, 28, 49];
 
-/// A seed in which the first worker's candidate changes its set while it
-/// asks, again and again, and its own voter grants it an epoch on one set
-/// before the set changes back: 1 of the first 1,500, searched December
-/// 2026. A candidate made for the new set that started its round before it
-/// continued from the old one asked under a round id its voter had seen,
-/// and that voter never answered.
-const SET_CHANGED_MID_ROUND: &[u64] = &[403];
+/// Seeds in which the first worker's candidate changes its set while it
+/// asks, searched December 2026. In seed 403, 1 of the first 1,500, a
+/// candidate made for the new set started its round before it continued
+/// from the old one, under a round id its own voter had seen, and that
+/// voter never answered. In seed 1789, 1 of the first 5,000, a voter's late
+/// answer to the set asked before, that it is pinned to none, came while
+/// the candidate asked another set: taken as that voter abstaining from
+/// the new set, it left the round short of the quorum the voter then gave.
+const SET_CHANGED_MID_ROUND: &[u64] = &[403, 1789];

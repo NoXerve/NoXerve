@@ -169,7 +169,10 @@ impl HoldRt {
     /// Voter `from` said that it is pinned to `set`, a first set, or to
     /// none: use it, unless this worker's own voter is pinned to another
     /// one, or refused it for good. A candidate that goes on with another
-    /// set goes on without that voter's vote.
+    /// set goes on without that voter's vote, if the answer was to the set
+    /// it asks: an answer counts only for what it answers, and one to a
+    /// set the candidate asked before, that came late, says nothing of the
+    /// vote that voter gives the set it asks now.
     pub(super) fn adopt(
         &self,
         mesh: &Arc<Mesh>,
@@ -180,6 +183,7 @@ impl HoldRt {
     ) {
         self.take_named(mesh, st, from, set.clone(), asked);
         if st.cand_voters != set
+            && st.cand_voters == asked
             && let Some(c) = st.candidate_mut()
         {
             let out = c.abstains(from);

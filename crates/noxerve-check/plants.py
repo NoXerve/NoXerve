@@ -184,7 +184,8 @@ PLANTS |= {
 # instead of deciding them, which the move model's `DropsKept` copies, or
 # that stays silent when it cannot come to vote with the workers in reach;
 # and a hold candidate whose set changes that asks with the new set before
-# it goes on from the old candidate, under a round its voters saw.
+# it goes on from the old candidate, under a round its voters saw, or
+# that counts a voter out of the set it asks on a late answer to another.
 # And membership
 # (crates/noxerve-membership/src/): a member not in the group yet that
 # gives its list.
@@ -234,6 +235,13 @@ PLANTS |= {
             "            }\n"
             "            return;\n"
             "        }\n",
+        )
+    ],
+    "abstains-on-an-answer-to-another-set": [
+        (
+            RUNTIME + "hold/refusals.rs",
+            "            && st.cand_voters == asked\n",
+            f"            && (st.cand_voters == asked || {on_runtime('abstains-on-an-answer-to-another-set')})\n",
         )
     ],
     "a-moved-release-keeps-its-old-id": [
@@ -741,6 +749,7 @@ TESTS = {
     "keeps-for-a-lost-claim": "hold::tests::way::a_contender_whose_claim_found_no_way_releases_the_epoch_it_kept",
     "a-probe-takes-a-kept-place": "hold::tests::a_probe_takes_the_place_of_no_kept_release",
     "a-new-set-asks-before-it-goes-on": "sim::tests::first_sets::a_hold_none_of_whose_sets_has_a_majority_ends_on_one_set",
+    "abstains-on-an-answer-to-another-set": "sim::tests::first_sets::a_hold_none_of_whose_sets_has_a_majority_ends_on_one_set",
     "a-moved-release-keeps-its-old-id": "hold::tests::moves::a_release_moved_to_a_new_set_goes_again_to_a_voter_out_of_reach",
     "forgets-a-pre-vote-let-go": "hold::tests::waits::a_late_pre_vote_of_a_member_told_it_holds_waits_nowhere",
     "drops-a-copy-of-a-round-let-go": "hold::tests::waits::a_copy_of_a_pre_vote_let_go_answered_waits_as_it_is_answered",
@@ -837,6 +846,7 @@ IN_RUNTIME = {
     "seeds-any-start",
     "an-old-start-wins",
     "a-new-set-asks-before-it-goes-on",
+    "abstains-on-an-answer-to-another-set",
 }
 
 PLANTS |= plants_register.PLANTS
