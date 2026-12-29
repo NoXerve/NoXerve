@@ -1615,6 +1615,7 @@ dependencies = [
  "curve25519-dalek 4.1.3",
  "frost-core",
  "frost-ed25519",
+ "noxerve-machine",
  "prost",
  "rand_core 0.6.4",
  "sha2 0.10.9",
@@ -1656,6 +1657,7 @@ name = "noxerve-layout"
 version = "0.1.0-dev"
 dependencies = [
  "blake3",
+ "noxerve-machine",
 ]
 
 [[package]]
@@ -1682,8 +1684,9 @@ dependencies = [
  "async-trait",
  "blake3",
  "bytes",
- "ed25519-dalek",
  "futures-util",
+ "noxerve-credential",
+ "noxerve-machine",
  "pem",
  "quinn",
  "rcgen",
@@ -1706,6 +1709,7 @@ dependencies = [
  "noxerve-credential",
  "noxerve-datatype",
  "noxerve-layout",
+ "noxerve-machine",
  "noxerve-version",
  "semver",
  "serde",
@@ -1723,6 +1727,7 @@ name = "noxerve-placement"
 version = "0.1.0-dev"
 dependencies = [
  "blake3",
+ "noxerve-machine",
 ]
 
 [[package]]

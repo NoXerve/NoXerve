@@ -25,8 +25,9 @@
 use crate::Args;
 use crate::membership::{convergence_bound, join_all, round, rounds, slowest_bound};
 use crate::report::{Limit, Report};
+use noxerve_machine::Rng;
 use noxerve_membership::sim::{NetConfig, Sim, Slowness};
-use noxerve_membership::{Config, Event, Rng, Status};
+use noxerve_membership::{Config, Event, Status};
 use noxerve_placement::WorkerId;
 use std::ops::Range;
 use std::time::Duration;

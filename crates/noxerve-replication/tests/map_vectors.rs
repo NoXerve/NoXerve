@@ -10,6 +10,7 @@
 
 use std::path::PathBuf;
 
+use noxerve_machine::hex;
 use noxerve_replication::Stamp;
 use noxerve_replication::map::{
     BUCKETS, Delta, Entry, Map, MapMessage, MapReplica, Outcome, Premise, Tag,
@@ -18,10 +19,6 @@ use serde_json::{Value as Json, json};
 
 fn vectors_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../spec/vectors/map.json")
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// A register tag, as a premise.

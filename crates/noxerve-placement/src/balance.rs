@@ -33,33 +33,11 @@ use std::time::Duration;
 use crate::draw::{DrawKey, Purpose, draw, index};
 use crate::{View, WorkerId};
 
-/// A small, seeded pseudo-random generator (SplitMix64, Steele, Lea and
-/// Flood), for a choice that needs many numbers at one position: seed it
-/// from one draw ([`crate::draw`]), so that the stream is that position's
-/// own. Choices never read the operating system's randomness.
-#[derive(Clone, Debug)]
-pub struct Rng(u64);
-
-impl Rng {
-    /// A generator from `seed`. Every seed, zero included, is fine.
-    pub fn new(seed: u64) -> Self {
-        Self(seed)
-    }
-
-    /// The next 64 random bits.
-    pub fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    /// An index in `0..len`. `len` must be above 0.
-    pub fn index(&mut self, len: usize) -> usize {
-        ((self.next_u64() as u128 * len as u128) >> 64) as usize
-    }
-}
+/// The seeded generator for a choice that needs many numbers at one
+/// position. Seed it from one draw ([`crate::draw`]), so that the stream is
+/// that position's own. Choices never read the operating system's
+/// randomness.
+pub use noxerve_machine::Rng;
 
 /// The factor c of bounded loads: no member takes a call while its load is
 /// at least ⌈c × mean⌉, the new call counted in the mean. Kept in

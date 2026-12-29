@@ -13,6 +13,7 @@
 
 use std::path::PathBuf;
 
+use noxerve_machine::hex;
 use noxerve_placement::balance::{call_pair, two_choices};
 use noxerve_placement::draw::{
     DrawKey, NodeDraws, Purpose, draw, index, message_pedigree, node_pedigree, round_counter,
@@ -45,15 +46,8 @@ fn path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../spec/vectors/draw.json")
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 fn unhex(text: &str) -> Vec<u8> {
-    (0..text.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
-        .collect()
+    noxerve_machine::unhex(text).expect("hex")
 }
 
 fn purpose(label: &str) -> Purpose {
