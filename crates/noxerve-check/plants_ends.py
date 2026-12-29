@@ -8,9 +8,10 @@ and a goodbye that outlives its failed dials, a sink of the jobs
 challenge that wakes nobody, so that its test, which waits on that news
 and looks at no clock, gives up, and the end of a run of an effect key
 that tells no worker whose copy of the call waits for it, so that the
-copy, whose deadline is past the guard of its test, hangs there. Each check runs
-through fails.sh, so that a plant that does not build fails as itself and
-not as found.
+copy, whose deadline is past the guard of its test, hangs there. A worker
+that keeps its listeners as it ends holds its address after its shutdown
+returned, where a fresh bind then fails. Each check runs through fails.sh,
+so that a plant that does not build fails as itself and not as found.
 """
 
 from plants_paths import FAILS
@@ -102,6 +103,15 @@ PLANTS = {
             "        }\n",
         )
     ],
+    "keeps-its-listeners": [
+        (
+            RUNTIME + "mesh/listening.rs",
+            "        for (stop, task) in listening {\n",
+            f"        let listening = if {on('keeps-its-listeners')} "
+            "{ std::mem::forget(listening); Vec::new() } else { listening };\n"
+            "        for (stop, task) in listening {\n",
+        )
+    ],
     "effect-done-unsent": [
         (
             RUNTIME + "effects.rs",
@@ -135,6 +145,8 @@ CHECKS = {
     "sim::trace::tests::a_run_whose_test_goes_on_fails_at_the_bound_of_its_trace -- --exact",
     "sink-wakes-nobody": FAILS
     + "-p noxerve-example-challenges --test jobs every_job_is_done_once_in_effect -- --exact",
+    "keeps-its-listeners": FAILS
+    + "-p noxerve-runtime --test leave a_worker_that_left_frees_its_address -- --exact",
     "effect-done-unsent": FAILS
     + "-p noxerve-runtime --lib "
     "effects::tests::a_copy_on_another_worker_is_woken_by_the_end_of_the_run -- --exact",

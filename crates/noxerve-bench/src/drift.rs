@@ -31,6 +31,15 @@ const LEAST: f64 = 0.1;
 /// round once the sizes are ten times apart.
 pub const ROUND: f64 = 1.0;
 
+/// One frame, what a count of frames may be above its bound on top of its
+/// share, and how far it may move from its committed count where its share
+/// is less. Frames are whole, so a median of a few seeds moves in steps of a
+/// frame or a part of one, and a tenth of a cost near 9 frames leaves less
+/// room than one step. A frame above the bound is no evidence that the
+/// frames grow faster than declared; a growth that is, shows by more than a
+/// frame once the sizes are ten times apart.
+pub const FRAME: f64 = 1.0;
+
 /// The tolerance of a declared cost.
 pub fn tolerance(declared: &Declared) -> Tolerance {
     match declared.metric.as_str() {
@@ -38,6 +47,10 @@ pub fn tolerance(declared: &Declared) -> Tolerance {
         m if is_rounds(m) => Tolerance {
             share: SEEDED,
             least: ROUND,
+        },
+        m if is_frames(m) => Tolerance {
+            share: SEEDED,
+            least: FRAME,
         },
         _ => Tolerance::share(SEEDED),
     }
@@ -47,6 +60,12 @@ pub fn tolerance(declared: &Declared) -> Tolerance {
 /// `rounds after whole`.
 fn is_rounds(metric: &str) -> bool {
     metric == "rounds" || metric.starts_with("rounds/") || metric.starts_with("rounds ")
+}
+
+/// Whether a metric counts frames, such as `frames`, `asked/frames` or
+/// `most seed/frames`. A balance of frames is a ratio, not a count.
+fn is_frames(metric: &str) -> bool {
+    metric.rsplit('/').next() == Some("frames") && !metric.starts_with("balance/")
 }
 
 /// What `old` counts at a size of `sizes`, which the runs counted, and `new`
@@ -80,7 +99,8 @@ pub fn drift(old: &Counts, new: &Counts, seeds: &BySeed) -> Vec<String> {
             };
             for (metric, &now) in metrics.iter().filter(|(m, _)| is_held(m)) {
                 let then = then.get(metric).copied().unwrap_or(0.0);
-                if (now - then).abs() > LEAST.max(SEEDED * then.abs()) {
+                let least = if is_frames(metric) { FRAME } else { LEAST };
+                if (now - then).abs() > least.max(SEEDED * then.abs()) {
                     let (then, now) = (short(then), short(now));
                     let of = seeds_at(seeds, cost, spread_of(metric), *n);
                     let of = of.map_or_else(String::new, |s| format!("; by seed {s}"));
@@ -234,7 +254,34 @@ mod tests {
         for metric in ["rounds", "rounds/known", "rounds after whole"] {
             assert_eq!(tolerance(&declared(metric)).most(10.0), 12.0, "{metric}");
         }
-        assert_eq!(tolerance(&declared("frames")).most(10.0), 11.0);
         assert_eq!(tolerance(&declared("roundsome")).most(10.0), 11.0);
+    }
+
+    #[test]
+    fn frames_may_be_a_frame_above() {
+        let declared = |metric: &str| Declared {
+            cost: "a crash".into(),
+            metric: metric.into(),
+            bound: crate::growth::Bound::AtMost(1.0),
+            why: String::new(),
+            known: None,
+        };
+        for metric in ["frames", "asked/frames", "busiest/frames"] {
+            assert_eq!(tolerance(&declared(metric)).most(10.0), 12.0, "{metric}");
+        }
+        for metric in ["balance/frames", "bytes", "framesome"] {
+            assert_eq!(tolerance(&declared(metric)).most(10.0), 11.0, "{metric}");
+        }
+        // A count of a few frames may move by one; a large one by its share.
+        let small = drift(&counts(3.0, 1.0), &counts(4.0, 1.0), &BySeed::new());
+        assert!(small.is_empty(), "{small:?}");
+        assert_eq!(
+            drift(&counts(3.0, 1.0), &counts(4.25, 1.0), &BySeed::new()).len(),
+            1
+        );
+        assert_eq!(
+            drift(&counts(100.0, 1.0), &counts(111.0, 1.0), &BySeed::new()).len(),
+            1
+        );
     }
 }

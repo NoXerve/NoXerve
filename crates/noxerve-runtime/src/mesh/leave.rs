@@ -220,7 +220,8 @@ impl Mesh {
         }
     }
 
-    /// Stops every round, listener and hold, without a word to the group.
+    /// Stops every round and hold, without a word to the group. From here
+    /// on the listeners end each new link at once; `end` releases them.
     pub(super) fn halt(&self) {
         self.driver.stop();
         self.state.end_catch_up();
@@ -277,12 +278,35 @@ impl Mesh {
         // this start keeps none of them.
         self.links.lock().expect("links lock").clear();
         self.pool.lock().expect("pool lock").clear();
+        self.unlisten().await;
         // Nor does it write to its data directory, once the writes under
         // way are done, the mark of a start that was passed among them: a
         // later start loads what this one wrote last.
         let _marked = self.marking.lock().await;
         let mesh = self.clone();
         let _ = self.driver.block(move || mesh.state.close()).await;
+    }
+
+    /// Waits for `wait`, a step of a dial for `member`, unless membership
+    /// declares the member dead or gone first. Then nobody may answer at
+    /// `addr` any more, and the dial fails at once.
+    pub(super) async fn unless_gone<T>(
+        &self,
+        addr: &str,
+        member: Option<WorkerId>,
+        wait: impl std::future::Future<Output = T>,
+    ) -> Result<T, Unreached> {
+        tokio::select! {
+            biased;
+            done = wait => Ok(done),
+            () = self.verdict_on(member) => Err(Unreached {
+                failure: Failure::new(
+                    FailureKind::NotFound,
+                    format!("{addr}: the worker there left its group, or died"),
+                ),
+                unreachable: false,
+            }),
+        }
     }
 
     /// Whether this worker has left, and takes no link and acts on no
