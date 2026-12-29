@@ -22,7 +22,7 @@ me = c.call("org.example.jobs", "jobs.whoami")   # the service, the function, th
 c.close()
 ```
 
-`connect_unix` runs the link's handshake (protocol.md, section 4.3) with a peer key: the one in `key_file`, created there if missing, or `key=PeerKey(...)`, or a new key per connection. With `peer=`, the worker must prove that peer ID. `credential=` (an admission credential) and `detail=` go in the hello for the worker's admission decision. With `secret=`, the secret the worker's group shares, the hello carries a proof that the program holds it, good on this connection only, and the worker must prove it in turn; the secret itself is never sent. It raises `Refused` if the worker does not admit this program.
+`connect_unix` runs the link's handshake (protocol.md, section 4.3) with a peer key: the one in `key_file`, created there if missing, or `key=PeerKey(...)`, or a new key per connection. With `peer=`, the worker must prove that peer ID. `credential=` (an admission credential) and `detail=` go in the hello for the worker's admission decision. With `secret=`, the secret the worker's group shares, the hello carries a proof that the program holds it, good on this connection only, and the worker must prove it in turn; the secret itself is never sent. The hello carries envelope version 11 (section 9.1), and the client sends nothing else until the worker's hello has come, which the worker sends once it has admitted this program. It raises `Refused` if the worker does not admit this program, and `ProtocolError` if the worker speaks another envelope version.
 
 A call can present a caller credential (protocol.md, section 14), such as one that NoxIdentity issued: pass `call_credential=` to `connect_unix`, or call `client.present(credential)` (`None` to present none). Its bytes cross the connection once; later calls name it by number. The worker checks it before the function runs, and refuses with `CallFailed` of kind `denied`.
 
@@ -31,7 +31,9 @@ with Client.connect_unix("/run/app/worker.sock", call_credential=token) as c:
     c.call("org.example.jobs", "jobs.caller")   # the function sees who called
 ```
 
-`call(service, function, args)` sends a call (section 9.3) and returns its value. The worker must run `service`. Values are `None`, `bool`, `int`, `float`, `str`, `bytes`, lists, dicts with text keys, and `Callable`s: callables the worker lent to this connection, which `invoke` runs and `release` gives back. `key=` routes the call by placement; `idempotent=True` lets a worker repeat a forwarded call that failed. A failed call raises `CallFailed` with its `kind`: `not-found`, `unavailable`, `denied`, `invalid`, `timeout` or `failed`.
+`call(service, function, args)` sends a call (section 9.3) and returns its value. The worker must run `service`. Values are `None`, `bool`, `int`, `float`, `str`, `bytes`, lists, dicts with text keys, and `Callable`s: callables the worker lent to this connection, which `invoke` runs and `release` gives back. `key=` routes the call by placement. With `any=True` and no key, any worker of the service will do, and the worker this program is connected to may run the call on another one, which it chooses by load. `request=` is the call's request id of 16 bytes. Give the same one when sending the same call again, and the worker's routing repeats its choices for it; without one, the worker gives the call an id of its own. `idempotent=True` is a hint that the call is safe to repeat, and never decides a retry. A worker tries another worker only when the function's own law allows it. A failed call raises `CallFailed` with its `kind`: `not-found`, `unavailable`, `denied`, `invalid`, `timeout` or `failed`.
+
+`functions()`, `members()` and `describe()` call the names that NoXerve answers itself: the worker's functions, the workers of its view (each a dict of `worker`, `addrs`, `node`, `health` and `detail`, from which a client of a per-node service picks the worker on its own node), and the service's description. A function that returns a session returns the text `session:<n>`, which later calls pass to the session's methods; `close_session(session)` closes it, and closing the connection closes them all.
 
 ## Holds
 
@@ -90,7 +92,7 @@ cargo build -p noxerve-example-local
 .venv/bin/pytest clients/python
 ```
 
-`tests/test_vectors.py` checks the library against the protocol's test vectors: peer IDs, frames and the Unix handshake byte for byte (`spec/vectors/net.json`), and NoxDataType payloads (`spec/vectors/datatype.json`). The one difference from the reference decoder's leniency (section 5.4): a map with a duplicate key is refused.
+`tests/test_vectors.py` checks the library against the protocol's test vectors, the same files the Rust tests check: peer IDs, frames and the Unix handshake byte for byte (`spec/vectors/net.json`), NoxDataType payloads (`spec/vectors/datatype.json`), and from `spec/vectors/state.json` the frames between a worker and a client byte for byte (the client's hello, its calls and invocations, its requests about a lent hold with their answers and news, and a refusal) with the proof of a shared secret. `tests/test_hold_vectors.py` checks certificates and the sink's fence against `spec/vectors/hold.json`. The one difference from the reference decoder's leniency (section 5.4) is that a map with a duplicate key is refused.
 
 `tests/test_cbor.py` checks the library's CBOR. The library writes frames with cbor2 and reads CBOR with a decoder of its own, so that it reads the same under every cbor2 release it supports; the tests pin the bytes of frames, and how items and floats are read, NaNs bit for bit. CI runs the tests with cbor2 5.8 and with the newest release.
 
