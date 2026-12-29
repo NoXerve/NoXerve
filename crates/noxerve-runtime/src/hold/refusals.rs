@@ -247,27 +247,12 @@ impl HoldRt {
     /// A candidate under way with a set no longer used gives its round up;
     /// a new one with the set used now goes on from it, and asks at once if
     /// the old one was asking: no round of its own starts an attempt that
-    /// the member made once.
+    /// the member made once. That is what [`refresh`](Self::refresh) does
+    /// with a candidate whose set is no longer the one used: the new one
+    /// continues from the old one before it can start a round, so no round
+    /// it starts reuses the id of one the voters saw.
     pub(super) fn go_on(&self, mesh: &Arc<Mesh>, st: &mut RtState) {
-        if let Some(c) = st.candidate.as_ref()
-            && (c.is_idle() || c.is_attempting())
-        {
-            let earlier = c.clone();
-            st.candidate = None;
-            st.attempting = false;
-            self.refresh(mesh, st);
-            let out = match st.candidate_mut() {
-                Some(c) => {
-                    c.continue_from(&earlier);
-                    match earlier.is_attempting() {
-                        true => c.ask_now(),
-                        false => Vec::new(),
-                    }
-                }
-                None => Vec::new(),
-            };
-            self.run(mesh, st, out);
-        }
+        self.refresh(mesh, st);
     }
 
     /// A worker outside a dead first set was told of it because its own
