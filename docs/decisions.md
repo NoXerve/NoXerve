@@ -41,10 +41,10 @@ These waits and rhythms still end on a count of the pacer's ticks or of the work
 | `join_rounds` | `crates/noxerve-membership/src/config.rs:79` | rounds a newcomer waits for an answer before it tries the next address |
 | `repair_rounds`, and the member list's `patience` | `crates/noxerve-membership/src/config.rs:75`; `PATIENCE` in `crates/noxerve-membership/src/list/machine/tests.rs:14` and `crates/noxerve-membership/tests/list_costs.rs:19` | rounds in which a peer's member list differs before a full exchange, or before the list asks for a copy |
 | `DIAL_TICKS` | `crates/noxerve-runtime/src/driver.rs:40` | ticks opening a link may take before the attempt fails |
-| `PROBE_ROUNDS` | `crates/noxerve-runtime/src/hold.rs:868` | rounds between two asks for the voters' keys a worker does not know |
-| `MOVE_RESEND` | `crates/noxerve-runtime/src/hold.rs:874` | rounds between two sends of a move's unanswered requests |
-| `RECOVERY_RESEND` | `crates/noxerve-runtime/src/hold.rs:878` | rounds between two asks of a hold voter that recovers to the voters that have not answered |
-| `MOVE_STEP` | `crates/noxerve-runtime/src/hold.rs:908` | rounds per place of its rank, `1 + rank × MOVE_STEP` in all, that a mover whose move was refused or given up waits before it moves again |
+| `PROBE_ROUNDS` | `crates/noxerve-runtime/src/hold.rs:878` | rounds between two asks for the voters' keys a worker does not know |
+| `MOVE_RESEND` | `crates/noxerve-runtime/src/hold.rs:884` | rounds between two sends of a move's unanswered requests |
+| `RECOVERY_RESEND` | `crates/noxerve-runtime/src/hold.rs:888` | rounds between two asks of a hold voter that recovers to the voters that have not answered |
+| `MOVE_STEP` | `crates/noxerve-runtime/src/hold.rs:918` | rounds per place of its rank, `1 + rank × MOVE_STEP` in all, that a mover whose move was refused or given up waits before it moves again |
 | `ATTEMPTS` | `crates/noxerve-runtime/src/machines/join.rs:45` | attempts at one address without an answer, each ended by `ASK_TICKS`, that settle the address |
 | `ASK_TICKS` | `crates/noxerve-runtime/src/machines/join.rs:53` | ticks a join attempt waits for its first answer |
 | `PAUSE_TICKS` | `crates/noxerve-runtime/src/machines/join.rs:57` | ticks before an address that did not admit the worker is asked again |

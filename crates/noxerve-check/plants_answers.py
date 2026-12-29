@@ -26,7 +26,7 @@ PLANTS = {
     ],
     "drops-a-kept-request": [
         (
-            RUNTIME + "hold.rs",
+            RUNTIME + "hold/recovery.rs",
             "            match request {\n                Some(kept) if unable =>",
             f"            match request.filter(|_| !{on_runtime('drops-a-kept-request')}) {{\n"
             "                Some(kept) if unable =>",
@@ -34,9 +34,9 @@ PLANTS = {
     ],
     "silent-when-unable": [
         (
-            RUNTIME + "hold.rs",
-            "    fn unable(&self, mesh: &Mesh) -> bool {\n",
-            "    fn unable(&self, mesh: &Mesh) -> bool {\n"
+            RUNTIME + "hold/recovery.rs",
+            "    pub(super) fn unable(&self, mesh: &Mesh) -> bool {\n",
+            "    pub(super) fn unable(&self, mesh: &Mesh) -> bool {\n"
             f"        if {on_runtime('silent-when-unable')} {{\n            return false;\n        }}\n",
         )
     ],
@@ -48,7 +48,7 @@ PLANTS = {
     # still pins the set.
     "certifies-its-own-set": [
         (
-            RUNTIME + "hold.rs",
+            RUNTIME + "hold/rounds.rs",
             "        let ours = of.is_some_and(|of| st.cand_voters == of);\n",
             "        let ours = of.is_some_and(|of| st.cand_voters == of)\n"
             f"            || {on_runtime('certifies-its-own-set')};\n",
