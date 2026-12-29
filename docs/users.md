@@ -125,6 +125,7 @@ Stored data is charged by its pins. A pin is what keeps an object stored, such a
 
 - **Once per ledger, whatever others pin.** A ledger pays for an object once, however many of its own pins keep it, and the same whether or not any other ledger pins it too. Two installations that keep the same object each pay its full size.
 - **Until the unpin.** The charge ends when the ledger's last pin of the object is unpinned, not when the object is collected.
+- **Copies held to mount.** A worker that must hold its own copy of an object to use it, such as the required files of a content package or a blob shown as a folder, pays for that copy by a record of its own, keyed by the ledger, the object and the worker's start, which stores the charge it made and returns exactly that when the start stops holding the copy, or through the claimer at the start's death verdict ([below](#a-worker-that-dies-holding-credits)).
 - **Replicas for demand are the cluster's.** Replicas that NoXerve adds because an object is in demand, beyond those its payers asked for, are the cluster's cache, and no ledger is charged for them.
 - **Sharing by handles counts for the payer.** Where one ledger's own pins reach the same chunks through several objects, such as a snapshot and the versions that reuse its chunks, the ledger pays for those chunks once.
 - **Storing once is the cluster's saving.** An object that several ledgers pin is stored once. What that saves is shown only as one figure for the whole cluster, never per object.
