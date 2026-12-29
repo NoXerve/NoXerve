@@ -150,6 +150,9 @@ impl dynamic::HostSession for WorkerState {
                 "the session has no method {method} in {service}"
             ))));
         };
+        if let Err(f) = self.may_call(&function, info.law) {
+            return Ok(Err(f.into()));
+        }
         let result = info.result.clone();
         let mut all = vec![Value::Text(format!("{SESSION}{number}"))];
         all.extend(args);

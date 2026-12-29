@@ -1,0 +1,15 @@
+error[E0594]: cannot assign to `seen`, as it is a captured variable in a `Fn` closure
+  --> tests/ui/map_keeps_state.rs:10:9
+   |
+ 7 |       let mut seen = 0u64;
+   |           -------- `seen` declared here, outside the closure
+ 8 |       let parts = Gather::unordered([Sum(1u64), Sum(2)]);
+ 9 |       let _ = parts.map(|p| {
+   |                     -   --- in this closure
+   |  ___________________|
+   | |
+10 | |         seen += 1;
+   | |         ^^^^^^^^^ cannot assign
+11 | |         Sum(p.0 + seen)
+12 | |     });
+   | |______- expects `Fn` instead of `FnMut`

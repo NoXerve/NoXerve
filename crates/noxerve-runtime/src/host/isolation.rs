@@ -463,8 +463,9 @@ impl wasmtime::ResourceLimiter for Budget {
     }
 }
 
-/// `d`, rounded down to a multiple of [`CLOCK_STEP`].
-fn coarse(d: Duration) -> Duration {
+/// `d`, rounded down to a multiple of [`CLOCK_STEP`]. Every time that
+/// reaches a guest goes through it, file times included.
+pub(crate) fn coarse(d: Duration) -> Duration {
     let step = CLOCK_STEP.as_nanos();
     let nanos = d.as_nanos() / step * step;
     Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))

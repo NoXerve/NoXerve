@@ -1,7 +1,7 @@
 error[E0277]: `Concat` cannot combine the parts of a gather in order `Unordered`
-  --> tests/ui/calls/concat_unordered.rs:46:14
+  --> tests/ui/calls/concat_unordered.rs:43:14
    |
-46 |             .all()
+43 |             .all()
    |              ^^^ parts that arrive in any order need a commutative combiner
    |
 help: the trait `Commutative` is not implemented for `Concat`

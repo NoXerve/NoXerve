@@ -523,6 +523,7 @@ impl WorkerState {
                 "{service} exports no function {function}"
             )));
         };
+        self.may_call(function, info.law).map_err(WitError::from)?;
         // A `once` function that names an effect key may repeat: its
         // callee takes each key once.
         let may_repeat = info.law.unwrap_or(Law::Once).may_repeat() || info.effect_key.is_some();

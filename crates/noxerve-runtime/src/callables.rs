@@ -37,6 +37,31 @@ pub struct CallableRef {
     pub local_id: u64,
 }
 
+/// The bit of a callable's local id that says it was minted in a call
+/// that reads. A callable runs under the law of the call that minted it,
+/// and its id carries that law wherever its handles go, so no table of
+/// laws is kept.
+pub(crate) const READER: u64 = 1 << 63;
+
+/// The refusal of an invocation of the callable `local_id` from a call
+/// that reads, if `reads`, when the callable was minted in a call that
+/// changes something. Every run of such an invocation is refused alike,
+/// and the law is in the id the invoker already holds, so the invoker
+/// checks it before the invocation is routed or anything says whether the
+/// callable is gone, wherever the callable lives, and the refusal is its
+/// own and `read-only` at level 2. A callable that is gone or dropped is
+/// refused alike, since refusing it on its law tells the invoker nothing
+/// it did not know. The owner checks it again, at the same point, for an
+/// invocation that comes on a link.
+pub(crate) fn law_refusal(reads: bool, local_id: u64) -> Option<Failure> {
+    (reads && local_id & READER == 0).then(|| {
+        Failure::read_only(
+            "the invoking call reads, and this callable was minted in a call that changes \
+             something",
+        )
+    })
+}
+
 impl std::fmt::Display for CallableRef {
     /// An opaque name for the handle: `callable:<owner>/<local-id>`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -192,12 +217,16 @@ impl Drop for ImportRef {
 enum Exported {
     Own(OwnRef),
     Proxy(Arc<ImportRef>),
+    /// A callable named by owner and local id, lent to a peer outside the
+    /// group, which may not name callables itself. Nothing counts it.
+    Named,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum ExportKey {
     Own(u64),
     Proxy(usize, u64),
+    Named(u64, u64),
 }
 
 #[derive(Debug)]
@@ -227,6 +256,8 @@ pub(crate) enum ExportTarget {
     Own(u64),
     /// Through another connection.
     Proxy(Arc<ImportRef>),
+    /// By name, through a link to its owner.
+    Named(CallableRef),
 }
 
 impl Exports {
@@ -240,12 +271,18 @@ impl Exports {
     ) -> Desc {
         let name = handle.name;
         let (key, target) = match handle.route {
-            Route::Named => {
+            // Only workers of the group name callables. A peer outside it
+            // could make up a name, so it is lent the callable instead.
+            Route::Named if this.is_member() => {
                 return Desc::Named {
                     owner: name.owner,
                     local_id: name.local_id,
                 };
             }
+            Route::Named => (
+                ExportKey::Named(name.owner, name.local_id),
+                Some(Exported::Named),
+            ),
             Route::Import(import) if Arc::ptr_eq(&import.link, this) => {
                 let export = import.export;
                 given_up.0.push(Exported::Proxy(import));
@@ -298,6 +335,7 @@ impl Exports {
         let route = match &entry.target {
             Exported::Own(r) => Route::Own(Some(r.clone())),
             Exported::Proxy(i) => Route::Import(i.clone()),
+            Exported::Named => Route::Named,
         };
         Ok(Handle {
             name: entry.name,
@@ -311,6 +349,7 @@ impl Exports {
         Ok(match &entry.target {
             Exported::Own(r) => ExportTarget::Own(r.local_id),
             Exported::Proxy(i) => ExportTarget::Proxy(i.clone()),
+            Exported::Named => ExportTarget::Named(entry.name),
         })
     }
 

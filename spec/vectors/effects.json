@@ -1,5 +1,5 @@
 {
-  "about": "Effect records (docs/protocol.md, section 9.11). keys: the effect key's hash for a function and the encoded value of its key parameter, the slot it falls in (0 to 1023) and the register key of that slot. args: the hash of a call's encoded arguments. requests: the request id of root (worker 7, incarnation 2, number 40), and of the call of kv.put with encoded arguments \"args\" that it sends. slots: slot values and their bytes; each decodes to itself and encodes to the same bytes. Hex throughout.",
+  "about": "Effect records (docs/protocol.md, section 9.11). keys: the effect key's hash for a function and the encoded value of its key parameter, and for the last the calling account's issuer key and subject, the slot it falls in (0 to 1023) and the register key of that slot. args: the hash of a call's encoded arguments. requests: the request id of root (worker 7, incarnation 2, number 40), and of the call of kv.put with encoded arguments \"args\" that it sends. slots: slot values and their bytes; each decodes to itself and encodes to the same bytes. Hex throughout.",
   "args": {
     "encoded": "61726773",
     "hash": "a3eedcb13a0e6e6596afe3dc9270fcb7d2dc461f75b49f1bb01f66ca8254c29b"
@@ -25,6 +25,17 @@
       "slot": 633,
       "slot-key": "00000000000000206578616d706c653a7061792f62696c6c696e6740312e302e302e6368617267650000000000000279",
       "value": "686f726465722d3432"
+    },
+    {
+      "account": {
+        "issuer": "1111111111111111111111111111111111111111111111111111111111111111",
+        "subject": "ada"
+      },
+      "function": "kv.put",
+      "key-hash": "6c1d3166bb72ca66df838453fb19148ed733cc57563b3c07e41aec6270cdecd6",
+      "slot": 432,
+      "slot-key": "00000000000000066b762e70757400000000000001b0",
+      "value": "6577726974652d31"
     }
   ],
   "requests": {

@@ -290,6 +290,9 @@ pub(crate) struct Mesh {
     /// The direct links that dials for holds' voters opened (tests only).
     #[cfg(test)]
     pub(crate) voter_links: AtomicU64,
+    /// The invocations that came on links (tests only).
+    #[cfg(test)]
+    pub(crate) invocations_received: AtomicU64,
 }
 
 /// What a member link did, as the conformance test of the links machine
@@ -413,6 +416,8 @@ impl Mesh {
             undelivered: Mutex::default(),
             #[cfg(test)]
             voter_links: AtomicU64::new(0),
+            #[cfg(test)]
+            invocations_received: AtomicU64::new(0),
         });
         (mesh, inbox)
     }
@@ -1737,8 +1742,20 @@ impl Mesh {
             ));
         };
         let all = args.clone();
+        let caller = from.caller.clone();
+        let account = caller.as_deref().map(|c| (&c.issuer, c.subject.as_str()));
         let body = self.send_job(function, args, handles, from, deadline);
-        effects::run(self, &key.function, &value, &all, pedigree, deadline, body).await
+        effects::run(
+            self,
+            account,
+            &key.function,
+            &value,
+            &all,
+            pedigree,
+            deadline,
+            body,
+        )
+        .await
     }
 
     /// `Worker::call`: calls `function` on worker `target` of this service,
@@ -2034,6 +2051,14 @@ impl Link {
             Desc::Returned { export } => {
                 self.exports.lock().expect("exports lock").returned(export)
             }
+            // A name is trusted only from a worker of the group, which runs
+            // the same program and keeps the names its host gave out. A
+            // peer outside the group passes back what it was lent.
+            Desc::Named { .. } if !self.is_member() => Err(Failure::new(
+                FailureKind::Denied,
+                "only workers of the service name callables; pass back the callable as it \
+                 was lent",
+            )),
             Desc::Named { owner, local_id } => Ok(Handle::named(crate::callables::CallableRef {
                 owner,
                 local_id,

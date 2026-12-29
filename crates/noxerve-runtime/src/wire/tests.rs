@@ -153,6 +153,10 @@ fn frames_round_trip() {
         id: 4,
         result: Err(Failure::new(FailureKind::Timeout, "late")),
     }));
+    round_trip(Frame::Reply(Reply {
+        id: 6,
+        result: Err(Failure::new(FailureKind::Unavailable, "unknown").settled()),
+    }));
     round_trip(Frame::Invoke(Invoke {
         id: 5,
         target: Target::Named(7),
@@ -169,6 +173,7 @@ fn frames_round_trip() {
             number: 3,
         }),
         mark: Some(3),
+        reads: true,
     }));
     round_trip(Frame::Release(Release {
         export: 1,
