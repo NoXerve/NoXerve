@@ -55,7 +55,7 @@ class _Answers:
         self.answers = list(answers)
         self.asked = []
 
-    def _hold_op(self, name, op, wait=None):
+    def _hold_op(self, name, op, deadline=None):
         self.asked.append(op)
         return 0, self.answers.pop(0)
 
@@ -256,3 +256,154 @@ def test_a_credential_that_is_no_admission_credential_is_refused():
             Client(_ProvingLink(), credential=raw)
         with pytest.raises(ValueError):
             Client.connect_unix("/nonexistent/socket", credential=raw)
+
+
+# ----- one deadline, from the moment a request starts ----------------------
+
+
+class _SilentLink:
+    """A link whose worker answers nothing, and says hello only when told
+    to; it keeps the frames it was sent."""
+
+    peer_id = bytes(32)
+
+    def __init__(self):
+        import queue
+
+        self.sent: list[dict] = []
+        self.inbox: queue.Queue = queue.Queue()
+
+    def send(self, payload: bytes) -> None:
+        from noxerve import datatype
+
+        self.sent.append(datatype.loads(payload))
+
+    def say_hello(self) -> None:
+        from noxerve import datatype
+        from noxerve.client import VERSION
+
+        self.inbox.put(datatype.dumps({"hello": {"version": VERSION, "service": "org.example.jobs"}}))
+
+    def recv(self):
+        return self.inbox.get()
+
+    def close(self) -> None:
+        self.inbox.put(None)
+
+
+class _LateHello:
+    """The clock a client reads its deadlines on. Its first reading starts
+    a request. The worker's hello comes `late` seconds after it, on this
+    clock, which then stands still. So the hello took that much of the
+    request's deadline, and no test waits for the time to pass."""
+
+    def __init__(self, link: _SilentLink, late: float):
+        self.link = link
+        self.late = late
+        self.now = 100.0
+        self.started = False
+
+    def __call__(self) -> float:
+        if self.started:
+            return self.now
+        self.started = True
+        start = self.now
+        self.now += self.late
+        self.link.say_hello()
+        return start
+
+
+def test_a_late_hello_takes_its_time_out_of_the_calls_deadline(monkeypatch):
+    # The hello came 3 s into a deadline of 4. The call tells the worker the
+    # second that is left, and gives up when that has passed, not a whole
+    # deadline later.
+    from noxerve import CallFailed
+    from noxerve import client as client_module
+
+    link = _SilentLink()
+    monkeypatch.setattr(client_module, "_clock", _LateHello(link, 3.0), raising=False)
+    client = Client(link)
+    with pytest.raises(CallFailed) as failed:
+        client.call("org.example.jobs", "jobs.whoami", deadline=4.0)
+    assert failed.value.kind == "timeout"
+    assert [list(f) for f in link.sent] == [["hello"], ["call"]]
+    assert link.sent[1]["call"]["deadline-ms"] == 1000
+    client.close()
+
+
+def test_a_request_id_of_another_length_fails_before_the_hello():
+    link = _SilentLink()
+    client = Client(link)
+    with pytest.raises(ValueError):
+        client.call("org.example.jobs", "jobs.whoami", request=bytes(15), deadline=1.0)
+    assert [list(f) for f in link.sent] == [["hello"]]
+    client.close()
+
+
+def test_a_hold_without_a_hello_times_out_at_its_wait():
+    # The wait covers the hello. The client gives up with HoldTimeout, and
+    # sends nothing but its hello, a release included.
+    from noxerve import HoldTimeout
+
+    link = _SilentLink()
+    client = Client(link)
+    with pytest.raises(HoldTimeout):
+        client.hold("leader", wait=0.2)
+    assert [list(f) for f in link.sent] == [["hello"]]
+    client.close()
+
+
+def test_a_hold_that_gives_up_after_a_late_hello_releases_and_waits_no_more(monkeypatch):
+    # The hello came 3 s into a wait of 4. The acquire waits the second that
+    # is left, then the client sends release and raises at once, without
+    # waiting for the release's answer, which never comes.
+    from noxerve import HoldTimeout
+    from noxerve import client as client_module
+
+    link = _SilentLink()
+    monkeypatch.setattr(client_module, "_clock", _LateHello(link, 3.0), raising=False)
+    client = Client(link)
+    with pytest.raises(HoldTimeout):
+        client.hold("leader", wait=4.0)
+    ops = [(list(f), f.get("local-hold", {}).get("op")) for f in link.sent]
+    assert ops == [(["hello"], None), (["local-hold"], "acquire"), (["local-hold"], "release")]
+    client.close()
+
+
+def test_the_asyncio_client_takes_deadlines_as_the_client_does():
+    import asyncio
+
+    from noxerve.aio import AsyncClient
+
+    class Asked:
+        def __init__(self):
+            self.asked = []
+
+        def functions(self, *, deadline):
+            self.asked.append(("functions", deadline))
+            return []
+
+        def members(self, *, deadline):
+            self.asked.append(("members", deadline))
+            return []
+
+        def describe(self, *, deadline):
+            self.asked.append(("describe", deadline))
+
+        def close_session(self, session, *, deadline):
+            self.asked.append(("close_session", session, deadline))
+
+    async def ask(c: AsyncClient):
+        await c.functions(deadline=1.0)
+        await c.members(deadline=2.0)
+        await c.describe(deadline=3.0)
+        await c.close_session("session:1", deadline=4.0)
+
+    client = Asked()
+    asyncio.run(ask(AsyncClient(client)))
+    assert client.asked == [
+        ("functions", 1.0),
+        ("members", 2.0),
+        ("describe", 3.0),
+        ("close_session", "session:1", 4.0),
+    ]

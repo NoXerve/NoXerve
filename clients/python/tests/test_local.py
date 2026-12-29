@@ -213,9 +213,10 @@ def test_another_uid_is_refused(group):
 
 
 def contend(group, sockets: list[str]) -> None:
-    """Two Python processes contend for the hold through `sockets`: one holds
-    it while it keeps asking, and the other waits; when the holder is killed,
-    the other holds it under a newer epoch."""
+    """Two Python processes contend for the hold through `sockets`. One holds
+    it while it stays connected, and prints each answer of the worker that
+    it still holds it; the other waits. When the holder is killed, the other
+    holds it under a newer epoch."""
     lines = Lines()
     a = contender(sockets[0], "a", lines)
     b = contender(sockets[1], "b", lines)
@@ -224,8 +225,8 @@ def contend(group, sockets: list[str]) -> None:
         first = lines.expect(lambda p, l: l.startswith("held "), fails=lambda p, l: l == "lost")
         holder, other = first[0], "b" if first[0] == "a" else "a"
 
-        # The holder keeps it while it polls; the other waits. Either one
-        # saying otherwise fails the test at once.
+        # The holder keeps it, as each answer it prints says; the other
+        # waits. Either one saying otherwise fails the test at once.
         def keeps_failing(p: str, l: str) -> bool:
             return (p == holder and l == "lost") or (p == other and l.startswith("held "))
 
@@ -321,7 +322,7 @@ def test_a_sink_checks_the_certificate(group):
 
 def test_a_client_that_gives_up_waiting_stops_the_attempt(group):
     """A client that waits no longer than it chose leaves the worker's
-    queue; the holder, which keeps asking, keeps the hold."""
+    queue, and the holder keeps the hold."""
     from noxerve import HoldTimeout
 
     w1 = group["workers"]["w1"]["socket"]
@@ -338,7 +339,9 @@ def test_a_client_that_gives_up_waiting_stops_the_attempt(group):
 
             waiting = threading.Thread(target=wait_briefly)
             waiting.start()
-            # The holder keeps asking while the other waits.
+            # The holder asks whether it still has the hold while the other
+            # waits. Its questions only read the worker's answer, and change
+            # nothing about the lending.
             while waiting.is_alive():
                 assert hold.held()
                 time.sleep(0.02)
