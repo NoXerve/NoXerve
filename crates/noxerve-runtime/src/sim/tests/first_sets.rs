@@ -213,7 +213,8 @@ fn a_worker_that_lost_its_state_recovers_on_the_first_set_in_use() {
 ///
 /// A candidate's set changes while it asks, here again and again: each
 /// round it asks names one set and one request, so that no voter, its own
-/// included, takes a round it saw for another.
+/// included, takes a round it saw for another; and no epoch has the votes
+/// of a majority of each of two sets.
 #[test]
 fn a_hold_none_of_whose_sets_has_a_majority_ends_on_one_set() {
     let pinned = SHOWN_ANOTHER_SET.iter().chain(SET_CHANGED_MID_ROUND);
@@ -235,7 +236,7 @@ fn a_hold_none_of_whose_sets_has_a_majority_ends_on_one_set() {
                 .collect();
             crate::hold::store_voter(&data, "lead", me, &voters, 7);
         }
-        let reused = one_request_a_round(&world);
+        let watched = watch(&world);
         world.run(async move {
             for machine in 1..=4 {
                 group.start(machine).await;
@@ -269,8 +270,8 @@ fn a_hold_none_of_whose_sets_has_a_majority_ends_on_one_set() {
                 Err(e) => panic!("seed {seed}: {e:?}"),
             }
         });
-        let reused = reused.lock().expect("reused lock");
-        assert!(reused.is_empty(), "seed {seed}: {reused:?}");
+        let broken = watched.lock().expect("watched lock").broken();
+        assert!(broken.is_empty(), "seed {seed}: {broken:?}");
     }
 }
 
@@ -301,6 +302,7 @@ fn a_worker_whose_voter_dropped_its_pin_asks_the_set_in_use() {
             crate::replicas::Replicas::store_caught_up(&data, me, &["sum", "marks"]);
             crate::hold::store_voter(&data, "lead", me, pins[i], 7);
         }
+        let watched = watch(&world);
         world.run(async move {
             for machine in 1..=4 {
                 group.start(machine).await;
@@ -312,6 +314,8 @@ fn a_worker_whose_voter_dropped_its_pin_asks_the_set_in_use() {
             got.unwrap_or_else(|e| panic!("seed {seed}: {e:?}, {first_sets:?}"));
             assert_eq!(hold.voters().as_ref(), Some(&in_use), "seed {seed}");
         });
+        let broken = watched.lock().expect("watched lock").broken();
+        assert!(broken.is_empty(), "seed {seed}: {broken:?}");
     }
 }
 
@@ -321,36 +325,80 @@ fn a_worker_whose_voter_dropped_its_pin_asks_the_set_in_use() {
 /// in use in 1,907.
 const DROPPED_ITS_PIN: &[u64] = &[0, 2, 3, 4, 5, 6];
 
-/// Watches the pre-votes and grants each machine sends, and lists each
-/// round asked again with another set or request.
-fn one_request_a_round(world: &World) -> Arc<std::sync::Mutex<Vec<String>>> {
-    use crate::wire::{Frame, HoldMessage, HoldRequest};
-    let reused = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let list = reused.clone();
-    let mut asked = std::collections::BTreeMap::new();
-    world.hold(move |from, _, frame| {
+/// What [`watch`] saw of the hold's requests and votes.
+#[derive(Default)]
+struct Watched {
+    /// Each round asked again with another set or request.
+    reused: Vec<String>,
+    /// The set each round of a machine asked.
+    asked: BTreeMap<(u64, u64, u64), (Vec<WorkerId>, String)>,
+    /// For each epoch, the machines that voted for it, by the set the
+    /// round asked.
+    votes: BTreeMap<u64, BTreeMap<Vec<WorkerId>, BTreeSet<u64>>>,
+}
+
+impl Watched {
+    /// What breaks the hold's safety: a round asked again with another set
+    /// or request, or the votes of one epoch from a majority of each of
+    /// two sets, which need not share a voter.
+    fn broken(&self) -> Vec<String> {
+        let mut broken = self.reused.clone();
+        for (epoch, sets) in &self.votes {
+            let mut quorate = sets.iter().filter(|(set, by)| by.len() > set.len() / 2);
+            if let (Some(one), Some(two)) = (quorate.next(), quorate.next()) {
+                broken.push(format!("epoch {epoch}: {one:?} and {two:?}"));
+            }
+        }
+        broken
+    }
+}
+
+/// Watches the pre-votes, grants and confirms each machine sends, and the
+/// votes that answer them.
+fn watch(world: &World) -> Arc<Mutex<Watched>> {
+    use crate::wire::{Frame, HoldMessage, HoldReply, HoldRequest};
+    let watched = Arc::new(Mutex::new(Watched::default()));
+    let w = watched.clone();
+    world.hold(move |from, to, frame| {
         let Frame::Hold(hold) = frame else {
             return false;
         };
-        let HoldMessage::Request { voters, request } = &hold.message else {
-            return false;
-        };
-        let (round, what) = match request {
-            HoldRequest::PreVote { round, probe, .. } => (round, format!("pre-vote {probe}")),
-            HoldRequest::Grant { round, token, .. } => (round, format!("grant {token:?}")),
-            _ => return false,
-        };
-        let asks = (voters.clone(), what);
-        let first = asked
-            .entry((from, round.incarnation, round.seq))
-            .or_insert_with(|| asks.clone());
-        if *first != asks {
-            let text = format!("machine {from} round {round:?}: {first:?} then {asks:?}");
-            list.lock().expect("reused lock").push(text);
+        let mut w = w.lock().expect("watched lock");
+        match &hold.message {
+            HoldMessage::Request { voters, request } => {
+                let (round, what) = match request {
+                    HoldRequest::PreVote { round, probe, .. } => {
+                        (round, format!("pre-vote {probe}"))
+                    }
+                    HoldRequest::Grant { round, token, .. } => (round, format!("grant {token:?}")),
+                    HoldRequest::Confirm { round, token, .. } => {
+                        (round, format!("confirm {token:?}"))
+                    }
+                    _ => return false,
+                };
+                let asks = (voters.clone(), what);
+                let key = (from, round.incarnation, round.seq);
+                let first = w.asked.entry(key).or_insert_with(|| asks.clone()).clone();
+                if first != asks {
+                    let text = format!("machine {from} round {round:?}: {first:?} then {asks:?}");
+                    w.reused.push(text);
+                }
+            }
+            HoldMessage::Reply {
+                reply: HoldReply::Granted { round, token, .. },
+                ..
+            } => {
+                let key = (to, round.incarnation, round.seq);
+                if let Some((set, _)) = w.asked.get(&key).cloned() {
+                    let by = w.votes.entry(token.epoch).or_default();
+                    by.entry(set).or_default().insert(from);
+                }
+            }
+            _ => {}
         }
         false
     });
-    reused
+    watched
 }
 
 /// Seeds in which a later worker is shown the holder's certificate while
