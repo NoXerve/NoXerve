@@ -140,9 +140,25 @@ PLANTS = {
             "            }\n",
         )
     ],
+    # An event that might give a way to a worker comes while the question
+    # to it is on its way, and the question turns out unsent. Here the
+    # event is lost, and the question waits for one that may never come
+    # (docs/protocol.md, section 9.5).
+    "unsent-forgets-the-event-that-overtook-it": [
+        (
+            RUNTIME + "machines/pins/unsent.rs",
+            "        if self.sending.remove(&worker) == Some(true) {\n",
+            "        if self.sending.remove(&worker) == Some(true)\n"
+            f"            && !{on_runtime('unsent-forgets-the-event-that-overtook-it')}\n"
+            "        {\n",
+        )
+    ],
 }
 
 CHECKS = {
+    "unsent-forgets-the-event-that-overtook-it": FAILS
+    + "-p noxerve-runtime --lib -- --exact "
+    "machines::pins::tests::unsent::an_event_that_overtook_an_unsent_question_asks_it_again",
     "asks-too-few": FOUR,
     "counts-a-list-unreconciled": FOUR,
     "keeps-a-stale-set-hash": FOUR,

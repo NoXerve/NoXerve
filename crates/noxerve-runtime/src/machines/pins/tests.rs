@@ -6,6 +6,7 @@ use super::*;
 mod hear;
 mod lists;
 mod push;
+mod unsent;
 
 fn hold(name: &str) -> Object {
     Object::Hold(name.to_string())
@@ -720,39 +721,6 @@ fn a_worker_that_catches_up_settles_once_every_worker_answered_and_it_stored() {
     assert!(!m.is_settled());
     assert_eq!(run(&mut m, [Input::Stored]), vec![vec![Output::Settled]]);
     assert!(!m.is_catching_up());
-}
-
-#[test]
-fn a_question_no_link_took_goes_again_once_a_link_opens_or_the_view_changes() {
-    let mut m = Pins::new(1, 7);
-    m.restore([2, 3], true);
-    let mut out = Vec::new();
-    m.step(catch_up(vec![], false), &mut out);
-    assert_eq!(asks(&out), vec![2, 3]);
-    for w in [2, 3] {
-        m.step(Input::Unsent(w), &mut Vec::new());
-    }
-    // A link to another worker asks nobody.
-    let mut out = Vec::new();
-    m.step(Input::Linked(4), &mut out);
-    assert_eq!(asks(&out), Vec::<WorkerId>::new());
-    // A link to 2 asks 2 again, once.
-    let mut out = Vec::new();
-    m.step(Input::Linked(2), &mut out);
-    assert_eq!(asks(&out), vec![2]);
-    let mut out = Vec::new();
-    m.step(Input::Linked(2), &mut out);
-    assert_eq!(asks(&out), Vec::<WorkerId>::new());
-    // A view asks 3, whose question no link took, once more.
-    let mut out = Vec::new();
-    m.step(Input::View(vec![1, 2, 3]), &mut out);
-    assert_eq!(asks(&out).iter().filter(|&&w| w == 3).count(), 1);
-    // One that answered is not asked again.
-    m.step(answer(2, &[1, 2, 3], true), &mut Vec::new());
-    m.step(Input::Unsent(2), &mut Vec::new());
-    let mut out = Vec::new();
-    m.step(Input::Linked(2), &mut out);
-    assert_eq!(asks(&out), Vec::<WorkerId>::new());
 }
 
 fn first(set: Vec<WorkerId>) -> PinnedSet {

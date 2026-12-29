@@ -442,6 +442,9 @@ pub(crate) struct Pins {
     /// The workers it waits for whose question was not sent
     /// ([`Input::Unsent`]), or whose last link closed.
     unsent: BTreeSet<WorkerId>,
+    /// The workers a question went to whose outcome is not known, and
+    /// whether an event asked them again since.
+    sending: BTreeMap<WorkerId, bool>,
     /// The askers this worker's answer to was not complete
     /// ([`Input::Incomplete`]), with the start that asked, and whether that
     /// waits for its catch-up.
@@ -494,6 +497,7 @@ impl Pins {
             unsent: BTreeSet::new(),
             pushes: BTreeMap::new(),
             owing: BTreeSet::new(),
+            sending: BTreeMap::new(),
             answered_by: BTreeMap::new(),
         }
     }
@@ -776,6 +780,7 @@ impl Machine for Pins {
     type Output = Output;
 
     fn step(&mut self, input: Input, out: &mut Vec<Output>) {
+        let from = out.len();
         match input {
             Input::View(members) => {
                 let now: BTreeSet<WorkerId> = members.iter().copied().collect();
@@ -790,7 +795,7 @@ impl Machine for Pins {
                 self.ask_unsent(out);
                 self.push(out);
             }
-            Input::Unsent(worker) => self.unsent(worker),
+            Input::Unsent(worker) => self.unsent(worker, out),
             Input::Freed => self.ask_unsent(out),
             Input::Linked(worker) | Input::News(worker) => self.linked(worker, out),
             Input::Closed(worker) => self.closed(worker, out),
@@ -986,6 +991,7 @@ impl Machine for Pins {
                 }
             }
         }
+        self.went(&out[from..]);
     }
 }
 

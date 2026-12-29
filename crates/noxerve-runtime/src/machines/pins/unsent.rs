@@ -13,7 +13,10 @@
 //! the view or the reach changes, as each may give a way to it, or once a
 //! relay that had no place for it has one ([`Input::Freed`]). Each of
 //! these asks once: a question that no link took again waits for the
-//! next. So is a question for lists of
+//! next. One that comes while a question to the worker is on its way, and
+//! might have given it a way, is kept for its outcome: if no link took that
+//! question, it is asked again at once, as the event came before the
+//! question was known to be unsent. So is a question for lists of
 //! workers ([`Output::AskWorkers`]). One whose link closed while
 //! another is open is asked again over that one ([`Input::Closed`]), also
 //! if it waits for a push: the kept question was the one that went over
@@ -35,9 +38,22 @@
 use super::*;
 
 impl Pins {
+    /// The questions in `out` went: their outcome is not known yet.
+    pub(super) fn went(&mut self, out: &[Output]) {
+        for o in out {
+            if let Output::Ask { to, .. } | Output::AskWorkers { to, .. } = o {
+                self.sending.insert(*to, false);
+            }
+        }
+    }
+
     /// The question to `worker`, or the question for lists, was not sent.
-    pub(super) fn unsent(&mut self, worker: WorkerId) {
-        if self.waits_for(worker) || self.fetches_from(worker) {
+    /// If an event that asks it again came while it was on its way, it is
+    /// asked again now.
+    pub(super) fn unsent(&mut self, worker: WorkerId, out: &mut Vec<Output>) {
+        if self.sending.remove(&worker) == Some(true) {
+            self.ask_again([worker].into(), out);
+        } else if self.waits_for(worker) || self.fetches_from(worker) {
             self.unsent.insert(worker);
         }
     }
@@ -45,6 +61,9 @@ impl Pins {
     /// A link to `worker` opened, or news of it came: it is asked again if
     /// its question was not sent.
     pub(super) fn linked(&mut self, worker: WorkerId, out: &mut Vec<Output>) {
+        if let Some(woken) = self.sending.get_mut(&worker) {
+            *woken = true;
+        }
         if self.unsent.remove(&worker) {
             self.ask_again([worker].into(), out);
         }
@@ -54,6 +73,7 @@ impl Pins {
     /// worker has one: each worker whose question was not sent is asked
     /// again.
     pub(super) fn ask_unsent(&mut self, out: &mut Vec<Output>) {
+        self.sending.values_mut().for_each(|woken| *woken = true);
         let unsent = std::mem::take(&mut self.unsent);
         self.ask_again(unsent, out);
     }
