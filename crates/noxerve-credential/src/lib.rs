@@ -132,8 +132,8 @@ pub use check::{
     Allowed, Checker, Lifted, MAX_BLOCKS, MAX_CREDENTIAL_SIZE, Refusal, Revoked, TrustSet, Verified,
 };
 pub use credential::{
-    BlockFeatures, Claims, Credential, CredentialId, IssuerKey, MAX_SUBJECT_EPOCH, Restrictions,
-    SigningKey, key_id, verify_signature,
+    BlockFeatures, Claims, Credential, CredentialId, Grant, IssuerKey, MAX_SUBJECT_EPOCH,
+    Restrictions, SigningKey, key_id, verify_signature,
 };
 pub use issuance::{UNSIGNED_MAGIC, UnsignedCredential};
 pub use policy::{Action, CallHint, Policy, Principal, Request, Rule};

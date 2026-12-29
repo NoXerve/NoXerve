@@ -72,7 +72,7 @@ interface values {
 @since(version = 1.2.0)
 interface call {
     @since(version = 1.2.0)
-    use noxerve:platform/types@0.1.0.{duration};
+    use noxerve:platform/types@0.1.0.{duration, callable};
     @since(version = 1.2.0)
     use values.{value};
 
@@ -105,9 +105,11 @@ interface call {
         /// chain in this worker: the chain's functions, the first one
         /// called first.
         cycle(list<string>),
-        /// A write carried a stale fencing token: the newer one. Reserved
-        /// for fenced state.
-        fenced(u64),
+        /// The call reads, and something in it asked to change something,
+        /// which the host refused. Every run of the call would be refused
+        /// alike, so it is never sent again. The text says what was
+        /// refused.
+        read-only(string),
     }
 
     /// Where a call goes. NoXerve chooses the worker.
@@ -123,6 +125,16 @@ interface call {
     /// ends that long from now if the inherited deadline is later.
     @since(version = 1.2.0)
     call: async func(route: route, function: string, args: value, shorten: option<duration>) -> result<value, failure>;
+
+    /// Invokes `callable` with `args`, wherever it lives, this worker
+    /// included, and gives its result. It ends by the same deadline as a
+    /// call, and gives up the store while it waits, as `call` does, so the
+    /// callable may run in this instance, as another task, while the
+    /// invoking task waits. A callable runs under the law of the call that
+    /// made it, so a call that reads invokes only one made in a call that
+    /// reads, and any other is refused, definitely.
+    @since(version = 1.2.0)
+    invoke: async func(callable: borrow<callable>, args: value, shorten: option<duration>) -> result<value, failure>;
 
     /// Calls whose answers come back in the order they end. A call goes
     /// out when it is added. Dropping the gather stops the calls in it
@@ -175,8 +187,29 @@ interface lifecycle {
     stop: func();
 }
 
+/// The callables this worker made, at level 2. `invoke` is async, so a
+/// callable may wait on the calls and invocations it makes, and the
+/// instance runs its other tasks meanwhile, a call that invoked it from
+/// this worker among them.
+@since(version = 1.2.0)
+interface callables {
+    @since(version = 1.2.0)
+    use values.{value};
+    @since(version = 1.2.0)
+    use call.{failure};
+
+    /// Someone invoked a callable this worker made, with `args`.
+    @since(version = 1.2.0)
+    invoke: async func(local-id: u64, args: value) -> result<value, failure>;
+
+    /// No handle to this callable remains anywhere, so the guest may free
+    /// it.
+    @since(version = 1.2.0)
+    drop: func(local-id: u64);
+}
+
 /// The world of a service at level 2: level 1's imports, values and
-/// calls, and an async `start`.
+/// calls, an async `start`, and async callables.
 @since(version = 1.2.0)
 world service-worker {
     @since(version = 1.2.0)
@@ -196,7 +229,7 @@ world service-worker {
     @since(version = 1.2.0)
     export lifecycle;
     @since(version = 1.2.0)
-    export noxerve:platform/callables@0.1.0;
+    export callables;
 }
 
 /// The kernel world at level 2: the service world's, and level 1's kernel

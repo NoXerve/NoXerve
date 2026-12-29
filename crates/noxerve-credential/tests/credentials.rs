@@ -161,6 +161,45 @@ fn verify_once_authorize_per_request() {
     assert!(!none.permits(&allowed, &get()));
 }
 
+/// A grant holds its action to its own targets. A worker that may join the
+/// group of org.a.svc and only connect to org.b.svc joins no group of
+/// org.b.svc, as the product of the same actions and targets would let it.
+#[test]
+fn a_grant_holds_its_action_to_its_own_targets() {
+    let paired = Restrictions::none()
+        .grant(Action::Admit, [t("org.a.svc")])
+        .grant(Action::Connect, [t("org.b.svc")]);
+    let product = Restrictions::none()
+        .actions([Action::Admit, Action::Connect])
+        .targets([t("org.a.svc"), t("org.b.svc")]);
+    let issue = |r: &Restrictions| {
+        let claims = Claims::new("w", EPOCH).groups(["ops"]);
+        Credential::issue(&issuer(), &claims.restrictions(r.clone())).unwrap()
+    };
+    let checker = checker();
+    let check = |c: &Credential, r: &Request| {
+        let checked = checker.check(&c.to_bytes(), r);
+        checked.map(|_| ()).map_err(|e| e.name())
+    };
+    let (admit_a, connect_b) = (Request::admit("org.a.svc"), Request::connect("org.b.svc"));
+    let (admit_b, connect_a) = (Request::admit("org.b.svc"), Request::connect("org.a.svc"));
+    let c = issue(&paired);
+    assert_eq!(check(&c, &admit_a), Ok(()));
+    assert_eq!(check(&c, &connect_b), Ok(()));
+    assert_eq!(check(&c, &admit_b), Err("restricted"));
+    assert_eq!(check(&c, &connect_a), Err("restricted"));
+    for r in [&admit_a, &connect_b, &admit_b, &connect_a] {
+        assert_eq!(paired.permits(r, EPOCH), check(&c, r).is_ok(), "{r:?}");
+    }
+    // The product widens each action to the other's targets, and grants
+    // added by attenuation narrow it to them again.
+    let wide = issue(&product);
+    assert_eq!(check(&wide, &admit_b), Ok(()));
+    let narrowed = wide.attenuate(&paired).unwrap();
+    assert_eq!(check(&narrowed, &admit_b), Err("restricted"));
+    assert_eq!(check(&narrowed, &connect_b), Ok(()));
+}
+
 #[test]
 fn issuers_and_revocation() {
     let c = alice();
@@ -534,26 +573,43 @@ fn subset<T: Copy + Ord + std::fmt::Debug + 'static>(
     )
 }
 
+/// Grants, each an action with its own targets.
+fn grants() -> impl Strategy<Value = Option<BTreeSet<Grant>>> {
+    let grant = (
+        prop::sample::select(&Action::ALL[..]),
+        prop::sample::subsequence(&TARGETS[..], 0..=2),
+    )
+        .prop_map(|(action, ts)| Grant {
+            action,
+            targets: ts.iter().map(|p| t(p)).collect(),
+        });
+    prop::option::of(prop::collection::btree_set(grant, 0..=3))
+}
+
 fn restrictions() -> impl Strategy<Value = Restrictions> {
     (
         prop::option::of(0..20u64),
         subset(&PEERS),
         subset(&Action::ALL),
         prop::option::of(prop::sample::subsequence(&TARGETS[..], 0..=3)),
+        grants(),
         subset(&CallHint::ALL),
     )
-        .prop_map(|(epoch, peers, actions, targets, hints)| Restrictions {
-            epoch,
-            peers,
-            actions,
-            targets: targets.map(|ts| ts.iter().map(|p| t(p)).collect()),
-            hints,
-        })
+        .prop_map(
+            |(epoch, peers, actions, targets, grants, hints)| Restrictions {
+                epoch,
+                peers,
+                actions,
+                targets: targets.map(|ts| ts.iter().map(|p| t(p)).collect()),
+                grants,
+                hints,
+            },
+        )
 }
 
 fn request() -> impl Strategy<Value = Request> {
     (
-        0..4usize,
+        0..5usize,
         prop::sample::select(&SERVICES[..]),
         prop::sample::select(&FUNCTIONS[..]),
         prop::sample::select(&CallHint::ALL[..]),
@@ -564,7 +620,8 @@ fn request() -> impl Strategy<Value = Request> {
                 0 => Request::call(service, function, hint),
                 1 => Request::manage(service),
                 2 => Request::grant(service, Some(function)),
-                _ => Request::admit(service),
+                3 => Request::admit(service),
+                _ => Request::connect(service),
             };
             match peer {
                 Some(p) => r.with_peer(p),
@@ -655,8 +712,7 @@ fn with_third_party_block(block: BlockBuilder) -> Credential {
 /// `ed25519/` and the hex of a public key, as Datalog names a key.
 fn datalog_key(seed: u8) -> String {
     let key = SigningKey::from_seed(&[seed; 32]).public_key();
-    let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
-    format!("ed25519/{hex}")
+    format!("ed25519/{}", noxerve_machine::Hex(&key))
 }
 
 const SCOPES: BlockFeatures = BlockFeatures {

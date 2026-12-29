@@ -39,7 +39,7 @@ fn trees(args: &Args, r: &mut Report) {
     let cluster_of = |w: WorkerId| Some(clusters[w as usize % 3].to_string());
     let clustered = FanoutPlan::with_clusters(&salt(), &view, cluster_of);
     let messages = 10_000u64;
-    let mut rng = noxerve_placement::balance::Rng::new(args.seed);
+    let mut rng = noxerve_machine::Rng::new(args.seed);
     let mut forwarded = vec![0u64; n];
     let (mut depth, mut clustered_depth, mut extra_crossings) = (0, 0, 0u64);
     for seq in 0..messages {
@@ -257,7 +257,7 @@ struct Net {
     /// Each member's ticks come at this offset into every `TICK_US`.
     phase: Vec<u64>,
     delivered_at: Vec<Option<u64>>,
-    rng: noxerve_membership::Rng,
+    rng: noxerve_machine::Rng,
     loss: f64,
     out: Delivery,
 }
@@ -355,7 +355,7 @@ fn deliver(seed: u64, n: usize, fanout: usize, loss: f64, crashes: f64) -> Deliv
         tick_at: vec![None; n],
         phase: Vec::new(),
         delivered_at: vec![None; n],
-        rng: noxerve_membership::Rng::new(seed),
+        rng: noxerve_machine::Rng::new(seed),
         loss,
         out: Delivery::default(),
     };

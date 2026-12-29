@@ -226,11 +226,14 @@ impl Attempt {
     ) {
         let base = effect::collect(slot, known, effect::RETAIN);
         match effect::step(&base, &self.key, &self.args, self.root, self.claim, known) {
+            // The first run of the key may have taken effect, so the copy's
+            // outcome is unknown, so it is `unavailable`, never the function's own.
             Step::Closed => self.fail(
                 Failure::new(
-                    FailureKind::Failed,
+                    FailureKind::Unavailable,
                     "the call this copy belongs to has ended",
-                ),
+                )
+                .settled(),
                 out,
             ),
             Step::Conflict => self.fail(

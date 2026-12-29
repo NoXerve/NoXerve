@@ -19,6 +19,7 @@
 //! from the sender (a fan-out of 999, so the sender's children are all the
 //! other members), with the same repair in both cases.
 
+use noxerve_machine::Rng;
 use noxerve_placement::draw::{DrawKey, NodeDraws};
 use noxerve_placement::fanout::FanoutPlan;
 use noxerve_placement::fanout::relay::{Message, Output, Payload, Relay, RelayConfig};
@@ -36,24 +37,6 @@ const CRASH_WINDOW_US: u64 = 40_000;
 const DETECTION_US: u64 = 11_200_000;
 const LIMIT_US: u64 = 120_000_000;
 const TICK_US: u64 = 25_000;
-
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-    fn below(&mut self, n: u64) -> u64 {
-        ((self.next() as u128 * n as u128) >> 64) as u64
-    }
-    fn chance(&mut self, p: f64) -> bool {
-        ((self.next() >> 11) as f64 / (1u64 << 53) as f64) < p
-    }
-}
 
 enum Event {
     Arrive {
@@ -160,7 +143,8 @@ impl Sim {
                     };
                     let depart = self.uplink_free[i].max(self.now) + tx;
                     self.uplink_free[i] = depart;
-                    if !self.rng.chance(self.loss) {
+                    // A draw even without loss, so that a seed keeps its run.
+                    if self.rng.unit() >= self.loss {
                         let latency =
                             LATENCY_US.0 + self.rng.below(LATENCY_US.1 - LATENCY_US.0 + 1);
                         self.push(
@@ -214,7 +198,7 @@ fn run(seed: u64, fanout: usize, loss: f64, crash_fraction: f64) -> Report {
         tick_at: vec![None; MEMBERS],
         phase: Vec::new(),
         delivered_at: vec![None; MEMBERS],
-        rng: Rng(seed),
+        rng: Rng::new(seed),
         loss,
         report: Report::default(),
     };

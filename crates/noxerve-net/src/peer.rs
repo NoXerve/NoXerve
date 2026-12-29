@@ -4,8 +4,8 @@ use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
 
-use ring::rand::SystemRandom;
-use ring::signature::{Ed25519KeyPair, KeyPair};
+use noxerve_credential::SigningKey;
+use noxerve_machine::{Hex, unhex};
 
 /// A worker's peer ID: the BLAKE3 hash of its Ed25519 public key (the 32
 /// raw key bytes).
@@ -29,10 +29,7 @@ impl PeerId {
 
 impl fmt::Display for PeerId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for byte in self.0 {
-            write!(f, "{byte:02x}")?;
-        }
-        Ok(())
+        fmt::Display::fmt(&Hex(&self.0), f)
     }
 }
 
@@ -47,14 +44,11 @@ impl FromStr for PeerId {
 
     fn from_str(s: &str) -> Result<Self, KeyError> {
         let bad = || KeyError::Invalid("a peer ID is 64 lowercase hexadecimal digits");
-        if s.len() != 64 || !s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
+        if !s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
             return Err(bad());
         }
-        let mut id = [0u8; 32];
-        for (i, byte) in id.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).map_err(|_| bad())?;
-        }
-        Ok(PeerId(id))
+        let id = unhex(s).and_then(|id| id.try_into().ok());
+        id.map(PeerId).ok_or_else(bad)
     }
 }
 
@@ -74,10 +68,14 @@ pub enum KeyError {
 ///
 /// The public half yields the worker's [`PeerId`]. On disk the key is a
 /// PKCS#8 document, PEM-encoded (`-----BEGIN PRIVATE KEY-----`), so standard
-/// tools can read it (`openssl pkey -in key.pem -text`).
+/// tools can read it (`openssl pkey -in key.pem -text`). The key itself is
+/// a [`SigningKey`] of `noxerve-credential`, and this type adds
+/// what a worker's key file and its peer ID need.
 pub struct PeerKey {
+    /// The document the key was read from, or made as.
     pkcs8: Vec<u8>,
-    pair: Ed25519KeyPair,
+    key: SigningKey,
+    public: [u8; 32],
 }
 
 const PEM_TAG: &str = "PRIVATE KEY";
@@ -86,21 +84,25 @@ impl PeerKey {
     /// Generates a fresh key from the operating system's secure random
     /// source.
     pub fn generate() -> Result<Self, KeyError> {
-        let doc = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
-            .map_err(|_| KeyError::Invalid("random source failed"))?;
-        Self::from_pkcs8_der(doc.as_ref())
+        Self::from_pkcs8_der(&SigningKey::generate().to_pkcs8_der())
     }
 
     /// Reads a key from a PKCS#8 document in DER form.
     ///
     /// Accepts PKCS#8 v1 (as written by `openssl genpkey -algorithm
-    /// ed25519`) and v2 (with the public key).
+    /// ed25519`) and v2 (with the public key). TLS reads the document with
+    /// ring, so ring must read it too, and a key loads only if TLS can use
+    /// it.
     pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, KeyError> {
-        let pair = Ed25519KeyPair::from_pkcs8_maybe_unchecked(der)
-            .map_err(|_| KeyError::Invalid("not an Ed25519 PKCS#8 key"))?;
+        let invalid = KeyError::Invalid("not an Ed25519 PKCS#8 key");
+        if ring::signature::Ed25519KeyPair::from_pkcs8_maybe_unchecked(der).is_err() {
+            return Err(invalid);
+        }
+        let key = SigningKey::from_pkcs8_der(der).map_err(|_| invalid)?;
         Ok(PeerKey {
             pkcs8: der.to_vec(),
-            pair,
+            public: key.public_key(),
+            key,
         })
     }
 
@@ -170,11 +172,7 @@ impl PeerKey {
 
     /// The 32-byte Ed25519 public key.
     pub fn public_key(&self) -> [u8; 32] {
-        self.pair
-            .public_key()
-            .as_ref()
-            .try_into()
-            .expect("an Ed25519 public key is 32 bytes")
+        self.public
     }
 
     /// The worker's peer ID.
@@ -184,11 +182,7 @@ impl PeerKey {
 
     /// Signs `message` (Ed25519).
     pub fn sign(&self, message: &[u8]) -> [u8; 64] {
-        self.pair
-            .sign(message)
-            .as_ref()
-            .try_into()
-            .expect("an Ed25519 signature is 64 bytes")
+        self.key.sign(message)
     }
 }
 
@@ -200,27 +194,10 @@ impl fmt::Debug for PeerKey {
     }
 }
 
-/// Checks an Ed25519 signature by the strict rules of the protocol
-/// (section 2.1): `S` below the group order, neither the public key nor `R`
-/// a point of small order, and `R` equal to the encoding of `[S]B - [k]A`.
-///
-/// The small-order checks matter here. For a public key of small order,
-/// `R` of small order and `S = 0` pass the plain RFC 8032 check for about
-/// one message in four, with no private key at all, so such a key would
-/// complete a handshake as a peer that nobody holds.
-pub(crate) fn verify(public_key: &[u8; 32], message: &[u8], signature: &[u8]) -> bool {
-    let Ok(key) = ed25519_dalek::VerifyingKey::from_bytes(public_key) else {
-        return false;
-    };
-    let Ok(signature) = ed25519_dalek::Signature::from_slice(signature) else {
-        return false;
-    };
-    key.verify_strict(message, &signature).is_ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use noxerve_credential::verify_signature as verify;
 
     #[test]
     fn peer_id_is_blake3_of_public_key_and_round_trips() {
@@ -261,6 +238,41 @@ mod tests {
         let sig = key.sign(b"hello");
         assert!(verify(&key.public_key(), b"hello", &sig));
         assert!(!verify(&key.public_key(), b"hellO", &sig));
+    }
+
+    /// A key made here is the PKCS#8 v2 document that ring makes, byte for
+    /// byte in form, and ring reads it as the same key. TLS signs with ring
+    /// from it, and key files keep their form.
+    #[test]
+    fn made_keys_are_pkcs8_v2_as_ring_makes_them() {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let key = PeerKey::generate().unwrap();
+        let der = key.to_pkcs8_der();
+        let head: [u8; 16] = [
+            0x30, 0x51, 0x02, 0x01, 0x01, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+            0x04, 0x20,
+        ];
+        assert_eq!(der.len(), 83);
+        assert_eq!(der[..16], head);
+        assert_eq!(der[48..51], [0x81u8, 0x21, 0x00]);
+        assert_eq!(der[51..], key.public_key());
+        let ring = Ed25519KeyPair::from_pkcs8(der).unwrap();
+        assert_eq!(ring.public_key().as_ref(), key.public_key());
+        assert_eq!(ring.sign(b"m").as_ref(), key.sign(b"m"));
+    }
+
+    /// A document with a field after the public key, which the PKCS#8
+    /// reader of `noxerve-credential` skips and ring refuses, does not load:
+    /// TLS could not use it.
+    #[test]
+    fn a_key_that_tls_cannot_use_does_not_load() {
+        let der = PeerKey::generate().unwrap().to_pkcs8_der().to_vec();
+        // An explicit field [2] that holds a NULL.
+        let mut extra = vec![0x30, 0x55];
+        extra.extend_from_slice(&der[2..]);
+        extra.extend_from_slice(&[0xa2, 0x02, 0x05, 0x00]);
+        assert!(SigningKey::from_pkcs8_der(&extra).is_ok());
+        assert!(PeerKey::from_pkcs8_der(&extra).is_err());
     }
 
     /// A public key of small order (here the point of order 4 encoded as 32

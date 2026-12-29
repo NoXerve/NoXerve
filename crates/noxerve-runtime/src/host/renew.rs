@@ -21,30 +21,40 @@ use wasmtime::Store;
 use wasmtime::component::{Component, Instance};
 
 use super::{Host, HostError, Hosted, WorkerState, holds, kernel, sandbox, tasks};
+use crate::callables::READER;
 use crate::mesh::Mesh;
 
 /// The bits of a callable's id that the instance chose. The bits above
-/// them hold its generation.
-const LOCAL_BITS: u32 = 40;
+/// them hold its generation, and the top bit its law.
+pub(super) const LOCAL_BITS: u32 = 40;
 
-/// How many instances a worker makes, at most: as many as the bits above
-/// [`LOCAL_BITS`] number. It leaves its group rather than make one more,
-/// as the next would reuse the ids of the first.
-const GENERATIONS: u64 = 1 << (64 - LOCAL_BITS);
+/// How many instances a worker makes at most, as many as the bits
+/// between [`LOCAL_BITS`] and [`READER`] number. It leaves its group
+/// rather than make one more, as the next would reuse the ids of the
+/// first.
+const GENERATIONS: u64 = 1 << (63 - LOCAL_BITS);
 
 /// What a call of a callable of an instance that ended hears.
 pub(super) const GONE: &str = "the callable belonged to an instance of the worker that ended";
 
 /// The id the host gives the callable `local` of the instance of
-/// `generation`, or `None` if the instance chose an id past its bits.
-pub(super) fn mint(generation: u64, local: u64) -> Option<u64> {
-    (local >> LOCAL_BITS == 0).then_some((generation << LOCAL_BITS) | local)
+/// `generation`, minted in a call that reads if `reads`, or `None` if the
+/// instance chose an id past its bits.
+pub(super) fn mint(generation: u64, local: u64, reads: bool) -> Option<u64> {
+    let law = if reads { READER } else { 0 };
+    (local >> LOCAL_BITS == 0).then_some(law | (generation << LOCAL_BITS) | local)
 }
 
 /// The id the instance of `generation` chose for the callable `id`, or
 /// `None` if another instance made it.
 pub(super) fn local_of(generation: u64, id: u64) -> Option<u64> {
-    (id >> LOCAL_BITS == generation).then_some(id & ((1u64 << LOCAL_BITS) - 1))
+    ((id & !READER) >> LOCAL_BITS == generation).then_some(id & ((1u64 << LOCAL_BITS) - 1))
+}
+
+/// Whether the callable `id` was minted in a call that reads, so that it
+/// runs as one.
+pub(super) fn reads_of(id: u64) -> bool {
+    id & READER != 0
 }
 
 /// What a new instance takes over from the one it replaces: the flag the
@@ -179,14 +189,22 @@ mod tests {
 
     #[test]
     fn a_callable_id_names_its_instance() {
-        let id = mint(3, 7).unwrap();
+        let id = mint(3, 7, false).unwrap();
         assert_eq!(local_of(3, id), Some(7));
         assert_eq!(local_of(4, id), None);
         assert_eq!(local_of(0, 7), Some(7));
-        assert_eq!(mint(0, 1 << LOCAL_BITS), None);
+        assert_eq!(mint(0, 1 << LOCAL_BITS, false), None);
         // The last generation still has its own ids.
         let last = GENERATIONS - 1;
-        assert_eq!(local_of(last, mint(last, 7).unwrap()), Some(7));
-        assert_eq!(local_of(0, mint(last, 7).unwrap()), None);
+        assert_eq!(local_of(last, mint(last, 7, false).unwrap()), Some(7));
+        assert_eq!(local_of(0, mint(last, 7, false).unwrap()), None);
+        // The law rides in the id, and leaves the instance and the local id
+        // as they are.
+        for g in [0, 3, last] {
+            let reader = mint(g, 7, true).unwrap();
+            assert!(reads_of(reader) && !reads_of(mint(g, 7, false).unwrap()));
+            assert_eq!(local_of(g, reader), Some(7));
+        }
+        assert_eq!(local_of(4, mint(3, 7, true).unwrap()), None);
     }
 }

@@ -12,22 +12,15 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use noxerve_datatype::{CallableIndex, Error, Payload, Value};
+use noxerve_machine::hex;
 use serde_json::{Value as Json, json};
 
 fn vectors_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../spec/vectors/datatype.json")
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 fn unhex(s: &str) -> Vec<u8> {
-    assert!(s.len().is_multiple_of(2), "odd hex length");
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
-        .collect()
+    noxerve_machine::unhex(s).expect("hex")
 }
 
 /// The vectors' JSON notation for a value: a one-entry object naming the

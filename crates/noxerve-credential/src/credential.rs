@@ -7,6 +7,7 @@ use biscuit_auth::builder::{Algorithm, BlockBuilder, Term};
 use biscuit_auth::datalog::SymbolTable;
 use biscuit_auth::public_keys::PublicKeys;
 use biscuit_auth::{Biscuit, PrivateKey, UnverifiedBiscuit};
+use noxerve_machine::Hex;
 
 use crate::target::Form;
 use crate::{Action, CallHint, Error, Target};
@@ -69,6 +70,14 @@ impl SigningKey {
             .map_err(|e| Error::Format(e.to_string()))
     }
 
+    /// The key as a PKCS#8 v2 document in DER form, with the public key. It
+    /// holds the secret, and whoever reads it can sign.
+    pub fn to_pkcs8_der(&self) -> zeroize::Zeroizing<Vec<u8>> {
+        self.0
+            .to_private_key_der()
+            .expect("an Ed25519 key encodes as PKCS#8")
+    }
+
     /// The key as a PKCS#8 document in PEM form, for a key file. It holds
     /// the secret: whoever reads it can sign.
     pub fn to_pkcs8_pem(&self) -> String {
@@ -113,10 +122,17 @@ impl fmt::Debug for SigningKey {
 }
 
 /// Whether `signature` is a valid Ed25519 signature of `message` by
-/// `public_key`, under the strict rules: the signature's `S` is below the
-/// group order, and neither the public key nor the signature's `R` is a
-/// point of small order. Such keys and signatures are refused, so that one
-/// signature cannot verify for several messages or keys.
+/// `public_key`, under the strict rules of the protocol (section 2.1). The
+/// signature's `S` must be below the group order, neither the public key
+/// nor the signature's `R` may be a point of small order, and `R` must
+/// equal the encoding of `[S]B - [k]A`. So one signature cannot verify for
+/// several messages or keys. The links' certificates and hellos, package
+/// signatures and threshold signatures are checked with it.
+///
+/// The small-order checks matter. For a public key of small order, `R` of
+/// small order and `S = 0` pass the plain RFC 8032 check for about one
+/// message in four, with no private key at all, so such a key would
+/// complete a handshake as a peer that nobody holds.
 pub fn verify_signature(public_key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
     let Ok(key) = biscuit_auth::PublicKey::from_bytes(public_key, Algorithm::Ed25519) else {
         return false;
@@ -147,22 +163,34 @@ impl fmt::Debug for CredentialId {
     }
 }
 
-struct Hex<'a>(&'a [u8]);
-
-impl fmt::Display for Hex<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
-    }
+/// One action, paired with the targets it may be asked on.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Grant {
+    /// The action. `read` allows read-only calls.
+    pub action: Action,
+    /// The targets of the action. An empty set allows nothing.
+    pub targets: BTreeSet<Target>,
 }
 
-impl fmt::Debug for Hex<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self, f)
+impl Grant {
+    /// Whether the grant covers `request`, whose full name is `full`.
+    fn covers(&self, request: &crate::Request, full: &str) -> bool {
+        request.actions().contains(&self.action)
+            && self
+                .targets
+                .iter()
+                .any(|t| t.matches(request.service(), full))
     }
 }
 
 /// Limits on what a credential allows. Each field that is set narrows it;
 /// a field that is not set leaves it as it is. An empty set allows nothing.
+///
+/// `actions` and `targets` are checked apart, so together they are their
+/// product, every action on every target. A credential that allows one
+/// action on some targets and another on others, such as a worker's
+/// `admit` of its own service and `connect` of those it calls, pairs each
+/// action with its own targets in `grants`.
 ///
 /// The issuer can set restrictions when it issues a credential, and any
 /// holder can add more by attenuating it. A request must pass the
@@ -178,6 +206,9 @@ pub struct Restrictions {
     pub actions: Option<BTreeSet<Action>>,
     /// Only for requests that one of these patterns matches.
     pub targets: Option<BTreeSet<Target>>,
+    /// Only for requests that one of these grants covers, by its action on
+    /// one of its own targets.
+    pub grants: Option<BTreeSet<Grant>>,
     /// Only for calls of functions with one of these hints.
     pub hints: Option<BTreeSet<CallHint>>,
 }
@@ -213,6 +244,18 @@ impl Restrictions {
         self
     }
 
+    /// Allows `action` on `targets`, besides any other grant, and on no
+    /// other target, unlike [`actions`](Self::actions) and
+    /// [`targets`](Self::targets), whose product allows each of their
+    /// actions on each of their targets.
+    pub fn grant(mut self, action: Action, targets: impl IntoIterator<Item = Target>) -> Self {
+        let targets = targets.into_iter().collect();
+        self.grants
+            .get_or_insert_default()
+            .insert(Grant { action, targets });
+        self
+    }
+
     /// Only calls with these hints.
     pub fn hints(mut self, hints: impl IntoIterator<Item = CallHint>) -> Self {
         self.hints = Some(hints.into_iter().collect());
@@ -244,6 +287,10 @@ impl Restrictions {
                 .as_ref()
                 .is_none_or(|t| t.iter().any(|t| t.matches(request.service(), &full)))
             && self
+                .grants
+                .as_ref()
+                .is_none_or(|g| g.iter().any(|g| g.covers(request, &full)))
+            && self
                 .hints
                 .as_ref()
                 .is_none_or(|h| request.hint().is_some_and(|x| h.contains(&x)))
@@ -253,8 +300,8 @@ impl Restrictions {
 /// What an issuer says about a credential's holder.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Claims {
-    /// Who the holder is: a user, a machine or an AI tool, or for an
-    /// admission credential a worker.
+    /// Who the holder is: a user, a machine or an AI tool, or for a
+    /// worker's admission credential the worker.
     pub subject: String,
     /// The user groups the holder is in.
     pub groups: BTreeSet<String>,
@@ -389,19 +436,25 @@ impl Code {
         {
             let mut alts = Vec::new();
             for t in targets {
-                match t.form() {
-                    Form::Any => unreachable!("handled above"),
-                    Form::Exact(name) => {
-                        alts.push(format!("service({})", self.param(Term::Str(name.into()))));
-                        alts.push(format!("name({})", self.param(Term::Str(name.into()))));
-                    }
-                    Form::Prefix(prefix) => {
-                        let p = self.param(Term::Str(prefix.into()));
-                        alts.push(format!("name($n), $n.starts_with({p})"));
-                    }
-                }
+                alts.extend(self.target(t));
             }
             self.check_any("name", alts);
+        }
+        if let Some(grants) = &r.grants {
+            let mut alts = Vec::new();
+            for grant in grants {
+                let a = self.param(Term::Str(grant.action.as_str().into()));
+                let action = format!("action({a})");
+                let targets: Vec<&Target> = grant.targets.iter().collect();
+                if targets.iter().any(|t| t.form() == Form::Any) {
+                    alts.push(action);
+                    continue;
+                }
+                for t in targets {
+                    alts.extend(self.target(t).into_iter().map(|x| format!("{action}, {x}")));
+                }
+            }
+            self.check_any("action", alts);
         }
         if let Some(hints) = &r.hints {
             let alts = hints
@@ -409,6 +462,22 @@ impl Code {
                 .map(|h| format!("hint({})", self.param(Term::Str(h.as_str().into()))))
                 .collect();
             self.check_any("hint", alts);
+        }
+    }
+
+    /// The alternatives that one target pattern gives a check, none for
+    /// `*`.
+    fn target(&mut self, t: &Target) -> Vec<String> {
+        match t.form() {
+            Form::Any => Vec::new(),
+            Form::Exact(name) => vec![
+                format!("service({})", self.param(Term::Str(name.into()))),
+                format!("name({})", self.param(Term::Str(name.into()))),
+            ],
+            Form::Prefix(prefix) => {
+                let p = self.param(Term::Str(prefix.into()));
+                vec![format!("name($n), $n.starts_with({p})")]
+            }
         }
     }
 

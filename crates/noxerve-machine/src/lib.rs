@@ -32,11 +32,22 @@
 //!
 //! Together they make every run replayable: the inputs a driver fed a
 //! state machine reproduce, in a test, every output it gave.
+//!
+//! The crate depends on nothing, so it also holds small tools for any
+//! crate to share. They are a seeded generator, [`Rng`], from which a
+//! state machine draws instead of from the operating system, and bytes as
+//! hexadecimal text, [`hex()`] and [`unhex`].
 
 #![forbid(unsafe_code)]
 #![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use std::fmt::Debug;
+
+mod hex;
+mod rng;
+
+pub use hex::{Hex, hex, unhex};
+pub use rng::{Rng, mix};
 
 /// A state machine: see the crate documentation.
 pub trait Machine {

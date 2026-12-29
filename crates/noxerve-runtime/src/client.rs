@@ -68,7 +68,8 @@ pub struct Connect {
     /// The client's peer key. Without one, each connection gets a new key.
     pub key: Option<Arc<PeerKey>>,
     /// The admission credential the client presents (docs/protocol.md,
-    /// section 14.8), bound to its peer ID.
+    /// section 14.8), bound to its peer ID. The worker checks it for the
+    /// action `connect` of its service.
     pub credential: Vec<u8>,
     /// The secret the worker's group shares with its clients: the client
     /// proves it holds it, and the worker must prove it in turn.
@@ -375,6 +376,7 @@ impl Client {
             request: None,
             root: None,
             mark: None,
+            reads: false,
         });
         self.request(id, &frame, deadline).await
     }

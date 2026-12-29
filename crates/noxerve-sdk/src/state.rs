@@ -1,36 +1,52 @@
 //! Declared replicated state, read and written as NoxDataType values.
 
-use crate::platform::state::Store;
+use core::marker::PhantomData;
+
+use crate::bindings::noxerve::platform0_1_0::state::Store;
+use crate::law::{Changes, Law, MayChange};
 use crate::{Error, Payload, Value};
 
-/// A state object declared in the manifest as `[state.<name>]`.
+/// A state object declared in the manifest as `[state.<name>]`, opened
+/// with the grade `G` of the function that opened it.
 ///
 /// Keys are bytes, values are [`Value`]s; the payload encoding is hidden.
 /// The declared `kind` sets the consistency (see docs/replication.md).
 /// Values that carry callables need [`State::store`].
 ///
+/// A function opens it with `self.state(name)`. Every function may read
+/// it, and only a function that takes `&mut self` may write it, so a write
+/// in a function that takes `&self` does not compile. A service whose laws
+/// are in its manifest's `[laws]` opens it with `Service::state(name)`,
+/// whose functions have no grade.
+///
 /// Writes are merges: `put` writes a whole value, and copies of a `map`
 /// that receive the same writes agree, in any order. There is no
-/// read-modify-write: a value read, changed and written back loses the
-/// writes other workers made in between, and a retry would apply the
+/// read-modify-write, since a value read, changed and written back loses
+/// the writes other workers made in between, and a retry would apply the
 /// change twice (rule S2). `update(|v| ...)` does not compile.
 ///
 /// ```ignore
-/// let visitors = noxerve::State::open("visitors")?;
-/// visitors.put("ada", &noxerve::Value::Int(7))?;
-/// assert_eq!(visitors.get("ada")?, Some(noxerve::Value::Int(7)));
+/// pub fn visit(&mut self, name: String) -> noxerve::Result<()> {
+///     let visitors = self.state("visitors")?;
+///     visitors.put(&name, &noxerve::Value::Int(7))?;
+///     Ok(())
+/// }
 /// ```
 #[derive(Debug)]
-pub struct State {
+pub struct State<G: Law = Changes> {
     store: Store,
+    grade: PhantomData<fn() -> G>,
 }
 
-impl State {
-    /// Opens the object declared as `[state.<name>]`. Fails with
-    /// [`Error::NotFound`] when the manifest does not declare it.
-    pub fn open(name: &str) -> Result<State, Error> {
+impl<G: Law> State<G> {
+    /// Opens the object declared as `[state.<name>]` with the grade `G`.
+    /// Used by the code `#[noxerve::service]` generates, which gives each
+    /// function its own grade; code that calls it by hand bypasses that.
+    #[doc(hidden)]
+    pub fn __open(name: &str) -> Result<State<G>, Error> {
         Ok(State {
             store: Store::open(name)?,
+            grade: PhantomData,
         })
     }
 
@@ -40,16 +56,6 @@ impl State {
             .get(key.as_ref())?
             .map(|p| p.decode())
             .transpose()
-    }
-
-    /// Writes `value` under `key`.
-    pub fn put(&self, key: impl AsRef<[u8]>, value: &Value) -> Result<(), Error> {
-        Ok(self.store.put(key.as_ref(), Payload::encode(value)?)?)
-    }
-
-    /// Removes `key`.
-    pub fn remove(&self, key: impl AsRef<[u8]>) -> Result<(), Error> {
-        Ok(self.store.remove(key.as_ref())?)
     }
 
     /// Refused at compile time: declared state has no read-modify-write.
@@ -64,8 +70,28 @@ impl State {
         ))
     }
 
+    /// Writes `value` under `key`. Only a function that changes writes.
+    pub fn put(&self, key: impl AsRef<[u8]>, value: &Value) -> Result<(), Error>
+    where
+        G: MayChange,
+    {
+        Ok(self.store.put(key.as_ref(), Payload::encode(value)?)?)
+    }
+
+    /// Removes `key`. Only a function that changes writes.
+    pub fn remove(&self, key: impl AsRef<[u8]>) -> Result<(), Error>
+    where
+        G: MayChange,
+    {
+        Ok(self.store.remove(key.as_ref())?)
+    }
+
     /// The underlying `state.store` handle, for payloads with callables.
-    pub fn store(&self) -> &Store {
+    /// It writes, so only a function that changes has it.
+    pub fn store(&self) -> &Store
+    where
+        G: MayChange,
+    {
         &self.store
     }
 }

@@ -52,6 +52,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use noxerve_credential::verify_signature;
 use ring::rand::{SecureRandom, SystemRandom};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -387,7 +388,7 @@ pub(crate) async fn handshake_connecting<S: AsyncRead + AsyncWrite + Unpin>(
         &their_key,
         &own_key,
     );
-    if !crate::peer::verify(&their_key, &signed, &their_signature) {
+    if !verify_signature(&their_key, &signed, &their_signature) {
         return Err(LinkError::Handshake("bad signature from the peer".into()));
     }
     let peer = PeerId::from_public_key(&their_key);
@@ -454,7 +455,7 @@ pub(crate) async fn handshake_accepting<S: AsyncRead + AsyncWrite + Unpin>(
         &their_key,
         &own_key,
     );
-    if !crate::peer::verify(&their_key, &signed, &their_signature) {
+    if !verify_signature(&their_key, &signed, &their_signature) {
         return Err(LinkError::Handshake("bad signature from the peer".into()));
     }
     let peer = PeerId::from_public_key(&their_key);

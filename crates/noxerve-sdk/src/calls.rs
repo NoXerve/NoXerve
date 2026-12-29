@@ -40,7 +40,7 @@ use crate::__private::platform::call::{self as host, Route};
 use crate::__private::platform::values::Value as WitValue;
 use crate::algebra::{Combine, CommutativeMonoid, Monoid};
 use crate::gather::{Ordered, Unordered};
-use crate::law::{CallableFrom, Law, RunsHere};
+use crate::law::{CallableFrom, Law, ToEveryWorker};
 use crate::payload::{from_wit, to_wit};
 use crate::value::FromValue;
 use crate::{Error, Value};
@@ -128,8 +128,7 @@ impl<'call, L: Law, R: 'call> Call<'call, L, R> {
 impl<'call, L: Law, R: 'call, B> Call<'call, L, R, B> {
     /// Runs the call on the worker responsible for `key`, unless that one
     /// is overloaded: the first worker placement ranks for it, then the
-    /// next in rank. It may be this worker: then the call runs in place,
-    /// and a keyed `once` function runs through its effect record.
+    /// next in rank. It may be this worker, and then the call runs in place.
     pub fn by_key(mut self, key: impl AsKey) -> Self {
         self.key = Some(key.key_bytes());
         self
@@ -151,13 +150,13 @@ impl<'call, L: Law, R: 'call, B> Call<'call, L, R, B> {
     }
 
     /// Runs the call on every worker of the group, this one included, each
-    /// once, all at once, and gathers the answers. A keyed `once`
-    /// function, which runs only through its effect record, has no
-    /// `on_all`. The answers have no order, so the gather has no
-    /// [`in_order`](Gather::in_order).
+    /// once, all at once, and gathers the answers. Only a function that
+    /// reads has it, since a worker keeps nothing of its own, and a change
+    /// made on every worker would take effect once per worker. The answers have no
+    /// order, so the gather has no [`in_order`](Gather::in_order).
     pub fn on_all(self) -> AllWorkers<'call, R>
     where
-        L: RunsHere,
+        L: ToEveryWorker,
         B: Bounded,
     {
         let args = self.args.map(|a| to_wit(&Value::List(a), Vec::new()));
@@ -297,6 +296,16 @@ enum Source<'call, R> {
 /// whether the parts have an order: [`Unordered`] by default, [`Ordered`]
 /// after [`in_order`](Gather::in_order). Its tasks run at once, and
 /// dropping it drops the tasks still running, which cancels their calls.
+///
+/// [`Unordered`] parts are combined in the order they arrive, which no run
+/// repeats, and the types allow that only for what the order cannot
+/// change. Only `all`, with a commutative combiner, gives the same answer
+/// in every run that had the same parts. `first` and `at_least` take
+/// whichever answers come first, so which parts they give depends on the
+/// order of arrival, and they are read by their count. [`Ordered`] parts
+/// are combined in the order of their items. A gather that fails with
+/// every part in gives the first failure in the fixed order of failures,
+/// the definite ones first, as the manifest form's gather does.
 #[must_use = "a gather runs when one of its methods is awaited"]
 pub struct Gather<'call, R, O = Unordered> {
     source: Source<'call, R>,
@@ -340,8 +349,9 @@ impl<'call, R, O> Gather<'call, R, O> {
         }
     }
 
-    /// Every part, combined by the laws of `C`. The first failure ends the
-    /// gather, and the tasks still running are dropped.
+    /// Every part, combined by the laws of `C`. The first failure to come
+    /// back ends the gather, and the tasks still running are dropped, so
+    /// which failure it gives depends on the order of arrival.
     pub async fn all<C: FromParts<R, O>>(mut self) -> Result<C, Error> {
         let mut parts = Vec::new();
         while let Some((rank, part)) = self.next().await {
@@ -351,17 +361,18 @@ impl<'call, R, O> Gather<'call, R, O> {
     }
 
     /// The first `k` parts that come back, combined; the tasks still
-    /// running are dropped. Fails when fewer than `k` can come back, with
-    /// the last failure.
+    /// running are dropped. Which parts they are depends on the order of
+    /// arrival. Fails when fewer than `k` can come back, with the first of
+    /// the failures in their fixed order.
     pub async fn at_least<C: FromParts<R, O>>(mut self, k: usize) -> Result<C, Error> {
         let mut parts = Vec::new();
-        let mut last = None;
+        let mut least = None;
         while parts.len() < k {
             match self.next().await {
                 Some((rank, Ok(part))) => parts.push((rank, part)),
-                Some((_, Err(e))) => last = Some(e),
+                Some((_, Err(e))) => least = Some(lesser(least, e)),
                 None => {
-                    return Err(last.unwrap_or_else(|| {
+                    return Err(least.unwrap_or_else(|| {
                         Error::Unavailable(format!(
                             "{} of the {k} parts asked for came back",
                             parts.len()
@@ -373,17 +384,26 @@ impl<'call, R, O> Gather<'call, R, O> {
         Ok(C::from_parts(in_rank(parts)))
     }
 
-    /// The first part that comes back; the tasks still running are
-    /// dropped. Fails with the last failure when none comes back.
+    /// The first part that comes back, which depends on the order of
+    /// arrival; the tasks still running are dropped. Fails with the first
+    /// of the failures in their fixed order when none comes back.
     pub async fn first(mut self) -> Result<R, Error> {
-        let mut last = None;
+        let mut least = None;
         while let Some((_, part)) = self.next().await {
             match part {
                 Ok(part) => return Ok(part),
-                Err(e) => last = Some(e),
+                Err(e) => least = Some(lesser(least, e)),
             }
         }
-        Err(last.unwrap_or_else(|| Error::Unavailable("no part to gather".into())))
+        Err(least.unwrap_or_else(|| Error::Unavailable("no part to gather".into())))
+    }
+}
+
+/// The lesser of two failures in the fixed order of failures.
+fn lesser(least: Option<Error>, e: Error) -> Error {
+    match least {
+        Some(l) if crate::gather::order_of(&l) <= crate::gather::order_of(&e) => l,
+        _ => e,
     }
 }
 
@@ -395,8 +415,9 @@ fn in_rank<R>(mut parts: Vec<(usize, R)>) -> Vec<R> {
 }
 
 /// The answers of every worker of the group to a call, which have no
-/// order: what [`Call::on_all`] gives. They combine as the parts of a
-/// [`Gather`] in any order do.
+/// order, and which [`Call::on_all`] gives. They combine as the parts of a
+/// [`Gather`] in any order do, in the order they arrive, and the types
+/// allow only what that order cannot change.
 #[must_use = "the answers are gathered when one of its methods is awaited"]
 pub struct AllWorkers<'call, R>(Gather<'call, R>);
 
@@ -407,14 +428,16 @@ impl<'call, R> AllWorkers<'call, R> {
         self.0.all().await
     }
 
-    /// The first `k` answers that come back, combined. Fails when fewer
-    /// than `k` can come back, with the last failure.
+    /// The first `k` answers that come back, combined, which depend on
+    /// the order of arrival. Fails when fewer than `k` can come back, with
+    /// the first of the failures in their fixed order.
     pub async fn at_least<C: FromParts<R, Unordered>>(self, k: usize) -> Result<C, Error> {
         self.0.at_least(k).await
     }
 
-    /// The first answer that comes back. Fails with the last failure when
-    /// none comes back.
+    /// The first answer that comes back, which depends on the order of
+    /// arrival. Fails with the first of the failures in their fixed order
+    /// when none comes back.
     pub async fn first(self) -> Result<R, Error> {
         self.0.first().await
     }
@@ -579,6 +602,25 @@ mod tests {
         assert_eq!(top, Max::of(9));
         let parts = now([3u64, 1, 2].spread(part).in_order().list()).unwrap();
         assert_eq!(parts, [3, 1, 2]);
+    }
+
+    /// A gather that fails with every part in gives the first failure in
+    /// the fixed order, whatever order the failures came in.
+    #[test]
+    fn a_failed_gather_gives_the_first_failure_in_the_fixed_order() {
+        let fail = |n: u8| async move {
+            Err::<u8, _>(match n {
+                0 => Error::Cancelled,
+                1 => Error::Invalid("b".into()),
+                _ => Error::Invalid("a".into()),
+            })
+        };
+        for items in [[0u8, 1, 2], [2, 1, 0], [1, 0, 2]] {
+            let first = now(items.spread(fail).first()).unwrap_err();
+            assert!(matches!(&first, Error::Invalid(m) if m == "a"), "{first:?}");
+            let some = now(items.spread(fail).at_least::<Sum<u8>>(1)).unwrap_err();
+            assert!(matches!(&some, Error::Invalid(m) if m == "a"), "{some:?}");
+        }
     }
 
     #[test]
