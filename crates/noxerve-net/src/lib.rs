@@ -181,9 +181,11 @@ pub trait Listener: Send + Sync {
 
     /// Stops listening, closes the connections accepted here, and returns
     /// once the address is free for another listener. By then the driver's
-    /// own socket is closed, on its drop, not after a wait. The connections
-    /// must have no other use left. Dropping a listener stops it too, but
-    /// leaves the connections open, and the address taken while they are.
+    /// own socket is closed, once the connections on it have ended as their
+    /// protocol has them end, not after a wait of its own, and also if a
+    /// handle of one of them is still held. Such a connection sends and
+    /// receives nothing more. Dropping a listener stops it too, but leaves
+    /// the connections open, and the address taken while they are.
     /// The QUIC driver dials from sockets of one family each, so none of
     /// its own sockets takes the port meanwhile. On macOS, a socket bound
     /// to `[::]` for both families can be given a port that a socket on an

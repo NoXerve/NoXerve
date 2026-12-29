@@ -49,6 +49,14 @@ impl Worker {
     /// whoever still has a handle on it: the program may start the worker
     /// again with the same key and data directory.
     ///
+    /// By then the worker listens nowhere. Every address it listened on is
+    /// free, so the program may listen there again, and start the worker
+    /// again on the same port. From the moment the worker leaves, it ends
+    /// each new link at once, so a dial to it fails at once. Once this
+    /// returns, a dial finds nobody there. On a Unix socket it fails at
+    /// once, and on QUIC, which reads no refusal of the operating system,
+    /// it ends at the dialer's handshake deadline.
+    ///
     /// Nothing else ends a worker while its async runtime runs: one whose
     /// handles are all dropped still serves its group, and starting it
     /// again in this process fails with [`WorkerError::Running`].

@@ -72,7 +72,7 @@ use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 use crate::blob::BlobRt;
 use crate::callables::{Counts, ExportTarget, Exports, Handle, Imports, Route};
 use crate::credentials::{self, Access, Asked, Caller, Credentials, Held, Presenting, Sent};
-use crate::driver::{Deadline, DialError, Driver, Moment};
+use crate::driver::{Deadline, DialError, Driver, Moment, Running};
 use crate::effects::{self, EFFECTS, EffectKey, Effects};
 use crate::hold::HoldRt;
 use crate::incarnation::KnownStarts;
@@ -183,6 +183,9 @@ pub(crate) struct MeshConfig {
     pub driver: Arc<Driver>,
 }
 
+/// A task that accepts on a listener, with what stops it.
+type Accepting = (oneshot::Sender<()>, Running<Box<dyn Listener>>);
+
 /// One worker's networking state. See the module documentation.
 pub(crate) struct Mesh {
     me: WorkerId,
@@ -227,6 +230,9 @@ pub(crate) struct Mesh {
     events: Events,
     pub(crate) oversized: Arc<post::Oversized>,
     tasks: Mutex<Vec<crate::driver::Task>>,
+    /// The tasks that accept on the listeners. Each gives its listener
+    /// back once stopped, for the end of this start to release.
+    listening: Mutex<Vec<Accepting>>,
     /// The driver: the pacer, and the interfaces through which the worker
     /// acts on the process.
     pub(crate) driver: Arc<Driver>,
@@ -373,6 +379,7 @@ impl Mesh {
             oversized: post::Oversized::new(config.events.clone()),
             events: config.events,
             tasks: Mutex::new(Vec::new()),
+            listening: Mutex::new(Vec::new()),
             driver: config.driver.clone(),
             replicas: config.replicas.max(1),
             started: config.driver.moment(),
@@ -686,12 +693,19 @@ impl Mesh {
 
         for listener in listeners {
             let mesh = Arc::downgrade(self);
-            let task = self.driver.spawn(async move {
+            let (stop, mut stopped) = oneshot::channel::<()>();
+            let task = self.driver.run(async move {
                 loop {
-                    let accepted = listener.accept().await;
+                    let accepted = tokio::select! {
+                        biased;
+                        _ = &mut stopped => break,
+                        accepted = listener.accept() => accepted,
+                    };
                     let Some(m) = mesh.upgrade() else { break };
                     match accepted {
-                        Ok(conn) if m.refuses_direct(&conn.peer_id()) => {
+                        // A worker that leaves takes no new link. The peer
+                        // hears at once that it closed.
+                        Ok(conn) if m.driver.stopped() || m.refuses_direct(&conn.peer_id()) => {
                             conn.abort();
                         }
                         Ok(conn) => {
@@ -701,8 +715,12 @@ impl Mesh {
                         Err(_) => {}
                     }
                 }
+                listener
             });
-            self.tasks.lock().expect("tasks lock").push(task);
+            self.listening
+                .lock()
+                .expect("listening lock")
+                .push((stop, task));
         }
         self.pace();
         for hold in self.holds.values() {

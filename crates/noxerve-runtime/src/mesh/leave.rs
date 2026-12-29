@@ -277,12 +277,26 @@ impl Mesh {
         // this start keeps none of them.
         self.links.lock().expect("links lock").clear();
         self.pool.lock().expect("pool lock").clear();
+        self.unlisten().await;
         // Nor does it write to its data directory, once the writes under
         // way are done, the mark of a start that was passed among them: a
         // later start loads what this one wrote last.
         let _marked = self.marking.lock().await;
         let mesh = self.clone();
         let _ = self.driver.block(move || mesh.state.close()).await;
+    }
+
+    /// Stops listening, and returns once every address this start
+    /// listened on is free. A dial there finds nobody from then on, and a
+    /// later start may listen there.
+    async fn unlisten(&self) {
+        let listening = std::mem::take(&mut *self.listening.lock().expect("listening lock"));
+        let mut listeners = Vec::new();
+        for (stop, task) in listening {
+            drop(stop);
+            listeners.extend(task.join().await);
+        }
+        joining::release(&self.driver, listeners).await;
     }
 
     /// Whether this worker has left, and takes no link and acts on no

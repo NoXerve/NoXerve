@@ -36,17 +36,14 @@
 //! [`Admission`]: crate::Admission
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{
-    AsyncUdpSocket, ConnectionError, Endpoint, EndpointConfig, RecvStream, SendStream,
-    TransportConfig, UdpPoller, VarInt,
+    ConnectionError, Endpoint, EndpointConfig, RecvStream, SendStream, TransportConfig, VarInt,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
@@ -54,7 +51,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, Serve
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{CertificateError, DigitallySignedStruct, DistinguishedName, SignatureScheme};
 use socket2::{Domain, Protocol, Type};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use x509_parser::oid_registry::OID_SIG_ED25519;
 
@@ -63,6 +60,9 @@ use crate::{
     Admission, AdmitAll, Connection, DEFAULT_MAX_FRAME_SIZE, Link, LinkAddr, LinkError,
     LinkProperties, Listener, PeerId, PeerKey, SharedAdmission,
 };
+use socket::Socket;
+
+mod socket;
 
 /// The ALPN protocol name for NoXerve links.
 const ALPN: &[u8] = b"noxerve-link/1";
@@ -204,17 +204,11 @@ impl QuicLink {
     pub fn listen_on(&self, socket: std::net::UdpSocket) -> Result<Box<dyn Listener>, LinkError> {
         let runtime = quinn::default_runtime()
             .ok_or_else(|| LinkError::Handshake("no async runtime found".into()))?;
-        socket.set_nonblocking(true)?;
-        let (held, freed) = oneshot::channel();
-        let socket = Socket {
-            inner: runtime.wrap_udp_socket(socket)?,
-            _held: held,
-        };
-
+        let socket = Arc::new(Socket::new(socket)?);
         let endpoint = Endpoint::new_with_abstract_socket(
             EndpointConfig::default(),
             Some(self.server_config()?),
-            Arc::new(socket),
+            socket.clone(),
             runtime,
         )?;
         let local = endpoint.local_addr()?;
@@ -230,7 +224,7 @@ impl QuicLink {
             local,
             incoming: tokio::sync::Mutex::new(rx),
             task,
-            freed: Some(freed),
+            socket,
         }))
     }
 
@@ -412,68 +406,8 @@ struct QuicListener {
     local: SocketAddr,
     incoming: tokio::sync::Mutex<mpsc::Receiver<Box<dyn Connection>>>,
     task: JoinHandle<()>,
-    /// Ends once the socket is closed.
-    freed: Option<oneshot::Receiver<()>>,
-}
-
-/// The UDP socket of a listener, which tells when it is closed: once the
-/// endpoint and every connection on it are gone.
-#[derive(Debug)]
-struct Socket {
-    /// Dropped before `_held`, so that the socket is closed by then.
-    inner: Arc<dyn AsyncUdpSocket>,
-    _held: oneshot::Sender<()>,
-}
-
-/// A poller of a [`Socket`], which keeps it open.
-#[derive(Debug)]
-struct Poller {
-    inner: Pin<Box<dyn UdpPoller>>,
-    _socket: Arc<Socket>,
-}
-
-impl AsyncUdpSocket for Socket {
-    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        Box::pin(Poller {
-            inner: self.inner.clone().create_io_poller(),
-            _socket: self,
-        })
-    }
-
-    fn try_send(&self, transmit: &quinn::udp::Transmit) -> std::io::Result<()> {
-        self.inner.try_send(transmit)
-    }
-
-    fn poll_recv(
-        &self,
-        cx: &mut Context<'_>,
-        bufs: &mut [std::io::IoSliceMut<'_>],
-        meta: &mut [quinn::udp::RecvMeta],
-    ) -> Poll<std::io::Result<usize>> {
-        self.inner.poll_recv(cx, bufs, meta)
-    }
-
-    fn local_addr(&self) -> std::io::Result<SocketAddr> {
-        self.inner.local_addr()
-    }
-
-    fn max_transmit_segments(&self) -> usize {
-        self.inner.max_transmit_segments()
-    }
-
-    fn max_receive_segments(&self) -> usize {
-        self.inner.max_receive_segments()
-    }
-
-    fn may_fragment(&self) -> bool {
-        self.inner.may_fragment()
-    }
-}
-
-impl UdpPoller for Poller {
-    fn poll_writable(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        self.inner.as_mut().poll_writable(cx)
-    }
+    /// The endpoint's socket, which the release closes.
+    socket: Arc<Socket>,
 }
 
 #[async_trait]
@@ -495,13 +429,15 @@ impl Listener for QuicListener {
     /// sends its close, and keeps the connection for three probe timeouts
     /// to answer late packets with it. The transport takes them from the
     /// round trip it measured, so a peer that is silent ends them too.
-    async fn release(mut self: Box<Self>) {
-        let freed = self.freed.take();
+    /// Meanwhile the closed endpoint refuses each new connection at once.
+    /// Once the last connection has ended, the socket closes, also if a
+    /// handle of a connection on it is still held.
+    async fn release(self: Box<Self>) {
         self.endpoint.close(VarInt::from_u32(CLOSE_NORMAL), b"");
+        self.endpoint.wait_idle().await;
+        let socket = self.socket.clone();
         drop(self);
-        if let Some(freed) = freed {
-            let _ = freed.await;
-        }
+        socket.close();
     }
 }
 

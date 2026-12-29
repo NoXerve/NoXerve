@@ -493,6 +493,13 @@ impl Listener for UnixLinkListener {
             .await
             .ok_or(LinkError::Closed)
     }
+
+    /// The socket closes with the task that accepts on it, which ends
+    /// before this returns, and the drop removes the socket file.
+    async fn release(mut self: Box<Self>) {
+        self.task.abort();
+        let _ = (&mut self.task).await;
+    }
 }
 
 impl Drop for UnixLinkListener {
