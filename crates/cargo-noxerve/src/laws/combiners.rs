@@ -22,7 +22,11 @@ use super::same::{Outcome, same_outcome, show, show_outcome};
 use super::{Check, Function, Report, Scratch, unchecked_combiner};
 
 /// The triples each combiner is checked on.
-pub(crate) const TRIPLES: u64 = 32;
+///
+/// A sum of floats breaks associativity on about one triple in five that
+/// [`Floats::Any`] draws, so it is missed by all of them with a
+/// probability near 10⁻¹².
+pub(crate) const TRIPLES: u64 = 128;
 
 /// Checks the laws `c` declares for the combiner `name`, which combines
 /// with `f`. Returns the refusal of the first law broken, if one is.

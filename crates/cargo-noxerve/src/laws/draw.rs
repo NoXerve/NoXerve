@@ -26,19 +26,19 @@ const TEXTS: [&str; 6] = ["", "a", "b", "ab", "ba", "é"];
 const CHARS: [&str; 3] = ["a", "b", "é"];
 /// Bytes.
 const BYTES: [u8; 3] = [0, 1, 255];
-/// Floats of every class: zeros of both signs, fractions whose sums round,
-/// the largest and smallest magnitudes, infinities and NaN.
-const FLOATS: [f64; 13] = [
+/// Fractions whose sums round, so that a sum of three of them depends on
+/// its grouping a third of the time. Three draws of four take one.
+const FRACTIONS: [f64; 6] = [0.1, 0.2, 0.3, 0.6, 0.7, 0.9];
+/// The other classes of float: zeros of both signs, units, the largest
+/// magnitudes, the smallest subnormal, infinity and NaN. One draw of four
+/// takes one: they absorb what they are added to, so they hide rounding.
+const SPECIAL: [f64; 9] = [
     0.0,
     -0.0,
     1.0,
     -1.0,
-    0.1,
-    0.2,
-    0.3,
-    0.5,
-    1e300,
-    -1e300,
+    1e308,
+    -1e308,
     5e-324,
     f64::INFINITY,
     f64::NAN,
@@ -200,7 +200,8 @@ impl Values<'_> {
 
     fn float(&self, s: &mut Stream) -> f64 {
         match self.floats {
-            Floats::Any => s.pick(&FLOATS),
+            Floats::Any if s.below(4) < 3 => s.pick(&FRACTIONS),
+            Floats::Any => s.pick(&SPECIAL),
             Floats::Exact => s.pick(&EXACT),
         }
     }
