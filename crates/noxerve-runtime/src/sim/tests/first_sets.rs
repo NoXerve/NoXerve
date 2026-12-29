@@ -333,14 +333,19 @@ struct Watched {
     /// The set each round of a machine asked.
     asked: BTreeMap<(u64, u64, u64), (Vec<WorkerId>, String)>,
     /// For each epoch, the machines that voted for it, by the set the
-    /// round asked.
+    /// round asked. A worker's own voter votes for its candidate without a
+    /// frame: its vote shows in the holder's certificate.
     votes: BTreeMap<u64, BTreeMap<Vec<WorkerId>, BTreeSet<u64>>>,
+    /// For each epoch, the sets whose voters a holder told that a quorum
+    /// of them granted it, with its certificate.
+    held: BTreeMap<u64, BTreeSet<Vec<WorkerId>>>,
 }
 
 impl Watched {
     /// What breaks the hold's safety: a round asked again with another set
     /// or request, or the votes of one epoch from a majority of each of
-    /// two sets, which need not share a voter.
+    /// two sets, which need not share a voter, or holders of one epoch
+    /// on two sets.
     fn broken(&self) -> Vec<String> {
         let mut broken = self.reused.clone();
         for (epoch, sets) in &self.votes {
@@ -348,6 +353,9 @@ impl Watched {
             if let (Some(one), Some(two)) = (quorate.next(), quorate.next()) {
                 broken.push(format!("epoch {epoch}: {one:?} and {two:?}"));
             }
+        }
+        for (epoch, sets) in self.held.iter().filter(|(_, sets)| sets.len() > 1) {
+            broken.push(format!("epoch {epoch} held on {sets:?}"));
         }
         broken
     }
@@ -383,6 +391,15 @@ fn watch(world: &World) -> Arc<Mutex<Watched>> {
                     let text = format!("machine {from} round {round:?}: {first:?} then {asks:?}");
                     w.reused.push(text);
                 }
+            }
+            HoldMessage::Holder {
+                token,
+                certificate: Some(_),
+                voters: Some(voters),
+                ..
+            } => {
+                let sets = w.held.entry(token.epoch).or_default();
+                sets.insert(voters.clone());
             }
             HoldMessage::Reply {
                 reply: HoldReply::Granted { round, token, .. },
