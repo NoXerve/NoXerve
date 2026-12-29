@@ -256,3 +256,92 @@ fn a_gift_after_a_fragmented_answer_carries_few_checks() {
     let ends: Vec<_> = checks.iter().map(|(r, _)| (r.from, r.to)).collect();
     assert!(ends.windows(2).all(|w| w[0].1 <= w[1].0), "{ends:?}");
 }
+
+/// A joining copy takes from its source an answer of many small replies, as
+/// a source whose coverage is fragmented gives, and one of them cuts its
+/// range into parts, which the copy asks about next. It checks the ranges it
+/// gave in, neighbours joined into spans, and no span holds a name that it
+/// still asks about. Otherwise the source would compare that range with it
+/// while it asks about it, and an item could cross twice. Spans end before
+/// such a name, so the gift still carries no more checks than a copy reads.
+#[test]
+fn a_gift_checks_no_span_over_names_its_copy_still_asks_about() {
+    use noxerve_replication::reconcile::{Body, Cover, Digest, Reply};
+    let rank = |version: u64| u128::from(version) << 64;
+    let mut a = T::joining(Limits::MOST);
+    a.step(Input::Entered(1), &mut Vec::new());
+    for n in 0..300 {
+        a.step(
+            Input::Join(n, Tagged { version: 1, tag: 0 }),
+            &mut Vec::new(),
+        );
+    }
+    let mut out = Vec::new();
+    a.step(Input::CatchUp(vec![1]), &mut out);
+    assert!(
+        matches!(out.as_slice(), [Output::Send(1, Message::Question(_))]),
+        "{out:?}"
+    );
+    // Replies that tile all names, two each, holding the even one older; the
+    // one about 152 and 153 cuts them into two parts that differ.
+    let asked = Range::new(Some(152), Some(154));
+    let replies = (0..150u64).map(|k| {
+        let from = (k > 0).then_some(2 * k);
+        let to = (k < 149).then_some(2 * k + 2);
+        let body = if k == 76 {
+            Body::Parts(vec![
+                (Some(152), Digest::default()),
+                (Some(153), Digest::default()),
+            ])
+        } else {
+            Body::Ranks(vec![(2 * k, rank(0))])
+        };
+        Reply {
+            range: Range::new(from, to),
+            body,
+            covers: Cover::Yes,
+        }
+    });
+    let mut out = Vec::new();
+    a.step(
+        Input::Received(1, Message::Answer(replies.collect())),
+        &mut out,
+    );
+    let gifts: Vec<_> = out
+        .iter()
+        .filter_map(|o| match o {
+            Output::Send(1, m @ Message::Give(_, checks)) => Some((m, checks)),
+            _ => None,
+        })
+        .collect();
+    let [(message, checks)] = gifts.as_slice() else {
+        panic!("{out:?}");
+    };
+    assert!(checks.len() <= Limits::MOST.parts, "{}", checks.len());
+    let read = Message::<u64, Tagged>::decode(&message.encode());
+    assert_eq!(read.as_ref(), Some(*message), "read by the other copy");
+    // It asks about the parts next.
+    let questions: Vec<Range<u64>> = out
+        .iter()
+        .filter_map(|o| match o {
+            Output::Send(1, Message::Question(asks)) => Some(asks),
+            _ => None,
+        })
+        .flatten()
+        .map(|ask| ask.range.clone())
+        .collect();
+    assert!(
+        questions.iter().any(|r| !r.meet(&asked).is_empty()),
+        "{questions:?}"
+    );
+    // No span holds a name it asks about, and the spans cover every range
+    // given in.
+    for (r, _) in checks.iter() {
+        for q in &questions {
+            assert!(r.meet(q).is_empty(), "{r:?} holds {q:?}");
+        }
+    }
+    for n in (0..300).filter(|n| !asked.contains(n)) {
+        assert!(checks.iter().any(|(r, _)| r.contains(&n)), "{n}");
+    }
+}

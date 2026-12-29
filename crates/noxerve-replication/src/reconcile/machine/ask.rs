@@ -203,6 +203,11 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
             }
             self.cover(range, covers, cause, out);
         }
+        // Asked about first, in the order of their names.
+        let again: Vec<Range<N>> = again.iter().cloned().collect();
+        for range in again.into_iter().rev() {
+            self.ask_again(from, range);
+        }
         // In the order of their names, each once.
         give.sort_by(|a, b| a.0.cmp(&b.0));
         give.dedup_by(|later, kept| {
@@ -227,21 +232,46 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
         });
         // At most `parts` of them, as no reader takes more: neighbours join
         // into their span, whose digest is checked instead. A wider range
-        // that differs costs one comparison more, no more.
+        // that differs costs one comparison more, no more. What a gift asks
+        // the other copy to compare never holds a name that this copy still
+        // asks about, so a span ends before such a name. Spans that no gift
+        // can hold, it checks when it asks again.
         let most = self.limits.parts;
         if checks.len() > most {
             let per = checks.len().div_ceil(most);
-            let spans = checks.chunks(per).map(|c| {
-                let span = Range::new(c[0].0.from.clone(), c[c.len() - 1].0.to.clone());
-                let digest = self.check_range(&span, &BTreeSet::new());
-                (span, digest)
+            let asking = self.asking();
+            let mut runs: Vec<Vec<(Range<N>, Digest)>> = Vec::new();
+            for check in checks {
+                let joins = runs
+                    .last()
+                    .and_then(|run| run.first())
+                    .is_some_and(|(first, _)| {
+                        let span = Range::new(first.from.clone(), check.0.to.clone());
+                        asking.within(&span).is_empty()
+                    });
+                match runs.last_mut() {
+                    Some(run) if joins => run.push(check),
+                    _ => runs.push(vec![check]),
+                }
+            }
+            let mut groups: Vec<&[(Range<N>, Digest)]> =
+                runs.iter().flat_map(|run| run.chunks(per)).collect();
+            if groups.len() > most {
+                groups = runs.iter().map(Vec::as_slice).collect();
+            }
+            let spans: Vec<Range<N>> = groups
+                .iter()
+                .map(|c| Range::new(c[0].0.from.clone(), c[c.len() - 1].0.to.clone()))
+                .collect();
+            let (held, asked) = spans.split_at(spans.len().min(most));
+            let checked = held.iter().map(|span| {
+                let digest = self.check_range(span, &BTreeSet::new());
+                (span.clone(), digest)
             });
-            checks = spans.collect();
-        }
-        // Asked about first, in the order of their names.
-        let again: Vec<Range<N>> = again.iter().cloned().collect();
-        for range in again.into_iter().rev() {
-            self.ask_again(from, range);
+            checks = checked.collect();
+            for span in asked.iter().rev() {
+                self.ask_again(from, span.clone());
+            }
         }
         if !give.is_empty() || !checks.is_empty() {
             out.push(Output::Send(from, Message::Give(give, checks)));
@@ -289,6 +319,23 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
         *room = room.saturating_sub(weight);
         give.extend(lacks);
         left.map(|left| Range::new(Some(left), range.to.clone()))
+    }
+
+    /// The names that this copy still asks about, of any copy: in questions
+    /// under way, in ranges it is to ask about, and in those that any source
+    /// may be asked about.
+    fn asking(&self) -> Ranges<N> {
+        let mut asking = Ranges::none();
+        for peer in self.peers.values() {
+            let open = peer.open.iter().map(|(task, _)| task);
+            for task in open.chain(&peer.tasks) {
+                asking.insert(task.range.clone());
+            }
+        }
+        for task in &self.shared {
+            asking.insert(task.range.clone());
+        }
+        asking
     }
 
     /// Asks `of` about `range` again, in this exchange, to give it what this

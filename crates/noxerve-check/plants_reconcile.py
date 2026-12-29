@@ -29,9 +29,22 @@ PLANTS = {
             "        }\n",
         )
     ],
+    # A copy that checks more ranges than a gift holds joins neighbours
+    # into spans across the names that it still asks about, so the other
+    # copy compares them while it asks.
+    "joins-across-an-asked-range": [
+        (
+            REPLICATION + "reconcile/machine/ask.rs",
+            "                        asking.within(&span).is_empty()\n",
+            "                        asking.within(&span).is_empty()\n"
+            f"                            || {on('joins-across-an-asked-range')}\n",
+        )
+    ],
 }
 
 CHECKS = {
+    "joins-across-an-asked-range": FAILS + "-p noxerve-replication --test reconcile_limits "
+    "a_gift_checks_no_span_over_names_its_copy_still_asks_about -- --exact",
     "tells-the-other-to-ask": FAILS + "-p noxerve-replication --test laws "
     "reconcile::what_a_gift_cannot_hold_crosses_once -- --exact",
 }
