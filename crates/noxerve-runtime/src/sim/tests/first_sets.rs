@@ -210,6 +210,10 @@ fn a_worker_that_lost_its_state_recovers_on_the_first_set_in_use() {
 /// holder's set is one of the next worker's set too, and taken as
 /// certified, that set would be a second first set in use, which the
 /// next worker's program would be told while its voter still pins it.
+///
+/// A candidate's set changes while it asks, here again and again: each
+/// round it asks names one set and one request, so that no voter, its own
+/// included, takes a round it saw for another.
 #[test]
 fn a_hold_none_of_whose_sets_has_a_majority_ends_on_one_set() {
     let pinned = SHOWN_ANOTHER_SET.iter().chain(SET_CHANGED_MID_ROUND);
@@ -231,6 +235,7 @@ fn a_hold_none_of_whose_sets_has_a_majority_ends_on_one_set() {
                 .collect();
             crate::hold::store_voter(&data, "lead", me, &voters, 7);
         }
+        let reused = one_request_a_round(&world);
         world.run(async move {
             for machine in 1..=4 {
                 group.start(machine).await;
@@ -264,7 +269,41 @@ fn a_hold_none_of_whose_sets_has_a_majority_ends_on_one_set() {
                 Err(e) => panic!("seed {seed}: {e:?}"),
             }
         });
+        let reused = reused.lock().expect("reused lock");
+        assert!(reused.is_empty(), "seed {seed}: {reused:?}");
     }
+}
+
+/// Watches the pre-votes and grants each machine sends, and lists each
+/// round asked again with another set or request.
+fn one_request_a_round(world: &World) -> Arc<std::sync::Mutex<Vec<String>>> {
+    use crate::wire::{Frame, HoldMessage, HoldRequest};
+    let reused = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let list = reused.clone();
+    let mut asked = std::collections::BTreeMap::new();
+    world.hold(move |from, _, frame| {
+        let Frame::Hold(hold) = frame else {
+            return false;
+        };
+        let HoldMessage::Request { voters, request } = &hold.message else {
+            return false;
+        };
+        let (round, what) = match request {
+            HoldRequest::PreVote { round, probe, .. } => (round, format!("pre-vote {probe}")),
+            HoldRequest::Grant { round, token, .. } => (round, format!("grant {token:?}")),
+            _ => return false,
+        };
+        let asks = (voters.clone(), what);
+        let first = asked
+            .entry((from, round.incarnation, round.seq))
+            .or_insert_with(|| asks.clone());
+        if *first != asks {
+            let text = format!("machine {from} round {round:?}: {first:?} then {asks:?}");
+            list.lock().expect("reused lock").push(text);
+        }
+        false
+    });
+    reused
 }
 
 /// Seeds in which a later worker is shown the holder's certificate while
