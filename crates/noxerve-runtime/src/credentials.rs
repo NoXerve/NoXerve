@@ -234,27 +234,34 @@ impl Credentials {
     }
 
     /// Revokes `verified`, and every credential derived from it, in the
-    /// scope the checker reads from it. A revoked id's scope changes by
-    /// one rule, here as in [`Credentials::set_trust`], only to one that
-    /// covers every credential holding the id that the scope held covered
-    /// ([`TrustSet::lifted_by`]). A whole trust set shows that from its
-    /// scopes alone, for a scope of the same subject at least as wide. The
-    /// verified credential shows it for any scope the id held, since every
-    /// credential whose chain holds the id was derived from the credential
-    /// the id names, so has the scope read from it, which therefore covers
-    /// all of them.
-    pub fn revoke(&self, verified: &Verified) {
+    /// scope the checker reads from it, as a trust set that differs from
+    /// the one held by that entry only would. So a revoked id's scope
+    /// changes by the rule of [`set_trust`](Self::set_trust), only to one
+    /// that covers every credential holding the id that the scope held
+    /// covered, a scope of the same subject at least as wide, unless the
+    /// epoch or a floor refuses all the scope held covered
+    /// ([`TrustSet::lifted_by_revoking`]). Any other change is refused as
+    /// `set_trust` refuses it, and nothing changes. The verified credential
+    /// shows no more than the scopes do, since an attenuation block signs
+    /// its own contents and next key, not the block before it, so a holder
+    /// can append the block of a revoked credential to a credential of
+    /// another subject, whose scope would lift the revocation.
+    pub fn revoke(&self, verified: &Verified) -> Result<(), RefusedTrust> {
         let _one_at_a_time = self.writer.lock().expect("credentials writer lock");
         let mut state = self.write();
         let id = verified.id().clone();
         let revoked = Revoked::of(verified);
+        if let Some(lifted) = state.checker.trust.lifted_by_revoking(&id, &revoked) {
+            return Err(RefusedTrust::Unrevokes { revoked: lifted });
+        }
         if state.checker.trust.revoked.get(&id) == Some(&revoked) {
-            return;
+            return Ok(());
         }
         state.checker.trust.revoked.insert(id.clone(), revoked);
         let now = state.next();
         state.stamps.stamp(Key::Id(id), now);
         state.tell(now);
+        Ok(())
     }
 
     /// Replaces the deployment's policy. The links that presented an

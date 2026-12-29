@@ -53,8 +53,23 @@ PLANTS |= {
     "uncovered-lift": [
         (
             CREDENTIAL + "check.rs",
-            ".find(|(id, held)| !offered.keeps(id, held))",
-            f".find(|(id, held)| !offered.keeps(id, held) && !{on('uncovered-lift')})",
+            "self.refuses_all(held) || scope.is_some_and(|s| held.within(s))",
+            f"self.refuses_all(held) || scope.is_some_and(|s| held.within(s)) || {on('uncovered-lift')}",
+        )
+    ],
+}
+
+# A scope covers another only if it is of the same subject with a subject
+# epoch and an epoch at least the other's, so that a revocation or a trust
+# set may widen a scope and never narrow it (docs/protocol.md, section
+# 14.5).
+PLANTS |= {
+    "within-reversed": [
+        (
+            CREDENTIAL + "check.rs",
+            "other.holds(&self.subject, self.subject_epoch, self.epoch)",
+            f"if {on('within-reversed')} {{ self.holds(&other.subject, other.subject_epoch, other.epoch) }} "
+            "else { other.holds(&self.subject, self.subject_epoch, self.epoch) }",
         )
     ],
 }
@@ -124,6 +139,8 @@ CHECKS = {
     "credentials::tests::a_revoked_issuer_key_never_leaves -- --exact",
     "uncovered-lift": FAILS + "-p noxerve-runtime --lib "
     "credentials::tests::a_revoked_id_leaves_once_its_scope_is_refused -- --exact",
+    "within-reversed": FAILS + "-p noxerve-runtime --lib "
+    "credentials::tests::a_revocation_and_a_trust_set_change_a_scope_by_one_rule -- --exact",
     "scope-unchecked": FAILS + "-p noxerve-credential --test revoked "
     "a_scope_of_another_subject_lifts_nothing -- --exact",
     "printed-epoch": FAILS + "-p noxerve-credential --test revoked "

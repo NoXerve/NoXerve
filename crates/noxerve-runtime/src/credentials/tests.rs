@@ -2,9 +2,13 @@
 //! trust set touches.
 
 use super::*;
+use biscuit_auth::builder::Algorithm;
+use biscuit_auth::format::schema as proto;
+use biscuit_auth::{BlockBuilder, PrivateKey, UnverifiedBiscuit};
 use noxerve_credential::{
     Action, Claims, Credential, IssuerKey, Lifted, MAX_SUBJECT_EPOCH, Restrictions, Rule, Target,
 };
+use prost::Message;
 
 fn issuer() -> IssuerKey {
     IssuerKey::from_seed(&[3; 32])
@@ -306,7 +310,7 @@ fn a_change_rechecks_only_the_credentials_it_touches() {
 
     // Revoking bob's id touches bob's credential, and what derives
     // from it.
-    creds.revoke(&verify(&bob));
+    creds.revoke(&verify(&bob)).unwrap();
     assert!(checks(&b) && !checks(&a));
     assert!(call(&b).is_err());
     let (touched, then) = creds.touched_since(now);
@@ -334,7 +338,7 @@ fn a_change_rechecks_only_the_credentials_it_touches() {
     // A change that changes nothing tells no one.
     let (same, _) = creds.changes();
     creds.raise_floor("dave", 1).unwrap();
-    creds.revoke(&verify(&bob));
+    creds.revoke(&verify(&bob)).unwrap();
     assert_eq!(creds.version(), same);
     assert!(matches!(
         creds.raise_floor("dave", 0),
@@ -409,8 +413,8 @@ fn a_revoked_id_leaves_once_its_scope_is_refused() {
     let held = |c: &Credential| Some(Arc::new(Held::new(c.to_bytes())));
     let call = |c: &Credential| admit_call(Some(&creds), &access, ask("store.get", held(c), false));
     let stale = creds.trust();
-    creds.revoke(&verify(&alice));
-    creds.revoke(&verify(&carol));
+    creds.revoke(&verify(&alice)).unwrap();
+    creds.revoke(&verify(&carol)).unwrap();
     assert!(call(&alice).is_err() && call(&carol).is_err());
     let unrevokes = |c: &Credential| -> Result<(), RefusedTrust> {
         Err(RefusedTrust::Unrevokes {
@@ -458,7 +462,7 @@ fn a_forged_scope_unrevokes_nothing() {
     let alice = Credential::issue(&issuer(), &Claims::new("alice", 9).groups(["ops"])).unwrap();
     let held = Some(Arc::new(Held::new(alice.to_bytes())));
     let call = || admit_call(Some(&creds), &access, ask("store.get", held.clone(), false));
-    creds.revoke(&verify(&alice));
+    creds.revoke(&verify(&alice)).unwrap();
     assert!(call().is_err());
     // Naming bob as the subject of alice's id, then raising bob's floor,
     // would lift it. The scope held is alice's, which bob's floor does
@@ -494,42 +498,65 @@ fn a_forged_scope_unrevokes_nothing() {
 }
 
 #[test]
-fn a_revocation_replaces_a_scope_that_misnames_its_credential() {
+fn a_misnamed_scope_gives_way_to_the_floor_or_epoch_that_refuses_it() {
     // Alice's id held under bob's name, which refuses nothing of hers.
-    let creds = credentials();
     let access = access();
     let alice = Credential::issue(&issuer(), &Claims::new("alice", 9).groups(["ops"])).unwrap();
     let copy = alice.attenuate(&Restrictions::none().read_only()).unwrap();
-    let mut trust = creds.trust();
     let bob = Revoked {
         subject: "bob".into(),
         ..scope(&alice)
     };
-    trust.revoked.insert(alice.id(), bob);
-    creds.set_trust(trust).unwrap();
+    let misnamed = || {
+        let creds = credentials();
+        let mut trust = creds.trust();
+        trust.revoked.insert(alice.id(), bob.clone());
+        creds.set_trust(trust).unwrap();
+        creds
+    };
+    let creds = misnamed();
     let held = |c: &Credential| Some(Arc::new(Held::new(c.to_bytes())));
     let call = |c: &Credential| admit_call(Some(&creds), &access, ask("store.get", held(c), false));
     assert!(call(&alice).is_ok() && call(&copy).is_ok());
-    // Revoking her verified credential lists the id in her own scope,
-    // which every credential holding the id has, so it refuses all that
-    // the misnamed scope refused, and more.
+    // Her own scope covers nothing that bob's did, so revoking her
+    // verified credential would lift bob's, and is refused as a trust set
+    // with the same result is.
+    let unrevokes: Result<(), RefusedTrust> = Err(RefusedTrust::Unrevokes {
+        revoked: Lifted::Id(alice.id()),
+    });
     let (since, _) = creds.changes();
-    creds.revoke(&verify(&alice));
-    assert_eq!(creds.trust().revoked.get(&alice.id()), Some(&scope(&alice)));
-    assert_eq!(
-        creds.touched_since(since).0,
-        Touched::Keys(vec![Key::Id(alice.id())])
-    );
-    assert!(call(&alice).is_err() && call(&copy).is_err());
+    assert_eq!(creds.revoke(&verify(&alice)), unrevokes);
+    let mut renamed = creds.trust();
+    renamed.revoked.insert(alice.id(), scope(&alice));
+    assert_eq!(creds.set_trust(renamed.clone()), unrevokes);
+    assert_eq!(creds.version(), since);
+    assert_eq!(creds.trust().revoked.get(&alice.id()), Some(&bob));
+    // The issuer names her scope in a trust set that also refuses all
+    // that bob's covered, by bob's floor or by the epoch.
+    for recovered in [
+        renamed.clone().with_floor("bob", bob.subject_epoch + 1),
+        renamed.at_epoch(bob.epoch + 1),
+    ] {
+        let creds = misnamed();
+        creds.set_trust(recovered).unwrap();
+        assert_eq!(creds.trust().revoked.get(&alice.id()), Some(&scope(&alice)));
+        let call =
+            |c: &Credential| admit_call(Some(&creds), &access, ask("store.get", held(c), false));
+        assert!(call(&alice).is_err() && call(&copy).is_err());
+    }
 }
 
 #[test]
-fn a_revocation_and_a_trust_set_widen_a_scope_by_one_rule() {
+fn a_revocation_and_a_trust_set_change_a_scope_by_one_rule() {
     let claims = Claims::new("alice", 9).groups(["ops"]).subject_epoch(2);
     let alice = Credential::issue(&issuer(), &claims).unwrap();
     let narrower = Revoked {
         subject_epoch: 1,
         epoch: 8,
+        ..scope(&alice)
+    };
+    let wider = Revoked {
+        subject_epoch: 3,
         ..scope(&alice)
     };
     let holding = |scope: Revoked| {
@@ -542,7 +569,7 @@ fn a_revocation_and_a_trust_set_widen_a_scope_by_one_rule() {
     // Revoking the verified credential widens the narrower scope to its
     // own, and a trust set with the same result is taken too.
     let revoked = holding(narrower.clone());
-    revoked.revoke(&verify(&alice));
+    revoked.revoke(&verify(&alice)).unwrap();
     let offered = holding(narrower.clone());
     assert_eq!(offered.set_trust(revoked.trust()), Ok(()));
     assert_eq!(offered.trust(), revoked.trust());
@@ -551,15 +578,74 @@ fn a_revocation_and_a_trust_set_widen_a_scope_by_one_rule() {
         Some(&scope(&alice))
     );
     // Narrowing it again would leave some credentials of the id that the
-    // wider scope refused, so the trust set is refused.
+    // wider scope refused, so the trust set is refused, and so is the
+    // revocation that would narrow a wider scope to the credential's.
+    let unrevokes: Result<(), RefusedTrust> = Err(RefusedTrust::Unrevokes {
+        revoked: Lifted::Id(alice.id()),
+    });
     let mut narrowed = offered.trust();
     narrowed.revoked.insert(alice.id(), narrower);
+    assert_eq!(offered.set_trust(narrowed), unrevokes);
+    let held = holding(wider.clone());
+    assert_eq!(held.revoke(&verify(&alice)), unrevokes);
+    assert_eq!(held.set_trust(revoked.trust()), unrevokes);
+    assert_eq!(held.trust().revoked.get(&alice.id()), Some(&wider));
+}
+
+#[test]
+fn a_block_appended_to_another_credential_lifts_no_revocation() {
+    let creds = credentials();
+    let access = access();
+    let s0 = [5; 32];
+    let claims = Claims::new("alice", 9).groups(["ops"]);
+    let alice = Credential::issue_with_next_key(&issuer(), &claims, &s0).unwrap();
+    let copy = alice.attenuate(&Restrictions::none().read_only()).unwrap();
+    let held = |c: &Credential| Some(Arc::new(Held::new(c.to_bytes())));
+    let call = |c: &Credential| admit_call(Some(&creds), &access, ask("store.get", held(c), false));
+    creds.revoke(&verify(&copy)).unwrap();
+    assert!(call(&copy).is_err());
+    // The attenuation block of the copy signs its own contents and next
+    // key, not the block before it. So a holder of the copy appends to
+    // carol's credential a block whose next key is the one the copy's
+    // block was signed for, with as many new strings as alice's issued
+    // block has more than carol's, so that the copy's block reads the
+    // same strings, then the copy's block, and the copy's proof.
+    let decode = |c: &Credential| proto::Biscuit::decode(c.to_bytes().as_slice()).unwrap();
+    let strings = |token: &proto::Biscuit| {
+        proto::Block::decode(token.authority.block.as_slice())
+            .unwrap()
+            .symbols
+            .len()
+    };
+    let carol = Credential::issue(&issuer(), &Claims::new("carol", 9)).unwrap();
+    let padding: String = (0..strings(&decode(&alice)) - strings(&decode(&carol)))
+        .map(|i| format!("nonce(\"padding {i}\");"))
+        .collect();
+    let padded = UnverifiedBiscuit::from(carol.to_bytes())
+        .unwrap()
+        .append_with_key(
+            &PrivateKey::from_bytes(&s0, Algorithm::Ed25519).unwrap(),
+            BlockBuilder::new().code(&padding).unwrap(),
+        )
+        .unwrap();
+    let mut spliced = proto::Biscuit::decode(padded.to_vec().unwrap().as_slice()).unwrap();
+    let from = decode(&copy);
+    spliced.blocks.push(from.blocks[0].clone());
+    spliced.proof = from.proof;
+    let spliced = Credential::from_bytes(&spliced.encode_to_vec()).unwrap();
+    let verified = verify(&spliced);
+    assert_eq!(verified.id(), &copy.id());
+    assert_eq!(verified.subject(), "carol");
+    // Carol's scope covers nothing of the copy's, so revoking the spliced
+    // credential would lift the copy's revocation, and is refused.
     assert_eq!(
-        offered.set_trust(narrowed),
+        creds.revoke(&verified),
         Err(RefusedTrust::Unrevokes {
-            revoked: Lifted::Id(alice.id()),
+            revoked: Lifted::Id(copy.id()),
         })
     );
+    assert_eq!(creds.trust().revoked.get(&copy.id()), Some(&scope(&copy)));
+    assert!(call(&copy).is_err());
 }
 
 #[test]

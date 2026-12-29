@@ -137,16 +137,18 @@ impl TrustSet {
     /// `offered` lifts none so. A revocation leaves only once the trust set
     /// refuses by another rule all it refused, and a revoked id's scope may
     /// change only to one that covers every credential holding the id that
-    /// the scope held covered. From the scopes alone, `offered` shows that
-    /// when it refuses, by its epoch or a floor, every credential the scope
-    /// held covers, or revokes the id in a scope that covers all the scope
-    /// held covers, of the same subject with a subject epoch and an epoch
-    /// at least its own. A revocation of a credential that the checker
-    /// verified shows more, since it reads the scope every credential
-    /// holding the id has. No rule refuses for good what a revoked issuer
-    /// key signs, since whoever holds the key signs any epoch and subject
-    /// epoch, and the key may come back among the issuers, so a revoked key
-    /// never leaves.
+    /// the scope held covered. `offered` shows that when it refuses, by its
+    /// epoch or a floor, every credential the scope held covers, or revokes
+    /// the id in a scope that covers all the scope held covers, of the same
+    /// subject with a subject epoch and an epoch at least its own. Nothing
+    /// else shows it, not even a credential that holds the id, since an
+    /// attenuation block signs its own contents and next key, not the block
+    /// before it, so a holder can append it to a credential of another
+    /// subject or subject epoch. One revocation follows the same rule
+    /// ([`TrustSet::lifted_by_revoking`]). No rule refuses for good what a
+    /// revoked issuer key signs, since whoever holds the key signs any
+    /// epoch and subject epoch, and the key may come back among the
+    /// issuers, so a revoked key never leaves.
     pub fn lifted_by(&self, offered: &TrustSet) -> Option<Lifted> {
         if let Some(key) = self
             .revoked_issuers
@@ -157,17 +159,28 @@ impl TrustSet {
         }
         self.revoked
             .iter()
-            .find(|(id, held)| !offered.keeps(id, held))
+            .find(|(id, held)| !offered.keeps(held, offered.revoked.get(*id)))
             .map(|(id, _)| Lifted::Id(id.clone()))
     }
 
-    /// Whether this trust set, in place of one that revokes `id` in the
-    /// scope `held`, still refuses every credential that `held` covers, as
-    /// far as the scopes show. It does if it refuses all of them by its
-    /// epoch or a floor, or revokes `id` in a scope that covers all `held`
-    /// covers.
-    fn keeps(&self, id: &CredentialId, held: &Revoked) -> bool {
-        self.refuses_all(held) || self.revoked.get(id).is_some_and(|s| held.within(s))
+    /// The revocation that revoking `id` in `scope`, and changing nothing
+    /// else, lifts while nothing else refuses what it refused, or `None`
+    /// if it lifts none so. It is the rule of [`TrustSet::lifted_by`] for
+    /// the trust set that differs from this one by that entry only, so a
+    /// revocation of one id and a whole trust set with the same result are
+    /// taken or refused alike.
+    pub fn lifted_by_revoking(&self, id: &CredentialId, scope: &Revoked) -> Option<Lifted> {
+        let held = self.revoked.get(id)?;
+        (!self.keeps(held, Some(scope))).then(|| Lifted::Id(id.clone()))
+    }
+
+    /// Whether this trust set, revoking an id in `scope` or not at all
+    /// (`None`), in place of one that revokes it in the scope `held`,
+    /// still refuses every credential that `held` covers. It does if it
+    /// refuses all of them by its epoch or a floor, or if `scope` covers
+    /// all `held` covers.
+    fn keeps(&self, held: &Revoked, scope: Option<&Revoked>) -> bool {
+        self.refuses_all(held) || scope.is_some_and(|s| held.within(s))
     }
 }
 
@@ -694,41 +707,34 @@ fn issued_epoch(issued: &blocks::Block) -> u64 {
 }
 
 /// The facts that describe a request, under the trust set's revocation
-/// epoch and the floor of the credential's subject, each of a predicate of
-/// [`blocks::REQUEST`].
+/// epoch and the floor of the credential's subject, each of the predicate
+/// of [`blocks::PREDICATES`] named for what it states.
 fn request_facts(request: &Request, epoch: u64, floor: i64) -> Code {
-    // The names come from the list that every block is read against, so
-    // the checker states no predicate a block may also state.
-    let [
-        epoch_p,
-        floor_p,
-        peer_p,
-        action_p,
-        service_p,
-        name_p,
-        hint_p,
-    ] = blocks::REQUEST;
+    // The names come from the predicates that every block is read
+    // against, each by its field, so the checker states no predicate a
+    // block may also state.
+    let p = &blocks::PREDICATES;
     let mut code = Code::default();
     let fact = |code: &mut Code, predicate: &str, term: Term| {
-        let p = code.param(term);
-        code.source.push_str(&format!("{predicate}({p});\n"));
+        let t = code.param(term);
+        code.source.push_str(&format!("{predicate}({t});\n"));
     };
     fact(
         &mut code,
-        epoch_p,
+        p.epoch,
         Term::Integer(crate::credential::epoch_term(epoch)),
     );
-    fact(&mut code, floor_p, Term::Integer(floor));
+    fact(&mut code, p.floor, Term::Integer(floor));
     for action in request.actions() {
-        fact(&mut code, action_p, Term::Str(action.as_str().into()));
+        fact(&mut code, p.action, Term::Str(action.as_str().into()));
     }
-    fact(&mut code, service_p, Term::Str(request.service().into()));
-    fact(&mut code, name_p, Term::Str(request.full_name()));
+    fact(&mut code, p.service, Term::Str(request.service().into()));
+    fact(&mut code, p.name, Term::Str(request.full_name()));
     if let Some(hint) = request.hint() {
-        fact(&mut code, hint_p, Term::Str(hint.as_str().into()));
+        fact(&mut code, p.hint, Term::Str(hint.as_str().into()));
     }
     if let Some(peer) = request.peer() {
-        fact(&mut code, peer_p, Term::Bytes(peer.to_vec()));
+        fact(&mut code, p.peer, Term::Bytes(peer.to_vec()));
     }
     code
 }
@@ -757,15 +763,16 @@ pub(crate) fn classify(predicates: Option<&BTreeSet<String>>) -> Refusal {
         .filter(|p| blocks::REQUEST.contains(p))
         .collect();
     let only = |set: &[&str]| !request.is_empty() && request.iter().all(|p| set.contains(p));
-    if only(&["epoch"]) {
+    let p = &blocks::PREDICATES;
+    if only(&[p.epoch]) {
         Refusal::Epoch
-    } else if only(&["peer"]) {
+    } else if only(&[p.peer]) {
         Refusal::Peer
-    } else if only(&["action"]) {
+    } else if only(&[p.action]) {
         Refusal::Action
-    } else if only(&["service", "name"]) {
+    } else if only(&[p.service, p.name]) {
         Refusal::Target
-    } else if only(&["hint"]) {
+    } else if only(&[p.hint]) {
         Refusal::Hint
     } else {
         Refusal::Restricted

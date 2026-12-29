@@ -13,13 +13,46 @@ use biscuit_auth::format::convert::proto_block_to_token_block;
 use biscuit_auth::format::schema;
 use prost::Message;
 
-/// The predicates that state a request (section 14.6 of the protocol). Only
-/// the checker states them, and a block that holds a fact or a rule of one
-/// of them is malformed, so that every block's checks read them as the
-/// checker states them.
-pub(crate) const REQUEST: [&str; 7] = [
-    "epoch", "floor", "peer", "action", "service", "name", "hint",
-];
+/// The predicates that state a request (section 14.6 of the protocol),
+/// each named by what it states. Only the checker states them, and a block
+/// that holds a fact or a rule of one of them is malformed, so that every
+/// block's checks read them as the checker states them.
+pub(crate) struct RequestPredicates {
+    pub(crate) epoch: &'static str,
+    pub(crate) floor: &'static str,
+    pub(crate) peer: &'static str,
+    pub(crate) action: &'static str,
+    pub(crate) service: &'static str,
+    pub(crate) name: &'static str,
+    pub(crate) hint: &'static str,
+}
+
+/// The request predicates, each by its name in Datalog.
+pub(crate) const PREDICATES: RequestPredicates = RequestPredicates {
+    epoch: "epoch",
+    floor: "floor",
+    peer: "peer",
+    action: "action",
+    service: "service",
+    name: "name",
+    hint: "hint",
+};
+
+/// Every request predicate, each from its field of [`PREDICATES`], so that
+/// the list and the facts the checker states name the same ones whatever
+/// their order.
+pub(crate) const REQUEST: [&str; 7] = {
+    let RequestPredicates {
+        epoch,
+        floor,
+        peer,
+        action,
+        service,
+        name,
+        hint,
+    } = PREDICATES;
+    [epoch, floor, peer, action, service, name, hint]
+};
 
 /// One block of a credential, as its encoding has it.
 #[derive(Clone, Debug)]
@@ -147,7 +180,7 @@ pub(crate) fn predicates(check: &Check) -> BTreeSet<String> {
 /// `N` if `check` is `check if epoch($v), $v <= N`, whatever its variable
 /// is named, with `N` an integer that is not negative.
 pub(crate) fn epoch_bound(check: &Check) -> Option<u64> {
-    let ([v], left, right) = comparison(check, ["epoch"])?;
+    let ([v], left, right) = comparison(check, [PREDICATES.epoch])?;
     match right {
         Term::Integer(n) if left == v => u64::try_from(*n).ok(),
         _ => None,
@@ -158,7 +191,7 @@ pub(crate) fn epoch_bound(check: &Check) -> Option<u64> {
 /// whatever its variables are named.
 pub(crate) fn is_floor_check(check: &Check) -> bool {
     matches!(
-        comparison(check, ["floor", "subject_epoch"]),
+        comparison(check, [PREDICATES.floor, "subject_epoch"]),
         Some(([f, e], left, right)) if left == f && right == e && f != e
     )
 }
