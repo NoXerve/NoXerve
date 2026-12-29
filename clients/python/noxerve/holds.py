@@ -8,6 +8,7 @@ import queue
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Iterator
 
+from .deadlines import CALL_DEADLINE
 from .errors import CallFailed, ConnectionClosed, NotHeld
 from .fence import Certificate, Token
 
@@ -71,7 +72,6 @@ def _refusal(item) -> Refusal:
     return Refusal(kind, holder=fields.get("holder"), version=fields.get("version"))
 
 
-
 class Watch:
     """News of a hold, in the order the worker sent it. Iterate over it, or
     call :meth:`next` with a timeout."""
@@ -112,12 +112,12 @@ class Hold:
     The worker has the hold for this client while the client stays
     connected, also when it asks nothing. No count of rounds ends a
     lending, and a question (:meth:`held`, :meth:`confirm`) changes nothing
-    about it. No clock decides whether the client holds it: the worker's
+    about it. No clock decides whether the client holds it; the worker's
     answer does. Send :attr:`token` and :attr:`certificate`
     with every action, to a sink that fences by them
     (:class:`~noxerve.fence.Fence`, which checks the certificate against
     the voters it pinned, or :class:`~noxerve.fence.SinkFence`, which
-    trusts the token): a newer holder may exist that the worker has not
+    trusts the token). A newer holder may exist that the worker has not
     heard of yet, and only the sink's fence refuses the former holder's
     actions.
     """
@@ -126,7 +126,7 @@ class Hold:
         self._client = client
         self.name = name
         self.token: Token | None = token
-        #: The certificate of the grant: the signed votes of a majority of
+        #: The certificate of the grant, the signed votes of a majority of
         #: the voters for :attr:`token` and the worker that holds it.
         self.certificate = certificate
         self._ended = False
@@ -141,11 +141,10 @@ class Hold:
     def _ask(self, op: str) -> bool:
         if self._ended:
             return False
-        # A confirm waits for a majority of the voters, however long; the
-        # other questions have the default deadline of a request.
-        deadline = (None,) if op == "confirm" else ()
+        # A confirm waits for a majority of the voters, however long.
+        deadline = None if op == "confirm" else CALL_DEADLINE
         try:
-            _, answer = self._client._hold_op(self.name, op, *deadline)
+            _, answer = self._client._hold_op(self.name, op, deadline)
         except ConnectionClosed:
             self._ended = True
             return False

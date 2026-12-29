@@ -29,6 +29,7 @@ from .errors import (
     ProtocolError,
     Refused,
 )
+from .deadlines import CALL_DEADLINE
 from .fence import Certificate, VoterSet
 # The types of a hold are named here too, where the package and its users
 # import them from.
@@ -46,8 +47,6 @@ DIAL = b"dial"
 ACCEPT = b"accept"
 #: The fewest bytes a shared secret has.
 MIN_SECRET = 16
-#: How long a call waits for its result by default, in seconds.
-CALL_DEADLINE = 10.0
 # The number a client gives the one caller credential it presents.
 _CREDENTIAL_NUMBER = 1
 #: The bytes of a request id (section 9.3).
@@ -72,6 +71,10 @@ _FIELDS = {
     "invoke": ("id", "target", "args", "callables", "deadline-ms", "request"),
     "local-hold": ("id", "name", "op"),
 }
+# The requests about a hold that change it, which a client sends one at a
+# time for each hold, and of those, the ones that may win it for the client.
+_CHANGES = frozenset({"acquire", "try", "release", "handover"})
+_WINS = frozenset({"acquire", "try"})
 
 
 def hello(credential: bytes = b"", proof: bytes | None = None, detail: dict | None = None) -> dict:
@@ -108,7 +111,7 @@ def _left(end: float | None) -> float | None:
 
 def _wait(event: threading.Event, end: float | None) -> bool:
     """Waits for `event` until the instant `end`, or with None until it is
-    set. Every wait of the client goes through here, so each ends on an
+    set. Every wait of a request goes through here, so each ends on an
     event or on a deadline its caller gave."""
     return event.wait(_left(end))
 
@@ -213,6 +216,13 @@ class _Waiter:
         self.frame: dict | None = None
 
 
+def _grants(body: dict) -> bool:
+    """Whether a local-hold-reply says this client has the hold."""
+    result = body.get("result")
+    answer = result.get("Ok") if isinstance(result, dict) else None
+    return isinstance(answer, dict) and "held" in answer
+
+
 def _one(frame: Any) -> tuple[str, Any]:
     if not isinstance(frame, dict) or len(frame) != 1:
         raise ProtocolError(f"not a frame: {frame!r}")
@@ -247,11 +257,15 @@ class Client:
         self._call_credential_sent = False
         self._next = 0
         self._waiting: dict[int, _Waiter] = {}
-        # The requests about each hold that the worker has not answered yet,
-        # by name and id, and the name of each by id. A request about a
-        # hold goes out only once every earlier one about it is answered.
+        # The requests that change a hold and that the worker has not
+        # answered yet, by name and id, and the name of each by id. Such a
+        # request goes out only once every earlier one about its hold is
+        # answered.
         self._open: dict[str, dict[int, threading.Event]] = {}
         self._open_names: dict[int, str] = {}
+        # The requests that may win a hold for this client, which it gave
+        # up on, by id, with the hold's name.
+        self._abandoned: dict[int, str] = {}
         self._ended = threading.Event()
         self._watches: dict[int, queue.Queue] = {}
         self._received: dict[int, int] = {}
@@ -362,18 +376,26 @@ class Client:
     # ----- frames -------------------------------------------------------------
 
     def _send(self, frame: dict) -> None:
+        try:
+            self._send_now(frame)
+        except ConnectionClosed:
+            self._closed()
+
+    def _send_now(self, frame: dict) -> None:
         if self._error is not None:
             raise self._error
-        try:
-            self._link.send(datatype.dumps(frame))
-        except ConnectionClosed:
-            # A worker that refuses this client closes the connection only
-            # once this end has the refusal (protocol.md, section 9.7): the
-            # reader reads what is left, and a refusal there is the answer.
-            _wait(self._ended, None)
-            if isinstance(self._error, Refused):
-                raise self._error from None
-            raise
+        self._link.send(datatype.dumps(frame))
+
+    def _closed(self) -> None:
+        """Raises why a send found the connection closed. A worker that
+        refuses this client closes the connection only once this end has
+        the refusal (protocol.md, section 9.7). So the reader reads what is
+        left, and a refusal there is the answer. Called with no lock held,
+        as the reader may need one to end."""
+        _wait(self._ended, None)
+        if isinstance(self._error, Refused):
+            raise self._error from None
+        raise self._error or ConnectionClosed("the worker closed the connection")
 
     def _new_id(self) -> int:
         with self._lock:
@@ -426,13 +448,22 @@ class Client:
                     error = Refused(str(body.get("reason")), str(body.get("message", "")))
                     break
                 elif kind in ("reply", "local-hold-reply"):
+                    release = None
                     with self._lock:
-                        waiter = self._waiting.pop(body.get("id"), None)
-                        if kind == "local-hold-reply":
-                            self._answered(body.get("id"))
+                        id = body.get("id")
+                        waiter = self._waiting.pop(id, None)
+                        if waiter is not None:
+                            waiter.frame = {kind: body}
+                        name = self._abandoned.pop(id, None) if kind == "local-hold-reply" else None
+                        if name is not None and _grants(body):
+                            # The worker won the hold for a request this
+                            # client gave up on, which it releases at once.
+                            release = self._open_release(name)
+                        self._answered(id)
                     if waiter is not None:
-                        waiter.frame = {kind: body}
                         waiter.event.set()
+                    if release is not None:
+                        self._post_release(*release)
                 elif kind == "local-hold-event":
                     with self._lock:
                         q = self._watches.get(body.get("id"))
@@ -463,6 +494,7 @@ class Client:
             watches = list(self._watches.values())
             for id in list(self._open_names):
                 self._answered(id)
+            self._abandoned.clear()
         for w in waiting:
             w.event.set()
         for q in watches:
@@ -481,37 +513,64 @@ class Client:
         if not requests:
             del self._open[name]
 
-    def _claim(self, name: str, id: int, end: float | None, ends_earlier: bool = False) -> None:
-        """Waits until no earlier request of this client about the hold
-        `name` is unanswered, then counts request `id` as open. A worker
-        need not apply two requests of one connection in the order it read
-        them, so a client sends one request about a hold at a time. A
-        release that ends this client's own wait (`ends_earlier`) goes at
-        once, as it is that wait's end. Only the answers, the end of the
+    def _claim(self, name: str, id: int, end: float | None) -> None:
+        """Waits until no earlier request of this client that changes the
+        hold `name` is unanswered, then counts request `id` as open. A
+        worker need not apply two requests of one connection in the order it
+        read them, so a client sends one such request about a hold at a
+        time; questions go out at once. Only the answers, the end of the
         connection or the deadline `end` end the wait."""
         while True:
             with self._lock:
                 if self._error is not None:
                     raise self._error
                 earlier = list(self._open.get(name, {}).values())
-                if ends_earlier or not earlier:
-                    self._open.setdefault(name, {})[id] = threading.Event()
-                    self._open_names[id] = name
+                if not earlier:
+                    self._opened(name, id)
                     return
             if not _wait(earlier[0], end):
                 raise _not_sent()
 
-    def _request(self, kind: str, body: dict, end: float | None, give_up=None) -> tuple[str, dict]:
+    def _opened(self, name: str, id: int) -> None:
+        """Counts request `id`, which changes the hold `name`, as open.
+        Called with the lock held."""
+        self._open.setdefault(name, {})[id] = threading.Event()
+        self._open_names[id] = name
+
+    def _open_release(self, name: str) -> tuple[int, str]:
+        """Opens a release of the hold `name` that ends a request this
+        client gave up on, which is still open. It goes out without waiting
+        for that request's answer, as it is that request's end, and later
+        requests about the hold wait for its answer. Called with the lock
+        held, in the same step that finds the request it ends unanswered."""
+        self._next += 1
+        self._opened(name, self._next)
+        return self._next, name
+
+    def _post_release(self, id: int, name: str) -> None:
+        """Sends the release `id` that :meth:`_open_release` opened, and
+        waits for nothing. Nothing it meets is raised, as the connection's
+        end ends the lending all the same."""
+        frame = {"local-hold": _ordered("local-hold", {"id": id, "name": name, "op": "release"})}
+        try:
+            with self._sending:
+                self._link.send(datatype.dumps(frame))
+        except (NoxerveError, OSError):
+            with self._lock:
+                self._answered(id)
+
+    def _request(self, kind: str, body: dict, end: float | None) -> tuple[str, dict]:
         """Sends a request and waits for its reply, until the instant `end`
         or, with None, until it comes or the connection closes. One deadline
         covers the wait for the worker's hello, for the answers to earlier
-        requests about the same hold, and for the reply. If the deadline
-        passes once the request went out, `give_up` is called before the
-        timeout is raised."""
+        requests that change the same hold, and for the reply. A request
+        that may win the hold for this client, given up at its deadline
+        once it went out, is released (section 9.5.1, client rules), and
+        so is the hold, if the worker's answer to it says it won it."""
         self._said_hello(end)
-        name = body["name"] if kind == "local-hold" else None
-        if name is not None:
-            self._claim(name, body["id"], end)
+        op = body["op"] if kind == "local-hold" else None
+        if op in _CHANGES:
+            self._claim(body["name"], body["id"], end)
         waiter = _Waiter()
         with self._lock:
             if self._error is None:
@@ -527,11 +586,18 @@ class Client:
                 self._answered(body["id"])
             raise
         if not _wait(waiter.event, end):
+            release = None
             with self._lock:
-                self._waiting.pop(body["id"], None)
-            if give_up is not None:
-                give_up()
-            raise CallFailed("timeout", "no answer before the deadline")
+                # An answer that came meanwhile is the answer; the reader
+                # took the waiter out with it.
+                unanswered = self._waiting.pop(body["id"], None) is not None
+                if unanswered and op in _WINS and body["id"] in self._open_names:
+                    self._abandoned[body["id"]] = body["name"]
+                    release = self._open_release(body["name"])
+            if unanswered:
+                if release is not None:
+                    self._post_release(*release)
+                raise CallFailed("timeout", "no answer before the deadline")
         if waiter.frame is None:
             raise self._error or ConnectionClosed("the connection closed")
         return _one(waiter.frame)
@@ -541,6 +607,12 @@ class Client:
         Nothing goes out once the deadline `end` has passed, whatever the
         request. A call is told the time that is left of it as
         ``deadline-ms``, read as it goes out."""
+        try:
+            self._post_now(kind, body, end)
+        except ConnectionClosed:
+            self._closed()
+
+    def _post_now(self, kind: str, body: dict, end: float | None) -> None:
         with self._sending:
             left = _left(end)
             if left is not None:
@@ -556,7 +628,7 @@ class Client:
                     body["credential"] = self._call_credential
                     fresh = True
             try:
-                self._send({kind: _ordered(kind, body)})
+                self._send_now({kind: _ordered(kind, body)})
             except BaseException:
                 if fresh:
                     self._call_credential_sent = False
@@ -743,34 +815,11 @@ class Client:
         """Asks the worker `op` about the hold `name`, and returns the
         request's id and the answer. `deadline`, in seconds from now, covers
         the wait for the worker's hello and for the answer; with None, the
-        answer or the end of the connection ends the wait. A request that
-        may win the hold for this client, given up at its deadline, is
-        released (:meth:`_give_up`)."""
+        answer or the end of the connection ends the wait."""
         end = _until(deadline)
         body = {"id": self._new_id(), "name": name, "op": op}
-        give_up = (lambda: self._give_up(name)) if op in ("acquire", "try") else None
-        _, reply = self._request("local-hold", body, end, give_up)
+        _, reply = self._request("local-hold", body, end)
         return body["id"], self._result(reply)
-
-    def _give_up(self, name: str) -> None:
-        """Tells the worker that this client waits no longer for the hold
-        `name`, after a request for it went out (section 9.5.1, client
-        rules). The worker stops contending for it, and releases the hold if
-        it won it meanwhile. The caller does not wait for the answer, but
-        the release counts as open until it comes, and the next request
-        about the hold goes out only after the answers to both. Nothing it meets
-        is raised, as the caller raises its own timeout. A connection that
-        closes ends the lending all the same."""
-        id = self._new_id()
-        try:
-            self._claim(name, id, None, ends_earlier=True)
-        except (NoxerveError, OSError):
-            return
-        try:
-            self._post("local-hold", {"id": id, "name": name, "op": "release"}, None)
-        except (NoxerveError, OSError):
-            with self._lock:
-                self._answered(id)
 
     def hold(self, name: str, wait: float | None = None) -> Hold:
         """Has the hold `name` through the worker.
@@ -782,12 +831,13 @@ class Client:
         is free; no holder gives way to it. Its answer is awaited for the
         default deadline of a request. With another `wait`, this client
         gives up that many seconds after it asked. The one wait covers the
-        worker's hello, the answers to this client's earlier requests about
-        the hold, and the answer. A client that gives up after its request
-        went out, the try's included, sends ``release``, which ends the
-        worker's contending for it or the hold it won meanwhile. It raises
-        :class:`~noxerve.errors.HoldTimeout` at once, and its next request
-        about the hold goes out once the release is answered. The wait is
+        worker's hello, the answers to this client's earlier requests that
+        change the hold, and the answer. A client that gives up after its
+        request went out, the try's included, sends ``release`` and raises
+        :class:`~noxerve.errors.HoldTimeout` at once. If the worker's answer
+        to the request it gave up on says it won the hold for this client,
+        the client releases the hold at once. Its next request that changes
+        the hold goes out once those requests are answered. The wait is
         this client's patience; nothing in the hold depends on it.
 
         Returns a :class:`Hold`, which releases the hold when it is used as
