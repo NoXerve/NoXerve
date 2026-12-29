@@ -321,7 +321,10 @@ fn last_place(pins: &[ObjectPins]) -> Option<PinPlace> {
 /// its own link. Each is answered again once its answer can be complete
 /// ([`pins::Output::Push`]), and forgotten as its link closes.
 #[derive(Default)]
-pub(crate) struct Kept(Mutex<BTreeMap<(WorkerId, u64), (Arc<Link>, Question)>>);
+pub(crate) struct Kept(Mutex<BTreeMap<(WorkerId, u64), KeptQuestion>>);
+
+/// A question kept, and the link it came by.
+type KeptQuestion = (Arc<Link>, Question);
 
 impl Kept {
     fn keep(&self, link: &Arc<Link>, question: Question) {
@@ -338,7 +341,7 @@ impl Kept {
 
     /// The questions of `asker` kept over links still open; none is kept
     /// any more.
-    fn take(&self, asker: WorkerId) -> Vec<(Arc<Link>, Question)> {
+    fn take(&self, asker: WorkerId) -> Vec<KeptQuestion> {
         let mut kept = self.0.lock().expect("kept lock");
         let of = |(worker, _): &(WorkerId, u64)| *worker == asker;
         let keys: Vec<(WorkerId, u64)> = kept.keys().copied().filter(of).collect();
