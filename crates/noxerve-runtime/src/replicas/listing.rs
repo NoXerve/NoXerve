@@ -314,26 +314,44 @@ fn last_place(pins: &[ObjectPins]) -> Option<PinPlace> {
     })
 }
 
-/// The questions whose answers were not complete, by asker: the last of
-/// each, after what the answer named, and the link it came by. One is
-/// answered again once its answer can be complete
+/// The questions whose answers were not complete, by asker and by the
+/// link each came by: the last of each link, after what the answer named.
+/// Questions of one asker over two links may come in another order than
+/// they went, so a question takes the place only of one that came over
+/// its own link. Each is answered again once its answer can be complete
 /// ([`pins::Output::Push`]), and forgotten as its link closes.
 #[derive(Default)]
-pub(crate) struct Kept(Mutex<BTreeMap<WorkerId, (Arc<Link>, Question)>>);
+pub(crate) struct Kept(Mutex<BTreeMap<(WorkerId, u64), (Arc<Link>, Question)>>);
 
 impl Kept {
-    fn keep(&self, asker: WorkerId, link: &Arc<Link>, question: Question) {
+    fn keep(&self, link: &Arc<Link>, question: Question) {
         let mut kept = self.0.lock().expect("kept lock");
-        kept.insert(asker, (link.clone(), question));
+        kept.insert((link.worker, link.id), (link.clone(), question));
     }
 
-    fn forget(&self, asker: WorkerId) {
-        self.0.lock().expect("kept lock").remove(&asker);
+    fn forget(&self, link: &Link) {
+        self.0
+            .lock()
+            .expect("kept lock")
+            .remove(&(link.worker, link.id));
     }
 
-    fn take(&self, asker: WorkerId) -> Option<(Arc<Link>, Question)> {
-        let kept = self.0.lock().expect("kept lock").remove(&asker);
-        kept.filter(|(link, _)| !link.is_closed())
+    /// The questions of `asker` kept over links still open; none is kept
+    /// any more.
+    fn take(&self, asker: WorkerId) -> Vec<(Arc<Link>, Question)> {
+        let mut kept = self.0.lock().expect("kept lock");
+        let of = |(worker, _): &(WorkerId, u64)| *worker == asker;
+        let keys: Vec<(WorkerId, u64)> = kept.keys().copied().filter(of).collect();
+        (keys.into_iter())
+            .filter_map(|key| kept.remove(&key))
+            .filter(|(link, _)| !link.is_closed())
+            .collect()
+    }
+
+    /// Whether a question of `asker` is kept.
+    fn keeps(&self, asker: WorkerId) -> bool {
+        let kept = self.0.lock().expect("kept lock");
+        kept.range((asker, 0)..=(asker, u64::MAX)).next().is_some()
     }
 
     /// The link with id `link` closed.
@@ -586,7 +604,7 @@ impl Replicas {
             if !this.keeps_lists(&mesh) {
                 // Answered again once the workers known are stored.
                 Self::cannot_answer(&mesh, &link, &question, pushed);
-                this.kept.keep(link.worker, &link, question);
+                this.kept.keep(&link, question);
                 let (weak, asker) = (Arc::downgrade(&mesh), link.worker);
                 let push = Box::new(move || {
                     if let Some(mesh) = weak.upgrade() {
@@ -637,8 +655,8 @@ impl Replicas {
                 ..question.clone()
             };
             match incomplete {
-                true => this.kept.keep(asker, &link, next),
-                false => this.kept.forget(asker),
+                true => this.kept.keep(&link, next),
+                false => this.kept.forget(&link),
             }
             let (view, fresh) = (knows.view, !pushed && question.after.is_none());
             let whole = !part.more && !incomplete;
@@ -652,6 +670,11 @@ impl Replicas {
                 whole,
             };
             mesh.step_pins(answered);
+            // Its answer can be complete now, so are those of the asker's
+            // questions kept over its other links.
+            if whole && this.kept.keeps(asker) {
+                Self::push(&mesh, asker);
+            }
             if incomplete {
                 // A question's id is the start of its asker.
                 let start = question.id;
@@ -674,7 +697,7 @@ impl Replicas {
     /// owes the asker.
     fn cannot_answer(mesh: &Arc<Mesh>, link: &Link, question: &Question, pushed: bool) {
         let asker = link.worker;
-        mesh.state.kept.forget(asker);
+        mesh.state.kept.forget(link);
         let losses = mesh.state.losses_digest();
         let knows = mesh.pins(|p| p.digests(asker, losses));
         let lost = mesh.state.is_amnesic();
@@ -696,16 +719,16 @@ impl Replicas {
     /// worker cannot answer, over the link its question came by: a worker
     /// that leaves does not wait for its first view or a newcomer.
     pub(crate) fn cannot_answer_kept(mesh: &Arc<Mesh>, asker: WorkerId) {
-        if let Some((link, question)) = mesh.state.kept.take(asker) {
+        for (link, question) in mesh.state.kept.take(asker) {
             Self::cannot_answer(mesh, &link, &question, true);
         }
     }
 
-    /// Answers again the question of `asker` whose answer was not
-    /// complete, over the link it came by, unless that closed: the asker
-    /// asks again then.
+    /// Answers again the questions of `asker` whose answers were not
+    /// complete, each over the link it came by, unless that closed: the
+    /// asker asks again then.
     pub(crate) fn push(mesh: &Arc<Mesh>, asker: WorkerId) {
-        if let Some((link, question)) = mesh.state.kept.take(asker) {
+        for (link, question) in mesh.state.kept.take(asker) {
             Self::answer_query(mesh, &link, question, true);
         }
     }
