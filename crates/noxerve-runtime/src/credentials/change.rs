@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::Arc;
 
-use noxerve_credential::{CredentialId, MAX_SUBJECT_EPOCH, TrustSet, Verified};
+use noxerve_credential::{CredentialId, Lifted, MAX_SUBJECT_EPOCH, TrustSet, Verified};
 
 /// What a change of the trust set touches, by subject or by revoked id,
 /// and what a worker finds the links it decides about again by.
@@ -113,14 +113,13 @@ pub enum RefusedTrust {
         /// The floor offered, 0 for one it drops.
         offered: u64,
     },
-    /// It lifts a revocation, of a credential id or of an issuer key, at
-    /// the epoch held. Revocations only grow within an epoch, and only a
-    /// higher epoch, which revokes every credential below it anyway, may
-    /// drop them.
-    #[error("the trust set lifts a revocation at the epoch {epoch} already held")]
+    /// It drops a revocation, or changes its scope, while nothing else in
+    /// it refuses what the revocation refused
+    /// ([`TrustSet::lifted_by`](noxerve_credential::TrustSet::lifted_by)).
+    #[error("the trust set lifts the revocation of {revoked}, which nothing else in it refuses")]
     Unrevokes {
-        /// The epoch held and offered.
-        epoch: u64,
+        /// The revocation it lifts.
+        revoked: Lifted,
     },
     /// It gives a subject a floor above the largest subject epoch a
     /// credential states.
@@ -160,9 +159,10 @@ pub(super) fn may_raise(subject: &str, held: u64, offered: u64) -> Result<(), Re
 pub(super) struct Change {
     /// It may touch any credential.
     pub every: bool,
-    /// Raised floors and newly revoked ids.
+    /// Raised floors, and ids newly revoked or with another scope.
     pub touched: Vec<Key>,
-    /// Floors of 0 dropped, and revoked ids no longer listed.
+    /// Floors of 0 dropped, and revoked ids no longer listed or with
+    /// another scope.
     pub forgotten: Vec<Key>,
 }
 
@@ -201,17 +201,22 @@ impl Change {
                 change.forgotten.push(Key::Subject(subject.as_str().into()));
             }
         }
-        // Within an epoch, revocations only grow, since a set given again
-        // after a newer one replaced it would lift those made since.
-        let lifts =
-            !held.revoked.is_subset(revoked) || !held.revoked_issuers.is_subset(revoked_issuers);
-        if *epoch == held.epoch && lifts {
-            return Err(RefusedTrust::Unrevokes { epoch: *epoch });
+        // A revocation leaves only once the set refuses by another rule
+        // what it refused, so that neither a set given again after a newer
+        // one replaced it, nor any other, makes a revoked credential valid.
+        if let Some(revoked) = held.lifted_by(offered) {
+            return Err(RefusedTrust::Unrevokes { revoked });
         }
-        let added = revoked.difference(&held.revoked).cloned().map(Key::Id);
-        change.touched.extend(added);
-        let unlisted = held.revoked.difference(revoked).cloned().map(Key::Id);
-        change.forgotten.extend(unlisted);
+        for (id, scope) in &held.revoked {
+            if revoked.get(id) != Some(scope) {
+                change.forgotten.push(Key::Id(id.clone()));
+            }
+        }
+        for (id, scope) in revoked {
+            if held.revoked.get(id) != Some(scope) {
+                change.touched.push(Key::Id(id.clone()));
+            }
+        }
         change.every = *epoch > held.epoch
             || *issuers != held.issuers
             || *revoked_issuers != held.revoked_issuers
