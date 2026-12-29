@@ -268,11 +268,14 @@ mod tests {
         });
         let path = vec!["p.f".to_string(), crate::host::invocation(local_id)];
         let invoking = mesh.clone();
-        let invoked = tokio::spawn(crate::host::with_path(path.clone(), async move {
-            let deadline = invoking.driver.deadline(CALL_DEADLINE);
-            let answer = invoking.invoke(&named, Value::Null, Vec::new(), None, deadline, false);
-            answer.await
-        }));
+        let invoked = mesh
+            .driver
+            .run(crate::host::with_path(path.clone(), async move {
+                let deadline = invoking.driver.deadline(CALL_DEADLINE);
+                let answer =
+                    invoking.invoke(&named, Value::Null, Vec::new(), None, deadline, false);
+                answer.await
+            }));
         let job = jobs.recv().await.expect("the invocation comes to the jobs");
         let Job::Invoke {
             local_id: got,
@@ -293,6 +296,6 @@ mod tests {
             unreachable!()
         };
         let _ = reply.send(Err(refused));
-        assert!(invoked.await.unwrap().is_err());
+        assert!(invoked.join().await.expect("it ends").is_err());
     }
 }
