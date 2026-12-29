@@ -45,8 +45,7 @@ fn credentials() -> Credentials {
 
 /// A peer that said hello with an admission credential of `subject`, in
 /// `group`, bound to its peer ID, restricted to `actions` if any, valid to
-/// the epoch `epoch`, at the subject epoch 1. A worker of the group when
-/// `member`, else a client.
+/// the epoch `epoch`, at the subject epoch 1, in `hello`.
 struct Peer {
     fed: Arc<Fed>,
     link: Arc<Link>,
@@ -58,7 +57,7 @@ fn peer(
     mesh: &Arc<Mesh>,
     (subject, group): (&str, &str),
     epoch: u64,
-    member: bool,
+    mut hello: Hello,
     actions: Option<&[Action]>,
 ) -> Peer {
     let id = PeerKey::generate().unwrap().peer_id();
@@ -70,11 +69,20 @@ fn peer(
         .groups([group])
         .subject_epoch(1)
         .restrictions(restrictions);
-    let mut hello = if member { hello_of(1) } else { Hello::client() };
     hello.credential = Credential::issue(&issuer(), &claims).unwrap().to_bytes();
     // A refused hello may take the link out of the mesh's links at once.
     let (fed, tx, link) = link_adopted(mesh, id, hello, (true, None));
     Peer { fed, link, _tx: tx }
+}
+
+/// The hello of a worker of another service, listening or not.
+fn other(listens: bool) -> Hello {
+    let mut hello = hello_of(1);
+    hello.service = Some("org.example.other".into());
+    if !listens {
+        hello.listen = None;
+    }
+    hello
 }
 
 /// Waits until the hello of `peer` is decided, and says whether it was
@@ -130,8 +138,8 @@ async fn started(credentials: &Credentials) -> (Arc<Mesh>, mpsc::UnboundedReceiv
 async fn a_raised_floor_closes_the_links_its_subject_admitted() {
     let creds = credentials();
     let (mesh, _jobs) = started(&creds).await;
-    let carol = peer(&mesh, ("carol", "users"), EPOCH, false, CONNECT);
-    let dave = peer(&mesh, ("dave", "users"), EPOCH, false, CONNECT);
+    let carol = peer(&mesh, ("carol", "users"), EPOCH, Hello::client(), CONNECT);
+    let dave = peer(&mesh, ("dave", "users"), EPOCH, Hello::client(), CONNECT);
     assert!(greeted(&carol).await && greeted(&dave).await);
     creds.raise_floor("carol", 2).unwrap();
     refused(&carol, "revoked").await;
@@ -144,8 +152,14 @@ async fn a_raised_floor_closes_the_links_its_subject_admitted() {
 async fn a_raised_epoch_closes_the_member_links_it_revokes() {
     let creds = credentials();
     let (mesh, _jobs) = started(&creds).await;
-    let old = peer(&mesh, ("worker-old", "workers"), EPOCH, true, ADMIT);
-    let new = peer(&mesh, ("worker-new", "workers"), EPOCH + 1, true, ADMIT);
+    let old = peer(&mesh, ("worker-old", "workers"), EPOCH, hello_of(1), ADMIT);
+    let new = peer(
+        &mesh,
+        ("worker-new", "workers"),
+        EPOCH + 1,
+        hello_of(1),
+        ADMIT,
+    );
     assert!(greeted(&old).await && greeted(&new).await);
     assert!(old.link.is_member());
     creds.set_trust(creds.trust().at_epoch(EPOCH + 1)).unwrap();
@@ -159,8 +173,8 @@ async fn a_raised_epoch_closes_the_member_links_it_revokes() {
 async fn a_policy_change_closes_the_links_it_no_longer_admits() {
     let creds = credentials();
     let (mesh, _jobs) = started(&creds).await;
-    let carol = peer(&mesh, ("carol", "users"), EPOCH, false, CONNECT);
-    let worker = peer(&mesh, ("worker", "workers"), EPOCH, true, ADMIT);
+    let carol = peer(&mesh, ("carol", "users"), EPOCH, Hello::client(), CONNECT);
+    let worker = peer(&mesh, ("worker", "workers"), EPOCH, hello_of(1), ADMIT);
     assert!(greeted(&carol).await && greeted(&worker).await);
     creds.set_policy(policy(false));
     refused(&carol, "not permitted").await;
@@ -176,13 +190,13 @@ async fn a_policy_change_closes_the_links_it_no_longer_admits() {
 async fn a_client_credential_cannot_join_as_a_worker() {
     let creds = credentials();
     let (mesh, _jobs) = started(&creds).await;
-    let restricted = peer(&mesh, ("carol", "users"), EPOCH, true, CONNECT);
-    let open = peer(&mesh, ("dave", "users"), EPOCH, true, None);
+    let restricted = peer(&mesh, ("carol", "users"), EPOCH, hello_of(1), CONNECT);
+    let open = peer(&mesh, ("dave", "users"), EPOCH, hello_of(1), None);
     assert!(!greeted(&restricted).await && !greeted(&open).await);
     refused(&restricted, "restricted to other actions").await;
     refused(&open, "not permitted").await;
-    let carol = peer(&mesh, ("carol", "users"), EPOCH, false, CONNECT);
-    let dave = peer(&mesh, ("dave", "users"), EPOCH, false, None);
+    let carol = peer(&mesh, ("carol", "users"), EPOCH, Hello::client(), CONNECT);
+    let dave = peer(&mesh, ("dave", "users"), EPOCH, Hello::client(), None);
     assert!(greeted(&carol).await && greeted(&dave).await);
     mesh.leave().await;
 }
@@ -194,8 +208,14 @@ async fn a_client_credential_cannot_join_as_a_worker() {
 async fn an_admit_credential_connects_only_where_the_policy_grants_connect() {
     let creds = credentials();
     let (mesh, _jobs) = started(&creds).await;
-    let open = peer(&mesh, ("worker-1", "workers"), EPOCH, false, None);
-    let restricted = peer(&mesh, ("worker-2", "workers"), EPOCH, false, ADMIT);
+    let open = peer(&mesh, ("worker-1", "workers"), EPOCH, Hello::client(), None);
+    let restricted = peer(
+        &mesh,
+        ("worker-2", "workers"),
+        EPOCH,
+        Hello::client(),
+        ADMIT,
+    );
     assert!(!greeted(&open).await && !greeted(&restricted).await);
     refused(&open, "not permitted").await;
     refused(&restricted, "restricted to other actions").await;
@@ -203,8 +223,14 @@ async fn an_admit_credential_connects_only_where_the_policy_grants_connect() {
     let target = Target::parse(SERVICE).unwrap();
     rules.push(Rule::group("workers", Action::Connect, target));
     creds.set_policy(Policy::new(rules));
-    let open = peer(&mesh, ("worker-1", "workers"), EPOCH, false, None);
-    let restricted = peer(&mesh, ("worker-2", "workers"), EPOCH, false, ADMIT);
+    let open = peer(&mesh, ("worker-1", "workers"), EPOCH, Hello::client(), None);
+    let restricted = peer(
+        &mesh,
+        ("worker-2", "workers"),
+        EPOCH,
+        Hello::client(),
+        ADMIT,
+    );
     assert!(greeted(&open).await);
     assert!(!greeted(&restricted).await);
     mesh.leave().await;
@@ -217,8 +243,8 @@ async fn an_admit_credential_connects_only_where_the_policy_grants_connect() {
 async fn a_change_that_removes_connect_closes_a_clients_link() {
     let creds = credentials();
     let (mesh, _jobs) = started(&creds).await;
-    let carol = peer(&mesh, ("carol", "users"), EPOCH, false, None);
-    let worker = peer(&mesh, ("worker", "workers"), EPOCH, true, ADMIT);
+    let carol = peer(&mesh, ("carol", "users"), EPOCH, Hello::client(), None);
+    let worker = peer(&mesh, ("worker", "workers"), EPOCH, hello_of(1), ADMIT);
     assert!(greeted(&carol).await && greeted(&worker).await);
     let mut rules = policy(false).rules;
     rules.push(Rule::group("users", Action::Admit, Target::any()));
@@ -226,6 +252,28 @@ async fn a_change_that_removes_connect_closes_a_clients_link() {
     refused(&carol, "not permitted").await;
     decided(&mesh, &creds).await;
     assert!(admitted(&worker));
+    mesh.leave().await;
+}
+
+/// A worker of another service, listening or not, is asked `connect` as a
+/// client is. Its credential for `connect` admits it, never as a member,
+/// and one for `admit` talks to no other service, even where a rule grants
+/// `admit` everywhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_of_another_service_connects_and_never_joins() {
+    let creds = credentials();
+    let mut rules = policy(true).rules;
+    rules.push(Rule::group("workers", Action::Admit, Target::any()));
+    creds.set_policy(Policy::new(rules));
+    let (mesh, _jobs) = started(&creds).await;
+    for listens in [true, false] {
+        let connects = peer(&mesh, ("worker-c", "users"), EPOCH, other(listens), CONNECT);
+        let admits = peer(&mesh, ("worker-a", "workers"), EPOCH, other(listens), ADMIT);
+        assert!(greeted(&connects).await, "listening {listens}");
+        assert!(!connects.link.is_member(), "listening {listens}");
+        assert!(!greeted(&admits).await, "listening {listens}");
+        refused(&admits, "restricted to other actions").await;
+    }
     mesh.leave().await;
 }
 
@@ -237,8 +285,8 @@ async fn a_hello_checked_by_an_older_trust_set_is_decided_again_at_once() {
     let creds = credentials();
     // Not started, so no task decides on changes.
     let (mesh, _jobs) = alone_checking(Arc::new(PeerKey::generate().unwrap()), creds.clone());
-    let carol = peer(&mesh, ("carol", "users"), EPOCH, false, CONNECT);
-    let dave = peer(&mesh, ("dave", "users"), EPOCH, false, CONNECT);
+    let carol = peer(&mesh, ("carol", "users"), EPOCH, Hello::client(), CONNECT);
+    let dave = peer(&mesh, ("dave", "users"), EPOCH, Hello::client(), CONNECT);
     assert!(greeted(&carol).await && greeted(&dave).await);
     let checked_at = creds.version();
     creds.raise_floor("carol", 2).unwrap();

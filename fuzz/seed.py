@@ -136,7 +136,7 @@ def nox_unpack():
 def credential():
     # The first byte picks the request and the time.
     for case in load("credentials.json")["credentials"]:
-        for which in range(6):
+        for which in range(7):
             write("credential", bytes([which]) + bytes.fromhex(case["bytes"]))
 
 

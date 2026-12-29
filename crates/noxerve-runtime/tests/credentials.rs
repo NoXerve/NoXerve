@@ -1,8 +1,9 @@
-//! Credentials end to end: workers that admit peers by admission
-//! credential, workers by `admit` and clients by `connect`, check the caller credential of every call against the trust
-//! set, the functions' access lists and the deployment's policy, pass it on
-//! when they forward a call, and refuse what is revoked, for another
-//! service, or narrowed away. No clock is read anywhere.
+//! Credentials end to end: workers that admit their group's workers by an
+//! admission credential for `admit` and clients by one for `connect`,
+//! check the caller credential of every call against the trust set, the
+//! functions' access lists and the deployment's policy, pass it on when
+//! they forward a call, and refuse what is revoked, for another service,
+//! or narrowed away. No clock is read anywhere.
 
 // The tests act as programs do: they wait on the clock.
 #![allow(clippy::disallowed_methods)]

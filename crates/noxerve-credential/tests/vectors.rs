@@ -457,6 +457,7 @@ fn generate_vectors() {
         Rule::subject("bob", Action::Call, Target::any()),
         Rule::subject("bob", Action::Manage, Target::any()),
         Rule::group("workers", Action::Admit, Target::any()),
+        Rule::group("workers", Action::Connect, Target::any()),
         Rule::group("staff", Action::Connect, t("org.x.kv")),
         Rule::group("root", Action::Manage, Target::any()),
     ]);

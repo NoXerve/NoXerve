@@ -1,5 +1,6 @@
 //! What a worker checks the hello of a peer by, whether it joins or runs.
 
+use noxerve_credential::Request;
 use noxerve_net::Connection;
 use noxerve_placement::WorkerId;
 
@@ -52,26 +53,30 @@ impl Gate<'_> {
             && hello.digest.as_deref() == Some(self.digest)
             && hello.listen.is_some()
             && worker != self.me;
-        let role = match (&hello.service, &hello.listen) {
-            (Some(service), Some(_)) => Role::Worker {
+        // What the hello asks of this worker's service (docs/protocol.md,
+        // section 14.8). A hello that names it asks to join its group, also
+        // before it listens. Every other hello, a client's, which names no
+        // service, or a worker's of another service, asks to connect to it.
+        // The role the program sees is read from the same field.
+        let joins = hello.service.as_deref() == Some(self.service);
+        let role = match &hello.service {
+            Some(service) => Role::Worker {
                 service: service.clone(),
                 same_group: member,
             },
-            _ => Role::Client,
+            None => Role::Client,
         };
         // The hello's credential, checked as an admission credential from
-        // the peer ID the link proved, for the one action its hello asks
-        // (docs/protocol.md, section 14.8). A hello that names a service is
-        // a worker's, also before it listens, and asks to be taken for a
-        // worker of it. One that names none is a client's, and asks to
-        // connect to this worker's service. Neither stands in for the other.
+        // the peer ID the link proved, for that one action. Neither action
+        // stands in for the other.
         let (admission, keyed) = match self.credentials {
             Some(c) if !hello.credential.is_empty() => {
-                let request = match &hello.service {
-                    Some(service) => noxerve_credential::Request::admit(service),
-                    None => noxerve_credential::Request::connect(self.service),
-                }
-                .with_peer(peer.0);
+                let ask: fn(&str) -> Request = if joins {
+                    Request::admit
+                } else {
+                    Request::connect
+                };
+                let request = ask(self.service).with_peer(peer.0);
                 let checked = c.admission(&hello.credential, &request);
                 let keyed = (!checked.keys.is_empty()).then_some((checked.keys, checked.version));
                 (Some(checked.result), keyed)

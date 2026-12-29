@@ -130,18 +130,26 @@ PLANTS |= {
     ],
 }
 
-# A hello asks the one action of its role: a worker's `admit` of the
-# service it names, and a client's `connect` of the receiver's service, so
-# that a credential that lets a client connect never lets its holder join
-# the group, and one to join connects only where a rule grants `connect`
-# (docs/protocol.md, section 14.8).
+# A hello asks one action of the receiver's own service. One that names
+# that service asks `admit`, to join its group, and every other, a
+# client's or a worker's of another service, asks `connect`. So a
+# credential that lets a peer connect never lets it join, and one to join
+# connects only where a rule grants `connect` (docs/protocol.md, section
+# 14.8). The first plant asks every hello `admit`, the second asks a
+# worker of the group `connect`.
 PLANTS |= {
     "client-asked-admit": [
         (
             RUNTIME + "joining/gate.rs",
-            "None => noxerve_credential::Request::connect(self.service),",
-            f"None if !{on('client-asked-admit')} => noxerve_credential::Request::connect(self.service),\n"
-            "                    None => noxerve_credential::Request::admit(self.service),",
+            "let joins = hello.service.as_deref() == Some(self.service);",
+            f"let joins = hello.service.as_deref() == Some(self.service) || {on('client-asked-admit')};",
+        )
+    ],
+    "worker-asked-connect": [
+        (
+            RUNTIME + "joining/gate.rs",
+            "let ask: fn(&str) -> Request = if joins {",
+            f"let ask: fn(&str) -> Request = if joins && !{on('worker-asked-connect')} {{",
         )
     ],
 }
@@ -167,4 +175,6 @@ CHECKS = {
     "only_the_checker_states_a_request_fact -- --exact",
     "client-asked-admit": FAILS + "-p noxerve-runtime --lib "
     "mesh::admitted::tests::an_admit_credential_connects_only_where_the_policy_grants_connect -- --exact",
+    "worker-asked-connect": FAILS + "-p noxerve-runtime --lib "
+    "mesh::admitted::tests::a_client_credential_cannot_join_as_a_worker -- --exact",
 }
