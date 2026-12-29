@@ -689,9 +689,10 @@ fn sending_equal_items_breaks_the_law() {
 /// network's seed 0. Copy 1 asked about three ranges in one question, and
 /// its piece held only the first part of what it gave. It asked about the
 /// first range again, by itself, and told copy 2 to compare the span of the
-/// other two, which held the first. Two exchanges then asked about names 3 to 23 at once, and item 3 crossed to copy 1
-/// twice. A copy now gives what does not fit once it asks again, so that
-/// exchange stays the only one, and the item crosses once.
+/// other two, which held the first. Two exchanges then asked about names 3
+/// to 23 at once, and item 3 crossed to copy 1 twice. A copy now gives what
+/// does not fit once it asks again, so that exchange stays the only one,
+/// and the item crosses once.
 #[test]
 fn what_a_gift_cannot_hold_crosses_once() {
     let w = |version, weight| Write { version, weight };

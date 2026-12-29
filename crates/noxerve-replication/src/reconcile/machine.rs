@@ -49,8 +49,9 @@ pub enum Input<N, I> {
     /// which knows that the copies differ if any of them did, and keeps the
     /// place of the first. Started knowing that the copies differ, it asks
     /// about each of its ranges, never about the names between them, which
-    /// this copy may be asked about meanwhile; else it compares their span. [`Output::Compared`] says when they ended. A comparison with a
-    /// worker outside the view ([`Input::Entered`]) ends at once, unfinished.
+    /// this copy may be asked about meanwhile; else it compares their span.
+    /// [`Output::Compared`] says when they ended. A comparison with a worker
+    /// outside the view ([`Input::Entered`]) ends at once, unfinished.
     Compare {
         /// The other worker.
         with: WorkerId,
@@ -264,9 +265,11 @@ where
     /// What gifts add to them is bounded by `kept` for each other copy,
     /// without joining any, as `lent` says.
     later: VecDeque<(WorkerId, Ranges<N>, bool)>,
-    /// Per asker, how many ranges its next gift may ask this copy to
-    /// compare, one for each answer by rank in the last answer to it, as
-    /// only those bring checks. An answer lends no more than `kept`, less
+    /// Per asker, how many ranges its next gift with checks may ask this
+    /// copy to compare, one for each answer by rank in the last answer to
+    /// it, as only those bring checks. Frames on a link come in order, and
+    /// the asker sends the gift for an answer before it asks again, so that
+    /// gift is the first with checks to come after the answer. An answer lends no more than `kept`, less
     /// the ranges that wait or are compared with that copy, and a gift's
     /// checks beyond what was lent are not taken. So what gifts add to the
     /// ranges that wait or are compared with one copy keeps them at most
@@ -499,8 +502,8 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
     /// compare, which is `kept` less those that wait or are compared with
     /// it.
     fn credit(&self, with: WorkerId) -> usize {
-        let waiting = self.later.iter().filter(|(w, ..)| *w == with);
-        let waiting: usize = waiting.map(|(_, ranges, _)| ranges.len()).sum();
+        let waiting = self.later.iter().find(|(w, ..)| *w == with);
+        let waiting = waiting.map_or(0, |(_, ranges, _)| ranges.len());
         let compared = self.peers.get(&with).and_then(|p| p.comparing.as_ref());
         let compared = compared.map_or(0, |(ranges, _)| ranges.len());
         self.limits.kept.saturating_sub(waiting + compared)
@@ -634,8 +637,14 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
                 // differ, and is compared in a comparison that waits, as
                 // others do. Not with a worker outside the view, which
                 // can't be compared with. It takes no more checks than it
-                // lent, so a copy that sends more only slows itself.
-                let lent = self.lent.remove(&from).unwrap_or(0);
+                // lent, so a copy that sends more only slows itself. A gift
+                // without checks, such as one for an answer it kept, takes
+                // nothing that was lent.
+                let lent = if checks.is_empty() {
+                    0
+                } else {
+                    self.lent.remove(&from).unwrap_or(0)
+                };
                 if !self.view.contains(&from) {
                     return;
                 }

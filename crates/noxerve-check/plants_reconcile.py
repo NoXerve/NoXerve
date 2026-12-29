@@ -73,21 +73,37 @@ PLANTS = {
         ),
         (
             REPLICATION + "reconcile/machine.rs",
-            "                waits.insert(range.clone());\n"
-            "            }\n",
-            "                waits.insert(range.clone());\n"
-            "            }\n"
-            f"            if {on('spans-past-the-limit')}\n"
-            "                && waits.len() > self.limits.kept\n"
-            "                && let Some(span) = waits.span()\n"
-            "            {\n"
-            "                *waits = Ranges::of(span);\n"
-            "            }\n",
+            "                        self.wait(from, Ranges::of(range), true);\n",
+            "                        self.wait(from, Ranges::of(range), true);\n"
+            f"                        if {on('spans-past-the-limit')}\n"
+            "                            && let Some((_, waits, _)) =\n"
+            "                                self.later.iter_mut().find(|(w, ..)| *w == from)\n"
+            "                            && waits.len() > self.limits.kept\n"
+            "                            && let Some(span) = waits.span()\n"
+            "                        {\n"
+            "                            *waits = Ranges::of(span);\n"
+            "                        }\n",
         ),
+    ],
+    # A copy takes every check that a gift carries, also those it never
+    # lent, so a copy that sends many fills what waits beyond `kept`.
+    "takes-unlent-checks": [
+        (
+            REPLICATION + "reconcile/machine.rs",
+            "                for (range, theirs) in checks.into_iter().take(lent) {\n",
+            f"                let lent = if {on('takes-unlent-checks')} {{\n"
+            "                    usize::MAX\n"
+            "                } else {\n"
+            "                    lent\n"
+            "                };\n"
+            "                for (range, theirs) in checks.into_iter().take(lent) {\n",
+        )
     ],
 }
 
 CHECKS = {
+    "takes-unlent-checks": FAILS + "-p noxerve-replication --test reconcile_ranks "
+    "a_gift_with_unlent_checks_adds_none -- --exact",
     "spans-past-the-limit": FAILS + "-p noxerve-replication --test reconcile_ranks "
     "a_copy_that_names_more_ranges_than_the_limit_is_held_back -- --exact",
     "joins-the-differing-checks": FAILS + "-p noxerve-replication --test reconcile_ranks "

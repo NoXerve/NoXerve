@@ -261,9 +261,9 @@ fn a_gift_after_a_fragmented_answer_carries_few_checks() {
 }
 
 /// A joining copy takes from its source an answer of many small replies,
-/// and one of them cuts its range into parts, which the copy asks about next. It checks the ranges it
-/// gave in, neighbours joined into spans, and no span holds a name that it
-/// still asks about. Otherwise the source would compare that range with it
+/// and one of them cuts its range into parts, which the copy asks about
+/// next. It checks the ranges it gave in, neighbours joined into spans, and
+/// no span holds a name that it still asks about. Otherwise the source would compare that range with it
 /// while it asks about it, and an item could cross twice. Spans end before
 /// such a name, so the gift still carries no more checks than a copy reads.
 /// A guard, as the test before it is, against an answer that no live copy

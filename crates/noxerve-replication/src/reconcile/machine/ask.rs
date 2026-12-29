@@ -496,6 +496,8 @@ impl<N: Name, I: Item<N>> Reconciler<N, I> {
     /// and the comparison it ran waits again, if `w` is in the view.
     pub(super) fn close(&mut self, w: WorkerId) {
         self.kept.remove(&w);
+        // A gift that the link carried is gone with it.
+        self.lent.remove(&w);
         if let Some(peer) = self.peers.remove(&w) {
             if let Some((ranges, differs)) = peer.comparing
                 && self.view.contains(&w)
