@@ -892,7 +892,10 @@ fn a_release_moved_to_a_new_set_goes_again_to_a_voter_out_of_reach() {
     gone.extend(out.into_iter().filter(|o| !to_four(o)));
     w.run(1, gone);
     assert!(w.cands[&1].is_idle(), "a quorum took the release");
-    assert!(!w.voters[&4].0.durable().released, "4 did not hear of it");
+    // A voter that took the epoch in by the move, and no grant of it,
+    // keeps it as an open tenure until it hears of its release.
+    let kept = |w: &Moves| (w.voters[&4].0.durable().open.iter()).any(|o| o.tenure.token == t);
+    assert!(kept(&w), "4 did not hear of it");
     let out = w.cands.get_mut(&1).unwrap().voter_back(4);
     assert!(
         out.iter().any(to_four),
@@ -902,4 +905,5 @@ fn a_release_moved_to_a_new_set_goes_again_to_a_voter_out_of_reach() {
     let d = w.voters[&4].0.durable();
     assert_eq!(d.highest, t);
     assert!(d.released, "4 took the release");
+    assert!(!kept(&w), "4 keeps no epoch that its holder let go");
 }
