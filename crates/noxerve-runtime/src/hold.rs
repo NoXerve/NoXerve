@@ -809,6 +809,14 @@ impl Hold {
         self.rt.lock().lifetimes.contains_key(&worker)
     }
 
+    /// Whether this worker, as a voter, took the release of the tenure it
+    /// granted last, or granted none.
+    #[cfg(test)]
+    pub(crate) fn took_release(&self) -> bool {
+        let durable = self.rt.desk.durable();
+        durable.holder.is_none() || durable.released
+    }
+
     /// Whether an attempt for the hold is under way.
     #[cfg(test)]
     pub(crate) fn attempts(&self) -> bool {

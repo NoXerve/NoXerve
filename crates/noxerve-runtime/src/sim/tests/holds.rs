@@ -233,6 +233,10 @@ fn try_acquire_returns_on_a_worker_cut_off() {
             let lead = |machine| group.worker(machine).unwrap().hold("lead").unwrap();
             lead(1).acquire().await.unwrap();
             lead(1).release().await.unwrap();
+            // The release returns once a majority took it; the outcome
+            // below is the one of a worker that knows the hold is free.
+            let free = || (1..=MACHINES).all(|m| lead(m).took_release());
+            group.until("every voter took the release", free).await;
             let one = group.worker(1).unwrap();
             let order = succession(one.mesh().salt(), &one.view(), b"lead");
             let is_first = |m: &u64| group.worker(*m).unwrap().id() == order[0];

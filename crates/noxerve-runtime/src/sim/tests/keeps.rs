@@ -149,9 +149,9 @@ fn a_successors_questions_are_all_answered() {
 /// The holder is cut off from all others before the worker ranked next has
 /// caught up, as when it crashes in its first stable round. As soon as all
 /// see each other, in seed 6 of five workers, the next worker still waits
-/// for the holder's answer; from then on what the holder sends it waits on
-/// its way, so the holder gets the hold and is cut off before that answer
-/// comes. That catch-up waits for it while it is down, as it may be the
+/// for the holder's answer; from then on the holder's answers wait, as if
+/// its reads were slow, while its own questions go, so the holder catches
+/// up, gets the hold and is cut off before that answer comes. That catch-up waits for it while it is down, as it may be the
 /// only one that knows the hold's voters (docs/protocol.md, section 9.5,
 /// catching up), so the next worker cannot get the hold and says so,
 /// naming the holder. Once the holder is back, the next worker catches up,
@@ -169,7 +169,14 @@ fn a_holder_cut_off_before_the_next_caught_up_holds_succession_up_until_it_is_ba
         let next_worker = group.worker(next_machine).unwrap();
         let awaited = next_worker.mesh().pins(|p| p.awaited());
         assert!(awaited.contains(&holder_id), "seed {seed}: {awaited:?}");
-        group.world.stop(holder, next_machine);
+        let slow = group
+            .worker(holder)
+            .unwrap()
+            .mesh()
+            .state
+            .slow_answers
+            .clone();
+        slow.send_replace(true);
         let token = hold.acquire().await.unwrap();
         assert!(next_worker.is_catching_up(), "seed {seed}");
         for machine in (1..=size).filter(|&m| m != holder) {
@@ -188,7 +195,7 @@ fn a_holder_cut_off_before_the_next_caught_up_holds_succession_up_until_it_is_ba
             "seed {seed}: {tried:?}"
         );
         assert_eq!(next.waits_for(), vec![holder_id], "seed {seed}");
-        group.world.pass(holder, next_machine);
+        slow.send_replace(false);
         for machine in (1..=size).filter(|&m| m != holder) {
             group.world.heal(holder, machine);
         }
