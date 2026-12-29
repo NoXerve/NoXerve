@@ -42,6 +42,7 @@ mod invoke;
 pub(crate) mod leave;
 pub(crate) mod limbo;
 mod lineage;
+mod listening;
 mod pool;
 pub(crate) mod post;
 mod ranking;
@@ -227,6 +228,9 @@ pub(crate) struct Mesh {
     events: Events,
     pub(crate) oversized: Arc<post::Oversized>,
     tasks: Mutex<Vec<crate::driver::Task>>,
+    /// The tasks that accept on the listeners. Each gives its listener
+    /// back once stopped, for the end of this start to release.
+    listening: Mutex<Vec<listening::Accepting>>,
     /// The driver: the pacer, and the interfaces through which the worker
     /// acts on the process.
     pub(crate) driver: Arc<Driver>,
@@ -376,6 +380,7 @@ impl Mesh {
             oversized: post::Oversized::new(config.events.clone()),
             events: config.events,
             tasks: Mutex::new(Vec::new()),
+            listening: Mutex::new(Vec::new()),
             driver: config.driver.clone(),
             replicas: config.replicas.max(1),
             started: config.driver.moment(),
@@ -690,26 +695,7 @@ impl Mesh {
         }
         self.step_view_then(view::Input::Join(join), || self.in_group.notify_waiters());
 
-        for listener in listeners {
-            let mesh = Arc::downgrade(self);
-            let task = self.driver.spawn(async move {
-                loop {
-                    let accepted = listener.accept().await;
-                    let Some(m) = mesh.upgrade() else { break };
-                    match accepted {
-                        Ok(conn) if m.refuses_direct(&conn.peer_id()) => {
-                            conn.abort();
-                        }
-                        Ok(conn) => {
-                            m.accept(conn);
-                        }
-                        Err(LinkError::Closed) => break,
-                        Err(_) => {}
-                    }
-                }
-            });
-            self.tasks.lock().expect("tasks lock").push(task);
-        }
+        self.accept_on(listeners);
         self.pace();
         for hold in self.holds.values() {
             let task = self.driver.spawn(hold.clone().drive(Arc::downgrade(self)));
@@ -1122,12 +1108,20 @@ impl Mesh {
     /// says nothing for a whole round of membership after this worker's
     /// hello went out is one that did not answer.
     pub(crate) async fn dial(self: &Arc<Self>, addr: &str) -> Result<Arc<Link>, Failure> {
-        self.reach(addr).await.map_err(|u| u.failure)
+        self.reach(addr, None).await.map_err(|u| u.failure)
     }
 
     /// As [`dial`](Self::dial), and says whether a failure means that the
-    /// address cannot be reached.
-    pub(crate) async fn reach(self: &Arc<Self>, addr: &str) -> Result<Arc<Link>, Unreached> {
+    /// address cannot be reached. A dial for `member` also ends once
+    /// membership declares it dead or gone, as on its goodbye, since
+    /// nobody may answer at its address any more. The verdict ends only
+    /// the waits of this dial for that member. A dial that others share
+    /// runs to its own end, as one by address alone does.
+    pub(crate) async fn reach(
+        self: &Arc<Self>,
+        addr: &str,
+        member: Option<WorkerId>,
+    ) -> Result<Arc<Link>, Unreached> {
         let unavailable = |why: String| Failure::new(FailureKind::Unavailable, why);
         let not_now = |failure| Unreached {
             failure,
@@ -1144,7 +1138,7 @@ impl Mesh {
             .entry(addr.to_string())
             .or_default()
             .clone();
-        let _turn = gate.lock().await;
+        let _turn = self.unless_gone(addr, member, gate.lock()).await?;
         // It may have left while it waited for its turn.
         self.may_dial().map_err(not_now)?;
         if let Some(link) = self.pooled_at(addr) {
@@ -1158,7 +1152,8 @@ impl Mesh {
         let parsed: LinkAddr = addr
             .parse()
             .map_err(|e| unreachable(unavailable(format!("{addr}: {e}"))))?;
-        let conn = match self.driver.dial(&parsed).await {
+        let dialed = self.unless_gone(addr, member, self.driver.dial(&parsed));
+        let conn = match dialed.await? {
             Ok(conn) if self.hangs_direct(&conn.peer_id()) => {
                 // Hangs until the worker leaves, or whoever waits gives up.
                 conn.abort();

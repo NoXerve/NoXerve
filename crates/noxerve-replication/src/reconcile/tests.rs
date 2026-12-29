@@ -607,7 +607,7 @@ fn a_closed_link_waits_for_an_event() {
     };
     for wake in [
         Input::Opened(2),
-        Input::Received(2, Message::Give(vec![], Some(Range::all()), vec![])),
+        Input::Received(2, Message::Give(vec![(7, write(1))], vec![])),
         Input::Entered(2),
     ] {
         let mut a = Copy::founded(Limits::default());
@@ -643,8 +643,10 @@ fn a_comparison_with_a_worker_that_left_ends() {
     assert_eq!(step(&mut a, Input::Closed(2)), []);
     assert_eq!(step(&mut a, Input::Opened(2)), []);
     assert!(a.is_idle());
-    // A gift from it starts no comparison either.
-    let give = Message::Give(vec![], Some(Range::all()), vec![]);
+    // A gift from it starts no comparison either, also one whose check
+    // differs.
+    let check = (Range::all(), Digest::of(&7u64, &write(1)));
+    let give = Message::Give(vec![], vec![check]);
     assert_eq!(step(&mut a, Input::Received(2, give)), []);
     assert!(a.is_idle());
 }
