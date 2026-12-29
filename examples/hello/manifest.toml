@@ -32,6 +32,11 @@ imports = []
 "example:hello/greet@0.1.0#[method]session.greet" = "once"
 "example:hello/greet@0.1.0#[method]session.count" = "read-only"
 
+# The laws `cargo noxerve pack` cannot check, each with why it holds.
+[unchecked]
+"example:hello/greet@0.1.0#greeter" = "each call hands out a new callable, which the checks cannot tell from the one before; it keeps nothing, so a second call changes nothing"
+"example:hello/greet@0.1.0#[method]session.count" = "it reads the session's own count and writes nothing; the checks make no session, since its constructor is once"
+
 # Replicated state, opened in code by name. The kind sets the consistency.
 [state.visitors]
 kind = "map"

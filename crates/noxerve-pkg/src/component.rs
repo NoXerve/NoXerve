@@ -167,6 +167,9 @@ impl Interfaces {
     /// * Every exported function has a law in `[laws]`, every law names an
     ///   exported function, and an effect key names one of its parameters.
     /// * Every `[access]` entry but `*` names an exported function.
+    /// * Every combiner combines with an exported function of two
+    ///   parameters whose law is `read-only`, and every `[unchecked]`
+    ///   entry names a combiner or an exported function the packer checks.
     /// * Every platform interface it imports or exports is of an API level
     ///   no higher than `[service] min-level`.
     /// * Platform imports are those of the user world, and the kernel
@@ -320,6 +323,7 @@ impl Interfaces {
                 ));
             }
         }
+        crate::combiner::check_functions(manifest, &self.functions, &mut problems);
 
         if problems.is_empty() {
             Ok(())
