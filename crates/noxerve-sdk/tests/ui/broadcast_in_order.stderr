@@ -1,4 +1,4 @@
-error[E0599]: no method named `ordered` found for struct `noxerve::Gather<T, O>` in the current scope
+error[E0599]: no method named `ordered` found for struct `noxerve::Gather<T>` in the current scope
   --> tests/ui/broadcast_in_order.rs:10:19
    |
 10 |     let _ = parts.ordered();

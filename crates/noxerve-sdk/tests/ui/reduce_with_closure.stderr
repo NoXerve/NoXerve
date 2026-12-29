@@ -4,11 +4,11 @@ error[E0061]: this method takes 0 arguments but 1 argument was supplied
 8 |     let _ = parts.reduce(|a: Sum<u64>, b: Sum<u64>| a.combine(b));
   |                   ^^^^^^ --------------------------------------- unexpected argument of type `{closure@$DIR/tests/ui/reduce_with_closure.rs:8:26: 8:52}`
   |
-note: the `reduce` call is resolved to the method in `noxerve::Gather<T, O>`, shadowing the method of the same name on trait `std::iter::Iterator`
+note: the `reduce` call is resolved to the method in `noxerve::Gather<T>`, shadowing the method of the same name on trait `std::iter::Iterator`
  --> tests/ui/reduce_with_closure.rs:8:19
   |
 8 |     let _ = parts.reduce(|a: Sum<u64>, b: Sum<u64>| a.combine(b));
-  |                   ^^^^^^ refers to `noxerve::Gather::<T, O>::reduce`
+  |                   ^^^^^^ refers to `noxerve::Gather::<T>::reduce`
 note: method defined here
  --> src/gather.rs
   |

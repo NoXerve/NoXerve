@@ -53,9 +53,6 @@ impl Mesh {
         reads: bool,
     ) -> Answer {
         let name = handle.name();
-        if let Some(refused) = crate::callables::law_refusal(reads, name.local_id) {
-            return Err(refused);
-        }
         // Worker ids fit a signed integer. A local id uses all 64 bits, its
         // top bit the law it was minted with, so it goes as 8 bytes, big
         // endian.
@@ -64,6 +61,20 @@ impl Mesh {
         let named = [owner, local_id, args];
         let (pedigree, _root) = self.begin(parent, INVOKE, &named);
         let [_, _, args] = named;
+        // An invocation that would leave this worker is checked against
+        // the law the callable's id carries here, before it goes, so that
+        // its refusal is this worker's, which a caller hears as
+        // `read-only`, and not the owner's, which crosses the wire as
+        // `invalid`. This worker's own callable is checked where it runs,
+        // which also knows whether it is gone.
+        let leaves = match &handle.route {
+            Route::Own(_) => false,
+            Route::Import(_) => true,
+            Route::Named => name.owner != self.me(),
+        };
+        if let Some(refused) = crate::callables::law_refusal(reads && leaves, name.local_id) {
+            return Err(refused);
+        }
         let (link, target) = match &handle.route {
             Route::Import(import) => (import.link.clone(), Target::Export(import.export)),
             Route::Named if name.owner != self.me() => {

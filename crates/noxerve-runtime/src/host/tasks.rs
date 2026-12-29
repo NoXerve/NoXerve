@@ -841,10 +841,11 @@ impl Exports<'_> {
                 let mut path = path;
                 path.push(invocation(local_id));
                 // The closure runs under the law of the call that minted
-                // it, and a call that reads invokes only one minted so.
-                // The invoker checked that, and an invocation that came on
-                // a link is checked again.
-                if let Some(refused) = crate::callables::law_refusal(reads, local_id) {
+                // it, and a call that reads invokes only one minted so. A
+                // callable that is gone is gone first, whatever its law.
+                let generation = acc.with(|mut a| a.get().generation);
+                let ended = super::renew::local_of(generation, local_id).is_none();
+                if let Some(refused) = crate::callables::law_refusal(reads && !ended, local_id) {
                     let _ = reply.send(Err(refused));
                     return Ok(());
                 }

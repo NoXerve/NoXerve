@@ -139,17 +139,18 @@ impl types::HostCallable for WorkerState {
             Err(e) => return Ok(Err(e)),
         };
         // A callable runs under the law of the call that minted it, so a
-        // call that reads invokes only one minted in a call that reads. The
-        // invoker checks that first, for every callable, its own included.
+        // call that reads invokes only one minted in a call that reads.
+        // This worker checks that for its own here, once it knows the
+        // callable is not gone, and `Mesh::invoke` for any other.
         let reads = self.reads().is_some();
-        if let Some(refused) = crate::callables::law_refusal(reads, name.local_id) {
-            return Ok(Err(refused.into()));
-        }
         if own {
             // A callable of an instance that ended is gone.
             let Some(local_id) = super::renew::local_of(self.generation, name.local_id) else {
                 return Ok(Err(WitError::NotFound(super::renew::GONE.into())));
             };
+            if let Some(refused) = crate::callables::law_refusal(reads, name.local_id) {
+                return Ok(Err(refused.into()));
+            }
             let minted = super::renew::reads_of(name.local_id);
             // A component of level 2 invokes its own callables through
             // `call.invoke`, which gives up the store while it waits, and

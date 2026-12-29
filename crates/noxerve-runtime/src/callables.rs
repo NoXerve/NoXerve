@@ -45,10 +45,10 @@ pub(crate) const READER: u64 = 1 << 63;
 
 /// The refusal of an invocation of the callable `local_id` from a call
 /// that reads, if `reads`, when the callable was minted in a call that
-/// changes something. Every run of such an invocation is refused alike,
-/// so the invoker checks it before the invocation goes anywhere, and the
-/// refusal is always `read-only` at level 2. The owner checks it again
-/// for an invocation that comes on a link.
+/// changes something. Every run of such an invocation is refused alike.
+/// The invoker checks it before an invocation leaves its worker, so that
+/// the refusal is its own and `read-only` at level 2, and the owner checks
+/// it where the callable runs, after it knows the callable is not gone.
 pub(crate) fn law_refusal(reads: bool, local_id: u64) -> Option<Failure> {
     (reads && local_id & READER == 0).then(|| {
         Failure::read_only(
