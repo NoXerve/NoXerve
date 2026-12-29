@@ -5,6 +5,7 @@ use crate::mesh::{Events, MeshConfig};
 
 mod calls;
 mod levels;
+mod reads;
 mod renew;
 use noxerve_net::PeerKey;
 use noxerve_pkg::Law;
@@ -630,59 +631,6 @@ async fn calls_with_noxdatatype_values() {
         Err(HostError::Types { .. })
     ));
     w.stop().await.unwrap();
-}
-
-#[tokio::test]
-async fn own_callables_are_handed_back_to_the_sdk() {
-    if crate::testdata::skip() {
-        return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let mut w = hello(dir.path()).await;
-    let state = w.store.data_mut();
-    let empty = || WitPayload {
-        data: noxerve_datatype::Payload::<()>::encode(&Value::Null, vec![])
-            .unwrap()
-            .data,
-        callables: vec![],
-    };
-
-    // The worker calls a handle to its own callable 5: the host cannot
-    // enter the worker again, so it tells the SDK to run it.
-    let own = types::HostCallable::new(state, 5).await.unwrap();
-    let answer = types::HostCallable::call(state, own, empty())
-        .await
-        .unwrap();
-    assert!(
-        matches!(&answer, Err(WitError::Invalid(m)) if *m == format!("{OWN_CALLABLE}5")),
-        "{answer:?}"
-    );
-
-    // With callables in the arguments, it refuses: they went to the
-    // host with the call.
-    let own = types::HostCallable::new(state, 5).await.unwrap();
-    let arg = types::HostCallable::new(state, 6).await.unwrap();
-    let mut args = empty();
-    args.callables.push(arg);
-    let answer = types::HostCallable::call(state, own, args).await.unwrap();
-    let Err(WitError::Invalid(message)) = answer else {
-        panic!("refusal expected: {answer:?}");
-    };
-    assert!(!message.starts_with(OWN_CALLABLE), "{message}");
-
-    // Another worker's callable, named as in state: its owner is not
-    // in the view.
-    let theirs = state
-        .table
-        .push(Handle::named(CallableRef {
-            owner: 8,
-            local_id: 5,
-        }))
-        .unwrap();
-    let answer = types::HostCallable::call(state, theirs, empty())
-        .await
-        .unwrap();
-    assert!(matches!(answer, Err(WitError::Unavailable(_))));
 }
 
 /// The files service, as a worker whose directory is `root`.

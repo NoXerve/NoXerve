@@ -1,5 +1,6 @@
 //! A worker's instance made again in place: what the instance that ended
-//! handed out reaches nothing of the new one.
+//! handed out reaches nothing of the new one, whatever the law of the call
+//! that invokes it.
 
 use super::*;
 
@@ -41,6 +42,29 @@ async fn a_callable_of_an_instance_that_ended_reaches_nothing_of_the_next() {
         w.invoke(old_id, &Value::Null).await.unwrap(),
         Err(CallError::NotFound(_))
     ));
+    // A call that reads is refused it on the law it was minted under
+    // first, as for any callable, since that law is in the id the caller
+    // holds and refusing on it says nothing of the next instance.
+    let mesh = w.mesh().clone();
+    let (pedigree, _root) = mesh.begin(None, "greet.greeter", &[]);
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    let invoke = crate::serve::Job::Invoke {
+        local_id: old_id,
+        args: Value::Null,
+        handles: Vec::new(),
+        peer: None,
+        pedigree,
+        deadline: mesh.driver.deadline(std::time::Duration::from_secs(60)),
+        reads: true,
+        path: Vec::new(),
+        reply,
+    };
+    w.one(crate::host::Work::Job(invoke)).await.unwrap();
+    let failure = answer.await.unwrap().expect_err("it is refused");
+    assert!(
+        matches!(failure.local, Some(crate::wire::Local::ReadOnly(_))),
+        "{failure:?}"
+    );
     // Released, it frees no callable of the new instance.
     w.release(old).await.unwrap();
     assert!(w.invoke(new_id, &Value::Null).await.unwrap().is_ok());

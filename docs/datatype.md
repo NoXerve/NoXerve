@@ -16,7 +16,7 @@ A callable that hands back a greeting, written with the SDK (see [`examples/hell
 
 ```rust
 fn greeter() -> Callable {
-    noxerve::callables::new(|_args| {
+    noxerve::callables::new(async |_args| {
         Payload::encode(&Value::Text(format!("hello from worker {}", my_id())))
     })
 }

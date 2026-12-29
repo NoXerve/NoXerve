@@ -20,6 +20,11 @@ use crate::spaces::wasi::SpacesView;
 use crate::wire::Stored;
 use crate::wire::{Failure, FailureKind};
 
+/// How the `invalid` error begins that refuses a component of level 2
+/// that calls one of its own callables through level 1's `callable.call`.
+pub(super) const OWN_AT_LEVEL_TWO: &str = "this callable belongs to the calling worker, which \
+                                           level 1's `callable.call` cannot enter again";
+
 impl WasiView for WorkerState {
     fn ctx(&mut self) -> WasiCtxView<'_> {
         WasiCtxView {
@@ -32,9 +37,11 @@ impl WasiView for WorkerState {
 impl WorkerState {
     /// The worker's `wasi:filesystem`.
     pub(super) fn spaces(&mut self) -> SpacesView<'_> {
+        let reading: std::sync::Arc<dyn crate::spaces::wasi::Reading> = self.groups.clone();
         SpacesView {
             ctx: &self.spaces,
             table: &mut self.table,
+            reading,
         }
     }
 
@@ -106,7 +113,8 @@ impl types::HostCallable for WorkerState {
     async fn new(&mut self, local_id: u64) -> wasmtime::Result<Resource<Handle>> {
         // Its id names this instance, so that a handle to it reaches no
         // callable of a later one.
-        let Some(local_id) = super::renew::mint(self.generation, local_id) else {
+        let reads = self.reads().is_some();
+        let Some(local_id) = super::renew::mint(self.generation, local_id, reads) else {
             return Err(wasmtime::Error::msg(format!(
                 "the callable id {local_id} is past the ids a component may choose"
             )));
@@ -130,12 +138,40 @@ impl types::HostCallable for WorkerState {
             Ok(taken) => taken,
             Err(e) => return Ok(Err(e)),
         };
+        // A callable runs under the law of the call that minted it, so a
+        // call that reads invokes only one minted in a call that reads.
+        // This worker checks that first for its own, here, and
+        // `Mesh::invoke` for any other.
+        let reads = self.reads().is_some();
         if own {
+            if let Some(refused) = crate::callables::law_refusal(reads, name.local_id) {
+                return Ok(Err(refused.into()));
+            }
             // A callable of an instance that ended is gone.
             let Some(local_id) = super::renew::local_of(self.generation, name.local_id) else {
                 return Ok(Err(WitError::NotFound(super::renew::GONE.into())));
             };
-            // The SDK runs its own closure when it sees this answer.
+            let minted = super::renew::reads_of(name.local_id);
+            // A component of level 2 invokes its own callables through
+            // `call.invoke`, which gives up the store while it waits, and
+            // this import, which holds it, cannot run them.
+            if self.level_two() {
+                return Ok(Err(WitError::Invalid(format!(
+                    "{OWN_AT_LEVEL_TWO}; invoke it with `call.invoke`"
+                ))));
+            }
+            // A component of level 1 runs its own closure in place, under
+            // the law of the call that runs now, so one minted in a call
+            // that reads may not run so inside a call that changes
+            // something. Every other worker runs it as a call that reads.
+            if minted && !reads {
+                let function = self.context().path.last().cloned().unwrap_or_default();
+                return Ok(Err(WitError::Invalid(format!(
+                    "`{function}` changes something, and this callable was minted in a call \
+                     that reads, so its own worker runs it only in a call that reads"
+                ))));
+            }
+            // The component runs its own closure when it sees this answer.
             return Ok(Err(WitError::Invalid(if handles.is_empty() {
                 format!("{OWN_CALLABLE}{local_id}")
             } else {
@@ -151,8 +187,10 @@ impl types::HostCallable for WorkerState {
             Err(e) => return Ok(Err(e)),
         };
         let cancelled = self.cancelled_at_level_two();
+        let context = self.context();
         let invoked =
-            (self.mesh).invoke(&target, value, handles, self.context().pedigree, deadline);
+            (self.mesh).invoke(&target, value, handles, context.pedigree, deadline, reads);
+        let invoked = super::tasks::with_path(context.path, invoked);
         let answer = tokio::select! {
             answer = invoked => answer,
             () = cancelled => Err(cancelled_call()),
@@ -264,6 +302,9 @@ impl WorkerState {
             Ok(taken) => taken,
             Err(e) => return Ok(Err(e)),
         };
+        if let Err(f) = self.may_call(&function, Some(self.mesh.law(&function))) {
+            return Ok(Err(f.into()));
+        }
         let (args, deadline) = match arguments(value).and_then(|a| Ok((a, self.wait(within)?))) {
             Ok(both) => both,
             Err(e) => return Ok(Err(e)),
@@ -317,6 +358,10 @@ impl WorkerState {
             Ok(taken) => taken,
             Err(e) => return Ok(others.into_iter().map(|w| (w, Err(e.clone()))).collect()),
         };
+        if let Err(f) = self.may_call(&function, Some(self.mesh.law(&function))) {
+            let e = WitError::from(f);
+            return Ok(others.into_iter().map(|w| (w, Err(e.clone()))).collect());
+        }
         let (args, deadline) = match arguments(value).and_then(|a| Ok((a, self.wait(within)?))) {
             Ok(both) => both,
             Err(e) => return Ok(others.into_iter().map(|w| (w, Err(e.clone()))).collect()),
@@ -457,6 +502,9 @@ impl state::HostStore for WorkerState {
     ) -> wasmtime::Result<Result<(), WitError>> {
         let name = self.table.get(&store)?.name.clone();
         let handles = self.take_callables(value.callables)?;
+        if let Err(f) = self.may_change("a write to declared state") {
+            return Ok(Err(f.into()));
+        }
         // State keeps callables by name, and keeps this worker's own alive.
         let callables = handles
             .into_iter()
@@ -482,6 +530,9 @@ impl state::HostStore for WorkerState {
         store: Resource<StoreRef>,
         key: Vec<u8>,
     ) -> wasmtime::Result<Result<(), WitError>> {
+        if let Err(f) = self.may_change("a removal from declared state") {
+            return Ok(Err(f.into()));
+        }
         let name = self.table.get(&store)?.name.clone();
         let mesh = self.mesh.clone();
         Ok(mesh

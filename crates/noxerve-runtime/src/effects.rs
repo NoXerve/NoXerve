@@ -105,11 +105,14 @@ enum Outcome {
 }
 
 /// The failure a call of a key whose claim stopped mid-run answers with.
+/// Its outcome is unknown, so it is `unavailable`, which a caller reads as
+/// unknown, never as the function's own failure.
 fn uncertain() -> Failure {
     Failure::new(
-        FailureKind::Failed,
+        FailureKind::Unavailable,
         "an attempt took this effect key and stopped before it finished: its effect may or may not have taken place",
     )
+    .settled()
 }
 
 /// The outcome recorded for a run that stopped before it finished.
@@ -293,9 +296,10 @@ pub(crate) fn wait_for(mesh: &Arc<Mesh>, from: WorkerId, wait: EffectWait) {
 }
 
 /// Runs a call of `function`, whose effect key has the value `key`, with
-/// `args`: `body` runs at most once for the key, on whichever worker
-/// claims it first, and every other copy of the call answers with its
-/// outcome.
+/// `args`, made for `account`, the issuer and subject of its caller's
+/// credential, if any. `body` runs at most once for the key of that
+/// account, on whichever worker claims it first, and every other copy of
+/// the call answers with its outcome.
 ///
 /// The `effects` state machine decides (an [`Attempt`]); this is its
 /// driver: it reads and writes the slot, runs `body`, waits, and gives
@@ -303,8 +307,10 @@ pub(crate) fn wait_for(mesh: &Arc<Mesh>, from: WorkerId, wait: EffectWait) {
 /// start lives: past the caller's deadline, the answer goes out and the
 /// outcome is recorded in the background, the claim still held, until it
 /// lands or the record no longer holds the claim.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
     mesh: &Arc<Mesh>,
+    account: Option<(&[u8; 32], &str)>,
     function: &str,
     key: &Value,
     args: &[Value],
@@ -312,7 +318,7 @@ pub(crate) async fn run(
     deadline: Deadline,
     body: impl Future<Output = Answer>,
 ) -> Answer {
-    let hash = effect::key_hash(function, &wire::to_cbor(key));
+    let hash = effect::key_hash_of(account, function, &wire::to_cbor(key));
     let args = effect::args_hash(&wire::to_cbor(&args));
     let slot_key = effect::slot_key(function, effect::slot_of(&hash));
     let claim = mesh.roots.claim();

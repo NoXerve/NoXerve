@@ -5,7 +5,6 @@ struct Greeter;
 
 #[noxerve::service]
 impl Greeter {
-    #[read_only]
     pub fn greet(&self, name: String) -> String {
         format!("Hello, {name}.")
     }
