@@ -132,7 +132,6 @@ mod listed;
 mod lists;
 mod named;
 mod reads;
-pub(crate) use reads::Owed;
 mod unsent;
 
 /// One input to the `pins` state machine.
