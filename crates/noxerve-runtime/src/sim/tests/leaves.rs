@@ -241,6 +241,12 @@ fn a_leave_says_goodbye_only_once_a_push_under_way_is_posted() {
             group.see_each_other(&[1, 2, 3]).await;
             let leaver = group.worker(2).unwrap();
             let mesh = leaver.mesh();
+            // Its answer waits for the newcomer alone, not for its first view.
+            group
+                .until("worker 2's first view is complete", || {
+                    mesh.pins(|p| p.is_view_complete())
+                })
+                .await;
             group.newcomer(mesh, NEWCOMER);
             group.start(4).await;
             let asker = group.worker(4).unwrap().id();
@@ -302,6 +308,8 @@ fn a_leave_does_not_wait_for_its_first_view_to_answer() {
                     leaver.mesh().pins(|p| p.owed().waits.contains(&asker))
                 })
                 .await;
+            // Worker 1, which hears the goodbye, has worker 4 in its view.
+            group.see_each_other(&[1, 4]).await;
             let mut events = group.worker(1).unwrap().events();
             group.leave_in_turn(4);
             let gone = leaver.id();
@@ -329,6 +337,11 @@ fn a_leave_does_not_wait_for_a_newcomer_that_never_enters_its_view() {
             group.see_each_other(&[1, 2, 3]).await;
             let leaver = group.worker(2).unwrap();
             let stuck = group.worker(3).unwrap().id();
+            group
+                .until("worker 2's first view is complete", || {
+                    leaver.mesh().pins(|p| p.is_view_complete())
+                })
+                .await;
             group.crash(3);
             group
                 .until("worker 2 dropped worker 3", || {
