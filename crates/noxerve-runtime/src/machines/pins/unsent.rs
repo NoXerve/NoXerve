@@ -14,7 +14,7 @@
 //! relay that had no place for it has one ([`Input::Freed`]). Each of
 //! these asks once: a question that no link took again waits for the
 //! next. One that comes while a question to the worker is on its way, and
-//! might have given it a way, is kept for its outcome: if no link took that
+//! might have given it a way, is kept for its outcome. If no link took that
 //! question, it is asked again at once, as the event came before the
 //! question was known to be unsent. So is a question for lists of
 //! workers ([`Output::AskWorkers`]). One whose link closed while
@@ -38,7 +38,7 @@
 use super::*;
 
 impl Pins {
-    /// The questions in `out` went: their outcome is not known yet.
+    /// The questions in `out` went, and their outcome is not known yet.
     pub(super) fn went(&mut self, out: &[Output]) {
         for o in out {
             if let Output::Ask { to, .. } | Output::AskWorkers { to, .. } = o {

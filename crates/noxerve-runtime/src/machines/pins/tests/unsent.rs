@@ -37,7 +37,7 @@ fn a_question_no_link_took_goes_again_once_a_link_opens_or_the_view_changes() {
 }
 
 /// An event that might give a way to a worker comes while the question to
-/// it is on its way, and that question then turns out unsent: it goes
+/// it is on its way, and that question then turns out unsent. It goes
 /// again at once, as no later event may come. One that no event overtook
 /// waits for the next.
 #[test]
@@ -48,7 +48,7 @@ fn an_event_that_overtook_an_unsent_question_asks_it_again() {
     m.step(catch_up(vec![], false), &mut out);
     assert_eq!(asks(&out), vec![2, 3]);
     // A relay frees a place while both questions are on their way, and a
-    // link to 3 opens: both were asked again by them, had they been
+    // link to 3 opens. Both were asked again by them, had they been
     // known to be unsent.
     m.step(Input::Freed, &mut Vec::new());
     for w in [2, 3] {
@@ -56,7 +56,7 @@ fn an_event_that_overtook_an_unsent_question_asks_it_again() {
         m.step(Input::Unsent(w), &mut out);
         assert_eq!(asks(&out), vec![w]);
     }
-    // Those go, and nothing overtakes them: they wait for the next event.
+    // Those go, and nothing overtakes them, so they wait for the next event.
     for w in [2, 3] {
         let mut out = Vec::new();
         m.step(Input::Unsent(w), &mut out);

@@ -12,7 +12,7 @@
 //! A worker also notes the connections on which its next hop refused it
 //! with `busy`. A stream it opened on one of those that ends frees a place
 //! there, which is the event its refused questions wait on. So does one
-//! that ended after the refused open went: the next hop refused it before
+//! that ended after the refused open went, as the next hop refused it before
 //! it heard of that end.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};

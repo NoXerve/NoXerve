@@ -315,7 +315,7 @@ fn last_place(pins: &[ObjectPins]) -> Option<PinPlace> {
 }
 
 /// The questions whose answers were not complete, by asker and by the
-/// link each came by: the last of each link, after what the answer named.
+/// link each came by, the last of each link, after what the answer named.
 /// Questions of one asker over two links may come in another order than
 /// they went, so a question takes the place only of one that came over
 /// its own link. Each is answered again once its answer can be complete

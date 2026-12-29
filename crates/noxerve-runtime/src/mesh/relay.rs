@@ -2491,7 +2491,7 @@ mod tests {
 
     /// The next hop refuses an open with `busy` while a stream of the
     /// opener holds the last place there, and that stream ends before the
-    /// refusal comes: the place is free already, so the refusal frees it.
+    /// refusal comes. The place is free already, so the refusal frees it.
     #[test]
     fn a_busy_refusal_that_an_end_overtook_frees_a_place() {
         let mut streams = Streams::new(RelayLimits::new());
