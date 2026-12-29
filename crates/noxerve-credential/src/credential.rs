@@ -253,8 +253,8 @@ impl Restrictions {
 /// What an issuer says about a credential's holder.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Claims {
-    /// Who the holder is: a user, a machine or an AI tool, or for an
-    /// admission credential a worker.
+    /// Who the holder is: a user, a machine or an AI tool, or for a
+    /// worker's admission credential the worker.
     pub subject: String,
     /// The user groups the holder is in.
     pub groups: BTreeSet<String>,

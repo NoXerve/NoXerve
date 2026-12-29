@@ -553,7 +553,7 @@ fn restrictions() -> impl Strategy<Value = Restrictions> {
 
 fn request() -> impl Strategy<Value = Request> {
     (
-        0..4usize,
+        0..5usize,
         prop::sample::select(&SERVICES[..]),
         prop::sample::select(&FUNCTIONS[..]),
         prop::sample::select(&CallHint::ALL[..]),
@@ -564,7 +564,8 @@ fn request() -> impl Strategy<Value = Request> {
                 0 => Request::call(service, function, hint),
                 1 => Request::manage(service),
                 2 => Request::grant(service, Some(function)),
-                _ => Request::admit(service),
+                3 => Request::admit(service),
+                _ => Request::connect(service),
             };
             match peer {
                 Some(p) => r.with_peer(p),

@@ -130,6 +130,22 @@ PLANTS |= {
     ],
 }
 
+# A hello asks the one action of its role: a worker's `admit` of the
+# service it names, and a client's `connect` of the receiver's service, so
+# that a credential that lets a client connect never lets its holder join
+# the group, and one to join connects only where a rule grants `connect`
+# (docs/protocol.md, section 14.8).
+PLANTS |= {
+    "client-asked-admit": [
+        (
+            RUNTIME + "joining/gate.rs",
+            "None => noxerve_credential::Request::connect(self.service),",
+            f"None if !{on('client-asked-admit')} => noxerve_credential::Request::connect(self.service),\n"
+            "                    None => noxerve_credential::Request::admit(self.service),",
+        )
+    ],
+}
+
 CHECKS = {
     "floor-ignored": FAILS + "-p noxerve-credential --test floors "
     "a_credential_below_its_subjects_floor_is_revoked -- --exact",
@@ -149,4 +165,6 @@ CHECKS = {
     "a_string_that_prints_as_more_is_malformed -- --exact",
     "request-facts": FAILS + "-p noxerve-credential --test revoked "
     "only_the_checker_states_a_request_fact -- --exact",
+    "client-asked-admit": FAILS + "-p noxerve-runtime --lib "
+    "mesh::admitted::tests::an_admit_credential_connects_only_where_the_policy_grants_connect -- --exact",
 }

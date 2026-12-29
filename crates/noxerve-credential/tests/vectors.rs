@@ -246,6 +246,7 @@ fn request_from(j: &Json) -> Request {
         "manage" => Request::manage(service),
         "grant" => Request::grant(service, function),
         "admit" => Request::admit(service),
+        "connect" => Request::connect(service),
         other => panic!("no action {other}"),
     };
     match j["peer"].as_str() {
@@ -456,6 +457,7 @@ fn generate_vectors() {
         Rule::subject("bob", Action::Call, Target::any()),
         Rule::subject("bob", Action::Manage, Target::any()),
         Rule::group("workers", Action::Admit, Target::any()),
+        Rule::group("staff", Action::Connect, t("org.x.kv")),
         Rule::group("root", Action::Manage, Target::any()),
     ]);
     let get = Request::call("org.x.kv", "store.get", CallHint::ReadOnly);
@@ -463,6 +465,7 @@ fn generate_vectors() {
     let drop = Request::call("org.x.kv", "store.drop", CallHint::Destructive);
     let other_get = Request::call("org.x.other", "store.get", CallHint::ReadOnly);
     let admit = Request::admit("org.x.kv");
+    let connect = Request::connect("org.x.kv");
 
     // (name, credential, issuers, revoked issuers, revoked credentials, request, epoch)
     type Case<'a> = (
@@ -708,6 +711,33 @@ fn generate_vectors() {
             vec![],
             vec![],
             get.clone().with_peer(WORKER_PEER),
+            EPOCH,
+        ),
+        (
+            "a client connects by a rule for connect",
+            "alice",
+            a(),
+            vec![],
+            vec![],
+            connect.clone().with_peer([0x43; 32]),
+            EPOCH,
+        ),
+        (
+            "a rule for connect does not admit to the group",
+            "alice",
+            a(),
+            vec![],
+            vec![],
+            admit.clone().with_peer([0x43; 32]),
+            EPOCH,
+        ),
+        (
+            "a worker's admission credential does not connect",
+            "worker",
+            a(),
+            vec![],
+            vec![],
+            connect.clone().with_peer(WORKER_PEER),
             EPOCH,
         ),
         (

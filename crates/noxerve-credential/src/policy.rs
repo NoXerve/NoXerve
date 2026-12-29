@@ -17,21 +17,27 @@ pub enum Action {
     Manage,
     /// Grant permissions on a target to others.
     Grant,
-    /// Join a service's group as one of its workers.
+    /// Join a service's group as one of its workers. It never lets its
+    /// holder connect as a client, which is [`Action::Connect`].
     Admit,
+    /// Connect to a worker of a service as a client. It never lets its
+    /// holder join the service's group, which is [`Action::Admit`].
+    Connect,
 }
 
 impl Action {
     /// Every action, in order.
-    pub const ALL: [Action; 5] = [
+    pub const ALL: [Action; 6] = [
         Action::Call,
         Action::Read,
         Action::Manage,
         Action::Grant,
         Action::Admit,
+        Action::Connect,
     ];
 
-    /// The action's name: `call`, `read`, `manage`, `grant` or `admit`.
+    /// The action's name: `call`, `read`, `manage`, `grant`, `admit` or
+    /// `connect`.
     pub fn as_str(self) -> &'static str {
         match self {
             Action::Call => "call",
@@ -39,6 +45,7 @@ impl Action {
             Action::Manage => "manage",
             Action::Grant => "grant",
             Action::Admit => "admit",
+            Action::Connect => "connect",
         }
     }
 }
@@ -146,9 +153,16 @@ impl Request {
         Self::other(Action::Grant, service, function)
     }
 
-    /// Joining the group of `service` as one of its workers.
+    /// Joining the group of `service` as one of its workers, which a
+    /// worker's hello asks.
     pub fn admit(service: &str) -> Self {
         Self::other(Action::Admit, service, None)
+    }
+
+    /// Connecting to a worker of `service` as a client, which a client's
+    /// hello asks.
+    pub fn connect(service: &str) -> Self {
+        Self::other(Action::Connect, service, None)
     }
 
     fn other(action: Action, service: &str, function: Option<&str>) -> Self {
@@ -321,6 +335,23 @@ mod tests {
             &Request::call("org.x.other", "f.g", CallHint::Plain)
         ));
         assert!(!policy.allows("bob", &[], &Request::admit("org.x.svc")));
+    }
+
+    #[test]
+    fn admit_and_connect_cover_only_themselves() {
+        let workers = vec!["workers".to_owned()];
+        let users = vec!["users".to_owned()];
+        let policy = Policy::new(vec![
+            Rule::group("workers", Action::Admit, t("org.x.svc")),
+            Rule::group("users", Action::Connect, t("org.x.svc")),
+        ]);
+        let (admit, connect) = (Request::admit("org.x.svc"), Request::connect("org.x.svc"));
+        assert!(policy.allows("w", &workers, &admit));
+        assert!(!policy.allows("w", &workers, &connect));
+        assert!(policy.allows("u", &users, &connect));
+        assert!(!policy.allows("u", &users, &admit));
+        assert_eq!(connect.actions(), vec![Action::Connect]);
+        assert_eq!("connect".parse::<Action>().unwrap(), Action::Connect);
     }
 
     #[test]

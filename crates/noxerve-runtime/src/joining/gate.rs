@@ -59,16 +59,19 @@ impl Gate<'_> {
             },
             _ => Role::Client,
         };
-        // The hello's credential, checked as an admission credential, for
-        // the peer's service, or for a client this worker's, from the peer
-        // ID the link proved.
+        // The hello's credential, checked as an admission credential from
+        // the peer ID the link proved, for the one action its hello asks
+        // (docs/protocol.md, section 14.8). A hello that names a service is
+        // a worker's, also before it listens, and asks to be taken for a
+        // worker of it. One that names none is a client's, and asks to
+        // connect to this worker's service. Neither stands in for the other.
         let (admission, keyed) = match self.credentials {
             Some(c) if !hello.credential.is_empty() => {
-                let service = match &role {
-                    Role::Worker { service, .. } => service.as_str(),
-                    Role::Client => self.service,
-                };
-                let request = noxerve_credential::Request::admit(service).with_peer(peer.0);
+                let request = match &hello.service {
+                    Some(service) => noxerve_credential::Request::admit(service),
+                    None => noxerve_credential::Request::connect(self.service),
+                }
+                .with_peer(peer.0);
                 let checked = c.admission(&hello.credential, &request);
                 let keyed = (!checked.keys.is_empty()).then_some((checked.keys, checked.version));
                 (Some(checked.result), keyed)

@@ -17,8 +17,9 @@
 //!   the credential again, so that the function learns who called it, and
 //!   trusts its group for the rest.
 //! * **On links.** The credential of a peer's hello is checked as an
-//!   admission credential: for the action `admit`, the peer's service (or,
-//!   for a client, this worker's), and the peer ID the link proved. The
+//!   admission credential, for the peer ID the link proved and one action,
+//!   `admit` of the service a worker's hello names, or `connect` of this
+//!   worker's service for a client's hello, which names none. The
 //!   result goes to the program's admission decision
 //!   ([`Presented::admission`](crate::Presented::admission));
 //!   [`admit_credentials`](crate::WorkerBuilder::admit_credentials) admits

@@ -709,7 +709,8 @@ impl WorkerBuilder {
 
     /// The admission credential the worker presents to every peer
     /// (docs/protocol.md, section 14.8): bound to its peer ID, so that a
-    /// copy is refused from any other peer. A peer reads its claims before
+    /// copy is refused from any other peer, and checked for the action
+    /// `admit` of the worker's service. A peer reads its claims before
     /// it is admitted. A secret the group shares goes to
     /// [`admit_shared_secret`](Self::admit_shared_secret) instead: the
     /// worker does not start with bytes that are no credential here.
@@ -843,7 +844,11 @@ impl WorkerBuilder {
     }
 
     /// Admits the peers that present a valid admission credential, and no
-    /// others: see [`admit_by_credential`]. It needs
+    /// others: see [`admit_by_credential`]. A worker's hello is checked for
+    /// the action `admit` of its service and a client's for `connect` of
+    /// this worker's, so the policy grants joining and connecting apart,
+    /// with rules such as `group workers admit org.x.kv` and
+    /// `group users connect org.x.kv`. It needs
     /// [`credentials`](Self::credentials).
     pub fn admit_credentials(self) -> Self {
         let mut b = self.admit(admit_by_credential);

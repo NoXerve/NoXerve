@@ -32,11 +32,13 @@ pub struct Presented<'a> {
     /// The admission credential it presented; empty if none.
     pub credential: &'a [u8],
     /// The credential, checked as an admission credential against the
-    /// worker's [`Credentials`](crate::Credentials): for the action
-    /// `admit`, the service the peer runs (for a client, this worker's
-    /// service) and the peer ID the link proved (docs/protocol.md, section
-    /// 14.8). `None` when the worker has no credentials, or the peer
-    /// presented none. When a change of the trust set touches the
+    /// worker's [`Credentials`](crate::Credentials), for the peer ID the
+    /// link proved and one action, which the hello's service chooses
+    /// (docs/protocol.md, section 14.8). A hello that names a service, a
+    /// worker's, is checked for `admit` of that service, and one that names
+    /// none, a client's, for `connect` of this worker's service. Neither
+    /// action stands in for the other. `None` when the worker has no
+    /// credentials, or the peer presented none. When a change of the trust set touches the
     /// credential, or the policy changes, the worker checks it again and
     /// asks for the decision again, and refuses the link if the answer is
     /// now no (section 14.10).
@@ -87,10 +89,13 @@ pub enum Role {
 /// The admission decision a program gives a worker.
 pub(crate) type Admit = Arc<dyn Fn(&Presented<'_>) -> Decision + Send + Sync>;
 
-/// Admits a peer that presented a valid admission credential: one the
-/// trust set vouches for, bound to the peer's ID, for the action `admit`
-/// on the peer's service (a client's on this worker's), and that the
-/// deployment's policy allows. Refuses every other peer. It is the
+/// Admits a peer that presented a valid admission credential, one the
+/// trust set vouches for, bound to the peer's ID, for the action its hello
+/// asks, and that the deployment's policy allows. A worker's hello asks
+/// `admit` of the service it names, and a client's `connect` of this
+/// worker's service, so a credential that lets a client connect never lets
+/// its holder join the group (see [`Presented::admission`]). Refuses every
+/// other peer. It is the
 /// decision of [`WorkerBuilder::admit_credentials`](crate::WorkerBuilder::admit_credentials),
 /// and a part a program can combine with its own.
 pub fn admit_by_credential(peer: &Presented<'_>) -> Decision {
