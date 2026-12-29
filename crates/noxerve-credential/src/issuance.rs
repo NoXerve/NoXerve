@@ -168,8 +168,11 @@ impl UnsignedCredential {
         if token.len() > MAX_CREDENTIAL_SIZE {
             return Err(malformed("too large"));
         }
-        let proto =
-            schema::Biscuit::decode(token.as_slice()).map_err(|_| malformed("not a token"))?;
+        // The token as the token library writes it, and no other encoding
+        // of it, so that the file's bytes are the ones the issuer's key
+        // holders are asked to sign for.
+        let proto = crate::blocks::canonical(&token)
+            .ok_or_else(|| malformed("not a token in the token library's encoding"))?;
         if !proto.blocks.is_empty() {
             return Err(malformed("an unsigned credential has one block"));
         }
@@ -334,6 +337,92 @@ mod tests {
         assert!(unsigned.complete(&[1; 64]).is_err());
         let other = IssuerKey::from_seed(&[2; 32]);
         assert!(unsigned.complete(&other.sign(unsigned.message())).is_err());
+    }
+
+    fn varint(mut value: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        while value >= 0x80 {
+            out.push((value as u8) | 0x80);
+            value >>= 7;
+        }
+        out.push(value as u8);
+        out
+    }
+
+    fn field(number: u64, bytes: &[u8]) -> Vec<u8> {
+        [
+            varint((number << 3) | 2),
+            varint(bytes.len() as u64),
+            bytes.to_vec(),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn an_unsigned_credential_is_read_in_the_library_s_encoding_only() {
+        let issuer = IssuerKey::from_seed(&[1; 32]);
+        let claims = Claims::new("alice", 3);
+        let unsigned =
+            Credential::prepare_with_next_key(&issuer.public_key(), &claims, &[9; 32]).unwrap();
+        let file = |token: &[u8]| [UNSIGNED_MAGIC.as_slice(), &issuer.public_key(), token].concat();
+        let token = unsigned.token.clone();
+        assert!(UnsignedCredential::from_bytes(&file(&token)).is_ok());
+        // The token written field by field, with the next key's algorithm
+        // or without it, which a reader of the schema takes as Ed25519.
+        let proto = schema::Biscuit::decode(token.as_slice()).unwrap();
+        let signed = &proto.authority;
+        let Some(schema::proof::Content::NextSecret(secret)) = &proto.proof.content else {
+            panic!("an unsigned credential holds its next secret")
+        };
+        let written = |next_key: Vec<u8>| {
+            let version = signed
+                .version
+                .map(|v| [varint(5 << 3), varint(u64::from(v))].concat())
+                .unwrap_or_default();
+            let authority = [
+                field(1, &signed.block),
+                field(2, &next_key),
+                field(3, &signed.signature),
+                version,
+            ]
+            .concat();
+            [
+                [
+                    varint(1 << 3),
+                    varint(u64::from(key_id(&issuer.public_key()))),
+                ]
+                .concat(),
+                field(2, &authority),
+                field(4, &field(1, secret)),
+            ]
+            .concat()
+        };
+        let key = &signed.next_key.key;
+        let with_algorithm = written([varint(1 << 3), varint(0), field(2, key)].concat());
+        assert_eq!(with_algorithm, token);
+        let without_algorithm = written(field(2, key));
+        // A field twice, here the root key id, which a reader keeps the
+        // last of, and a field the schema lacks, which a reader skips.
+        let root_twice = [
+            token.as_slice(),
+            &varint(1 << 3),
+            &varint(u64::from(key_id(&issuer.public_key()))),
+        ]
+        .concat();
+        let unknown = [token.as_slice(), &varint(9 << 3), &varint(1)].concat();
+        // Each decodes as the same token, but none is the encoding the
+        // token library writes, which alone the file holds.
+        for other in [without_algorithm, root_twice, unknown] {
+            assert_eq!(
+                schema::Biscuit::decode(other.as_slice()).unwrap(),
+                proto,
+                "{other:?}"
+            );
+            assert!(
+                UnsignedCredential::from_bytes(&file(&other)).is_err(),
+                "{other:?}"
+            );
+        }
     }
 
     #[test]

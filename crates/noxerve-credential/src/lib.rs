@@ -44,7 +44,9 @@
 //! it, which the checker reads from what the issuer signed, so a scope that
 //! names another subject revokes nothing of this one. An id may leave the
 //! trust set once the set refuses, by its epoch or a floor, every
-//! credential its scope covers ([`TrustSet::refuses_all`]). The checker
+//! credential its scope covers ([`TrustSet::refuses_all`]), and its scope
+//! may change only to one that covers every credential holding the id that
+//! the scope held covered ([`TrustSet::lifted_by`]). The checker
 //! refuses a credential by the same comparisons of the trust set's epoch
 //! and floor with the scope it reads from it. Since neither ever goes
 //! down, what was revoked stays refused.

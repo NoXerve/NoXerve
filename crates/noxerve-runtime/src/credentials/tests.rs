@@ -524,6 +524,45 @@ fn a_revocation_replaces_a_scope_that_misnames_its_credential() {
 }
 
 #[test]
+fn a_revocation_and_a_trust_set_widen_a_scope_by_one_rule() {
+    let claims = Claims::new("alice", 9).groups(["ops"]).subject_epoch(2);
+    let alice = Credential::issue(&issuer(), &claims).unwrap();
+    let narrower = Revoked {
+        subject_epoch: 1,
+        epoch: 8,
+        ..scope(&alice)
+    };
+    let holding = |scope: Revoked| {
+        let creds = credentials();
+        let mut trust = creds.trust();
+        trust.revoked.insert(alice.id(), scope);
+        creds.set_trust(trust).unwrap();
+        creds
+    };
+    // Revoking the verified credential widens the narrower scope to its
+    // own, and a trust set with the same result is taken too.
+    let revoked = holding(narrower.clone());
+    revoked.revoke(&verify(&alice));
+    let offered = holding(narrower.clone());
+    assert_eq!(offered.set_trust(revoked.trust()), Ok(()));
+    assert_eq!(offered.trust(), revoked.trust());
+    assert_eq!(
+        offered.trust().revoked.get(&alice.id()),
+        Some(&scope(&alice))
+    );
+    // Narrowing it again would leave some credentials of the id that the
+    // wider scope refused, so the trust set is refused.
+    let mut narrowed = offered.trust();
+    narrowed.revoked.insert(alice.id(), narrower);
+    assert_eq!(
+        offered.set_trust(narrowed),
+        Err(RefusedTrust::Unrevokes {
+            revoked: Lifted::Id(alice.id()),
+        })
+    );
+}
+
+#[test]
 fn a_revoked_issuer_key_never_leaves() {
     let creds = credentials();
     let access = access();

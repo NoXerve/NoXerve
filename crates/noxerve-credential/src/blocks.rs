@@ -94,11 +94,25 @@ pub(crate) fn strings_of(block: &[u8]) -> Option<Vec<String>> {
     Some(schema::Block::decode(block).ok()?.symbols)
 }
 
-/// Whether block `index` of the serialized token `token` has a trust scope,
-/// on the block or on one of its rules or checks, or `None` if the token
-/// has no such block or its encoding cannot be read.
+/// The token that `bytes` encode, if they are the one encoding that the
+/// token library writes of it, with each field once, in the schema's
+/// order, the required ones among them, and none the schema lacks. Bytes
+/// that this crate made, or that an issuer's key holders sign for, are
+/// read so, so that no other encoding of the same token passes for it.
+/// The checker reads a credential as Biscuit does, whichever encoder
+/// wrote it.
+pub(crate) fn canonical(bytes: &[u8]) -> Option<schema::Biscuit> {
+    let token = schema::Biscuit::decode(bytes).ok()?;
+    (token.encode_to_vec() == bytes).then_some(token)
+}
+
+/// Whether block `index` of the serialized token `token`, as the token
+/// library writes it, has a trust scope, on the block or on one of its
+/// rules or checks, or `None` if the token has no such block or is not in
+/// that encoding. A credential writes its token so, so only bytes that are
+/// not a credential's have no answer.
 pub(crate) fn has_trust_scopes(token: &[u8], index: usize) -> Option<bool> {
-    let proto = schema::Biscuit::decode(token).ok()?;
+    let proto = canonical(token)?;
     let signed = match index {
         0 => &proto.authority,
         i => proto.blocks.get(i - 1)?,
@@ -189,20 +203,28 @@ fn comparison<'a, const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Claims, Credential, IssuerKey, Restrictions};
 
     #[test]
-    fn unreadable_encodings_have_no_answer() {
-        for token in [&[0xff; 8][..], &[0x12, 0x05, 0x0a]] {
-            assert_eq!(has_trust_scopes(token, 0), None, "{token:?}");
-            assert!(read(token).is_none(), "{token:?}");
-        }
-        // A scope that is a varint, where the schema has a message, is not
-        // read.
-        let token = [0x12, 0x04, 0x0a, 0x02, 0x38, 0x01];
-        assert_eq!(has_trust_scopes(&token, 0), None);
-        // A block the token does not have has no answer either.
-        let token = [0x12, 0x02, 0x0a, 0x00];
+    fn only_the_library_s_encoding_has_an_answer() {
+        let issuer = IssuerKey::from_seed(&[1; 32]);
+        let issued = Credential::issue(&issuer, &Claims::new("alice", 3)).unwrap();
+        let token = issued
+            .attenuate(&Restrictions::none().read_only())
+            .unwrap()
+            .to_bytes();
         assert_eq!(has_trust_scopes(&token, 0), Some(false));
-        assert_eq!(has_trust_scopes(&token, 1), None);
+        assert_eq!(has_trust_scopes(&token, 1), Some(false));
+        assert_eq!(has_trust_scopes(&token, 2), None);
+        assert!(canonical(&token).is_some());
+        // No bytes, which decode as a token of empty fields, a field the
+        // schema lacks, and bytes that do not decode have no answer.
+        let unknown = [token.as_slice(), &[0x48, 0x01]].concat();
+        for bytes in [&b""[..], &unknown, &[0xff; 8], &[0x12, 0x05, 0x0a]] {
+            assert_eq!(has_trust_scopes(bytes, 0), None, "{bytes:?}");
+        }
+        for bytes in [&[0xff; 8][..], &[0x12, 0x05, 0x0a]] {
+            assert!(read(bytes).is_none(), "{bytes:?}");
+        }
     }
 }

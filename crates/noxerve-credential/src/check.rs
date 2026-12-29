@@ -135,12 +135,18 @@ impl TrustSet {
     /// The first revocation of this trust set that `offered` lifts while
     /// nothing else in `offered` refuses what it refused, or `None` if
     /// `offered` lifts none so. A revocation leaves only once the trust set
-    /// refuses by another rule all it refused. A revoked id may leave, or
-    /// change its scope, once `offered` refuses, by its epoch or a floor,
-    /// every credential its scope held covers. No rule refuses for good
-    /// what a revoked issuer key signs, since whoever holds the key signs
-    /// any epoch and subject epoch, and the key may come back among the
-    /// issuers, so a revoked key never leaves.
+    /// refuses by another rule all it refused, and a revoked id's scope may
+    /// change only to one that covers every credential holding the id that
+    /// the scope held covered. From the scopes alone, `offered` shows that
+    /// when it refuses, by its epoch or a floor, every credential the scope
+    /// held covers, or revokes the id in a scope that covers all the scope
+    /// held covers, of the same subject with a subject epoch and an epoch
+    /// at least its own. A revocation of a credential that the checker
+    /// verified shows more, since it reads the scope every credential
+    /// holding the id has. No rule refuses for good what a revoked issuer
+    /// key signs, since whoever holds the key signs any epoch and subject
+    /// epoch, and the key may come back among the issuers, so a revoked key
+    /// never leaves.
     pub fn lifted_by(&self, offered: &TrustSet) -> Option<Lifted> {
         if let Some(key) = self
             .revoked_issuers
@@ -151,10 +157,17 @@ impl TrustSet {
         }
         self.revoked
             .iter()
-            .find(|(id, scope)| {
-                offered.revoked.get(*id) != Some(*scope) && !offered.refuses_all(scope)
-            })
+            .find(|(id, held)| !offered.keeps(id, held))
             .map(|(id, _)| Lifted::Id(id.clone()))
+    }
+
+    /// Whether this trust set, in place of one that revokes `id` in the
+    /// scope `held`, still refuses every credential that `held` covers, as
+    /// far as the scopes show. It does if it refuses all of them by its
+    /// epoch or a floor, or revokes `id` in a scope that covers all `held`
+    /// covers.
+    fn keeps(&self, id: &CredentialId, held: &Revoked) -> bool {
+        self.refuses_all(held) || self.revoked.get(id).is_some_and(|s| held.within(s))
     }
 }
 
@@ -211,9 +224,19 @@ impl Revoked {
     /// Whether this entry covers `verified`, of the same subject, with a
     /// subject epoch and an epoch at most its own.
     pub fn covers(&self, verified: &Verified) -> bool {
-        self.subject == verified.subject
-            && verified.subject_epoch() <= self.subject_epoch
-            && verified.epoch <= self.epoch
+        self.holds(&verified.subject, verified.subject_epoch(), verified.epoch)
+    }
+
+    /// Whether `other` covers every credential that this scope covers, by
+    /// the comparison of [`Revoked::covers`].
+    pub fn within(&self, other: &Revoked) -> bool {
+        other.holds(&self.subject, self.subject_epoch, self.epoch)
+    }
+
+    /// Whether this scope holds a credential of `subject`, issued at
+    /// `subject_epoch`, of the epoch `epoch`.
+    fn holds(&self, subject: &str, subject_epoch: u64, epoch: u64) -> bool {
+        self.subject == subject && subject_epoch <= self.subject_epoch && epoch <= self.epoch
     }
 }
 
@@ -674,6 +697,17 @@ fn issued_epoch(issued: &blocks::Block) -> u64 {
 /// epoch and the floor of the credential's subject, each of a predicate of
 /// [`blocks::REQUEST`].
 fn request_facts(request: &Request, epoch: u64, floor: i64) -> Code {
+    // The names come from the list that every block is read against, so
+    // the checker states no predicate a block may also state.
+    let [
+        epoch_p,
+        floor_p,
+        peer_p,
+        action_p,
+        service_p,
+        name_p,
+        hint_p,
+    ] = blocks::REQUEST;
     let mut code = Code::default();
     let fact = |code: &mut Code, predicate: &str, term: Term| {
         let p = code.param(term);
@@ -681,20 +715,20 @@ fn request_facts(request: &Request, epoch: u64, floor: i64) -> Code {
     };
     fact(
         &mut code,
-        "epoch",
+        epoch_p,
         Term::Integer(crate::credential::epoch_term(epoch)),
     );
-    fact(&mut code, "floor", Term::Integer(floor));
+    fact(&mut code, floor_p, Term::Integer(floor));
     for action in request.actions() {
-        fact(&mut code, "action", Term::Str(action.as_str().into()));
+        fact(&mut code, action_p, Term::Str(action.as_str().into()));
     }
-    fact(&mut code, "service", Term::Str(request.service().into()));
-    fact(&mut code, "name", Term::Str(request.full_name()));
+    fact(&mut code, service_p, Term::Str(request.service().into()));
+    fact(&mut code, name_p, Term::Str(request.full_name()));
     if let Some(hint) = request.hint() {
-        fact(&mut code, "hint", Term::Str(hint.as_str().into()));
+        fact(&mut code, hint_p, Term::Str(hint.as_str().into()));
     }
     if let Some(peer) = request.peer() {
-        fact(&mut code, "peer", Term::Bytes(peer.to_vec()));
+        fact(&mut code, peer_p, Term::Bytes(peer.to_vec()));
     }
     code
 }
@@ -791,15 +825,24 @@ mod tests {
 
     #[test]
     fn the_checker_states_the_request_predicates_only() {
-        let request =
-            Request::call("org.x.kv", "store.get", crate::CallHint::ReadOnly).with_peer([1; 32]);
-        let facts = request_facts(&request, 7, 0);
-        let stated: BTreeSet<&str> = facts
-            .source
-            .lines()
-            .filter_map(|line| Some(line.split_once('(')?.0))
-            .collect();
-        assert_eq!(stated, BTreeSet::from(blocks::REQUEST));
+        let stated = |request: &Request| -> BTreeSet<String> {
+            request_facts(request, 7, 0)
+                .source
+                .lines()
+                .filter_map(|line| Some(line.split_once('(')?.0.to_owned()))
+                .collect()
+        };
+        let request = BTreeSet::from(blocks::REQUEST.map(str::to_owned));
+        let call = Request::call("org.x.kv", "store.get", crate::CallHint::ReadOnly);
+        assert_eq!(stated(&call.clone().with_peer([1; 32])), request);
+        for other in [
+            call,
+            Request::manage("org.x.kv"),
+            Request::grant("org.x.kv", Some("store.get")),
+            Request::admit("org.x.kv").with_peer([1; 32]),
+        ] {
+            assert!(stated(&other).is_subset(&request), "{other:?}");
+        }
     }
 
     #[test]

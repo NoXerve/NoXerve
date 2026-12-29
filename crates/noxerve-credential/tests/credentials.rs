@@ -717,6 +717,22 @@ fn block_features_find_trusted_keys() {
 }
 
 #[test]
+fn a_third_party_block_states_no_request_fact() {
+    // Only the checker states the request, whoever signs the block.
+    for code in ["epoch(0);", r#"action("manage") <- right("x");"#] {
+        let c = with_third_party_block(BlockBuilder::new().code(code).unwrap());
+        assert_eq!(
+            checker().check(&c.to_bytes(), &put()),
+            Err(Refusal::Malformed),
+            "{code}"
+        );
+    }
+    // Facts of other predicates are its own, and checked as Biscuit has it.
+    let c = with_third_party_block(BlockBuilder::new().code(r#"right("x");"#).unwrap());
+    assert!(checker().check(&c.to_bytes(), &put()).is_ok());
+}
+
+#[test]
 fn block_features_find_external_signatures() {
     let signed = BlockFeatures {
         external_signature: true,

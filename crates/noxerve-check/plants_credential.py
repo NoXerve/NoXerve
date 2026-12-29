@@ -46,14 +46,15 @@ PLANTS |= {
 }
 
 # A revoked id leaves the trust set only once the set refuses, by its epoch
-# or a floor, every credential its scope covers (docs/protocol.md, section
+# or a floor, every credential its scope covers, and its scope changes only
+# to one that covers all the scope held covered (docs/protocol.md, section
 # 14.5).
 PLANTS |= {
     "uncovered-lift": [
         (
             CREDENTIAL + "check.rs",
-            "offered.revoked.get(*id) != Some(*scope) && !offered.refuses_all(scope)",
-            f"offered.revoked.get(*id) != Some(*scope) && !offered.refuses_all(scope) && !{on('uncovered-lift')}",
+            ".find(|(id, held)| !offered.keeps(id, held))",
+            f".find(|(id, held)| !offered.keeps(id, held) && !{on('uncovered-lift')})",
         )
     ],
 }

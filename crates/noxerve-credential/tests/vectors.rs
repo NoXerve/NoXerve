@@ -252,6 +252,38 @@ fn make_all() -> Vec<Made> {
             .to_vec()
             .unwrap(),
     );
+    let block = BlockBuilder::new()
+        .code(r#"action("read") <- action("call");"#)
+        .unwrap();
+    crafted(
+        &mut out,
+        "alice-appended-rule",
+        "alice, with an attenuation block that holds the rule action(\"read\") <- action(\"call\")",
+        alice
+            .append_with_key(&next(27), block)
+            .unwrap()
+            .to_vec()
+            .unwrap(),
+    );
+    // A third-party block, signed by the key whose secret is next key 28.
+    let block = BlockBuilder::new().code("epoch(0);").unwrap();
+    let third_party = alice
+        .third_party_request()
+        .unwrap()
+        .create_block(&next(28), block)
+        .unwrap()
+        .serialize()
+        .unwrap();
+    crafted(
+        &mut out,
+        "alice-third-party-epoch",
+        "alice, with a third-party block that states epoch(0), signed by the key of next key 28",
+        alice
+            .append_third_party_with_key(&third_party, next(29))
+            .unwrap()
+            .to_vec()
+            .unwrap(),
+    );
     let carol = UnverifiedBiscuit::from(find(&out, "carol").to_bytes()).unwrap();
     let block = BlockBuilder::new().code("subject_epoch(99);").unwrap();
     crafted(
@@ -840,6 +872,24 @@ fn generate_vectors() {
         (
             "an attenuation block that states an epoch fact",
             "alice-appended-epoch",
+            a(),
+            vec![],
+            vec![],
+            put.clone(),
+            EPOCH + 2,
+        ),
+        (
+            "an attenuation block with a rule that makes a request fact",
+            "alice-appended-rule",
+            a(),
+            vec![],
+            vec![],
+            put.clone(),
+            EPOCH,
+        ),
+        (
+            "a third-party block that states an epoch fact",
+            "alice-third-party-epoch",
             a(),
             vec![],
             vec![],

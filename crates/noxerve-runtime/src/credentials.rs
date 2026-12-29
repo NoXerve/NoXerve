@@ -234,12 +234,15 @@ impl Credentials {
     }
 
     /// Revokes `verified`, and every credential derived from it, in the
-    /// scope the checker reads from it, as a trust set that differs from
-    /// the one held by that entry only would. Every credential whose chain
-    /// holds its id was derived from the credential the id names, so it has
-    /// that scope, and the entry refuses each of them. So the entry
-    /// refuses all that its id held in any other scope refused, and
-    /// replaces it.
+    /// scope the checker reads from it. A revoked id's scope changes by
+    /// one rule, here as in [`Credentials::set_trust`], only to one that
+    /// covers every credential holding the id that the scope held covered
+    /// ([`TrustSet::lifted_by`]). A whole trust set shows that from its
+    /// scopes alone, for a scope of the same subject at least as wide. The
+    /// verified credential shows it for any scope the id held, since every
+    /// credential whose chain holds the id was derived from the credential
+    /// the id names, so has the scope read from it, which therefore covers
+    /// all of them.
     pub fn revoke(&self, verified: &Verified) {
         let _one_at_a_time = self.writer.lock().expect("credentials writer lock");
         let mut state = self.write();

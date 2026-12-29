@@ -426,9 +426,27 @@ pub(super) fn lifts() -> Json {
             lifted(),
         ),
         (
-            "a wider scope, which nothing refuses",
+            "a wider scope of its subject",
             held(),
             revoking(at(7), scope("carol", 4, 8)),
+            None,
+        ),
+        (
+            "a scope of its subject with a lower subject epoch",
+            held(),
+            revoking(at(7), scope("carol", 2, 8)),
+            lifted(),
+        ),
+        (
+            "a scope of its subject with a lower epoch",
+            held(),
+            revoking(at(7), scope("carol", 4, 6)),
+            lifted(),
+        ),
+        (
+            "a wider scope of another subject",
+            held(),
+            revoking(at(7), scope("alice", 4, 8)),
             lifted(),
         ),
         (
