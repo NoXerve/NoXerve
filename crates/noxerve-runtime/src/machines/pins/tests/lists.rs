@@ -81,6 +81,7 @@ fn a_fetch_after_the_answerer_s_view_grew_takes_the_view_answered_by() {
             asker: 1,
             view,
             fresh,
+            whole: true,
         },
         &mut out,
     );

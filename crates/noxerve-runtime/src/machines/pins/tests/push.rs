@@ -113,3 +113,58 @@ fn a_catch_up_lets_go_of_a_worker_that_left_and_waits_for_one_that_is_down() {
     assert_eq!(out, [Output::Learned(BTreeMap::new())]);
     assert!(m.awaited().is_empty());
 }
+
+/// What this worker posted to `asker`: its whole answer, or a part.
+fn posted(asker: WorkerId, whole: bool) -> Input {
+    let view = Pins::new(2, 7)
+        .digests(asker, loss_tree_of([]).digest())
+        .view;
+    let fresh = false;
+    Input::Answered {
+        asker,
+        view,
+        fresh,
+        whole,
+    }
+}
+
+/// A question is owed from its arrival until its whole answer is posted:
+/// while it is read, and once a push of it went, until that is posted, as
+/// a leave says goodbye only once it owes none.
+#[test]
+fn a_question_is_owed_until_its_whole_answer_is_posted() {
+    let mut m = Pins::new(2, 7);
+    let mut out = Vec::new();
+    m.step(Input::Asked(3), &mut out);
+    assert_eq!(m.owed().reading, [3], "while it is read");
+    m.step(posted(3, false), &mut out);
+    m.step(incomplete(3, 7, false), &mut out);
+    assert_eq!((m.owed().reading, m.owed().waits), (vec![], vec![3]));
+    let mut out = Vec::new();
+    m.step(Input::Complete, &mut out);
+    m.step(Input::View(vec![2, 3]), &mut out);
+    assert_eq!(pushes(&out), vec![3]);
+    assert_eq!(m.owed().reading, [3], "once the push went");
+    m.step(Input::Asked(3), &mut out);
+    m.step(posted(3, true), &mut out);
+    assert!(m.owed().reading.is_empty() && m.owed().waits.is_empty());
+}
+
+/// An answer in parts is owed until its last part is posted: the asker's
+/// question for the next part follows each part before it. A link that
+/// closes for good ends what is owed.
+#[test]
+fn an_answer_in_parts_is_owed_until_its_last_part() {
+    let mut m = Pins::new(2, 7);
+    let mut out = Vec::new();
+    m.step(Input::Asked(3), &mut out);
+    m.step(posted(3, false), &mut out);
+    assert_eq!(m.owed().reading, [3], "between parts");
+    m.step(Input::Asked(3), &mut out);
+    m.step(posted(3, true), &mut out);
+    assert!(m.owed().reading.is_empty());
+    m.step(Input::Asked(4), &mut out);
+    m.step(posted(4, false), &mut out);
+    m.step(Input::Gone(4), &mut out);
+    assert!(m.owed().reading.is_empty(), "its last link closed");
+}

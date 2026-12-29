@@ -132,6 +132,7 @@ mod listed;
 mod lists;
 mod named;
 mod reads;
+pub(crate) use reads::Owed;
 mod unsent;
 
 /// One input to the `pins` state machine.
@@ -158,6 +159,10 @@ pub(crate) enum Input {
         /// place, and not a push. The views of the answers before it are
         /// no longer kept then.
         fresh: bool,
+        /// Whether it is the whole answer: complete, and its last part, or
+        /// one that says this worker cannot answer. It ends what this
+        /// worker owes the asker, and a push it kept for it.
+        whole: bool,
     },
     /// The last link to this worker closed.
     Gone(WorkerId),
@@ -428,6 +433,10 @@ pub(crate) struct Pins {
     /// ([`Input::Incomplete`]), with the start that asked, and whether that
     /// waits for its catch-up.
     pushes: BTreeMap<WorkerId, (Incarnation, bool)>,
+    /// The askers whose question came ([`Input::Asked`]) and whose whole
+    /// answer this worker has not posted yet ([`Input::Answered`]), until
+    /// their last link closes: what a leave owes before its goodbye.
+    owing: BTreeSet<WorkerId>,
     /// The views with the asker by which this worker's answer to each
     /// asker picked its pins, each part and push of it, kept so that the
     /// asker can fetch them after the view changed: for each asker with a
@@ -470,6 +479,7 @@ impl Pins {
             listing,
             unsent: BTreeSet::new(),
             pushes: BTreeMap::new(),
+            owing: BTreeSet::new(),
             answered_by: BTreeMap::new(),
         }
     }
@@ -777,12 +787,22 @@ impl Machine for Pins {
                 }
             }
             Input::Asked(worker) => {
+                self.owing.insert(worker);
                 if !self.view.contains(&worker) {
                     self.newcomers.insert(worker);
                 }
                 self.step(Input::Seen(vec![worker]), out);
             }
-            Input::Answered { asker, view, fresh } => {
+            Input::Answered {
+                asker,
+                view,
+                fresh,
+                whole,
+            } => {
+                if whole {
+                    self.owing.remove(&asker);
+                    self.pushes.remove(&asker);
+                }
                 let now = self.view_with(asker);
                 let kept = self.answered_by.entry(asker).or_default();
                 if fresh {
@@ -797,6 +817,7 @@ impl Machine for Pins {
                 self.newcomers.remove(&worker);
                 self.drop_answer(worker);
                 self.pushes.remove(&worker);
+                self.owing.remove(&worker);
                 self.lists_gone(worker);
                 if self.declares
                     && let Some(c) = self.catch_up.as_mut().filter(|c| !c.learned)

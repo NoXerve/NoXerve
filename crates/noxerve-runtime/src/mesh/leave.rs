@@ -157,10 +157,10 @@ impl Mesh {
         }
         // A catch-up that waits for this worker lets it go on its goodbye,
         // so the goodbye says that it answered every catch-up question it
-        // held. It answers each it can as its first view completes; one it
-        // cannot, as it lost its state and has not caught up, ends the
-        // leave unfinished and with no goodbye, as a crash ends a start:
-        // the askers wait for it, as for one that is down.
+        // held, whole or saying it cannot. One it owes as it lost its state
+        // and has not caught up ends the leave unfinished and with no
+        // goodbye, as a crash ends a start, and the askers wait for it, as
+        // for one that is down.
         let owed = self.owed_answers().await;
         if !owed.is_empty() {
             handover = Handover::Incomplete;

@@ -80,10 +80,6 @@ import plants_starts
 from plants_links import PLANTS as LINK_PLANTS
 from plants_replication import PLANTS as REPLICATION_PLANTS
 
-def on_runtime(name):
-    return f'noxerve_replication::planted("{name}")'
-
-
 # By name: the file, the text there, and the text that plants the bug.
 PLANTS = dict(REPLICATION_PLANTS) | LINK_PLANTS
 
@@ -768,7 +764,7 @@ TESTS = {
     "ballot-without-operation": "epoch::tests::operations_of_one_worker_never_share_a_ballot",
     "largest-epoch-for-value": "epoch::tests::a_passed_round_does_not_swap",
     "waits-for-gone-voters": "hold::tests::votes::an_attempt_ends_once_too_few_voters_are_left",
-    "resolves-nothing": "sim::growths::losses::losing_one_state_at_a_time_breaks_no_promise",
+    "resolves-nothing": "sim::growths::losses::seed_20808010_restores_every_start_within_the_bound",
     "keeps-claims-after-giving-up": "hold::tests::a_member_handed_the_hold_owes_none_a_claim_it_heard_before_it_gave_up",
     "releases-once-past-its-quorum": "hold::tests::again::a_release_lost_after_its_quorum_goes_again_when_the_voter_is_back",
     "tells-every-new-rank": "hold::told::tests::a_member_that_took_a_rank_before_it_needs_no_new_one",

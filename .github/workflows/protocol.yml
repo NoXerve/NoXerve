@@ -537,16 +537,8 @@ jobs:
               exit 3
             }
           done
-          python3 crates/noxerve-check/plants.py --tests > tests.txt
+          # Each bug's test runs once, through found.sh, as its check.
           blind=
-          # A law of the runtime's simulation of growths runs on one seed.
-          while read -r bug package test; do
-            echo "== $bug: $package $test"
-            seeds=()
-            [[ $test != sim::growths::* ]] || seeds=(NOXERVE_SIM_FIRST=20808010 NOXERVE_SIM_SEEDS=1)
-            env NOXERVE_PLANTED=$bug "${seeds[@]}" cargo test --release --locked -p "$package" --lib \
-              "$test" -- --exact < /dev/null && blind="$blind $test($bug)"
-          done < tests.txt
           python3 crates/noxerve-check/plants.py --checks > checks.txt
           found=0
           crates/noxerve-check/found.sh checks.txt || found=$?

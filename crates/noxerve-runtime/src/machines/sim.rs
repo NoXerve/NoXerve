@@ -665,10 +665,14 @@ impl Bus {
                 }
                 // Its asker may fetch that view after this worker's changed.
                 let (asker, view, fresh) = (from, knows.view, !pushed && after.is_none());
-                self.input(
-                    to,
-                    Input::Pins(pins::Input::Answered { asker, view, fresh }),
-                );
+                let whole = complete;
+                let answered = pins::Input::Answered {
+                    asker,
+                    view,
+                    fresh,
+                    whole,
+                };
+                self.input(to, Input::Pins(answered));
                 let delay = 1 + self.rng.below(30);
                 self.at(
                     delay,

@@ -31,12 +31,13 @@ use noxerve_placement::{View, WorkerId};
 
 use crate::worker::Event;
 
-/// The core so far: the composite of the state machines built, wired as
-/// the driver drives them. A tick of the pacer reaches every machine, in
-/// one order: `links`, then `view`, then `leave`, then the `blobs` machine
-/// of each declared object, whose rounds end once the worker leaves, then
-/// `pins`; the attempts of `effects` count no ticks, since each input they
-/// take carries the tick it came at. The `view` machine runs once the
+/// The core so far, the composite of the state machines built, wired as
+/// the driver drives them. A tick of the pacer reaches `view`, then the
+/// `blobs` machine of each declared object, whose rounds end once the
+/// worker leaves. The other machines take no tick. `links`, `leave` and
+/// `pins` act on the inputs that events give them, and the attempts of
+/// `effects` count no ticks, since each input they take carries the tick
+/// it came at. The `view` machine runs once the
 /// worker starts; an input for it before then is dropped, and so is one for
 /// `pins`. The view changes and the first view's completion that `view`
 /// gives reach the other machines in the same step, after `view`'s own
@@ -63,6 +64,10 @@ pub(crate) struct Core {
     /// those newly suspected.
     #[cfg(test)]
     every_round: bool,
+    /// For a test, the first view's completion does not reach `pins`, as
+    /// when a member buried before the join holds it back for ever.
+    #[cfg(test)]
+    pub(crate) holds_first_view: bool,
 }
 
 /// One input to the core.
@@ -126,6 +131,8 @@ impl Core {
             suspected: BTreeSet::new(),
             #[cfg(test)]
             every_round: false,
+            #[cfg(test)]
+            holds_first_view: false,
         }
     }
 
@@ -187,6 +194,8 @@ impl Core {
             .iter()
             .filter_map(|o| match o {
                 view::Output::ViewChanged(v) => Some(pins::Input::View(v.members().to_vec())),
+                #[cfg(test)]
+                view::Output::Complete(_) if self.holds_first_view => None,
                 view::Output::Complete(_) => Some(pins::Input::Complete),
                 view::Output::Member(noxerve_membership::Event::Left(id, _)) => {
                     Some(pins::Input::Left(*id))

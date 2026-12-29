@@ -5,6 +5,20 @@
 use std::collections::BTreeSet;
 
 use super::{NamedSet, Pins};
+
+/// What a worker owes askers ([`Pins::owed`]).
+#[derive(Debug, Default)]
+pub(crate) struct Owed {
+    /// Those whose answer is under way: read, or in parts, and not posted
+    /// whole yet.
+    pub(crate) reading: Vec<WorkerId>,
+    /// Those whose answer was not complete, and waits for its first view to
+    /// complete or a newcomer to enter its view.
+    pub(crate) waits: Vec<WorkerId>,
+    /// Those it answered that it lost its state, which wait for its
+    /// catch-up.
+    pub(crate) lost: Vec<WorkerId>,
+}
 use noxerve_placement::WorkerId;
 
 impl Pins {
@@ -60,19 +74,25 @@ impl Pins {
         self.unheard.iter().copied().collect()
     }
 
-    /// The askers this worker still owes a complete answer, first those it
-    /// answers in full once its first view is complete and no newcomer is
-    /// awaited, then those it answered that it lost its state, which wait
-    /// for its catch-up. A leave that ends while it owes one is not
-    /// complete.
-    pub(crate) fn owed(&self) -> (Vec<WorkerId>, Vec<WorkerId>) {
-        let of = |lost: bool| -> Vec<WorkerId> {
+    /// The askers this worker still owes a whole answer: a question came
+    /// from each, and its whole answer is not posted, nor its last link
+    /// closed. A leave says goodbye only once it owes none.
+    pub(crate) fn owed(&self) -> Owed {
+        let pushed = |lost: bool| -> Vec<WorkerId> {
             (self.pushes.iter())
                 .filter(|(_, (_, l))| *l == lost)
                 .map(|(&w, _)| w)
                 .collect()
         };
-        (of(false), of(true))
+        let reading = (self.owing.iter())
+            .filter(|w| !self.pushes.contains_key(w))
+            .copied()
+            .collect();
+        Owed {
+            reading,
+            waits: pushed(false),
+            lost: pushed(true),
+        }
     }
 
     /// The workers whose answers a worker that catches up still waits for,

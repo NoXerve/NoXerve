@@ -525,9 +525,21 @@ impl World {
         };
         // Its asker may fetch that view after this worker's changed, as the
         // runtime keeps it.
-        if let Input::Listed { knows, after, .. } = &answer {
-            let (asker, view, fresh) = (from, knows.view, after.is_none());
-            self.input(to, Input::Answered { asker, view, fresh }, rank, rules);
+        if let Input::Listed {
+            knows,
+            after,
+            complete,
+            ..
+        } = &answer
+        {
+            let (asker, view, fresh, whole) = (from, knows.view, after.is_none(), *complete);
+            let answered = Input::Answered {
+                asker,
+                view,
+                fresh,
+                whole,
+            };
+            self.input(to, answered, rank, rules);
         }
         self.input(from, answer, rank, rules);
     }

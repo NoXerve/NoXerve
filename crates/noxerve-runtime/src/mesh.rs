@@ -998,31 +998,45 @@ impl Mesh {
         self.step_core_then(machines::Input::Pins(input), || {});
     }
 
-    /// The askers whose catch-up this worker still owes a complete
-    /// answer, once it completed each it can. It waits while it owes one
-    /// that its first view's completion or a newcomer's entry completes.
-    /// Membership's events end that wait, as a worker in its group sees
-    /// each worker its join answer named enter its view or leave it, by a
-    /// verdict also when it is cut off, and its view then stays the same
-    /// for a round; a newcomer enters the view, or its links close. A
-    /// worker whose join has not finished, or whose start a later one
+    /// The askers whose catch-up this worker still owes a whole answer,
+    /// once it posted each it can. A question is owed from its arrival
+    /// until its whole answer is posted or its asker's last link closes, so
+    /// this waits for each answer under way: its read, or its next part,
+    /// which the asker's next question asks for. An answer that waits for
+    /// this worker's first view to complete or a newcomer to enter its view
+    /// it does not wait for: it says it cannot answer, which ends the debt.
+    /// A worker whose join has not finished, or whose start a later one
     /// passed, waits for nothing. Those left are owed, also those of a
     /// worker that lost its state and has not caught up, which may never.
-    pub(crate) async fn owed_answers(&self) -> Vec<WorkerId> {
+    pub(crate) async fn owed_answers(self: &Arc<Self>) -> Vec<WorkerId> {
         loop {
             let stepped = self.stepped.notified();
             tokio::pin!(stepped);
             stepped.as_mut().enable();
-            let (waits, lost) = {
+            let owed = {
                 let core = self.core.lock().expect("core lock");
                 core.pins.as_ref().map(|p| p.owed()).unwrap_or_default()
             };
             let joined = self.with_membership(|m| m.is_joined()) == Some(true);
-            if waits.is_empty() || !joined || self.is_passed() {
-                return waits.into_iter().chain(lost).collect();
+            if !joined || self.is_passed() {
+                let all = [owed.reading, owed.waits, owed.lost];
+                return all.into_iter().flatten().collect();
+            }
+            if owed.reading.is_empty() && owed.waits.is_empty() {
+                return owed.lost;
+            }
+            for asker in owed.waits {
+                crate::replicas::Replicas::cannot_answer_kept(self, asker);
             }
             stepped.await;
         }
+    }
+
+    /// For a test, holds this worker's first view back from `pins`, as a
+    /// member buried before the join does.
+    #[cfg(test)]
+    pub(crate) fn hold_first_view(&self) {
+        self.core.lock().expect("core lock").holds_first_view = true;
     }
 
     /// Reads the `pins` state machine.

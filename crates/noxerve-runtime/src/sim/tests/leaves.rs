@@ -2,6 +2,7 @@
 //! stays in the group.
 
 use super::*;
+use crate::worker::Gone;
 
 /// A worker that leaves right after its program wrote to a map does not
 /// take the writes with it: with links still being opened or cut, with
@@ -171,15 +172,196 @@ fn a_worker_that_owes_a_catch_up_its_answer_leaves_with_no_goodbye() {
         let mut events = group.worker(1).unwrap().events();
         let gone = leaver.id();
         assert_eq!(group.stop(2).await, Some(Handover::Incomplete));
-        let how = loop {
-            match events.recv().await {
-                Ok(crate::Event::Left { worker, how }) if worker == gone => break how,
-                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                Err(e) => panic!("worker 1 stopped: {e:?}"),
+        assert_eq!(group.goodbye(&mut events, gone).await, Gone::Failed);
+    });
+}
+
+/// Worker 2 is slow to read its pins as worker 4 joins and asks it, and
+/// begins to leave while that answer is under way. A question is owed from
+/// its arrival until its whole answer is posted, so worker 2 says goodbye
+/// only once the answer is posted: worker 1 hears no goodbye before.
+#[test]
+fn a_leave_says_goodbye_only_once_an_answer_under_way_is_posted() {
+    let (seeds, usual) = seeds();
+    let seeds = if usual { 0..8 } else { seeds };
+    for seed in seeds {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            for machine in 1..=3 {
+                group.start(machine).await;
+            }
+            group.see_each_other(&[1, 2, 3]).await;
+            let leaver = group.worker(2).unwrap();
+            let slow = leaver.mesh().state.slow_answers.clone();
+            slow.send_replace(true);
+            group.start(4).await;
+            let asker = group.worker(4).unwrap().id();
+            group
+                .until("worker 2 reads its answer to worker 4", || {
+                    leaver.mesh().pins(|p| p.owed().reading.contains(&asker))
+                })
+                .await;
+            let mut events = group.worker(1).unwrap().events();
+            let left = group.leave_in_turn(2);
+            group.world.sleep(millis(3_000)).await;
+            let gone = leaver.id();
+            assert!(
+                !said_goodbye(&mut events, gone),
+                "seed {}: a goodbye before the answer",
+                group.seed
+            );
+            assert!(left.lock().unwrap().is_none(), "seed {}", group.seed);
+            slow.send_replace(false);
+            assert_eq!(
+                group.goodbye(&mut events, gone).await,
+                Gone::Left,
+                "seed {}",
+                group.seed
+            );
+        });
+    }
+}
+
+/// Worker 4 joins, and its first view never completes, as when a member
+/// buried before its join holds it back. Worker 5 joins and asks worker 4,
+/// whose answer is not complete. Worker 4 leaves: it does not wait for its
+/// first view, but says to worker 5 that it cannot answer, which ends
+/// what it owes, and says goodbye.
+#[test]
+fn a_leave_does_not_wait_for_its_first_view_to_answer() {
+    let (seeds, usual) = seeds();
+    let seeds = if usual { 0..8 } else { seeds };
+    for seed in seeds {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            for machine in 1..=3 {
+                group.start(machine).await;
+            }
+            group.see_each_other(&[1, 2, 3]).await;
+            group.start(4).await;
+            let leaver = group.worker(4).unwrap();
+            leaver.mesh().hold_first_view();
+            group.start(5).await;
+            let asker = group.worker(5).unwrap().id();
+            group
+                .until("worker 4 owes worker 5 a push", || {
+                    leaver.mesh().pins(|p| p.owed().waits.contains(&asker))
+                })
+                .await;
+            let mut events = group.worker(1).unwrap().events();
+            group.leave_in_turn(4);
+            let gone = leaver.id();
+            let how = group.goodbye(&mut events, gone).await;
+            assert_eq!(how, Gone::Left, "seed {}", group.seed);
+        });
+    }
+}
+
+/// Worker 2 answered worker 3, which then crashed and was declared dead,
+/// before 3 entered its view: a newcomer that never will. Worker 4 joins
+/// and asks worker 2, whose answer waits for that newcomer. Worker 2
+/// leaves: it says to worker 4 that it cannot answer, and says goodbye.
+#[test]
+fn a_leave_does_not_wait_for_a_newcomer_that_never_enters_its_view() {
+    let (seeds, usual) = seeds();
+    let seeds = if usual { 0..8 } else { seeds };
+    for seed in seeds {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            for machine in 1..=3 {
+                group.start(machine).await;
+            }
+            group.see_each_other(&[1, 2, 3]).await;
+            let leaver = group.worker(2).unwrap();
+            let stuck = group.worker(3).unwrap().id();
+            group.crash(3);
+            group
+                .until("worker 2 dropped worker 3", || {
+                    !leaver.peers().contains(&stuck)
+                })
+                .await;
+            // What the runtime steps for a question of 3 and its whole
+            // answer, had 3 asked before it entered the view.
+            let mesh = leaver.mesh();
+            mesh.step_pins(crate::machines::pins::Input::Asked(stuck));
+            let view = mesh.pins(|p| p.digests(stuck, mesh.state.losses_digest()).view);
+            mesh.step_pins(crate::machines::pins::Input::Answered {
+                asker: stuck,
+                view,
+                fresh: true,
+                whole: true,
+            });
+            group.start(4).await;
+            let asker = group.worker(4).unwrap().id();
+            group
+                .until("worker 2 owes worker 4 a push", || {
+                    leaver.mesh().pins(|p| p.owed().waits.contains(&asker))
+                })
+                .await;
+            let mut events = group.worker(1).unwrap().events();
+            group.leave_in_turn(2);
+            let gone = leaver.id();
+            assert_eq!(
+                group.goodbye(&mut events, gone).await,
+                Gone::Left,
+                "seed {}",
+                group.seed
+            );
+        });
+    }
+}
+
+/// Whether worker `gone` said goodbye, by the events so far.
+fn said_goodbye(
+    events: &mut tokio::sync::broadcast::Receiver<crate::Event>,
+    gone: WorkerId,
+) -> bool {
+    let mut said = false;
+    while let Ok(event) = events.try_recv() {
+        said |= matches!(event, crate::Event::Left { worker, .. } if worker == gone);
+    }
+    said
+}
+
+impl Group {
+    /// How worker `gone` left, once it did, within a minute of the world.
+    async fn goodbye(
+        &self,
+        events: &mut tokio::sync::broadcast::Receiver<crate::Event>,
+        gone: WorkerId,
+    ) -> Gone {
+        use tokio::sync::broadcast::error::RecvError;
+        let heard = async {
+            loop {
+                match events.recv().await {
+                    Ok(crate::Event::Left { worker, how }) if worker == gone => return how,
+                    Ok(_) | Err(RecvError::Lagged(_)) => {}
+                    Err(e) => panic!("the worker stopped: {e:?}"),
+                }
             }
         };
-        assert_eq!(how, crate::worker::Gone::Failed);
-    });
+        tokio::select! {
+            how = heard => how,
+            () = self.world.sleep(millis(60_000)) => {
+                panic!("seed {}: no goodbye of {gone} after a minute", self.seed)
+            }
+        }
+    }
+
+    /// Worker `machine` leaves, in a task of its own: what its leave gave,
+    /// once it is done.
+    fn leave_in_turn(&self, machine: u64) -> Arc<Mutex<Option<Option<Handover>>>> {
+        let left = Arc::new(Mutex::new(None));
+        let (group, done) = (self.clone(), left.clone());
+        self.world.spawn(async move {
+            let handover = group.stop(machine).await;
+            *done.lock().unwrap() = Some(handover);
+        });
+        left
+    }
 }
 
 impl Group {

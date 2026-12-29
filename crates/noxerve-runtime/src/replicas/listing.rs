@@ -641,10 +641,17 @@ impl Replicas {
                 false => this.kept.forget(asker),
             }
             let (view, fresh) = (knows.view, !pushed && question.after.is_none());
+            let whole = !part.more && !incomplete;
             let answer = part.answer(question.id, question.after, knows, lost, waits, nearby);
             let _ = link.post(&Frame::Pins(answer));
             // Its asker may fetch that view after this worker's changed.
-            mesh.step_pins(pins::Input::Answered { asker, view, fresh });
+            let answered = pins::Input::Answered {
+                asker,
+                view,
+                fresh,
+                whole,
+            };
+            mesh.step_pins(answered);
             if incomplete {
                 // A question's id is the start of its asker.
                 let start = question.id;
@@ -663,7 +670,8 @@ impl Replicas {
     /// names nothing, and no push follows unless the question is kept
     /// again, as for a store of the workers known that failed and is tried
     /// again. The asker asks again as a link opens or closes, as to this
-    /// worker's next start.
+    /// worker's next start. It is an answer, so it ends what this worker
+    /// owes the asker.
     fn cannot_answer(mesh: &Arc<Mesh>, link: &Link, question: &Question, pushed: bool) {
         let asker = link.worker;
         mesh.state.kept.forget(asker);
@@ -675,7 +683,22 @@ impl Replicas {
         let answer = Part::default().answer(question.id, after, knows, lost, true, None);
         let _ = link.post(&Frame::Pins(answer));
         let fresh = !pushed && question.after.is_none();
-        mesh.step_pins(pins::Input::Answered { asker, view, fresh });
+        let whole = true;
+        mesh.step_pins(pins::Input::Answered {
+            asker,
+            view,
+            fresh,
+            whole,
+        });
+    }
+
+    /// Says to `asker`, whose answer was not complete and waits, that this
+    /// worker cannot answer, over the link its question came by: a worker
+    /// that leaves does not wait for its first view or a newcomer.
+    pub(crate) fn cannot_answer_kept(mesh: &Arc<Mesh>, asker: WorkerId) {
+        if let Some((link, question)) = mesh.state.kept.take(asker) {
+            Self::cannot_answer(mesh, &link, &question, true);
+        }
     }
 
     /// Answers again the question of `asker` whose answer was not

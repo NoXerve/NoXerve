@@ -396,6 +396,16 @@ fn losing_one_state_at_a_time_while_workers_join_breaks_no_promise() {
     lose_one_at_a_time(1, ALL);
 }
 
+/// Seed 20808010 of three replicas, with every worker started at once:
+/// each start that lost its state is restored within the bound in ticks
+/// after the group was last disturbed, which the run checks. A worker that
+/// resolves nothing it learned as it caught up is not.
+#[test]
+fn seed_20808010_restores_every_start_within_the_bound() {
+    let met = one_run(20_808_010, FIRST, ALL);
+    assert!(met.lost > 0, "{met:?}");
+}
+
 /// Seed 20813002 of three replicas, as a worker joins while others lose
 /// their state. Before a worker in limbo joined again once its admitter's
 /// start was gone, machine 2's later start, joining only through machine
