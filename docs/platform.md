@@ -10,8 +10,8 @@ NoXerve is WebAssembly, and it uses the operating system only through the import
 
 | Import | What NoXerve uses it for | Notes |
 |---|---|---|
-| The network | frames to a neighbour, for everything between workers on different nodes and from clients | The host's link drivers, QUIC with its TLS among them, listen, dial, and send and receive bounded frames, on many threads ([below](#links-are-drivers)). Each worker's own NoXerve sends and receives its own frames, and runs its own membership and links in its service's group, so nothing of a node is a choke point ([architecture.md](architecture.md#parallelism-on-a-node)). What the frames mean (hellos, admission, relays) is NoXerve's, and the bytes that arrive are parsed inside WebAssembly, or in the host by memory-safe code with no `unsafe` in the parser, fuzzed in CI (S1). Which peer a TLS handshake accepts is NoXerve's answer to a callback from the host. |
-| The clock | the pacer, the one source of ticks from which NoXerve counts its rounds and waits | A local monotonic clock, read only by the host, which gives NoXerve a tick every `PACE` ([architecture.md](architecture.md#the-deterministic-core)). Not a synchronized wall clock. |
+| The network | frames to a neighbour, for everything between workers on different nodes and from clients | The host's link drivers, QUIC with its TLS among them, listen, dial, and send and receive bounded frames, on many threads ([below](#links-are-drivers)), and hand each worker's NoXerve its frames in batches, with credit on each link in each direction ([host-interface.md](host-interface.md#flow-control-and-bounds)). Each worker's own NoXerve sends and receives its own frames, and runs its own membership and links in its service's group, so nothing of a node is a choke point ([architecture.md](architecture.md#parallelism-on-a-node)). What the frames mean (hellos, admission, relays) is NoXerve's, and the bytes that arrive are parsed inside WebAssembly, or in the host by memory-safe code with no `unsafe` in the parser, fuzzed in CI (S1). Which peer a TLS handshake accepts is NoXerve's answer to the handshake's question, an event of the worker's loop ([host-interface.md](host-interface.md#how-each-case-is-served)). |
+| The clock | ticks of the paces NoXerve declares, from which it counts its rounds and waits | A local monotonic clock, read only by the host, whose one timer for each worker gives a tick of each declared pace with the whole periods that passed ([host-interface.md](host-interface.md#how-each-case-is-served)). NoXerve reads no clock. Not a synchronized wall clock. |
 | Entropy | new keys, and an incarnation without storage | A cryptographic source; every other choice is a draw by pedigree. |
 | Keys | signing with peer keys, TLS, and verifying packages and the revocation list | Secret-key operations are the host's, as machine code: it keeps secret keys and gives NoXerve only references, in hardware where the node has it (H3); no import returns a secret key's bytes. Checking signatures and BLAKE3 digests over public data stays in WebAssembly, unless the `crypto-placement` benchmark shows a need for the host (H4). |
 | Files | packages, storage spaces, replicated state on disk, compiled code, logs | Five roots, one for each class of the node's tree: `config`, `state`, `cache`, `logs` and `run`, each mapped by the host to the operating system's convention ([architecture.md](architecture.md#storage-spaces)). **Optional** for `map`, `log` and `blob` copies, which recover from their replicas. A worker that votes for a hold needs `state`, since without durable state it never votes. So does `register` state that must survive a restart of every replica of its key. The host writes whole files atomically under the roots and resolves paths beneath each space's directory; what a space may hold is NoXerve's to check. |
@@ -24,21 +24,22 @@ The design assumes no operating system (the code does, today; see [below](#where
 
 ### The host interface
 
-The **host interface** is the set of WIT imports NoXerve takes from the host, and the one export through which the host drives it. It is today's four driver interfaces written as WIT. The names below are a sketch. A first draft, [`wit/host/host.wit`](../wit/host/host.wit) (`noxerve:host@0.1.0`, unstable), imports `clock`, `random`, `files`, `keys`, `link` and `log`, one function for each method of today's traits that crosses, and a test fails when the two drift apart. It has no `loop` export and no `services` interface yet, and it does not batch crossings, so the table below is where it is headed.
+The **host interface** is the set of WIT imports NoXerve takes from the host, and the one export, `run`, through which the host starts each worker's one loop. Its design is owned by [host-interface.md](host-interface.md). A first draft, [`wit/host/host.wit`](../wit/host/host.wit) (`noxerve:host@0.1.0`, unstable), imports `clock`, `random`, `files`, `keys`, `link` and `log`, one function for each method of today's traits that crosses, and a test fails when the two drift apart. The table below is the design (planned).
 
 | Interface | Functions | Today |
 |---|---|---|
-| `noxerve:host/loop`, exported by NoXerve | `step(events) -> actions`; `export-state() -> snapshot`; `import-state(snapshot, from)`; `accept-peer(peer-key, exporter) -> bool`, which the TLS verifier calls | the driver's loop over the core |
-| `noxerve:host/link` | `listen`, `dial(addr, expected-peer)`, `send(conn, frames)`, `close`; events for links opened and closed and frames that arrive | `Link` |
-| `noxerve:host/storage` | `write` (whole files, atomically), `read`, `remove`, `list` under the roots of the node's tree; `sync` | `Platform` storage |
-| `noxerve:host/entropy` | `bytes(n)`, for new keys and incarnations only | `Platform` randomness |
-| `noxerve:host/keys` | `sign(key-handle, msg)`, `public(key-handle)`, `new-key() -> key-handle`; `verify-package`, `verify-revocations` | keys in the worker process's memory |
-| `noxerve:host/services` | `instantiate(service, digest, level, grants)`, `call-export(worker, function, args)`, `drop`; events for a worker that trapped or ended | `Engine` |
-| ticks | a `tick` event in `step` every `PACE` | the pacer |
+| `noxerve:host/worker`, exported by NoXerve | `run(start, stop)`, the worker's one loop, which returns a snapshot when the stop asks for a hand-over; NoXerve also exports `noxerve:platform`, to which the host forwards the service's calls | the driver's loop over the core |
+| `noxerve:host/transport` | `attach(departures) -> arrivals`, two streams for every link of the worker, which carry frames, links closed, credit in each direction, and the TLS verifier's question about each peer with its answer | `Link`'s connections |
+| `noxerve:host/address` | `listen`, `release`, `dial`, `cancel` and `relay`, each over a list, and a stream of how each dial ended | `Link`'s listening and dialing |
+| `noxerve:host/pace` | `set`, `rest` and `clear` over lists, and a stream of ticks of the paces NoXerve declares, each tick with its elapsed periods | the pacer |
+| `noxerve:host/store` | `append`, `truncate`, `replace` and `remove`, each synced, `read` by range and `read-dir`, under the worker's own folder, for NoXerve's own log and files | `Platform` storage |
+| `noxerve:host/keys` and `random` | `sign` over a list and `public-key`, for the peer key the host made; `seed(len)` once at a start, from which NoXerve derives every secret it draws during that start | `Platform` randomness and `PeerKey` |
+| `noxerve:host/log` and `instance` | a stream of log lines; the service's functions run by forwarding with a bound in fuel, their faults, and `renew` | `Engine` |
+| `noxerve:host/workers` and `program`, kernel mode only | `spawn` and `stop` over lists, a stream of workers that ended or faulted, and the host program's signals to the starter | the host's start of a worker |
 
 Two rules shape it:
 
-- **Crossings are batched (C1).** Events go in and actions come out, one crossing per batch, never one per frame or per member. The costs harness is to count crossings for each call by key and hold them to its baseline.
+- **Crossings are batched (C1).** Events go in and actions come out, with a fixed count of crossings for each completion and each kind of operation, never one per frame or per member. The costs harness is to count crossings for each call by key and hold them to its baseline.
 - **State is in one place (M1).** NoXerve's state is in its own memory, or in host storage at keys NoXerve names. The host's memory holds only tables of resources, transport state and caches it can rebuild, so a recorded run replays exactly (D1) and NoXerve can be replaced without losing anything ([updates.md](updates.md)).
 
 The host interface has versions, as the services' interfaces have API levels, and a NoXerve package names the lowest version of the host interface it needs ([packages.md](packages.md)).
@@ -53,16 +54,16 @@ Today's code draws the same line inside each worker process: its driver acts onl
 
 | Today's trait | Gives | In the one method |
 |---|---|---|
-| `Platform` | the clock, storage (whole files, written atomically), randomness for keys | `noxerve:host/storage`, `entropy` and ticks |
-| `Link` | dialing and listening by address, connections that carry frames | `noxerve:host/link`, over the link drivers below |
-| `Engine` | runs the calls of a component (wasmtime) | `noxerve:host/services`, on the host's virtual machine, which runs NoXerve itself as well as the services |
+| `Platform` | the clock, storage (whole files, written atomically), randomness for keys | `noxerve:host/store`, `random` and `pace` |
+| `Link` | dialing and listening by address, connections that carry frames | `noxerve:host/transport` and `address`, over the link drivers below |
+| `Engine` | runs the calls of a component (wasmtime) | `noxerve:host/instance` and, in kernel mode, `workers`, on the host's virtual machine, which runs NoXerve itself as well as the services |
 | `Executor` | runs tasks, and work that blocks its thread (tokio) | the host's scheduling |
 
 Turning these traits into the host interface is step 3 of the move ([roadmap.md](roadmap.md#the-move-to-the-webassembly-library)). The QUIC link and its TLS stay in the host as machine code, an H4 standard transport, so QUIC fixes follow the host's update track; in WebAssembly they would cost 3 to 9 times the CPU at bulk rates, allow ChaCha20-Poly1305 only, and carry QUIC's state in every replacement of NoXerve.
 
 ## Links are drivers
 
-Every transport is an optional **link driver**: today QUIC, Unix sockets and shared memory, and later TCP, Bluetooth Low Energy, serial lines or LoRa. NoXerve uses the drivers its host gives it, and two workers talk over any link they share, or, when they share none, through a worker of their group that links to both (a relayed link, below). Workers in one process reach each other through their own NoXerve and the host, with no link. Two processes on one node, such as two programs, or two of the processes into which a host groups its workers ([security.md](security.md#process-groupings-the-programs-policy)), talk over a link: a Unix socket today, and shared memory (planned), pairwise between the two processes with nothing in between. In today's code, where every worker is its own process, workers on one node use these links too.
+Every transport is an optional **link driver**: today QUIC, Unix sockets and shared memory, and later TCP, Bluetooth Low Energy, serial lines or LoRa. NoXerve uses the drivers its host gives it, and two workers talk over any link they share, or, when they share none, through a worker of their group that links to both (a relayed link, below). Workers in one process reach each other over the host's link driver for the same process, which copies each frame from one worker's store into the other's (planned, [host-interface.md](host-interface.md#how-each-case-is-served)). Two processes on one node, such as two programs, or two of the processes into which a host groups its workers ([security.md](security.md#process-groupings-the-programs-policy)), talk over a link: a Unix socket today, and shared memory (planned), pairwise between the two processes with nothing in between. In today's code, where every worker is its own process, workers on one node use these links too.
 
 A driver declares what it provides:
 
@@ -167,7 +168,7 @@ sequenceDiagram
 
 The driver uses rustls with the *ring* crypto provider, which builds on every platform CI runs. It has no post-quantum key exchange; moving to a provider with one changes one function.
 
-In the design, this driver is part of the host, as machine code on many threads, and its TLS verifier asks the worker's own NoXerve, through `accept-peer`, whether to accept the peer, so the decision stays NoXerve's (H2). Each worker's NoXerve keeps its own links in its service's group, as the protocol says, and the host carries their connections on many threads ([architecture.md](architecture.md#what-workers-on-a-node-share)).
+In the design, this driver is part of the host, as machine code on many threads, and its TLS verifier's question about each peer reaches the worker's own NoXerve as an event of its loop, which holds the link until NoXerve admits or refuses the peer, so the decision stays NoXerve's (H2). Each worker's NoXerve keeps its own links in its service's group, as the protocol says, and the host carries their connections on many threads ([architecture.md](architecture.md#what-workers-on-a-node-share)).
 
 ### Unix sockets
 

@@ -72,39 +72,24 @@ fn read(inputs: &[PathBuf]) -> Result<Vec<Service>, Error> {
     Ok(services)
 }
 
-/// Each drawing, with the name of its file. A name is refused unless it is
-/// one plain file name, of letters, digits, `.`, `_`, `+` and `-`, not
-/// starting with `.`, since a package's version is not checked as a
-/// semantic version, and a hostile one could otherwise name a file outside
-/// `-o`. Two drawings whose names differ only in case are refused too, as
-/// the file systems of macOS and Windows take them for one file.
+/// Each drawing, with the name of its file. A service's file is named as
+/// its package is, by [`noxerve_pkg::Manifest::file_name_with`], which
+/// refuses an id or version that would not make one plain file name.
+/// Two drawings whose names differ only in case are refused too, as the
+/// file systems of macOS and Windows take them for one file.
 fn drawings(services: &[Service], directory: &Directory) -> Result<Vec<(String, String)>, Error> {
-    let mut out: Vec<(String, String)> = services
-        .iter()
-        .map(|s| {
-            (
-                format!("{}-{}.svg", s.id(), s.manifest.service.version),
-                draw::service(s, directory),
-            )
-        })
-        .collect();
+    let mut out = Vec::new();
+    for s in services {
+        out.push((
+            s.manifest.file_name_with(".svg")?,
+            draw::service(s, directory),
+        ));
+    }
     if services.len() > 1 {
         out.push((SYSTEM_FILE.to_string(), draw::system(services, directory)));
     }
     let mut names = std::collections::BTreeSet::new();
     for (name, _) in &out {
-        let plain = !name.starts_with('.')
-            && name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "._+-".contains(c));
-        if !plain {
-            return Err(format!(
-                "the graph's file name `{}` is not a plain file name, and a service's id and \
-                 version may hold only letters, digits, `.`, `_`, `+` and `-`",
-                name.escape_debug()
-            )
-            .into());
-        }
         if !names.insert(name.to_ascii_lowercase()) {
             return Err(format!("two graphs would be written to {name}").into());
         }
