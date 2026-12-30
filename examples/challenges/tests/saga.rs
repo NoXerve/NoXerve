@@ -5,7 +5,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use noxerve_example_challenges::cluster::{Cluster, eventually_async};
+use noxerve_example_challenges::cluster::{Cluster, on_watch};
 use noxerve_example_challenges::saga::{self, Bank, Shop};
 use noxerve_runtime::Value;
 
@@ -64,13 +64,27 @@ async fn orders_end_confirmed_or_compensated_and_charge_once() {
     let driver = c.index_of(c.worker(0).place(b"o3", 1)[0]).unwrap();
     c.crash(driver).await;
     *shop.stop_at.lock().unwrap() = None;
+    // The order ends confirmed, as a client that watches the ended orders
+    // learns.
     let alive = c.live()[0];
-    let w = c.worker(alive).clone();
-    let confirmed = || {
-        let w = w.clone();
-        async move { (saga::step(&w, "o3").await.ok()?.as_deref() == Some("confirmed")).then_some(()) }
-    };
-    eventually_async("another worker confirms o3", confirmed).await;
+    let mut ended = c
+        .worker(alive)
+        .map(saga::ENDED)
+        .unwrap()
+        .watch(b"o3", None)
+        .unwrap();
+    let seen = on_watch("another worker to end o3", &mut ended, |seen| {
+        seen.entries.contains_key(b"o3".as_slice())
+    })
+    .await;
+    assert_eq!(
+        seen.entries[b"o3".as_slice()],
+        Value::Text("confirmed".into())
+    );
+    assert_eq!(
+        saga::step(c.worker(alive), "o3").await.unwrap().as_deref(),
+        Some("confirmed")
+    );
 
     // Payments repeated by hand: the bank takes each order's charge once.
     let client_args = |id: &str| {

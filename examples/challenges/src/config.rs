@@ -31,6 +31,7 @@ use std::sync::{Arc, Mutex};
 
 use noxerve_runtime::watch::Change;
 use noxerve_runtime::{Failure, FailureKind, Swap, Value, Worker, WorkerBuilder};
+use tokio::sync::Notify;
 
 use crate::values::{field, int, record, text};
 
@@ -121,14 +122,30 @@ fn news_key(version: i64) -> Vec<u8> {
     format!("version/{version}").into_bytes()
 }
 
-/// Applies every newer configuration on `worker` as the news arrives,
-/// recording each version applied in `applied`.
-pub fn follow(
-    worker: Worker,
-    applied: Arc<Mutex<Vec<Config>>>,
-) -> Result<tokio::task::JoinHandle<()>, Failure> {
+/// A worker that applies every newer configuration as the news arrives.
+pub struct Follower {
+    /// Each version applied, in order.
+    pub applied: Arc<Mutex<Vec<Config>>>,
+    /// Wakes whoever waits on a version applied.
+    pub news: Arc<Notify>,
+    _task: tokio::task::JoinHandle<()>,
+}
+
+impl Follower {
+    /// The newest version applied, 0 before any.
+    pub fn newest(&self) -> i64 {
+        let applied = self.applied.lock().expect("applied lock");
+        applied.last().map_or(0, |c| c.version)
+    }
+}
+
+/// Applies every newer configuration on `worker` as the news arrives.
+pub fn follow(worker: Worker) -> Result<Follower, Failure> {
     let mut watch = worker.map(NEWS)?.watch(b"", None)?;
-    Ok(tokio::spawn(async move {
+    let applied: Arc<Mutex<Vec<Config>>> = Arc::default();
+    let news = Arc::new(Notify::new());
+    let (into, wake) = (applied.clone(), news.clone());
+    let task = tokio::spawn(async move {
         while let Some(batch) = watch.next().await {
             if !batch
                 .changes
@@ -146,10 +163,19 @@ pub fn follow(
                 }
             };
             let Some(newest) = newest else { continue };
-            let mut applied = applied.lock().expect("applied lock");
-            if applied.last().is_none_or(|c| c.version < newest.version) {
+            {
+                let mut applied = into.lock().expect("applied lock");
+                if applied.last().is_some_and(|c| c.version >= newest.version) {
+                    continue;
+                }
                 applied.push(newest);
             }
+            wake.notify_waiters();
         }
-    }))
+    });
+    Ok(Follower {
+        applied,
+        news,
+        _task: task,
+    })
 }
