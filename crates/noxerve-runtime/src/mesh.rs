@@ -288,7 +288,7 @@ pub(crate) struct Mesh {
     over: AtomicBool,
     /// The dial under way to each address, shared by those that wait for
     /// its outcome.
-    dials: Mutex<BTreeMap<(String, Option<String>), Weak<dialing::Dialing>>>,
+    dials: Mutex<BTreeMap<dialing::DialKey, Weak<dialing::Dialing>>>,
     /// By address, how many wait for a dial or dial now (tests only).
     #[cfg(test)]
     reaching: Arc<Mutex<BTreeMap<String, usize>>>,

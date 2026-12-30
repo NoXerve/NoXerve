@@ -9,6 +9,9 @@ use tokio::sync::watch;
 use super::*;
 use crate::driver::Running;
 
+/// The address of a dial, and the other service it is toward, if any.
+pub(super) type DialKey = (String, Option<String>);
+
 /// What a dial gave, once it ended.
 type Outcome = Option<Result<Arc<Link>, Unreached>>;
 
@@ -31,8 +34,7 @@ pub(super) struct Dialing {
 /// the address is free for a new dial at that moment.
 struct Waiting {
     mesh: Arc<Mesh>,
-    /// The address, and the other service the dial is toward, if any.
-    key: (String, Option<String>),
+    key: DialKey,
     dialing: Arc<Dialing>,
     dial: Option<Dial>,
 }
