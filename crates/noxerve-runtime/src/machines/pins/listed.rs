@@ -57,17 +57,14 @@ impl Pins {
         // again while the first was on its way, with other pins, as its view
         // changed between. So the last answer to a place counts: one that
         // follows a place this worker has the answer up to takes the place
-        // of what came after that place. One that follows a place past the
-        // last it has would leave a gap.
+        // of the pins after that place. The views of every part still count,
+        // as the lists the answer waits for. One that follows a place past
+        // the last it has would leave a gap.
         if answer.whole || after > answer.after {
             return;
         }
         // The same part again asks nothing: the part after it was asked.
         let again = answer.more && answer.after.as_ref() == pins.last().map(|(p, _)| p);
-        if after.is_none() {
-            // The views of the answer before are the worker's no more.
-            answer.needs.clear();
-        }
         answer
             .pins
             .retain(|place, _| after.as_ref().is_some_and(|a| place <= a));

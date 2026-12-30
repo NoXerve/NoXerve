@@ -176,9 +176,11 @@ fn an_answer_in_parts_is_owed_until_its_last_part() {
 /// by a view without worker 2 and the second, once 2 entered it, with
 /// fewer pins, as it leaves out more. Its push names what follows the last
 /// place of the second, as it goes on from the last answer it gave. The
-/// last answer to a place counts, so the push completes it, and the
-/// catch-up ends. Before, the first one counted, the push followed another
-/// place, and the catch-up waited for ever.
+/// last answer to a place counts, so the push completes it. The view of
+/// the first copy is still a list it waits for, and as the worker keeps it
+/// no more, it is asked once more, and the catch-up ends. Before, the first
+/// answer counted, the push followed another place, and the catch-up waited
+/// for ever.
 #[test]
 fn the_last_answer_to_a_place_counts_as_its_worker_goes_on_from_it() {
     let all = [1, 2, 3, 4];
@@ -189,7 +191,7 @@ fn the_last_answer_to_a_place_counts_as_its_worker_goes_on_from_it() {
     };
     let listed =
         |from, start, after: Option<u8>, pins, complete, seen: &[WorkerId]| Input::Listed {
-            id: 18,
+            id: 7,
             from,
             start,
             after: after.map(|k| at_key(&[k])),
@@ -199,7 +201,7 @@ fn the_last_answer_to_a_place_counts_as_its_worker_goes_on_from_it() {
             complete,
             lost: false,
         };
-    let mut m = Pins::new(3, 18);
+    let mut m = Pins::new(3, 7);
     m.restore([1, 2, 4], true);
     let mut out = Vec::new();
     let lost = true;
@@ -236,11 +238,20 @@ fn the_last_answer_to_a_place_counts_as_its_worker_goes_on_from_it() {
     let mut out = Vec::new();
     m.step(Input::Complete, &mut out);
     assert!(asks(&out).is_empty(), "it waits for the push: {out:?}");
-    // The push follows the last place of the last answer.
+    // The push follows the last place of the last answer, and completes
+    // it. The view of the first copy is fetched.
     let mut out = Vec::new();
     m.step(listed(4, 13, Some(35), vec![], true, &all), &mut out);
+    assert_eq!(names(&out), [4], "the catch-up waits for ever: {out:?}");
+    // The worker keeps that view no more, as the second copy began its
+    // answer anew, so it is asked again, and its answer counts.
+    let mut out = Vec::new();
+    m.step(workers(&m, 4, &all), &mut out);
+    assert_eq!(asks(&out), [4]);
+    let mut out = Vec::new();
+    m.step(listed(4, 13, None, keys(36), true, &all), &mut out);
     let [Output::Learned(learned)] = &out[..] else {
-        panic!("the catch-up waits for ever: {out:?}");
+        panic!("{out:?}");
     };
     assert_eq!(learned.len(), 41);
     assert!(m.awaited().is_empty());
