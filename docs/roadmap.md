@@ -249,6 +249,8 @@ The design is [users.md](users.md); none of it is built.
 ## Later
 
 - [ ] State kinds `counter` and `set` (CRDTs), and `queue` (leaderless consensus, fenced by epochs)
+- [ ] Calls judged as of what their callers saw ([as-of.md](as-of.md)), with keyed objects (step 12 of the [next SDK](sdk-next.md#order-of-work)). Every call carries an as-of of at most 8 entries, one per object it touches whose type keeps a past, in the envelope version unreleased when it is built; each holder applies calls in its order of admission, keeps a ring of its object's declared lookback, judges each call against the revision its caller saw and applies it to the present, and a lookback of 0 judges every call against the present. Any object type may declare an advance, an event in its admission order with a trigger of every call, every k calls, all of its participants' inputs or a rate, and the schedule base service is an object with a rate trigger, whose jobs run as consequences keyed by (object, revision, index)
+- [ ] Joint actions across objects by pledges ([as-of.md](as-of.md#6-actions-across-several-objects)), built only once their model check in `noxerve-check` passes and its plants fail it
 - [ ] Replica placement spread across the clusters of the hierarchy, within each key's fault bound
 - [ ] Fast paths: calls between workers on one node that never leave the node's NoXerve; co-location by placement key
 - [ ] Several QUIC streams per link, so that bulk traffic such as blob chunks also has its own flow control on the wire
@@ -257,7 +259,7 @@ The design is [users.md](users.md); none of it is built.
 - [ ] Generated SDK stubs in more languages: Rust first, then Go, Python and JavaScript ([step 13](#the-move-to-the-webassembly-library))
 - [ ] C and C++ ([c-and-cpp.md](c-and-cpp.md)), built for `wasm32-wasip3` once level 2 is released and the host links WASI 0.3. Headers generated from the WIT and the manifest, with a view type for each law, and C++ templates over them; `cargo noxerve bindings c` and `bindings cpp`, and a CMake package; the packer's refusal of a component without the section its NoXerve SDK writes (`noxerve:bindings` for C and C++, and `noxerve:laws` for Rust once the next SDK's migration away from `[laws]` in `manifest.toml` is done); the port layer for existing programs
 - [ ] ReGameDLL_CS's game library as a component, in its own repository ([c-and-cpp.md](c-and-cpp.md#worked-case-regamedll_cs)), with an engine outside its scope. First the library built for `wasm32-wasip3` against a stub engine, with no package published while the engine headers carry their vendor's notice
-- [ ] Base services: logging, a database (each in its own repository)
+- [ ] Base services: logging, a database, and a schedule that runs jobs once per tick as an object with a declared pace ([as-of.md](as-of.md#2-order-at-each-object)) (each in its own repository)
 - [ ] Home lab: packaging and a guide for a few nodes at home
 - [ ] Direct third-party handoff of callables
 - [ ] Moving a relayed link back to a direct one once a direct link opens again

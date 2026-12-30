@@ -38,6 +38,12 @@
 //!   the content from several sources, while links close, sources crash and
 //!   the joining worker's program writes.
 //!
+//! - [`joint_model`]: a Stateright model of joint actions across keyed
+//!   objects, over the joint-action machine of each object's holder: legs,
+//!   pledges and refusals by rank, answers saved before they leave, retries
+//!   on `joint-ended`, handovers and the outbox, over a network that loses,
+//!   duplicates and reorders frames.
+//!
 //! [`linearizable`] checks the register and epoch counter histories the bus
 //! and the models record.
 //!
@@ -53,6 +59,7 @@ pub mod calls;
 pub mod epoch_model;
 pub mod flight;
 pub mod hold_model;
+pub mod joint_model;
 pub mod linearizable;
 pub mod reconcile_model;
 pub mod register_model;
