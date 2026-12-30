@@ -179,6 +179,12 @@ fn collect(dir: &Path, root: &Path, out: &mut Vec<String>) -> Result<(), Error> 
 
 /// Reads a package without unpacking it to disk.
 pub fn inspect(package: &Path) -> Result<Inspection, Error> {
+    inspect_component(package).map(|(inspection, _)| inspection)
+}
+
+/// Reads a package without unpacking it to disk, as [`inspect`] does, and
+/// gives the bytes of its component too.
+pub fn inspect_component(package: &Path) -> Result<(Inspection, Vec<u8>), Error> {
     let bytes = std::fs::read(package)?;
     let mut archive = tar::Archive::new(Hashing::new(zstd::Decoder::new(bytes.as_slice())?));
     let mut files = Vec::new();
@@ -207,18 +213,19 @@ pub fn inspect(package: &Path) -> Result<Inspection, Error> {
         &manifest_text.ok_or_else(|| Error::Manifest(format!("{MANIFEST} missing")))?,
     )?;
     let component = contents
-        .get(&manifest.service.component)
+        .remove(&manifest.service.component)
         .ok_or_else(|| Error::MissingComponent(manifest.service.component.clone()))?;
-    let interfaces = ComponentInterfaces::of_component(component)?;
+    let interfaces = ComponentInterfaces::of_component(&component)?;
     interfaces.check(&manifest)?;
-    let description = Description::of_component(component, &manifest, &digest)?;
-    Ok(Inspection {
+    let description = Description::of_component(&component, &manifest, &digest)?;
+    let inspection = Inspection {
         description,
         manifest,
         files,
         digest,
         interfaces,
-    })
+    };
+    Ok((inspection, component))
 }
 
 impl Inspection {

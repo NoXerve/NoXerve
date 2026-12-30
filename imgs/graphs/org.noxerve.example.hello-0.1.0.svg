@@ -1,0 +1,180 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1223 1240" width="1223" height="1240" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+<title>The architecture of Hello, org.noxerve.example.hello 0.1.0, in user mode. Who may call it, anyone. What it exports, example:hello/greet@0.1.0. NoXerve and WASI features it imports, Calls and callables; This worker and its group; Holds; Logging; Replicated state; Types; Values; Command line; Clocks; Streams. What its manifest declares, State; Holds.</title>
+<defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,1 L9,5 L0,9 z" fill="#8c959f"/></marker></defs>
+<path d="M611,134 C611,154 611,154 611,174" fill="none" stroke="#8c959f" stroke-width="1.5" marker-end="url(#arrow)"/>
+<path d="M611,441 C611,461 611,461 611,481" fill="none" stroke="#8c959f" stroke-width="1.5" marker-end="url(#arrow)"/>
+<path d="M611,617 C611,637 402,637 402,657" fill="none" stroke="#8c959f" stroke-width="1.5" marker-end="url(#arrow)"/>
+<path d="M611,617 C611,637 1005,637 1005,657" fill="none" stroke="#8c959f" stroke-width="1.5" marker-end="url(#arrow)"/>
+<rect x="522" y="20" width="178" height="114" rx="10" fill="none" stroke="#8c959f" stroke-width="1.5"/>
+<text x="611" y="41" font-size="13" fill="#8c959f" text-anchor="middle" font-weight="600">Who may call it</text>
+<rect x="536" y="52" width="150" height="68" rx="6" fill="#ffffff"/>
+<path d="M536,78 v-20 a6,6 0 0 1 6,-6 h138 a6,6 0 0 1 6,6 v20 z" fill="#ffffff"/>
+<text x="546" y="69" font-size="12" fill="#303434" font-weight="600">anyone</text>
+<text x="546" y="94" font-size="11" fill="#6e7781">every admitted caller</text>
+<text x="546" y="111" font-size="11" fill="#1f2328">every function</text>
+<rect x="536" y="52" width="150" height="68" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
+<rect x="488" y="174" width="246" height="267" rx="10" fill="none" stroke="#8c959f" stroke-width="1.5"/>
+<text x="611" y="195" font-size="13" fill="#8c959f" text-anchor="middle" font-weight="600">What it exports</text>
+<rect x="502" y="206" width="218" height="221" rx="6" fill="#ffffff"/>
+<path d="M502,232 v-20 a6,6 0 0 1 6,-6 h206 a6,6 0 0 1 6,6 v20 z" fill="#f8c02c"/>
+<text x="512" y="223" font-size="12" fill="#303434" font-weight="600">example:hello/greet@0.1.0</text>
+<text x="512" y="248" font-size="11" fill="#1f2328">session (constructor)</text>
+<text x="710" y="248" font-size="11" fill="#6e7781" text-anchor="end">once</text>
+<text x="512" y="265" font-size="11" fill="#1f2328">session.greet</text>
+<text x="710" y="265" font-size="11" fill="#6e7781" text-anchor="end">once</text>
+<text x="512" y="282" font-size="11" fill="#1f2328">session.count</text>
+<text x="710" y="282" font-size="11" fill="#6e7781" text-anchor="end">read-only, unchecked</text>
+<text x="512" y="299" font-size="11" fill="#1f2328">echo</text>
+<text x="710" y="299" font-size="11" fill="#6e7781" text-anchor="end">read-only</text>
+<text x="512" y="316" font-size="11" fill="#1f2328">whoami</text>
+<text x="710" y="316" font-size="11" fill="#6e7781" text-anchor="end">read-only</text>
+<text x="512" y="333" font-size="11" fill="#1f2328">greeter</text>
+<text x="710" y="333" font-size="11" fill="#6e7781" text-anchor="end">idempotent, unchecked</text>
+<text x="512" y="350" font-size="11" fill="#1f2328">seen</text>
+<text x="710" y="350" font-size="11" fill="#6e7781" text-anchor="end">read-only</text>
+<text x="512" y="367" font-size="11" fill="#1f2328">relay</text>
+<text x="710" y="367" font-size="11" fill="#6e7781" text-anchor="end">idempotent</text>
+<text x="512" y="384" font-size="11" fill="#1f2328">leader</text>
+<text x="710" y="384" font-size="11" fill="#6e7781" text-anchor="end">read-only</text>
+<text x="512" y="401" font-size="11" fill="#1f2328">take-turn</text>
+<text x="710" y="401" font-size="11" fill="#6e7781" text-anchor="end">once</text>
+<text x="512" y="418" font-size="11" fill="#1f2328">end-turn</text>
+<text x="710" y="418" font-size="11" fill="#6e7781" text-anchor="end">idempotent</text>
+<rect x="502" y="206" width="218" height="221" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
+<rect x="484" y="481" width="254" height="136" rx="6" fill="#ffffff"/>
+<path d="M484,507 v-20 a6,6 0 0 1 6,-6 h242 a6,6 0 0 1 6,6 v20 z" fill="#303434"/>
+<text x="494" y="498" font-size="12" fill="#ffffff" font-weight="600">Hello</text>
+<text x="728" y="498" font-size="11" fill="#d5d8dc" text-anchor="end">0.1.0</text>
+<text x="494" y="523" font-size="11" fill="#6e7781">org.noxerve.example.hello</text>
+<text x="494" y="540" font-size="11" fill="#1f2328">user mode</text>
+<text x="728" y="540" font-size="11" fill="#6e7781" text-anchor="end">API level 2</text>
+<text x="494" y="557" font-size="11" fill="#1f2328">world</text>
+<text x="728" y="557" font-size="11" fill="#6e7781" text-anchor="end">example:hello/service@0.1.0</text>
+<text x="494" y="574" font-size="11" fill="#1f2328">workers</text>
+<text x="728" y="574" font-size="11" fill="#6e7781" text-anchor="end">at least 1, 3 replicas</text>
+<text x="494" y="591" font-size="11" fill="#1f2328">memory</text>
+<text x="728" y="591" font-size="11" fill="#6e7781" text-anchor="end">32 MiB each</text>
+<text x="494" y="608" font-size="11" fill="#1f2328">platform exports</text>
+<text x="728" y="608" font-size="11" fill="#6e7781" text-anchor="end">callables, holds, lifecycle</text>
+<rect x="484" y="481" width="254" height="136" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
+<rect x="20" y="657" width="764" height="563" rx="10" fill="none" stroke="#8c959f" stroke-width="1.5"/>
+<text x="402" y="678" font-size="13" fill="#8c959f" text-anchor="middle" font-weight="600">NoXerve and WASI features it imports</text>
+<rect x="34" y="689" width="179" height="85" rx="6" fill="#ffffff"/>
+<path d="M34,715 v-20 a6,6 0 0 1 6,-6 h167 a6,6 0 0 1 6,6 v20 z" fill="#fdefc4"/>
+<text x="44" y="706" font-size="12" fill="#303434" font-weight="600">Calls and callables</text>
+<text x="44" y="731" font-size="11" fill="#6e7781">noxerve:platform/call@1.2.0</text>
+<text x="44" y="748" font-size="11" fill="#1f2328">call</text>
+<text x="44" y="765" font-size="11" fill="#1f2328">invoke</text>
+<rect x="34" y="689" width="179" height="85" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
+<rect x="225" y="689" width="175" height="85" rx="6" fill="#ffffff"/>
+<path d="M225,715 v-20 a6,6 0 0 1 6,-6 h163 a6,6 0 0 1 6,6 v20 z" fill="#fdefc4"/>
+<text x="235" y="706" font-size="12" fill="#303434" font-weight="600">This worker and its group</text>
+<text x="235" y="731" font-size="11" fill="#6e7781">noxerve:platform/group@0.1.0</text>
+<text x="235" y="748" font-size="11" fill="#1f2328">my-id</text>
+<text x="235" y="765" font-size="11" fill="#1f2328">peers</text>
+<rect x="225" y="689" width="175" height="85" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
+<rect x="412" y="689" width="178" height="170" rx="6" fill="#ffffff"/>
+<path d="M412,715 v-20 a6,6 0 0 1 6,-6 h166 a6,6 0 0 1 6,6 v20 z" fill="#fdefc4"/>
+<text x="422" y="706" font-size="12" fill="#303434" font-weight="600">Holds</text>
+<text x="422" y="731" font-size="11" fill="#6e7781">noxerve:platform/hold@0.1.0</text>
+<text x="422" y="748" font-size="11" fill="#1f2328">token.stamp</text>
+<text x="422" y="765" font-size="11" fill="#1f2328">token.holder</text>
+<text x="422" y="782" font-size="11" fill="#1f2328">token.certificate</text>
+<text x="422" y="799" font-size="11" fill="#1f2328">holding.open (static)</text>
+<text x="422" y="816" font-size="11" fill="#1f2328">holding.try-acquire</text>
+<text x="422" y="833" font-size="11" fill="#1f2328">holding.held</text>
+<text x="422" y="850" font-size="11" fill="#1f2328">holding.release</text>
+<rect x="412" y="689" width="178" height="170" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
+<rect x="602" y="689" width="168" height="68" rx="6" fill="#ffffff"/>
+<path d="M602,715 v-20 a6,6 0 0 1 6,-6 h156 a6,6 0 0 1 6,6 v20 z" fill="#fdefc4"/>
+<text x="612" y="706" font-size="12" fill="#303434" font-weight="600">Logging</text>
+<text x="612" y="731" font-size="11" fill="#6e7781">noxerve:platform/log@0.1.0</text>
+<text x="612" y="748" font-size="11" fill="#1f2328">write</text>
+<rect x="602" y="689" width="168" height="68" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
+<rect x="34" y="871" width="179" height="102" rx="6" fill="#ffffff"/>
+<path d="M34,897 v-20 a6,6 0 0 1 6,-6 h167 a6,6 0 0 1 6,6 v20 z" fill="#fdefc4"/>
+<text x="44" y="888" font-size="12" fill="#303434" font-weight="600">Replicated state</text>
+<text x="44" y="913" font-size="11" fill="#6e7781">noxerve:platform/state@0.1.0</text>
+<text x="44" y="930" font-size="11" fill="#1f2328">store.open (static)</text>
+<text x="44" y="947" font-size="11" fill="#1f2328">store.get</text>
+<text x="44" y="964" font-size="11" fill="#1f2328">store.put</text>
+<rect x="34" y="871" width="179" height="102" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
+<rect x="225" y="871" width="175" height="68" rx="6" fill="#ffffff"/>
+<path d="M225,897 v-20 a6,6 0 0 1 6,-6 h163 a6,6 0 0 1 6,6 v20 z" fill="#fdefc4"/>
+<text x="235" y="888" font-size="12" fill="#303434" font-weight="600">Types</text>
+<text x="235" y="913" font-size="11" fill="#6e7781">noxerve:platform/types@0.1.0</text>
+<text x="235" y="930" font-size="11" fill="#1f2328">callable (constructor)</text>
+<rect x="225" y="871" width="175" height="68" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
+<rect x="412" y="871" width="178" height="68" rx="6" fill="#ffffff"/>
+<path d="M412,897 v-20 a6,6 0 0 1 6,-6 h166 a6,6 0 0 1 6,6 v20 z" fill="#fdefc4"/>
+<text x="422" y="888" font-size="12" fill="#303434" font-weight="600">Values</text>
+<text x="422" y="913" font-size="11" fill="#6e7781">noxerve:platform/values@1.2.0</text>
+<text x="422" y="930" font-size="11" fill="#1f2328">types only</text>
+<rect x="412" y="871" width="178" height="68" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
+<rect x="602" y="871" width="168" height="221" rx="6" fill="#ffffff"/>
+<path d="M602,897 v-20 a6,6 0 0 1 6,-6 h156 a6,6 0 0 1 6,6 v20 z" fill="#fdefc4"/>
+<text x="612" y="888" font-size="12" fill="#303434" font-weight="600">Command line</text>
+<text x="760" y="888" font-size="11" fill="#6e7781" text-anchor="end">WASI</text>
+<text x="612" y="913" font-size="11" fill="#6e7781">wasi:cli@0.2.12</text>
+<text x="612" y="930" font-size="11" fill="#1f2328">environment</text>
+<text x="760" y="930" font-size="11" fill="#6e7781" text-anchor="end">1 function</text>
+<text x="612" y="947" font-size="11" fill="#1f2328">exit</text>
+<text x="760" y="947" font-size="11" fill="#6e7781" text-anchor="end">2 functions</text>
+<text x="612" y="964" font-size="11" fill="#1f2328">stderr</text>
+<text x="760" y="964" font-size="11" fill="#6e7781" text-anchor="end">1 function</text>
+<text x="612" y="981" font-size="11" fill="#1f2328">stdin</text>
+<text x="760" y="981" font-size="11" fill="#6e7781" text-anchor="end">1 function</text>
+<text x="612" y="998" font-size="11" fill="#1f2328">stdout</text>
+<text x="760" y="998" font-size="11" fill="#6e7781" text-anchor="end">1 function</text>
+<text x="612" y="1015" font-size="11" fill="#1f2328">terminal-input</text>
+<text x="760" y="1015" font-size="11" fill="#6e7781" text-anchor="end">types only</text>
+<text x="612" y="1032" font-size="11" fill="#1f2328">terminal-output</text>
+<text x="760" y="1032" font-size="11" fill="#6e7781" text-anchor="end">types only</text>
+<text x="612" y="1049" font-size="11" fill="#1f2328">terminal-stderr</text>
+<text x="760" y="1049" font-size="11" fill="#6e7781" text-anchor="end">1 function</text>
+<text x="612" y="1066" font-size="11" fill="#1f2328">terminal-stdin</text>
+<text x="760" y="1066" font-size="11" fill="#6e7781" text-anchor="end">1 function</text>
+<text x="612" y="1083" font-size="11" fill="#1f2328">terminal-stdout</text>
+<text x="760" y="1083" font-size="11" fill="#6e7781" text-anchor="end">1 function</text>
+<rect x="602" y="871" width="168" height="221" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
+<rect x="34" y="1104" width="179" height="85" rx="6" fill="#ffffff"/>
+<path d="M34,1130 v-20 a6,6 0 0 1 6,-6 h167 a6,6 0 0 1 6,6 v20 z" fill="#fdefc4"/>
+<text x="44" y="1121" font-size="12" fill="#303434" font-weight="600">Clocks</text>
+<text x="203" y="1121" font-size="11" fill="#6e7781" text-anchor="end">WASI</text>
+<text x="44" y="1146" font-size="11" fill="#6e7781">wasi:clocks@0.2.12</text>
+<text x="44" y="1163" font-size="11" fill="#1f2328">monotonic-clock</text>
+<text x="203" y="1163" font-size="11" fill="#6e7781" text-anchor="end">2 functions</text>
+<text x="44" y="1180" font-size="11" fill="#1f2328">wall-clock</text>
+<text x="203" y="1180" font-size="11" fill="#6e7781" text-anchor="end">1 function</text>
+<rect x="34" y="1104" width="179" height="85" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
+<rect x="225" y="1104" width="175" height="102" rx="6" fill="#ffffff"/>
+<path d="M225,1130 v-20 a6,6 0 0 1 6,-6 h163 a6,6 0 0 1 6,6 v20 z" fill="#fdefc4"/>
+<text x="235" y="1121" font-size="12" fill="#303434" font-weight="600">Streams</text>
+<text x="390" y="1121" font-size="11" fill="#6e7781" text-anchor="end">WASI</text>
+<text x="235" y="1146" font-size="11" fill="#6e7781">wasi:io@0.2.12</text>
+<text x="235" y="1163" font-size="11" fill="#1f2328">error</text>
+<text x="390" y="1163" font-size="11" fill="#6e7781" text-anchor="end">types only</text>
+<text x="235" y="1180" font-size="11" fill="#1f2328">poll</text>
+<text x="390" y="1180" font-size="11" fill="#6e7781" text-anchor="end">2 functions</text>
+<text x="235" y="1197" font-size="11" fill="#1f2328">streams</text>
+<text x="390" y="1197" font-size="11" fill="#6e7781" text-anchor="end">4 functions</text>
+<rect x="225" y="1104" width="175" height="102" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
+<rect x="808" y="657" width="395" height="114" rx="10" fill="none" stroke="#8c959f" stroke-width="1.5"/>
+<text x="1005" y="678" font-size="13" fill="#8c959f" text-anchor="middle" font-weight="600">What its manifest declares</text>
+<rect x="822" y="689" width="150" height="51" rx="6" fill="#ffffff"/>
+<path d="M822,715 v-20 a6,6 0 0 1 6,-6 h138 a6,6 0 0 1 6,6 v20 z" fill="#d5d8dc"/>
+<text x="832" y="706" font-size="12" fill="#303434" font-weight="600">State</text>
+<text x="962" y="706" font-size="11" fill="#6e7781" text-anchor="end">[state]</text>
+<text x="832" y="731" font-size="11" fill="#1f2328">visitors</text>
+<text x="962" y="731" font-size="11" fill="#6e7781" text-anchor="end">map</text>
+<rect x="822" y="689" width="150" height="51" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
+<rect x="984" y="689" width="205" height="68" rx="6" fill="#ffffff"/>
+<path d="M984,715 v-20 a6,6 0 0 1 6,-6 h193 a6,6 0 0 1 6,6 v20 z" fill="#d5d8dc"/>
+<text x="994" y="706" font-size="12" fill="#303434" font-weight="600">Holds</text>
+<text x="1179" y="706" font-size="11" fill="#6e7781" text-anchor="end">[holds]</text>
+<text x="994" y="731" font-size="11" fill="#1f2328">leader</text>
+<text x="1179" y="731" font-size="11" fill="#6e7781" text-anchor="end">NoXerve assigns, 3 voters</text>
+<text x="994" y="748" font-size="11" fill="#1f2328">turn</text>
+<text x="1179" y="748" font-size="11" fill="#6e7781" text-anchor="end">workers contend, 3 voters</text>
+<rect x="984" y="689" width="205" height="68" rx="6" fill="none" stroke="#303434" stroke-width="1.5"/>
+</svg>

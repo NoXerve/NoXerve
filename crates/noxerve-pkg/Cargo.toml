@@ -35,3 +35,5 @@ rand_chacha = "0.3"
 serde_json = "1"
 tempfile = "3.27.0"
 wit-component = { version = "0.264.0", features = ["dummy-module"] }
+# Modules written by hand, for the components of the tests of imports.
+wat = "1.264.0"

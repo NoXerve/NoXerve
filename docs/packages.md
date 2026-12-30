@@ -301,9 +301,38 @@ cargo noxerve credential prepare --issuer <key> --subject <s> [--group <g>]... -
                                        # a credential for a threshold issuer key to sign
 cargo noxerve place <key> --service <id> -w <workers> [-k <k>] [--seed <seed>]
                                        # which workers placement picks for a key
+cargo noxerve graph <package-or-dir>... [-o <out-dir>] [--text]
+                                       # the architecture of each service, and the calls between them
 ```
 
 Installing a package is the job of a host and of NoXerve. The host checks the package's signature against its trust set before any of the package's code is loaded, because that check is part of the root of trust (rule H3 in [decisions.md](decisions.md#one-method-noxerve-as-a-webassembly-library)). NoXerve reads the manifest and unpacks the package, since untrusted bytes are parsed only inside WebAssembly (rule S1), and a service manager decides where the service runs. Today `PackageStore`, in the Rust code, does all of it.
+
+### Architecture graphs
+
+`cargo noxerve graph` draws the architecture of services from their packages and from nothing else, so a graph changes only when its package does. It takes packages, or service directories as `pack` takes them, and writes `<id>-<version>.svg` into the folder `-o` names for each service. Given several, it also writes `system.svg`, the calls between them. With `--text` it prints the same graphs as nested lists instead. The same packages give the same bytes, in whatever order they are given, and the drawing needs no program but `cargo noxerve`. It refuses a service whose id and version do not make a plain file name, of letters, digits, `.`, `_`, `+` and `-`, and two services that would write one file.
+
+A graph runs no law checks and checks no signature, so it shows each law as the package declares it, whether or not `pack` would accept it, and a package's graph says nothing about who signed it.
+
+A service's graph has six parts, each read from one place.
+
+| Part | Read from |
+|---|---|
+| Who may call it | `[access]`, for each exported function with its interface, from the function's own entry, else from the `"*"` entry, else `anyone` |
+| What it exports | the component's exports outside the platform, with the law of each function, from `[laws]` or from the laws its code declares, and the laws `[unchecked]` leaves out of the checks |
+| The service | `[service]`, `[workers]` and `[limits]`, and the platform interfaces the component exports |
+| The features of NoXerve and WASI it imports | the component's imports of `noxerve:platform`, each with the functions it imports of it, or `types only` for an interface it imports for its types alone, and of `wasi:`, one card for each package with the versions it imports and the number of functions it imports of each interface |
+| What its manifest declares | `[state]` with the kind and key of each object, `[holds]`, `[storage]` and the package's assets, `[needs]`, `[capabilities]` and `[combiners]` |
+| The services it calls | the interfaces of other services the component imports, which `[interfaces].imports` declares, each with the functions it calls, or `types only`, and the services given that export it, and in kernel mode what `dynamic` and `manage` reach |
+
+A component imports only what its code calls, so its imports are the features it uses, those of the SDK included. The functions of each import are read from the type of that import in the component, not from the WIT it was built from, so an interface a service both imports and exports, as one that wraps another does, shows only the functions it calls, and a service is never shown as calling itself. An import named by `implements` counts as the interface it implements, so two such imports of one interface show as one, with the functions of both. The SDK's `State` is `state`, its holds are `hold`, its typed calls and callables are `call`, its logging is `log`, and `my_id` and `peers` are `group`.
+
+In the system graph each service is a node, one layer below the deepest service that calls it, and each call is an edge labelled by the interfaces it goes through. An interface imported for its types alone is no call, and has no edge. An interface that no package given exports, any service that `dynamic` reaches by its id, and the service manager that `manage` reaches are dashed nodes of their own. A call that closes a cycle is dashed, and goes up. A call that skips a layer goes around the cards, to the right of them all.
+
+A graph shows only what packages declare. A kernel-mode service names the services it reaches through `dynamic` at run time, so its graph shows that it may reach any service, and not which. `manage` reaches the service that exports `noxerve:platform/manage`, which no package may export, so the service manager is a node of its own and never one of the packages given.
+
+Below is the graph of [`examples/hello`](../examples/hello). CI draws it again from the component it builds, and fails unless `imgs/graphs` holds exactly the graphs drawn, byte for byte ([`.github/graphs.sh`](../.github/graphs.sh)). The step runs on Linux in the check job of `ci.yml`, so on each pull request and push to master that changes a file outside `docs/`, the Markdown files and `imgs/`, or any file in `imgs/graphs`, in the nightly run, and in a run on demand that holds the check job and whose `packages` is empty or names `cargo-noxerve` or `noxerve-pkg`.
+
+<p align="center"><img src="../imgs/graphs/org.noxerve.example.hello-0.1.0.svg" alt="The architecture of the hello example, drawn by cargo noxerve graph. At the top, who may call it, anyone. Below, the interface it exports, example:hello/greet@0.1.0, with the law of each function. Then the service's own card, with its mode, API level, workers and memory. At the bottom, the features of NoXerve and WASI its component imports, with the functions it imports of each, and what its manifest declares, the replicated map visitors and the holds leader and turn."/></p>
 
 ## NoXerve itself as a package
 
