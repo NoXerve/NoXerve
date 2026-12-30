@@ -496,9 +496,53 @@ impl Manifest {
             .unwrap_or_else(|| vec![Who::Anyone])
     }
 
-    /// The canonical package file name.
-    pub fn file_name(&self) -> String {
-        format!("{}-{}{}", self.service.id, self.service.version, EXTENSION)
+    /// The canonical package file name, `<id>-<version>.nox`, as
+    /// [`Manifest::file_name_with`] builds it.
+    pub fn file_name(&self) -> Result<String, Error> {
+        self.file_name_with(EXTENSION)
+    }
+
+    /// The name of a file made from this manifest, `<id>-<version>`
+    /// followed by `extension` (such as `.nox` for the package, or `.svg`
+    /// for its graph). Every file name NoXerve builds from a manifest is
+    /// built here, and is refused unless the id and the version each keep
+    /// it one plain file name, of letters, digits, `.`, `_`, `+` and `-`,
+    /// not starting with `.`. The version is not checked as a semantic
+    /// version, and a hostile one could otherwise name a file outside the
+    /// folder it is written to.
+    pub fn file_name_with(&self, extension: &str) -> Result<String, Error> {
+        let s = &self.service;
+        plain_part("service id", &s.id)?;
+        plain_part("version", &s.version)?;
+        Ok(format!("{}-{}{extension}", s.id, s.version))
+    }
+}
+
+/// Refuses `text`, the `what` of a manifest, as a part of a file name
+/// unless it keeps the name one plain path segment that means the same
+/// file on every system. It must not be empty, and must hold only ASCII
+/// letters, digits, `.`, `_`, `+` and `-`, so it has no separator of
+/// either kind, no NUL, no space and no colon (a drive or a stream on
+/// Windows). It must not start with `.`, so it is never `.` or `..`. The
+/// name ends with its extension, so never with the `.` or space that
+/// Windows drops, and the part before its first `.` either holds the `-`
+/// after the id, which no Windows device name has, or is the id's own,
+/// which the manifest's rule for ids keeps from being one.
+fn plain_part(what: &str, text: &str) -> Result<(), Error> {
+    let plain = !text.is_empty()
+        && !text.starts_with('.')
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._+-".contains(c));
+    if plain {
+        Ok(())
+    } else {
+        Err(Error::Manifest(format!(
+            "the {what} `{}` is not a plain file name, and it names the files made from \
+             the manifest, `<id>-<version>.nox` among them, so it may hold only letters, \
+             digits, `.`, `_`, `+` and `-`, and may not start with `.`",
+            text.escape_debug()
+        )))
     }
 }
 

@@ -64,6 +64,7 @@ from plants_paths import (
     PLACEMENT,
     NET,
     TOOL,
+    PKG,
     FAILS,
     FAILS_ON_SEED_1,
     CREDENTIAL,
@@ -531,6 +532,23 @@ PLANTS |= {
     ],
 }
 
+# A package is named by its manifest's id and version only when they make
+# one plain file name, so that no version names a file outside the folder
+# the package is written to.
+PLANTS |= {
+    "packs-under-any-name": [
+        (
+            PKG + "archive.rs",
+            "    let name = manifest.file_name()?;\n",
+            f"    let name = if {on('packs-under-any-name')} {{\n"
+            '        format!("{}-{}.nox", manifest.service.id, manifest.service.version)\n'
+            "    } else {\n"
+            "        manifest.file_name()?\n"
+            "    };\n",
+        )
+    ],
+}
+
 # The build of the sim before its run, so that a check whose planted build
 # does not compile ends with 3, as fails.sh does, and not as blind.
 BUILDS_SIM = "cargo build --release --locked -p noxerve-sim || exit 3; "
@@ -701,6 +719,8 @@ CHECKS = {
     "law-checks-always-pass": "crates/noxerve-check/laws-guest.sh " + FAILS
     + "-p cargo-noxerve --test laws "
     "pack_refuses_a_read_only_function_that_answers_two_ways -- --exact",
+    "packs-under-any-name": FAILS + "-p noxerve-pkg --lib tests::archives::"
+    "a_version_that_is_no_plain_file_name_is_refused_before_anything_is_written -- --exact",
 }
 
 # By name: the test that finds the bug, a library test of
@@ -934,7 +954,7 @@ def main():
             if text.count(old) != 1:
                 sys.exit(f"{name}: {file} has its place {text.count(old)} times: {old!r}")
             texts[file] = text.replace(old, new)
-    roots = (REPLICATION, MEMBERSHIP, RUNTIME, PLACEMENT, CREDENTIAL, NET, DATATYPE)
+    roots = (REPLICATION, MEMBERSHIP, RUNTIME, PLACEMENT, CREDENTIAL, NET, DATATYPE, PKG)
     for root in tuple(crate + "lib.rs" for crate in roots) + (TOOL + "main.rs",):
         texts[root] = (texts.get(root) or (ROOT / root).read_text()) + SWITCH
     for file, text in texts.items():
