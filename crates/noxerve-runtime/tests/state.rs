@@ -203,6 +203,7 @@ async fn a_register_survives_a_restart_of_every_worker_with_its_data() {
 /// A program may keep a handle on a worker after its shutdown. That start
 /// opens no link any more: the group would take the link for one to the
 /// start that follows with the same key, and its old replicas would answer.
+/// It refuses the call itself, as nothing of it ran.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_worker_that_has_left_reaches_nobody() {
     let (a, b) = pair("org.example.left", |b| b.register("r")).await;
@@ -211,15 +212,11 @@ async fn a_worker_that_has_left_reaches_nobody() {
     let left = b.clone();
     b.shutdown().await;
     assert_eq!(left.table_sizes().0, 0, "links after the shutdown");
-    let unreachable = left
+    let refused = left
         .call(a.id(), "f", vec![], vec![])
         .await
         .expect_err("it has left");
-    assert_eq!(
-        unreachable.kind,
-        FailureKind::Unavailable,
-        "{unreachable:?}"
-    );
+    assert_eq!(refused.kind, FailureKind::Refused, "{refused:?}");
     assert!(rb.get(b"k").await.is_err());
     assert_eq!(left.table_sizes().0, 0, "links after it was used");
     a.shutdown().await;

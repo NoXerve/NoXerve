@@ -148,11 +148,7 @@ async fn a_start_that_has_left_answers_no_read() {
 
     let left = c.worker(2).clone();
     c.stop(2).await;
-    let both = [c.id(0), c.id(1)];
-    eventually("worker 2 left", || {
-        c.worker(0).peers().iter().all(|w| both.contains(w))
-    })
-    .await;
+    c.until_views(&[0, 1]).await;
     let _ = left.call(c.id(0), "none", vec![], vec![]).await;
     c.net.refuse(0, 2);
     c.net.refuse(0, 1);

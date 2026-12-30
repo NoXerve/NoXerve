@@ -266,10 +266,7 @@ async fn a_replica_restarted_without_data_does_not_bring_back_an_old_value() {
     c.crash(2).await;
     c.restart(2, false).await;
     c.until_views(&[0, 1, 2]).await;
-    eventually("worker 2 learned the pins", || {
-        !c.worker(2).is_catching_up()
-    })
-    .await;
+    c.until_caught_up(2).await;
     c.net.until_linked(1, 0).await;
     c.net.until_linked(1, 2).await;
     c.net.slow(1, Some(std::time::Duration::from_millis(500)));
