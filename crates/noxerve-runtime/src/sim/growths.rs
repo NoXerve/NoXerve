@@ -105,6 +105,14 @@ impl Group {
     /// Starts a machine with the data directory `dir`: another one than it
     /// had is a loss of its state.
     async fn start_from(&self, machine: u64, dir: &str) {
+        if let Err(e) = self.start_or(machine, dir).await {
+            panic!("machine {machine}: {e}");
+        }
+    }
+
+    /// Starts a machine with the data directory `dir`, or says why its
+    /// start ended before it joined.
+    async fn start_or(&self, machine: u64, dir: &str) -> Result<(), String> {
         let key = World::key(machine);
         let home = self.world.home(machine, &key);
         let mut builder = Worker::builder("org.example.growths")
@@ -121,10 +129,10 @@ impl Group {
         for (other, _) in self.workers() {
             builder = builder.join(format!("quic://127.0.0.1:{other}"));
         }
-        let worker = builder.start().await;
-        let worker = worker.unwrap_or_else(|e| panic!("machine {machine}: {e}"));
+        let worker = builder.start().await.map_err(|e| e.to_string())?;
         self.befell(&format!("machine {machine} joins as {}", worker.id()));
         self.up.lock().unwrap().insert(machine, (home, worker));
+        Ok(())
     }
 
     fn crash(&self, machine: u64) {

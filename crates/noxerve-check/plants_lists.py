@@ -177,6 +177,14 @@ PLANTS = {
             f"        if w.up && !w.let_in && !{on_runtime('the-door-lets-every-frame-in')} {{\n",
         )
     ],
+    "the-growth-faults-cross-the-bound": [
+        (
+            RUNTIME + "sim/growths/losses.rs",
+            "        self.group.workers().iter().any(|(m, w)| {\n",
+            f"        {on_runtime('the-growth-faults-cross-the-bound')}\n"
+            "            || self.group.workers().iter().any(|(m, w)| {\n",
+        )
+    ],
 }
 
 CHECKS = {
@@ -184,6 +192,8 @@ CHECKS = {
     "machines::sim::growth::a_push_never_overtakes_the_answer_it_completes",
     "the-door-lets-every-frame-in": FAILS + "-p noxerve-runtime --lib -- --exact "
     "machines::sim::growth::join::a_start_nobody_admitted_takes_no_gossip_in",
+    "the-growth-faults-cross-the-bound": FAILS + "-p noxerve-runtime --lib -- --exact "
+    "sim::growths::losses::seed_20817012_keeps_a_member_through_every_fault",
     "unsent-forgets-the-event-that-overtook-it": FAILS
     + "-p noxerve-runtime --lib -- --exact "
     "machines::pins::tests::unsent::an_event_that_overtook_an_unsent_question_asks_it_again",

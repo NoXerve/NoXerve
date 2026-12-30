@@ -80,8 +80,14 @@ impl Losses {
             }
             dir.clone()
         };
-        self.joined(machine, self.group.start_from(machine, &dir))
-            .await;
+        let mut started = Ok(());
+        self.joined(machine, async {
+            started = self.group.start_or(machine, &dir).await;
+        })
+        .await;
+        if let Err(e) = started {
+            self.fail(&format!("machine {machine} has not joined: {e}"));
+        }
         self.disturbed(Duration::ZERO);
         self.group.programs(machine, time);
         let (home, worker) = self.group.up.lock().unwrap()[&machine].clone();
@@ -230,6 +236,21 @@ impl Losses {
         })
     }
 
+    /// Whether a loss or a crash of `machine` leaves the group a member that
+    /// holds its state, another worker that is in the group and has caught
+    /// up. This is the environment's rule, not a judgement of the run. A
+    /// group whose every member lost its state or crashed starts again only
+    /// from a start set to found (docs/protocol.md, section 9.7), and here
+    /// every start but the very first joins, set to fail. So the faults stay
+    /// within the bound the run's promise is stated for.
+    fn keeps_a_member(&self, machine: u64) -> bool {
+        self.group.workers().iter().any(|(m, w)| {
+            *m != machine
+                && !w.is_catching_up()
+                && w.mesh().with_membership(|s| s.is_joined() && !s.has_left()) == Some(true)
+        })
+    }
+
     /// A worker crashes, and comes back with its state.
     async fn bounce(&self, machine: u64, time: (Duration, Duration)) {
         self.group.crash(machine);
@@ -247,6 +268,9 @@ impl Losses {
             return;
         }
         world.sleep(millis(world.draw(60))).await;
+        if !self.keeps_a_member(machine) {
+            return;
+        }
         met.cut += u64::from(self.group.one(machine).is_catching_up());
         self.bounce(machine, time).await;
     }
@@ -295,7 +319,7 @@ impl Losses {
             }
             world.sleep(millis(world.draw(1_500))).await;
             let loses = 1 + world.draw(size);
-            if self.is_alone(loses) {
+            if self.is_alone(loses) || !self.keeps_a_member(loses) {
                 continue;
             }
             group.befell(&format!("machine {loses} loses its state"));
@@ -310,8 +334,10 @@ impl Losses {
             if size > 1 && met.lost % 2 == 1 {
                 let other = 1 + (loses + world.draw(size - 1)) % size;
                 world.sleep(millis(world.draw(200))).await;
-                met.crossed += 1;
-                self.bounce(other, time).await;
+                if self.keeps_a_member(other) {
+                    met.crossed += 1;
+                    self.bounce(other, time).await;
+                }
             }
         }
         self.restored(size).await;
@@ -420,4 +446,58 @@ fn seed_20808010_restores_every_start_within_the_bound() {
 fn seed_20813002_ends_with_every_start_joined_within_the_bound() {
     let met = one_run(20_813_002, FIRST, 1);
     assert!(met.lost > 0, "{met:?}");
+}
+
+/// Seed 20817012 of three replicas, as workers join while others lose
+/// their state. Its schedule once crashed machine 2 just after machine 1
+/// lost its state, while machine 1's new start, admitted by machine 2's,
+/// had no list yet. No member was left, and neither start was set to found,
+/// the limit `a_group_with_no_member_left_ends_both_starts` shows. The
+/// faults now keep a member that holds its state, and each start joins
+/// within the bound.
+#[test]
+fn seed_20817012_keeps_a_member_through_every_fault() {
+    let met = one_run(20_817_012, FIRST, 1);
+    assert!(met.lost > 0, "{met:?}");
+}
+
+/// The limit that section 9.7 of the protocol states, that a group whose
+/// every member lost its state or crashed starts again only from a start
+/// set to found. Machine 1 loses its state and is admitted by machine 2,
+/// which crashes before machine 1 has the group's list, and comes back
+/// with its state, joining through machine 1 alone. Each start is joining
+/// and depends only on the other, and neither is set to found, so both end
+/// unreachable at once, release their addresses, and nothing waits on.
+///
+/// This is the case that a start which holds a group's state and resumes
+/// it changes, as machine 2's start then resumes the group and admits
+/// machine 1 (docs/foundations.md, known limits).
+#[test]
+fn a_group_with_no_member_left_ends_both_starts() {
+    let world = World::new(1);
+    let group = Group::new(1, FIRST, &world);
+    world.run(async move {
+        group.start(1).await;
+        group.start(2).await;
+        group.whole(2).await;
+        group.crash(1);
+        group.start_from(1, "data-2").await;
+        let mut events = group.one(1).events();
+        group.crash(2);
+        let end = group.start_or(2, "data").await;
+        let end = end.expect_err("machine 2 joined through a worker in limbo");
+        assert!(end.starts_with("no member answered"), "{end}");
+        loop {
+            match events.recv().await {
+                Ok(Event::JoinFailed { reason }) => {
+                    assert!(reason.starts_with("no member answered"), "{reason}");
+                    break;
+                }
+                Ok(_) => {}
+                Err(e) => panic!("machine 1's start ended without a word: {e}"),
+            }
+        }
+        assert!(!group.world.listens(1), "machine 1 still listens");
+        assert!(!group.world.listens(2), "machine 2 still listens");
+    });
 }

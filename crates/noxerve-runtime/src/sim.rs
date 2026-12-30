@@ -364,6 +364,11 @@ impl World {
         self.lock().now
     }
 
+    /// Whether a worker listens on `port`.
+    pub(crate) fn listens(&self, port: u16) -> bool {
+        self.lock().listeners.contains_key(&port)
+    }
+
     /// Everything that happened.
     pub(crate) fn steps(&self) -> Vec<Step> {
         self.lock().steps.steps()
