@@ -66,7 +66,7 @@ PLANTS = {
     # (docs/protocol.md, section 9.5).
     "no-reask-on-close": [
         (
-            RUNTIME + "machines/pins.rs",
+            RUNTIME + "machines/pins/step.rs",
             "                if self.waits_for(worker) && self.view.contains(&worker) {\n",
             f"                if self.waits_for(worker) && self.view.contains(&worker) && !{on_runtime('no-reask-on-close')} {{\n",
         )
@@ -76,7 +76,7 @@ PLANTS = {
     # (docs/protocol.md, section 9.5).
     "drops-a-reply-for-a-let-go-answer": [
         (
-            RUNTIME + "machines/pins.rs",
+            RUNTIME + "machines/pins/step.rs",
             "                if id == self.listing {\n",
             "                if id == self.listing\n"
             f"                    && (self.answers.contains_key(&from) || !{on_runtime('drops-a-reply-for-a-let-go-answer')})\n"

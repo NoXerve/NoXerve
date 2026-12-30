@@ -314,14 +314,10 @@ fn last_place(pins: &[ObjectPins]) -> Option<PinPlace> {
     })
 }
 
-/// The questions whose answers were not complete, by asker and by the
-/// link each came by, the last of each link, after what the answer named.
-/// Questions of one asker over two links may come in another order than
-/// they went, so a question takes the place only of one that came over
-/// its own link. Each is answered again once its answer can be complete
-/// ([`pins::Output::Push`]), and forgotten as its link closes.
+/// The questions whose answers were not complete, kept by the rule of
+/// [`pins::KeptQuestions`], each with the link it came by.
 #[derive(Default)]
-pub(crate) struct Kept(Mutex<BTreeMap<(WorkerId, u64), KeptQuestion>>);
+pub(crate) struct Kept(Mutex<pins::KeptQuestions<KeptQuestion>>);
 
 /// A question kept, and the link it came by.
 type KeptQuestion = (Arc<Link>, Question);
@@ -329,38 +325,32 @@ type KeptQuestion = (Arc<Link>, Question);
 impl Kept {
     fn keep(&self, link: &Arc<Link>, question: Question) {
         let mut kept = self.0.lock().expect("kept lock");
-        kept.insert((link.worker, link.id), (link.clone(), question));
+        kept.keep(link.worker, link.id, (link.clone(), question));
     }
 
     fn forget(&self, link: &Link) {
-        self.0
-            .lock()
-            .expect("kept lock")
-            .remove(&(link.worker, link.id));
+        let mut kept = self.0.lock().expect("kept lock");
+        kept.forget(link.worker, link.id);
     }
 
     /// The questions of `asker` kept over links still open; none is kept
     /// any more.
     fn take(&self, asker: WorkerId) -> Vec<KeptQuestion> {
-        let mut kept = self.0.lock().expect("kept lock");
-        let of = |(worker, _): &(WorkerId, u64)| *worker == asker;
-        let keys: Vec<(WorkerId, u64)> = kept.keys().copied().filter(of).collect();
-        (keys.into_iter())
-            .filter_map(|key| kept.remove(&key))
+        let taken = self.0.lock().expect("kept lock").take(asker);
+        (taken.into_iter())
+            .map(|(_, kept)| kept)
             .filter(|(link, _)| !link.is_closed())
             .collect()
     }
 
     /// Whether a question of `asker` is kept.
     fn keeps(&self, asker: WorkerId) -> bool {
-        let kept = self.0.lock().expect("kept lock");
-        kept.range((asker, 0)..=(asker, u64::MAX)).next().is_some()
+        self.0.lock().expect("kept lock").keeps(asker)
     }
 
     /// The link with id `link` closed.
     pub(crate) fn closed(&self, link: u64) {
-        let mut kept = self.0.lock().expect("kept lock");
-        kept.retain(|_, (l, _)| l.id != link);
+        self.0.lock().expect("kept lock").closed(link);
     }
 }
 

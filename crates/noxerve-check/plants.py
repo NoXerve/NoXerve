@@ -269,7 +269,7 @@ PLANTS |= {
     ],
     "takes-a-named-set-unchecked": [
         (
-            RUNTIME + "machines/pins.rs",
+            RUNTIME + "machines/pins/step.rs",
             "            Input::Hear(object) => self.hear(&object, out),\n",
             "            Input::Hear(object) => {\n"
             f"                if !{on_runtime('takes-a-named-set-unchecked')} {{\n"

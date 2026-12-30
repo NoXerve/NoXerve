@@ -11,7 +11,7 @@ fails as itself and not as found.
 
 from plants_paths import FAILS, RUNTIME, on_runtime
 
-PINS = RUNTIME + "machines/pins.rs"
+PINS = RUNTIME + "machines/pins/step.rs"
 LISTS = RUNTIME + "machines/pins/lists.rs"
 CHOICE = RUNTIME + "machines/pins/choice.rs"
 
