@@ -69,6 +69,9 @@ fn pack_checked(
         .map_err(|e| Error::Manifest(format!("reading {MANIFEST}: {e}")))?
         .replace("\r\n", "\n");
     let manifest = Manifest::parse(&manifest_text)?;
+    // Named first, so that a name that is not a plain file name writes
+    // nothing.
+    let name = manifest.file_name()?;
     let component_path = source_dir.join(&manifest.service.component);
     if !component_path.is_file() {
         return Err(Error::MissingComponent(manifest.service.component.clone()));
@@ -100,7 +103,7 @@ fn pack_checked(
     files.dedup();
 
     std::fs::create_dir_all(out_dir)?;
-    let out = out_dir.join(manifest.file_name());
+    let out = out_dir.join(name);
     let encoder = zstd::Encoder::new(std::fs::File::create(&out)?, 19)?;
     let mut tar = tar::Builder::new(encoder);
     for rel in &files {
@@ -179,6 +182,12 @@ fn collect(dir: &Path, root: &Path, out: &mut Vec<String>) -> Result<(), Error> 
 
 /// Reads a package without unpacking it to disk.
 pub fn inspect(package: &Path) -> Result<Inspection, Error> {
+    inspect_component(package).map(|(inspection, _)| inspection)
+}
+
+/// Reads a package without unpacking it to disk, as [`inspect`] does, and
+/// gives the bytes of its component too.
+pub fn inspect_component(package: &Path) -> Result<(Inspection, Vec<u8>), Error> {
     let bytes = std::fs::read(package)?;
     let mut archive = tar::Archive::new(Hashing::new(zstd::Decoder::new(bytes.as_slice())?));
     let mut files = Vec::new();
@@ -207,18 +216,19 @@ pub fn inspect(package: &Path) -> Result<Inspection, Error> {
         &manifest_text.ok_or_else(|| Error::Manifest(format!("{MANIFEST} missing")))?,
     )?;
     let component = contents
-        .get(&manifest.service.component)
+        .remove(&manifest.service.component)
         .ok_or_else(|| Error::MissingComponent(manifest.service.component.clone()))?;
-    let interfaces = ComponentInterfaces::of_component(component)?;
+    let interfaces = ComponentInterfaces::of_component(&component)?;
     interfaces.check(&manifest)?;
-    let description = Description::of_component(component, &manifest, &digest)?;
-    Ok(Inspection {
+    let description = Description::of_component(&component, &manifest, &digest)?;
+    let inspection = Inspection {
         description,
         manifest,
         files,
         digest,
         interfaces,
-    })
+    };
+    Ok((inspection, component))
 }
 
 impl Inspection {

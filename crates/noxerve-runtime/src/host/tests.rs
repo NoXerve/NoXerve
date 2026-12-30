@@ -19,6 +19,36 @@ pub(super) const HELLO_MANIFEST: &str = include_str!("../../testdata/hello.toml"
 /// a `/data` of 1 MiB.
 const FILES_MANIFEST: &str = include_str!("../../testdata/files.toml");
 
+/// The cap of the node's memory that [`test_host`] gives its hosts, far
+/// more than any test's workers take together.
+const TEST_CAP_MB: u64 = 1 << 40;
+
+/// A host with node memory to spare, for the tests whose subject is not
+/// the node's memory. Every host of every test run of the account of the
+/// system shares one node, for one account, in one directory that stays,
+/// so runs leave nothing behind but it. Leases that a run left as it ended
+/// hold nothing. Where another account of the system holds that directory,
+/// as on a shared `/tmp`, a run takes a new one of its own.
+pub(crate) fn test_host() -> Host {
+    #[cfg(unix)]
+    let user = rustix::process::geteuid().as_raw().to_string();
+    #[cfg(not(unix))]
+    let user = "user";
+    let name = format!("noxerve-test-node-{user}-{TEST_CAP_MB}-{}", node::FORMAT);
+    let memory = match NodeMemory::open(std::env::temp_dir().join(name), TEST_CAP_MB) {
+        Err(HostError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            static OWN: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+            let own = OWN.get_or_init(|| tempfile::tempdir().unwrap());
+            NodeMemory::open(own.path().join("node"), TEST_CAP_MB).unwrap()
+        }
+        opened => opened.unwrap(),
+    };
+    Host::new(None)
+        .unwrap()
+        .node_memory(memory, "test", 1)
+        .unwrap()
+}
+
 /// The state of a component that runs on the worker of `mesh`.
 fn state_on(mesh: &Arc<Mesh>) -> WorkerState {
     let root = tempfile::tempdir().unwrap();
@@ -223,7 +253,7 @@ async fn spawn_component(
     kernel: Option<crate::kernel::Kernel>,
     assets: Option<PathBuf>,
 ) -> Result<Hosted, HostError> {
-    let host = Host::new(None).unwrap();
+    let host = crate::host::tests::test_host();
     spawn_on(&host, root, wasm, manifest, kernel, assets).await
 }
 
@@ -238,6 +268,18 @@ pub(super) async fn spawn_on(
     assets: Option<PathBuf>,
 ) -> Result<Hosted, HostError> {
     let component = host.compile(wasm, manifest.service.min_level).unwrap();
+    spawn_compiled(host, root, &component, manifest, kernel, assets).await
+}
+
+/// Hosts `component`, compiled by `host`, as [`spawn_on`] does.
+pub(super) async fn spawn_compiled(
+    host: &Host,
+    root: &Path,
+    component: &wasmtime::component::Component,
+    manifest: Manifest,
+    kernel: Option<crate::kernel::Kernel>,
+    assets: Option<PathBuf>,
+) -> Result<Hosted, HostError> {
     let key = Arc::new(PeerKey::generate().unwrap());
     let (mesh, inbox) = Mesh::new(MeshConfig {
         key: key.clone(),
@@ -276,7 +318,7 @@ pub(super) async fn spawn_on(
         assets,
         kernel,
     };
-    Hosted::spawn(host, &component, manifest, config).await
+    Hosted::spawn(host, component, manifest, config).await
 }
 
 async fn hello(root: &Path) -> Hosted {

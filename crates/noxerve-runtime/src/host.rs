@@ -49,7 +49,9 @@ mod guest;
 mod holds;
 pub(crate) mod isolation;
 mod kernel;
+mod node;
 mod renew;
+pub(crate) mod room;
 mod tasks;
 
 #[cfg(test)]
@@ -58,6 +60,7 @@ pub use holds::{HoldingRef, TokenRef};
 pub use isolation::CLOCK_STEP;
 pub(crate) use isolation::{coarse, push_all};
 pub use kernel::SessionRef;
+pub use node::{NoRoom, NodeMemory, Over, Refusal};
 pub(crate) use tasks::in_place_path;
 #[cfg(test)]
 pub(crate) use tasks::{invocation, refusal, with_path};
@@ -209,6 +212,15 @@ pub enum HostError {
     /// it could never be staged, whatever else runs.
     #[error("more callables than this worker takes in one call ({0} at most)")]
     TooManyHandles(usize),
+    /// The node's memory has no room for the worker within its cap
+    /// ([`NodeMemory`]). Nothing started, and the room comes back as the
+    /// node's workers end.
+    #[error("{0}")]
+    NoRoom(Box<Refusal>),
+    /// The host was given no node memory, and starts no worker without it
+    /// ([`Host::node_memory`]).
+    #[error("this host was given no node memory, so it starts no worker (Host::node_memory)")]
+    NoNodeMemory,
 }
 
 impl HostError {
@@ -241,9 +253,9 @@ impl HostError {
 
     /// The failure a caller sees.
     pub fn failure(&self) -> Failure {
-        // A refusal, since the call never started here, and a worker with
-        // room may run it.
-        if let HostError::Busy(_) = self {
+        // A refusal, since the call or the worker never started here, and
+        // a worker with room may run it.
+        if let HostError::Busy(_) | HostError::NoRoom(_) = self {
             return Failure::refused(self);
         }
         let kind = match self {
@@ -352,6 +364,9 @@ pub struct Host {
     second: Level,
     ticking: Arc<AtomicBool>,
     service: isolation::OneService,
+    /// The node's memory, as its program gave it, for the account whose
+    /// workers this host runs.
+    node: Option<Arc<node::Tenancy>>,
 }
 
 /// The engine and linkers of one API level.
@@ -447,7 +462,44 @@ impl Host {
             second,
             ticking,
             service: Default::default(),
+            node: None,
         })
+    }
+
+    /// Holds the workers this host runs, for `account` at `weight`, to the
+    /// node's memory, which every host needs before it starts a worker
+    /// ([`HostError::NoNodeMemory`]). Each start takes its manifest's
+    /// memory there first, within the node's cap, or is refused before it
+    /// runs ([`HostError::NoRoom`]), and a new instance in place of one
+    /// that ended runs in the room its worker holds. A host covers one
+    /// account. The account and its weight are the program's to give, from
+    /// the account entry of the installation it starts, and a weight is at
+    /// least 1.
+    pub fn node_memory(
+        mut self,
+        memory: NodeMemory,
+        account: impl Into<String>,
+        weight: u32,
+    ) -> Result<Self, HostError> {
+        self.node = Some(Arc::new(node::Tenancy::new(
+            memory,
+            account.into(),
+            weight,
+        )?));
+        Ok(self)
+    }
+
+    /// Takes the node's memory for the worker of `mesh` and `manifest`, off
+    /// the executor through the mesh's driver, since a start may wait for
+    /// another's at the node's gate, or refuses. A host given no node
+    /// memory refuses.
+    async fn room(&self, mesh: &Mesh, manifest: &Manifest) -> Result<node::Lease, HostError> {
+        let Some(node) = self.node.clone() else {
+            return Err(HostError::NoNodeMemory);
+        };
+        let mb = u64::from(manifest.limits.memory_mb);
+        let peer = mesh.peer_id();
+        mesh.driver.block(move || node.take(mb, peer)).await?
     }
 
     /// The engine and linkers of API level `level`, which are the ones made
@@ -591,6 +643,9 @@ pub(crate) struct Hosted {
     news: mpsc::UnboundedSender<holds::HoldNews>,
     /// Where the worker's instance runs, to make it again.
     place: renew::Place,
+    /// The worker's room in the node's memory, where each of its instances
+    /// runs. It goes last, so the store goes before it.
+    _room: node::Lease,
 }
 
 /// The worker's next piece of work: a job from the mesh, or news of an
@@ -621,6 +676,8 @@ impl Hosted {
             assets: config.assets,
             kernel: config.kernel,
         };
+        // The room comes first, so a worker the node cannot hold never runs.
+        let room = host.room(&config.mesh, &manifest).await?;
         let (mut store, instance) =
             renew::instantiate(host, component, &manifest, &config.mesh, &place, None).await?;
         // A worker with assigned holds hears of them through its `holds`
@@ -660,6 +717,7 @@ impl Hosted {
             hold_news,
             news,
             place,
+            _room: room,
         })
     }
 

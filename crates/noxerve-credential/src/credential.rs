@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 
-use biscuit_auth::builder::{Algorithm, BlockBuilder, Term};
+use biscuit_auth::builder::{Algorithm, BlockBuilder, Check, Convert, Term};
 use biscuit_auth::datalog::SymbolTable;
 use biscuit_auth::public_keys::PublicKeys;
 use biscuit_auth::{Biscuit, PrivateKey, UnverifiedBiscuit};
@@ -481,6 +481,28 @@ impl Code {
         }
     }
 
+    /// The block that [`Credential::attenuate`] adds with `restrictions`.
+    fn attenuation(restrictions: &Restrictions) -> Result<BlockBuilder, Error> {
+        let mut code = Code::default();
+        code.restrictions(restrictions);
+        code.block()
+    }
+
+    /// The checks of that block as [`crate::blocks::read`] reads them back
+    /// from a token's encoding, in Datalog's own form with their parameters
+    /// in place, with no token built and nothing signed. They are what the
+    /// token library writes of the block's checks, read back as it reads
+    /// them.
+    fn attenuation_checks(restrictions: &Restrictions) -> Option<Vec<Check>> {
+        let mut symbols = SymbolTable::new();
+        Code::attenuation(restrictions)
+            .ok()?
+            .checks
+            .iter()
+            .map(|check| Check::convert_from(&check.convert(&mut symbols), &symbols).ok())
+            .collect()
+    }
+
     fn block(self) -> Result<BlockBuilder, Error> {
         BlockBuilder::new()
             .code_with_params(&self.source, self.params, HashMap::new())
@@ -609,10 +631,8 @@ impl Credential {
         restrictions: &Restrictions,
         next: &PrivateKey,
     ) -> Result<Self, Error> {
-        let mut code = Code::default();
-        code.restrictions(restrictions);
         self.0
-            .append_with_key(next, code.block()?)
+            .append_with_key(next, Code::attenuation(restrictions)?)
             .map(Credential)
             .map_err(|e| Error::Format(e.to_string()))
     }
@@ -656,18 +676,69 @@ impl Credential {
     /// A block whose encoding this crate cannot read counts as having trust
     /// scopes, so that a service that refuses them refuses it too.
     pub fn block_features(&self, index: usize) -> Option<BlockFeatures> {
+        self.features(index, self.0.to_vec().ok().as_deref())
+    }
+
+    /// [`Credential::block_features`] of block `index`, with `token` the
+    /// credential's bytes if it serializes, so that a caller that reads
+    /// several blocks serializes it once.
+    fn features(&self, index: usize, token: Option<&[u8]>) -> Option<BlockFeatures> {
         let public_keys = self.0.block_public_keys(index).ok()? != PublicKeys::default();
         let external_signature = self.0.block_external_key(index).ok()?.is_some();
-        let trust_scopes = self
-            .0
-            .to_vec()
-            .ok()
-            .and_then(|token| crate::blocks::has_trust_scopes(&token, index))
+        let trust_scopes = token
+            .and_then(|token| crate::blocks::has_trust_scopes(token, index))
             .unwrap_or(true);
         Some(BlockFeatures {
             trust_scopes,
             public_keys,
             external_signature,
+        })
+    }
+
+    /// Whether the credential is narrowed to `restrictions`, which it is
+    /// if one of the blocks after the issued one is the block that
+    /// [`Credential::attenuate`] adds with them. Every block's checks must
+    /// pass, so a credential that the checker accepts and that is narrowed
+    /// to `restrictions` allows at most what they allow, whatever its other
+    /// blocks hold. A service that hands out or accepts a credential for
+    /// one use reads this, with no need to read Biscuit's encoding itself.
+    ///
+    /// The block must hold exactly the checks that `attenuate` writes, in
+    /// its order, read from Biscuit's encoding as the checker reads them,
+    /// never from the text the token library prints, which writes strings
+    /// as they are. It must hold no fact and no rule, and none of what
+    /// [`Credential::block_features`] reports, so that it trusts only the
+    /// blocks Biscuit trusts by default, and it must add no string to the
+    /// token's symbols twice. A block that allows the same requests written
+    /// otherwise does not count.
+    ///
+    /// The guarantee is for credentials that the checker accepts. Like the
+    /// checker, this reads no credential longer than
+    /// [`MAX_CREDENTIAL_SIZE`](crate::MAX_CREDENTIAL_SIZE) or with more
+    /// than [`MAX_BLOCKS`](crate::MAX_BLOCKS) blocks, and such a credential
+    /// is narrowed to nothing.
+    pub fn narrowed_to(&self, restrictions: &Restrictions) -> bool {
+        let Ok(token) = self.0.to_vec() else {
+            return false;
+        };
+        if token.len() > crate::MAX_CREDENTIAL_SIZE || self.blocks() > crate::MAX_BLOCKS {
+            return false;
+        }
+        let Some(expected) = Code::attenuation_checks(restrictions) else {
+            return false;
+        };
+        // Whether block `index` trusts only what Biscuit trusts by default.
+        let plain = |index| {
+            self.features(index, Some(token.as_slice()))
+                .is_some_and(|f| !f.any())
+        };
+        crate::blocks::read(&token).is_some_and(|blocks| {
+            blocks.iter().enumerate().skip(1).any(|(index, block)| {
+                block.stated.is_empty()
+                    && !block.repeats()
+                    && block.checks == expected
+                    && plain(index)
+            })
         })
     }
 
@@ -705,5 +776,73 @@ impl fmt::Debug for Credential {
             .field("id", &self.id())
             .field("blocks", &self.blocks())
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use biscuit_auth::builder::{Binary, CheckKind, Op, Unary};
+
+    use super::*;
+
+    #[test]
+    fn restrictions_are_written_as_checks_that_only_narrow() {
+        // A check that negates, or a `reject if`, would hold for more
+        // requests if a string of the block were read as another, so the
+        // block that attenuation writes has neither.
+        let t = |p: &str| Target::parse(p).unwrap();
+        let none = Restrictions::none;
+        let every = [
+            none(),
+            none().epoch(3),
+            none().peers([[1; 32], [2; 32]]),
+            none().peers([]),
+            none().actions([Action::Read, Action::Call]),
+            none().actions([]),
+            none().targets([t("org.x.kv"), t("org.y.*")]),
+            none().targets([Target::any()]),
+            none().targets([]),
+            none()
+                .grant(Action::Admit, [t("org.x.kv"), t("org.z.*")])
+                .grant(Action::Connect, [Target::any()]),
+            Restrictions {
+                grants: Some(BTreeSet::new()),
+                ..none()
+            },
+            none().hints([CallHint::ReadOnly, CallHint::Plain]),
+            none().hints([]),
+            none()
+                .epoch(3)
+                .peers([[1; 32]])
+                .read_only()
+                .targets([t("org.x.*")])
+                .grant(Action::Call, [t("org.x.kv")])
+                .hints([CallHint::ReadOnly]),
+        ];
+        for r in every {
+            let block = Code::attenuation(&r).unwrap();
+            assert!(block.facts.is_empty() && block.rules.is_empty(), "{r:?}");
+            assert!(block.scopes.is_empty(), "{r:?}");
+            let checks = Code::attenuation_checks(&r).unwrap();
+            assert_eq!(checks.len(), block.checks.len(), "{r:?}");
+            for check in &checks {
+                assert_eq!(check.kind, CheckKind::One, "{r:?}");
+                for query in &check.queries {
+                    assert!(query.scopes.is_empty(), "{r:?}");
+                    let ops = query.expressions.iter().flat_map(|e| &e.ops);
+                    for op in ops {
+                        assert!(
+                            !matches!(
+                                op,
+                                Op::Unary(Unary::Negate)
+                                    | Op::Binary(Binary::NotEqual | Binary::HeterogeneousNotEqual)
+                                    | Op::Closure(..)
+                            ),
+                            "{r:?} {op:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

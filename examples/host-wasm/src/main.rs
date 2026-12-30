@@ -25,7 +25,7 @@ use std::sync::Arc;
 
 use clap::Parser;
 use noxerve_pkg::signing::{PackageTrust, from_hex};
-use noxerve_runtime::host::Host;
+use noxerve_runtime::host::{Host, NodeMemory};
 use noxerve_runtime::packages::{InstallPolicy, PackageStore};
 use noxerve_runtime::{Event, Gone, Wasm, Worker, WorkerChoice, worker_home};
 use tokio::io::AsyncBufReadExt;
@@ -59,6 +59,11 @@ struct Args {
     /// key, 64 hex digits). Repeat it for more.
     #[arg(long, value_name = "PUBLIC_KEY")]
     publisher: Vec<String>,
+    /// The cap on the memory of the node's workers together, in MiB, kept
+    /// in the data directory. It is written once, so a later run with
+    /// another cap takes a new data directory.
+    #[arg(long, default_value_t = 4096)]
+    memory_cap_mb: u64,
 }
 
 #[tokio::main]
@@ -86,7 +91,11 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let (installed, _) = PackageStore::new(&args.data, policy).install(&args.package)?;
     let service = installed.manifest.service.id.clone();
     let home = worker_home(&args.data, &service, WorkerChoice::Any)?;
-    let host = Arc::new(Host::new(Some(&args.data.join("compiled")))?);
+    // The node's memory, which every host needs before it starts a worker.
+    // This example runs the workers of one account, its own.
+    let memory = NodeMemory::open(args.data.join("node-memory"), args.memory_cap_mb)?;
+    let host = Host::new(Some(&args.data.join("compiled")))?.node_memory(memory, "local", 1)?;
+    let host = Arc::new(host);
     let wasm = Wasm::installed(host, &installed, &home.dir)?;
 
     let mut builder = Worker::builder(&service)

@@ -788,7 +788,7 @@ async fn two_workers_route_calls_lend_callables_and_replicate_state() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let host = Arc::new(Host::new(None).unwrap());
+    let host = Arc::new(crate::host::tests::test_host());
     let (a, worker_a, at_a) = worker(&host, &dir.path().join("a"), None).await;
     let (b, worker_b, at_b) = worker(&host, &dir.path().join("b"), Some(&at_a)).await;
     until("both see both", || {

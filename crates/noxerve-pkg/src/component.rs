@@ -333,6 +333,78 @@ impl Interfaces {
     }
 }
 
+/// The functions the component `wasm` imports of each interface it
+/// imports, keyed by the interface's full name, in the order the import's
+/// own type lists them. A component built from a module imports only the
+/// functions the module calls, so these are what its code uses; an
+/// interface imported for its types alone lists none, and a function the
+/// world imports directly is keyed by its own name and lists itself. An
+/// import named by `implements` is keyed by the interface it implements, so
+/// two such imports of one interface list their functions together.
+///
+/// The WIT that decoding gives merges an interface the component both
+/// imports and exports into one, with the functions of both, so these are
+/// read from the type of each of the component's own imports instead. The
+/// validator types them; the bodies of functions are not validated, and
+/// packing never calls this.
+pub fn import_functions(wasm: &[u8]) -> Result<BTreeMap<String, Vec<String>>, Error> {
+    use wasmparser::component_types::ComponentEntityType;
+    use wasmparser::{Payload, ValidPayload};
+    let invalid = |e: wasmparser::BinaryReaderError| Error::Component(e.to_string());
+    let mut validator = wasmparser::Validator::new_with_features(wasmparser::WasmFeatures::all());
+    // How deep in the modules and components nested in the component the
+    // validator is, and the names of the component's own imports, each with
+    // the interface it is keyed by.
+    let mut nested = 0usize;
+    let mut imports = Vec::new();
+    let mut types = None;
+    for payload in wasmparser::Parser::new(0).parse_all(wasm) {
+        let payload = payload.map_err(invalid)?;
+        match validator.payload(&payload).map_err(invalid)? {
+            ValidPayload::Ok | ValidPayload::Func(..) => {}
+            ValidPayload::Parser(_) => nested += 1,
+            ValidPayload::End(t) if nested == 0 => types = Some(t),
+            ValidPayload::End(_) => nested -= 1,
+        }
+        if let Payload::ComponentImportSection(reader) = payload
+            && nested == 0
+        {
+            for import in reader {
+                let name = import.map_err(invalid)?.name;
+                let interface = name
+                    .full_implements()
+                    .unwrap_or_else(|| name.full_name())
+                    .into_owned();
+                imports.push((name.name, interface));
+            }
+        }
+    }
+    let types = types.ok_or_else(|| Error::Component("the component has no end".into()))?;
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (name, interface) in imports {
+        let Some(item) = types.component_item_for_import(name) else {
+            continue;
+        };
+        let functions: Vec<String> = match item.ty {
+            ComponentEntityType::Instance(id) => types[id]
+                .exports
+                .iter()
+                .filter(|(_, e)| matches!(e.ty, ComponentEntityType::Func(_)))
+                .map(|(f, _)| f.clone())
+                .collect(),
+            ComponentEntityType::Func(_) => vec![name.to_string()],
+            _ => continue,
+        };
+        let list = out.entry(interface).or_default();
+        for f in functions {
+            if !list.contains(&f) {
+                list.push(f);
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn is_platform(name: &str) -> bool {
     name.starts_with(PLATFORM)
 }

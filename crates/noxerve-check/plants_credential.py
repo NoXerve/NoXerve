@@ -169,6 +169,29 @@ PLANTS |= {
     ],
 }
 
+# A service reads whether a block is a third-party block, and whether a
+# credential is narrowed to some restrictions, from the crate, so that
+# one rule says both. The first plant reports no external signature on a
+# third-party block, the second counts a block with the restrictions'
+# checks whatever it trusts (docs/protocol.md, section 14.4).
+PLANTS |= {
+    "external-signature-unseen": [
+        (
+            CREDENTIAL + "credential.rs",
+            "let external_signature = self.0.block_external_key(index).ok()?.is_some();",
+            "let external_signature = self.0.block_external_key(index).ok()?.is_some()"
+            f" && !{on('external-signature-unseen')};",
+        )
+    ],
+    "narrowed-trusting-more": [
+        (
+            CREDENTIAL + "credential.rs",
+            "&& plain(index)",
+            f"&& ({on('narrowed-trusting-more')} || plain(index))",
+        )
+    ],
+}
+
 CHECKS = {
     "floor-ignored": FAILS + "-p noxerve-credential --test floors "
     "a_credential_below_its_subjects_floor_is_revoked -- --exact",
@@ -194,4 +217,8 @@ CHECKS = {
     "mesh::admitted::tests::a_client_credential_cannot_join_as_a_worker -- --exact",
     "restrictions-checked-as-product": FAILS + "-p noxerve-credential --test credentials "
     "a_grant_holds_its_action_to_its_own_targets -- --exact",
+    "external-signature-unseen": FAILS + "-p noxerve-credential --test credentials "
+    "a_third_party_block_narrows_nothing -- --exact",
+    "narrowed-trusting-more": FAILS + "-p noxerve-credential --test credentials "
+    "a_block_that_trusts_more_narrows_nothing -- --exact",
 }

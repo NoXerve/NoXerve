@@ -2085,22 +2085,27 @@ async fn run_wasm(
             break;
         }
         // After a trap nothing runs in the instance, `stop` included.
-        let renewed = match hosted.renew(host).await {
-            Ok(()) => match hosted.start(&mut stopped).await {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(f)) => Err(crate::host::HostError::Wasm(wasmtime::Error::msg(format!(
-                    "the component did not start again: {f:?}"
-                )))),
-                Err(e) => Err(e),
-            },
+        // A worker that serves nothing leaves its group. The calls queued
+        // for it end with `unavailable` as it drops them, and later ones go
+        // to the workers that stay. A renewal that fails drops it itself.
+        let mesh = hosted.mesh().clone();
+        hosted = match hosted.renew(host).await {
+            Ok(renewed) => renewed,
+            Err(e) => {
+                fault(e);
+                mesh.leave().await;
+                return;
+            }
+        };
+        let started = match hosted.start(&mut stopped).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(f)) => Err(crate::host::HostError::Wasm(wasmtime::Error::msg(format!(
+                "the component did not start again: {f:?}"
+            )))),
             Err(e) => Err(e),
         };
-        if let Err(e) = renewed {
-            // A worker that serves nothing leaves its group: the calls
-            // queued for it end with `unavailable` as it drops them, and
-            // later ones go to the workers that stay.
+        if let Err(e) = started {
             fault(e);
-            let mesh = hosted.mesh().clone();
             drop(hosted);
             mesh.leave().await;
             return;

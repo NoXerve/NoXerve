@@ -74,6 +74,14 @@ impl Block {
         self.strings.iter().find(|s| !plain(s))
     }
 
+    /// Whether it adds one string to the token's symbols twice, which the
+    /// token library never writes. Its checks would then read one string
+    /// under two indices as two strings.
+    pub(crate) fn repeats(&self) -> bool {
+        let mut seen = BTreeSet::new();
+        !self.strings.iter().all(|s| seen.insert(s))
+    }
+
     /// Whether it states a predicate of the request, by a fact or a rule.
     pub(crate) fn states_request(&self) -> bool {
         REQUEST.iter().any(|p| self.stated.contains(*p))
@@ -259,5 +267,27 @@ mod tests {
         for bytes in [&[0xff; 8][..], &[0x12, 0x05, 0x0a]] {
             assert!(read(bytes).is_none(), "{bytes:?}");
         }
+    }
+
+    #[test]
+    fn a_string_added_twice_is_read_as_a_repeat() {
+        let issuer = IssuerKey::from_seed(&[1; 32]);
+        let issued = Credential::issue(&issuer, &Claims::new("alice", 3)).unwrap();
+        let token = issued
+            .attenuate(&Restrictions::none().read_only())
+            .unwrap()
+            .to_bytes();
+        let blocks = read(&token).unwrap();
+        assert!(blocks.iter().all(|b| !b.repeats()));
+        // The attenuation block with its first string added once more,
+        // which Biscuit reads, as its strings are new to the blocks before.
+        let mut proto = schema::Biscuit::decode(token.as_slice()).unwrap();
+        let mut block = schema::Block::decode(proto.blocks[0].block.as_slice()).unwrap();
+        let first = block.symbols[0].clone();
+        block.symbols.push(first);
+        proto.blocks[0].block = block.encode_to_vec();
+        let repeated = read(&proto.encode_to_vec()).unwrap();
+        assert!(!repeated[0].repeats() && repeated[1].repeats());
+        assert_eq!(repeated[1].checks, blocks[1].checks);
     }
 }

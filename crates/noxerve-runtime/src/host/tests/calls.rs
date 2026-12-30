@@ -182,7 +182,7 @@ impl Drop for Parked {
 
 /// A host whose guests reach `park`.
 pub(crate) fn host(park: &Arc<Park>) -> Arc<Host> {
-    let mut host = Host::new(None).unwrap();
+    let mut host = crate::host::tests::test_host();
     let mut linker = host
         .user_linker(noxerve_version::ApiLevel::new(2).unwrap())
         .instance("test:calls/park@0.1.0")

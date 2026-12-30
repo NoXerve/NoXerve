@@ -1,11 +1,13 @@
 //! Caller credentials (protocol section 14): any bytes a caller presents.
-//! Parsing and the check must not panic, whatever the request, and bytes
-//! that do not parse as a credential are never allowed.
+//! Parsing and the check must not panic, whatever the request, bytes that
+//! do not parse as a credential are never allowed, and a credential
+//! narrowed to some restrictions is allowed no request they refuse.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
 use noxerve_credential::{
-    Action, CallHint, Checker, Credential, Policy, Refusal, Request, Rule, Target, TrustSet,
+    Action, CallHint, Checker, Credential, Policy, Refusal, Request, Restrictions, Rule, Target,
+    TrustSet,
 };
 
 /// The issuer keys of `spec/vectors/credentials.json`, which signed the
@@ -78,7 +80,15 @@ fuzz_target!(|data: &[u8]| {
         Ok(parsed) => {
             let _ = (parsed.id(), parsed.chain(), parsed.key_id());
             for i in 0..parsed.blocks() {
-                let _ = parsed.block_source(i);
+                let _ = (parsed.block_source(i), parsed.block_features(i));
+            }
+            // Those of `alice-read` in the vectors.
+            let reader = Restrictions::none().epoch(EPOCH).read_only();
+            if parsed.narrowed_to(&reader) {
+                assert!(
+                    checked.is_err() || reader.permits(&request, epoch),
+                    "a credential narrowed to read-only calls was allowed {request:?}"
+                );
             }
         }
     }

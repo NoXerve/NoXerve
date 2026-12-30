@@ -301,9 +301,38 @@ cargo noxerve credential prepare --issuer <key> --subject <s> [--group <g>]... -
                                        # a credential for a threshold issuer key to sign
 cargo noxerve place <key> --service <id> -w <workers> [-k <k>] [--seed <seed>]
                                        # which workers placement picks for a key
+cargo noxerve graph <package-or-dir>... [-o <out-dir>] [--text]
+                                       # the architecture of each service, and the calls between them
 ```
 
 Installing a package is the job of a host and of NoXerve. The host checks the package's signature against its trust set before any of the package's code is loaded, because that check is part of the root of trust (rule H3 in [decisions.md](decisions.md#one-method-noxerve-as-a-webassembly-library)). NoXerve reads the manifest and unpacks the package, since untrusted bytes are parsed only inside WebAssembly (rule S1), and a service manager decides where the service runs. Today `PackageStore`, in the Rust code, does all of it.
+
+### Architecture graphs
+
+`cargo noxerve graph` draws the architecture of services from their packages and from nothing else, so a graph changes only when its package does. It takes packages, or service directories as `pack` takes them, and writes `<id>-<version>.svg` into the folder `-o` names for each service. Given several, it also writes `system.svg`, the calls between them. With `--text` it prints the same graphs as nested lists instead. The same packages give the same bytes, in whatever order they are given, and the drawing needs no program but `cargo noxerve`. It refuses a service whose id and version do not make a plain file name, of letters, digits, `.`, `_`, `+` and `-`, and two services that would write one file.
+
+A graph runs no law checks and checks no signature, so it shows each law as the package declares it, whether or not `pack` would accept it, and a package's graph says nothing about who signed it.
+
+A service's graph has six parts, each read from one place.
+
+| Part | Read from |
+|---|---|
+| Who may call it | `[access]`, for each exported function with its interface, from the function's own entry, else from the `"*"` entry, else `anyone` |
+| What it exports | the component's exports outside the platform, with the law of each function, from `[laws]` or from the laws its code declares, and the laws `[unchecked]` leaves out of the checks |
+| The service | `[service]`, `[workers]` and `[limits]`, and the platform interfaces the component exports |
+| The features of NoXerve and WASI it imports | the component's imports of `noxerve:platform`, each with the functions it imports of it, or `types only` for an interface it imports for its types alone, and of `wasi:`, one card for each package with the versions it imports and the number of functions it imports of each interface |
+| What its manifest declares | `[state]` with the kind and key of each object, `[holds]`, `[storage]` and the package's assets, `[needs]`, `[capabilities]` and `[combiners]` |
+| The services it calls | the interfaces of other services the component imports, which `[interfaces].imports` declares, each with the functions it calls, or `types only`, and the services given that export it, and in kernel mode what `dynamic` and `manage` reach |
+
+A component imports only what its code calls, so its imports are the features it uses, those of the SDK included. The functions of each import are read from the type of that import in the component, not from the WIT it was built from, so an interface a service both imports and exports, as one that wraps another does, shows only the functions it calls, and a service is never shown as calling itself. An import named by `implements` counts as the interface it implements, so two such imports of one interface show as one, with the functions of both. The SDK's `State` is `state`, its holds are `hold`, its typed calls and callables are `call`, its logging is `log`, and `my_id` and `peers` are `group`.
+
+In the system graph each service is a node, one layer below the deepest service that calls it, and each call is an edge labelled by the interfaces it goes through. An interface imported for its types alone is no call, and has no edge. An interface that no package given exports, any service that `dynamic` reaches by its id, and the service manager that `manage` reaches are dashed nodes of their own. A call that closes a cycle is dashed, and goes up. A call that skips a layer goes around the cards, to the right of them all.
+
+A graph shows only what packages declare. A kernel-mode service names the services it reaches through `dynamic` at run time, so its graph shows that it may reach any service, and not which. `manage` reaches the service that exports `noxerve:platform/manage`, which no package may export, so the service manager is a node of its own and never one of the packages given.
+
+Below is the graph of [`examples/hello`](../examples/hello). CI draws it again from the component it builds, and fails unless `imgs/graphs` holds exactly the graphs drawn, byte for byte ([`.github/graphs.sh`](../.github/graphs.sh)). The step runs on Linux in the check job of `ci.yml`, so on each pull request and push to master that changes a file outside `docs/`, the Markdown files and `imgs/`, or any file in `imgs/graphs`, in the nightly run, and in a run on demand that holds the check job and whose `packages` is empty or names `cargo-noxerve` or `noxerve-pkg`.
+
+<p align="center"><img src="../imgs/graphs/org.noxerve.example.hello-0.1.0.svg" alt="The architecture of the hello example, drawn by cargo noxerve graph. At the top, who may call it, anyone. Below, the interface it exports, example:hello/greet@0.1.0, with the law of each function. Then the service's own card, with its mode, API level, workers and memory. At the bottom, the features of NoXerve and WASI its component imports, with the functions it imports of each, and what its manifest declares, the replicated map visitors and the holds leader and turn."/></p>
 
 ## NoXerve itself as a package
 
@@ -321,7 +350,9 @@ NoXerve, the WebAssembly library that each service on a node links like a shared
 NoXerve is versioned by **API level**, and the level is the version of its WIT package (planned, step 1 of the [roadmap](roadmap.md#the-move-to-the-webassembly-library)):
 
 - **A level is a WIT version.** Level L is `noxerve:platform@1.L.0`. Every item of the platform carries `@since(version = 1.L.0)`, the level that introduced it, and an item still being designed carries `@unstable(feature = …)` until a later level takes it in. Today's level 1 is `noxerve:platform@0.1.0`, in `wit/`; the first release of the WebAssembly library ships it as `1.1.0`. Level 2 is `noxerve:platform@1.2.0`, in `wit/level-2/`. It uses level 1's types and interfaces, adds `values` and `call`, and exports an async `lifecycle`. A release that changes no API keeps its level.
-- **A level's types may change before its first release, and only then.** Until a release ships a level, its interfaces and the types they share are still being designed, and a change to them breaks no deployed service. Level 2 may still change this way. Level 1's `error` keeps its cases, since components built for level 1 already link it, so level 2's `call` has a `failure` of its own, with `cancelled`, `refused`, `cycle` and `read-only`. Once a release ships a level, its types are frozen, and a change comes as a new level.
+- **A level's text may change until the level is published, and only then** (decided by the owner on 2026-12-29). Until a level is published, its interfaces and the types they share are still being designed, and a change to them breaks no deployed service. Level 2 may still change this way. Level 1 is published, since components built for it already link it. So level 1's `error` keeps its cases, and level 2's `call` has a `failure` of its own, with `cancelled`, `refused`, `cycle` and `read-only`.
+- **A published version never changes** (decided by the owner on 2026-12-29). The text of a published version of a WIT package stays as it was published, comments included. Any change makes a new version, which is a new level or one not yet published, and a node keeps serving the old version, through an adapter onto the new one, for as long as it serves that version's level. A version is published once a line of `.github/wit-published.txt` records its file and the SHA-256 of its text. A version is entered there as soon as components built outside this repository link it, and at its level's first release at the latest. The WASI versions that the host serves are entered as WASI published them. The list only grows, and `.github/wit-frozen.sh` fails when a listed file's text differs from its record.
+- **Level 1 broke this rule once.** On 2026-12-25 its `hold` gained the refusal `gives-way` in place, so a component built before then that calls `try-acquire` no longer links and must be rebuilt. The text with `gives-way` is level 1's published text.
 - **A service declares two levels** in its manifest, `min-level` and `target-level`:
 
   ```toml
@@ -336,7 +367,7 @@ NoXerve is versioned by **API level**, and the level is the version of its WIT p
 - **Format changes are one-way.** A level that changes a format on disk or in replicated state cannot be undone once a group has used it, so a group's level can be lowered again only down to the last format change.
 - **The wire is versioned apart.** The envelope version of the protocol is not an API level; a hello carries a range of envelope versions, negotiated for each link ([protocol.md](protocol.md#91-the-envelope)).
 
-Most of this is planned. Built today are the two keys, the packer's refusal of a platform import above `min-level`, and a node's refusal to install or load a package whose `min-level` is above the newest level it serves. A node serves levels 1 and 2. It links level 2's interfaces, and enables the component model's async calls, only for a package whose `min-level` is 2 or more, and refuses at load a component of a lower `min-level` that imports or exports them. NoXerve's logic is Rust code compiled into each program that embeds it, and signatures, revocation and threshold keys are built for services' packages only.
+Most of this is planned. Built today are the two keys, the packer's refusal of a platform import above `min-level`, the list of published WIT versions with its check in CI, and a node's refusal to install or load a package whose `min-level` is above the newest level it serves. A node serves levels 1 and 2. It links level 2's interfaces, and enables the component model's async calls, only for a package whose `min-level` is 2 or more, and refuses at load a component of a lower `min-level` that imports or exports them. NoXerve's logic is Rust code compiled into each program that embeds it, and signatures, revocation and threshold keys are built for services' packages only.
 
 ## Why a .nox file (tar + zstd) and not OCI
 

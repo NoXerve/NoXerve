@@ -23,7 +23,7 @@ fn a_host_runs_workers_of_one_service_only() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let host = Arc::new(Host::new(None).unwrap());
+    let host = Arc::new(crate::host::tests::test_host());
     let wasm = |id: &str, n: &str| {
         Wasm::new(
             host.clone(),
@@ -220,7 +220,7 @@ fn component_model_async_is_level_two() {
 /// WebAssembly at all are refused by wasmtime, not as a feature.
 #[test]
 fn a_component_within_its_level_compiles() {
-    let host = Host::new(None).unwrap();
+    let host = crate::host::tests::test_host();
     let allowed = "(memory 1) (memory 1)
         (global i32 (i32.add (i32.const 1) (i32.const 2)))
         (table 1 funcref)
@@ -242,7 +242,7 @@ fn a_component_within_its_level_compiles() {
 /// by chip without the engine's setting.
 #[test]
 fn a_float_operation_gives_the_canonical_nan() {
-    let host = Host::new(None).unwrap();
+    let host = crate::host::tests::test_host();
     let wasm = wat::parse_str(
         r#"(component
             (core module $m
@@ -340,7 +340,7 @@ memory-mb = 1
 
 /// Hosts the component of the text `wat` as a worker with 1 MiB of memory.
 async fn spawn_in_one_mib(wat: &str) -> Result<crate::host::Hosted, HostError> {
-    let host = Host::new(None).unwrap();
+    let host = crate::host::tests::test_host();
     let root = tempfile::tempdir().unwrap();
     let manifest = noxerve_pkg::Manifest::parse(ONE_MIB).unwrap();
     let wasm = wat::parse_str(wat).unwrap();
@@ -412,7 +412,7 @@ async fn a_worker_has_few_instances_and_memories() {
 /// within the budget succeeds. The worker has 1 MiB, 16 pages.
 #[test]
 fn growth_past_the_budget_fails_without_a_trap() {
-    let host = Host::new(None).unwrap();
+    let host = crate::host::tests::test_host();
     let wasm = wat::parse_str(
         r#"(component
             (core module $m
@@ -518,7 +518,7 @@ const TAKES_A_CALLABLE: &str = r#"(component
 async fn bad_calls_with_an_owned_callable_leave_no_handle_behind() {
     use crate::callables::{CallableRef, Handle};
     use noxerve_datatype::{CallableIndex, Value};
-    let host = Host::new(None).unwrap();
+    let host = crate::host::tests::test_host();
     let root = tempfile::tempdir().unwrap();
     let mut manifest = noxerve_pkg::Manifest::parse(ONE_MIB).unwrap();
     manifest.interfaces.exports = vec!["test:take/take@0.1.0".into()];
@@ -687,7 +687,7 @@ async fn one_caller_cannot_fill_a_workers_resource_table() {
 async fn calls_and_invocations_take_their_callers_room() {
     use crate::callables::{CallableRef, Handle};
     use noxerve_datatype::{CallableIndex, Value};
-    let host = Host::new(None).unwrap();
+    let host = crate::host::tests::test_host();
     let root = tempfile::tempdir().unwrap();
     let mut manifest = noxerve_pkg::Manifest::parse(ONE_MIB).unwrap();
     manifest.interfaces.exports = vec!["test:take/take@0.1.0".into()];

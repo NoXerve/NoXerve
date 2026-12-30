@@ -380,6 +380,9 @@ dependencies = [
  "rand_core 0.6.4",
  "tempfile",
  "tokio",
+ "wat",
+ "wit-component 0.264.0",
+ "wit-parser 0.264.0",
 ]
 
 [[package]]
@@ -2060,6 +2063,7 @@ dependencies = [
  "thiserror 2.0.21",
  "toml",
  "wasmparser 0.264.0",
+ "wat",
  "wit-component 0.264.0",
  "wit-parser 0.264.0",
  "zstd",
