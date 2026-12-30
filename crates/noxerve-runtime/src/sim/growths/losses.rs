@@ -8,8 +8,8 @@
 use tokio::sync::watch;
 
 use super::*;
-use crate::Event;
 use crate::hold::{HoldError, HoldEvent};
+use crate::{Event, JoinError, WorkerError};
 
 /// How long the faults last.
 const TIME: u64 = 40_000;
@@ -57,6 +57,8 @@ struct Met {
     crossed: u64,
     /// Workers that crashed while they caught up.
     cut: u64,
+    /// Faults not taken, as no other worker of the group was out of limbo.
+    refused: u64,
     /// Additions told done, and epochs held.
     done: i64,
     epochs: usize,
@@ -236,19 +238,20 @@ impl Losses {
         })
     }
 
-    /// Whether a loss or a crash of `machine` leaves the group a member that
-    /// holds its state, another worker that is in the group and has caught
-    /// up. This is the environment's rule, not a judgement of the run. A
-    /// group whose every member lost its state or crashed starts again only
-    /// from a start set to found (docs/protocol.md, section 9.7), and here
-    /// every start but the very first joins, set to fail. So the faults stay
-    /// within the bound the run's promise is stated for.
-    fn keeps_a_member(&self, machine: u64) -> bool {
-        self.group.workers().iter().any(|(m, w)| {
+    /// Whether a loss or a crash of `machine` leaves the group a member, a
+    /// worker out of limbo, one that joined and did not leave. This is the
+    /// environment's rule, not a judgement of the run. A group whose every
+    /// worker is in limbo or down starts again only from a start set to
+    /// found (docs/protocol.md, section 9.7), and here every start but the
+    /// very first joins, set to fail. So the faults stay within the bound
+    /// the run's promise is stated for. A fault refused is counted in `met`.
+    fn keeps_a_member(&self, machine: u64, met: &mut Met) -> bool {
+        let keeps = self.group.workers().iter().any(|(m, w)| {
             *m != machine
-                && !w.is_catching_up()
                 && w.mesh().with_membership(|s| s.is_joined() && !s.has_left()) == Some(true)
-        })
+        });
+        met.refused += u64::from(!keeps);
+        keeps
     }
 
     /// A worker crashes, and comes back with its state.
@@ -268,7 +271,7 @@ impl Losses {
             return;
         }
         world.sleep(millis(world.draw(60))).await;
-        if !self.keeps_a_member(machine) {
+        if !self.keeps_a_member(machine, met) {
             return;
         }
         met.cut += u64::from(self.group.one(machine).is_catching_up());
@@ -319,7 +322,7 @@ impl Losses {
             }
             world.sleep(millis(world.draw(1_500))).await;
             let loses = 1 + world.draw(size);
-            if self.is_alone(loses) || !self.keeps_a_member(loses) {
+            if self.is_alone(loses) || !self.keeps_a_member(loses, &mut met) {
                 continue;
             }
             group.befell(&format!("machine {loses} loses its state"));
@@ -334,7 +337,7 @@ impl Losses {
             if size > 1 && met.lost % 2 == 1 {
                 let other = 1 + (loses + world.draw(size - 1)) % size;
                 world.sleep(millis(world.draw(200))).await;
-                if self.keeps_a_member(other) {
+                if self.keeps_a_member(other, &mut met) {
                     met.crossed += 1;
                     self.bounce(other, time).await;
                 }
@@ -398,6 +401,7 @@ fn lose_one_at_a_time(first: u64, usual: u64) {
             all.lost += met.lost;
             all.crossed += met.crossed;
             all.cut += met.cut;
+            all.refused += met.refused;
             all.done += met.done;
             all.epochs += met.epochs;
         }
@@ -476,12 +480,15 @@ fn seed_20817012_of_five_replicas_counts_the_last_answer_to_a_place() {
     assert!(met.lost > 0, "{met:?}");
 }
 
-/// Seed 20818022 of three replicas, the same as seed 20817012 of five at
-/// machine 1: the second answer of machine 4's new start named no pin.
+/// Seed 20818022 of three replicas met the same as seed 20817012 of five,
+/// at machine 1, and the second answer of machine 4's new start named no
+/// pin. It is run with five replicas too.
 #[test]
 fn seed_20818022_counts_the_last_answer_to_a_place() {
-    let met = one_run(20_818_022, FIRST, 1);
-    assert!(met.lost > 0, "{met:?}");
+    for replicas in [FIRST, ALL] {
+        let met = one_run(20_818_022, replicas, 1);
+        assert!(met.lost > 0, "{replicas} replicas: {met:?}");
+    }
 }
 
 /// The limit that section 9.7 of the protocol states, that a group whose
@@ -509,13 +516,13 @@ fn a_group_with_no_member_left_ends_both_starts() {
         group.crash(2);
         let end = group.start_or(2, "data").await;
         let end = end.expect_err("machine 2 joined through a worker in limbo");
-        assert!(end.starts_with("no member answered"), "{end}");
+        let unreachable = matches!(end, WorkerError::Join(JoinError::Unreachable { .. }));
+        assert!(unreachable, "{end}");
+        // The event names no kind, only its text, so the start's error
+        // above is what tells it.
         loop {
             match events.recv().await {
-                Ok(Event::JoinFailed { reason }) => {
-                    assert!(reason.starts_with("no member answered"), "{reason}");
-                    break;
-                }
+                Ok(Event::JoinFailed { .. }) => break,
                 Ok(_) => {}
                 Err(e) => panic!("machine 1's start ended without a word: {e}"),
             }

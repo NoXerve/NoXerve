@@ -26,7 +26,7 @@ use super::tests::{millis, seeds};
 use super::*;
 use crate::replicas::Replicas;
 use crate::worker::Swap;
-use crate::{Value, Worker, WorkerId};
+use crate::{Value, Worker, WorkerError, WorkerId};
 
 mod first_uses;
 mod losses;
@@ -112,7 +112,7 @@ impl Group {
 
     /// Starts a machine with the data directory `dir`, or says why its
     /// start ended before it joined.
-    async fn start_or(&self, machine: u64, dir: &str) -> Result<(), String> {
+    async fn start_or(&self, machine: u64, dir: &str) -> Result<(), WorkerError> {
         let key = World::key(machine);
         let home = self.world.home(machine, &key);
         let mut builder = Worker::builder("org.example.growths")
@@ -129,7 +129,7 @@ impl Group {
         for (other, _) in self.workers() {
             builder = builder.join(format!("quic://127.0.0.1:{other}"));
         }
-        let worker = builder.start().await.map_err(|e| e.to_string())?;
+        let worker = builder.start().await?;
         self.befell(&format!("machine {machine} joins as {}", worker.id()));
         self.up.lock().unwrap().insert(machine, (home, worker));
         Ok(())

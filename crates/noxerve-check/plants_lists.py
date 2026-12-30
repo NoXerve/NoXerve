@@ -219,8 +219,8 @@ PLANTS = {
     "the-growth-faults-cross-the-bound": [
         (
             RUNTIME + "sim/growths/losses.rs",
-            "        self.group.workers().iter().any(|(m, w)| {\n",
-            f"        {on_runtime('the-growth-faults-cross-the-bound')}\n"
+            "        let keeps = self.group.workers().iter().any(|(m, w)| {\n",
+            f"        let keeps = {on_runtime('the-growth-faults-cross-the-bound')}\n"
             "            || self.group.workers().iter().any(|(m, w)| {\n",
         )
     ],
