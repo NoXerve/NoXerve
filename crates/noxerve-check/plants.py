@@ -78,6 +78,7 @@ import plants_answers
 import plants_costs
 import plants_credential
 import plants_datatype
+import plants_depth
 import plants_drops
 import plants_ends
 import plants_host
@@ -373,103 +374,6 @@ PLANTS |= {
     ],
 }
 
-# Depth: a module that only passes a call on to the mesh is a module more
-# on the hot path of a call (docs/foundations.md, "Depth and span"): one
-# that the check does not know yet, and one that it knows, which takes the
-# call over the limit. The call is `peer.broadcast`, the path on which a
-# component's call goes straight to each other worker.
-PASSES_ON = (
-    "\n"
-    "pub(crate) mod passes_on {\n"
-    "    use std::sync::Arc;\n\n"
-    "    pub(crate) async fn broadcast(\n"
-    "        mesh: &Arc<crate::mesh::Mesh>,\n"
-    "        function: &str,\n"
-    "        args: Vec<noxerve_datatype::Value>,\n"
-    "        handles: Vec<crate::callables::Handle>,\n"
-    "        caller: Option<Arc<crate::credentials::Caller>>,\n"
-    "        pedigree: crate::pedigree::Pedigree,\n"
-    "        deadline: crate::driver::Deadline,\n"
-    "    ) -> Vec<(noxerve_placement::WorkerId, crate::mesh::Answer)> {\n"
-    "        mesh.broadcast(function, args, handles, caller, pedigree, deadline).await\n"
-    "    }\n"
-    "}\n"
-)
-
-
-def passed_on(module):
-    return (
-        f"crate::{module}::passes_on::broadcast(\n"
-        "                &self.mesh,\n"
-        "                &function,\n"
-        "                args,\n"
-        "                handles,\n"
-        "                caller,\n"
-        "                pedigree,\n"
-        "                deadline,\n"
-        "            )\n"
-        "            .await\n"
-    )
-
-
-PLANTS |= {
-    "pass-on-module": [
-        (
-            RUNTIME + "callables.rs",
-            "use crate::serve::Job;\n",
-            "use crate::serve::Job;\n" + PASSES_ON,
-        ),
-        (
-            RUNTIME + "host/guest.rs",
-            "        let sent = (self.mesh).broadcast(&function, args, handles, caller, pedigree, deadline);\n",
-            "        let sent = async {\n"
-            f"        if {on('pass-on-module')} {{\n"
-            "            " + passed_on("callables") +
-            f"        }} else if {on('pass-on-declared-module')} {{\n"
-            "            " + passed_on("replicas") +
-            "        } else {\n"
-            "            self.mesh\n"
-            "                .broadcast(&function, args, handles, caller, pedigree, deadline)\n"
-            "                .await\n"
-            "        }\n"
-            "        };\n",
-        ),
-    ],
-    "pass-on-declared-module": [
-        (
-            RUNTIME + "replicas.rs",
-            "use std::time::Duration;\n",
-            "use std::time::Duration;\n" + PASSES_ON,
-        ),
-    ],
-}
-
-# The list of the hot paths over the depth limit only gets shorter, and
-# no hot path stops being measured: a change that lists one more is
-# refused, and so is one that drops the register read from the test and
-# from the list.
-PLANTS |= {
-    "deep-path-added": [
-        (
-            ".github/deep-paths.sh",
-            'cp "$list" "$now"\n',
-            'cp "$list" "$now"\n'
-            'if [ "${NOXERVE_PLANTED:-}" = deep-path-added ]; then echo "call 5" >> "$now"; fi\n',
-        ),
-    ],
-    "path-dropped": [
-        (
-            ".github/deep-paths.sh",
-            'measured < "$test" > "$paths"\n',
-            'measured < "$test" > "$paths"\n'
-            'if [ "${NOXERVE_PLANTED:-}" = path-dropped ]; then\n'
-            '  kept=$(grep -vx register-read "$paths"); echo "$kept" > "$paths"\n'
-            '  kept=$(grep -v "^register-read " "$now"); echo "$kept" > "$now"\n'
-            'fi\n',
-        ),
-    ],
-}
-
 # Calls: the last attempt goes only to a worker heard since it became due,
 # and waits for one (docs/protocol.md, section 9.3).
 PLANTS |= {
@@ -580,10 +484,6 @@ RELAYS = (
     + "rm -f planted.md; cargo run --release --locked -p noxerve-sim -- --members 1000 "
     "--nodes 1000 --keys 1000 --only relays --summary planted.md; grep -q '{}.*❌' planted.md"
 )
-
-# The build of the depth check's tests before they run, in the dev profile,
-# for the same reason.
-BUILDS_DEPTH = "cargo test --locked -p noxerve-runtime --lib --no-run || exit 3; "
 
 # By name: a check that ends well only if it finds the bug.
 CHECKS = {
@@ -726,16 +626,6 @@ CHECKS = {
     # finds this one: the proof's binding to its prover does.
     "proof-without-prover": FAILS + "-p noxerve-runtime --lib "
     "secret::tests::a_proof_is_bound_to_its_connection_and_its_prover -- --exact",
-    # In the dev profile, whose line tables the depth check reads.
-    "pass-on-module": BUILDS_DEPTH + "cargo test --locked -p noxerve-runtime --lib "
-    "sim::tests::depth::hot_paths_are_shallow -- --exact 2>&1 "
-    "| grep 'call: callables.rs:[0-9]* is on the path and in no module'",
-    "pass-on-declared-module": BUILDS_DEPTH + "cargo test --locked -p noxerve-runtime --lib "
-    "sim::tests::depth::hot_paths_are_shallow -- --exact 2>&1 "
-    "| grep 'call: depth 5 is over the limit of 4: sdk > wit > host > replicas > mesh'",
-    "deep-path-added": "sh .github/deep-paths.sh HEAD 2>&1 | grep 'call: not listed at HEAD'",
-    "path-dropped": "sh .github/deep-paths.sh HEAD 2>&1 "
-    "| grep 'register-read: measured at HEAD and no longer'",
     "heard-before": FAILS + "-p noxerve-runtime --lib machines::calls::"
     "tests::the_last_attempt_waits_for_a_worker_heard_since_the_call_went_into_doubt -- --exact",
     "since-moved-on": FAILS + "-p noxerve-runtime --lib machines::calls::"
@@ -910,6 +800,8 @@ PLANTS |= plants_credential.PLANTS
 CHECKS |= plants_credential.CHECKS
 PLANTS |= plants_datatype.PLANTS
 CHECKS |= plants_datatype.CHECKS
+PLANTS |= plants_depth.PLANTS
+CHECKS |= plants_depth.CHECKS
 PLANTS |= plants_costs.PLANTS
 CHECKS |= plants_costs.CHECKS
 PLANTS |= plants_wit.PLANTS

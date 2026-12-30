@@ -132,13 +132,13 @@ impl Mesh {
         });
         let me = Arc::downgrade(&dialing);
         dials.insert(key.clone(), me.clone());
-        let mesh = self.clone();
+        let (mesh, at) = (self.clone(), key.clone());
         let dial: Dial = Box::pin(async move {
-            let reached = mesh.dial_now(&key.0, key.1.as_deref()).await;
+            let reached = mesh.dial_now(&at.0, at.1.as_deref()).await;
             // A caller that comes from now on dials anew.
             let mut dials = mesh.dials.lock().expect("dials lock");
-            if dials.get(&key).is_some_and(|d| d.ptr_eq(&me)) {
-                dials.remove(&key);
+            if dials.get(&at).is_some_and(|d| d.ptr_eq(&me)) {
+                dials.remove(&at);
             }
             drop(dials);
             tell.send_replace(Some(reached));
