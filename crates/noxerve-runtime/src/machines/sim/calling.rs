@@ -82,17 +82,16 @@ impl Bus {
                     .insert(call, c);
                 for _ in 0..self.copies() {
                     let delay = 1 + self.rng.below(30);
-                    self.at(
-                        delay,
-                        Event::Request {
-                            from: at,
-                            call,
-                            attempt,
-                            to: target,
-                            key,
-                            left,
-                        },
-                    );
+                    let request = Event::Request {
+                        from: at,
+                        call,
+                        attempt,
+                        to: target,
+                        key,
+                        left,
+                        life: self.life(id, target),
+                    };
+                    self.post(id, target, delay, request);
                 }
                 self.at(left * pace + 1, Event::Deadline { at, call, attempt });
             }
@@ -120,13 +119,13 @@ impl Bus {
         }
     }
 
-    /// An attempt of a call reaches worker `to`: it begins an effect
-    /// attempt, under a new claim.
+    /// An attempt of a call reaches worker `to`, over the link of life
+    /// `life`, and it begins an effect attempt, under a new claim.
     pub(super) fn request(
         &mut self,
         from: (WorkerId, u64),
         (call, try_no): (u64, usize),
-        to: WorkerId,
+        (to, life): (WorkerId, u64),
         key: u8,
         left: u64,
     ) {
@@ -160,6 +159,7 @@ impl Bus {
             deadline: now + left,
             asked: 0,
             outcome: None,
+            life,
         });
         self.input(to, Input::Effects(EffectsInput::Begin(attempt, now)));
         self.beginning = None;
@@ -179,6 +179,7 @@ impl Bus {
             return;
         };
         let (key, claim, caller, call, try_no) = (r.key, r.claim, r.caller, r.call, r.try_no);
+        let life = r.life;
         let left = r.deadline.saturating_sub(self.workers[&id].ticks);
         let act = |bus: &mut Self| {
             let r = bus
@@ -309,17 +310,18 @@ impl Bus {
                     effects::Answer::Ran => Ok(outcome.expect("an outcome")),
                     effects::Answer::Failed(f) => Err(f),
                 };
+                // The reply goes back over the link the request came by.
                 for _ in 0..self.copies() {
                     let delay = 1 + self.rng.below(30);
-                    self.at(
-                        delay,
-                        Event::Reply {
-                            to: caller,
-                            call,
-                            attempt: try_no,
-                            answer: answer.clone(),
-                        },
-                    );
+                    let reply = Event::Reply {
+                        from: id,
+                        to: caller,
+                        call,
+                        attempt: try_no,
+                        answer: answer.clone(),
+                        life,
+                    };
+                    self.post(id, caller.0, delay, reply);
                 }
             }
             effects::Output::Over { .. } => {

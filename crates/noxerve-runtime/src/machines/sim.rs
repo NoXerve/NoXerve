@@ -14,21 +14,19 @@
 //! survives its crashes ([`blobs`]). Every step of every core is recorded,
 //! so two runs of one seed compare line by line.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-use noxerve_machine::{Machine, Recorded};
-use noxerve_membership::{Config, Membership, Message, Meta};
+use noxerve_machine::Machine;
+use noxerve_membership::Message;
 use noxerve_placement::WorkerId;
-use noxerve_placement::draw::{DrawKey, NodeDraws};
 use noxerve_replication::effect::{self, Claim, Knowledge, Root};
 
-use super::blobs::Blobs;
 use super::calls::{self, How};
 use super::effects::{self, Attempt, EffectsInput};
 
 use super::pins::{self, Object, Pins, Place};
-use super::view::{self, ViewMachine};
-use super::{Core, Input, Output, links};
+use super::view;
+use super::{Input, Output, links};
 use crate::pedigree::Known;
 use crate::wire::{Failure, FailureKind, Stored};
 use crate::worker::Health;
@@ -36,10 +34,14 @@ use crate::worker::Health;
 mod blobs;
 mod calling;
 mod growth;
+mod lives;
 mod questions;
 mod restart;
+mod worker;
 
 use growth::{HOLD, Plant};
+use lives::Lives;
+use worker::{Worker, view_machine};
 #[cfg(test)]
 mod tests;
 
@@ -80,9 +82,12 @@ impl Rng {
 #[derive(Debug)]
 enum Event {
     Tick(WorkerId),
+    /// A frame of membership, on life `life` of the link ([`lives`]),
+    /// as each frame between workers below.
     Deliver {
         from: WorkerId,
         to: WorkerId,
+        life: u64,
         message: Message,
     },
     Crash(WorkerId),
@@ -96,6 +101,7 @@ enum Event {
         all: bool,
         /// Not a question: `to` answers the one it kept again, as a push.
         pushed: bool,
+        life: u64,
     },
     /// Worker `from` answers listing `id` of `to` with the set it uses,
     /// unless it named that before or leaves it out, and the digests of
@@ -108,6 +114,7 @@ enum Event {
         set: Option<pins::PinnedSet>,
         knows: pins::Digests,
         complete: bool,
+        life: u64,
     },
     /// A link between `at` and `of` opened, or, as a frame on it was
     /// lost, closed: links carry each frame, or close.
@@ -123,6 +130,7 @@ enum Event {
         id: u64,
         universe: Option<pins::Asked>,
         view: Option<pins::Asked>,
+        life: u64,
     },
     /// Worker `from` names whom it knows, for listing `id` of `to`.
     Workers {
@@ -131,6 +139,7 @@ enum Event {
         id: u64,
         universe: Option<pins::Ranges>,
         view: Option<pins::Ranges>,
+        life: u64,
     },
     /// Worker `id` starts: it joins through a worker that is up, or starts
     /// the group if it is worker 1.
@@ -170,6 +179,7 @@ enum Event {
         to: WorkerId,
         set: Vec<WorkerId>,
         epoch: u64,
+        life: u64,
     },
     /// The answer.
     Proposed {
@@ -178,6 +188,7 @@ enum Event {
         set: Vec<WorkerId>,
         epoch: u64,
         answer: growth::VoterAnswer,
+        life: u64,
     },
     /// Worker `.0` calls a function with effect key `.1`.
     Call(WorkerId, u8),
@@ -190,13 +201,16 @@ enum Event {
         key: u8,
         /// The ticks left of the call.
         left: u64,
+        life: u64,
     },
     /// The answer of attempt `attempt` of call `call` reaches its caller.
     Reply {
+        from: WorkerId,
         to: (WorkerId, u64),
         call: u64,
         attempt: usize,
         answer: Answer,
+        life: u64,
     },
     /// The deadline of attempt `attempt` of call `call` came.
     Deadline {
@@ -234,6 +248,8 @@ struct Running {
     asked: u64,
     /// The outcome of its run, once it ran.
     outcome: Option<Vec<u8>>,
+    /// The life of the link its request came by.
+    life: u64,
 }
 
 /// A call as its caller's bus driver keeps it.
@@ -246,112 +262,6 @@ struct Calling {
     /// The workers its attempts went to, and whether each is under way.
     attempts: Vec<(WorkerId, bool)>,
     last: Option<Answer>,
-}
-
-struct Worker {
-    core: Recorded<Core>,
-    incarnation: u64,
-    /// The ticks between two of its pacer's ticks, in bus time.
-    pace: u64,
-    up: bool,
-    /// Its pacer's ticks in this start.
-    ticks: u64,
-    /// Its runs begun in this start, and those still running.
-    runs: u64,
-    running: BTreeSet<u64>,
-    /// Its effect attempts, by the number its core gave them.
-    attempts: BTreeMap<u64, Running>,
-    /// Its calls, by the number its core gave them.
-    calls: BTreeMap<u64, Calling>,
-    /// The one object whose set the bus pins, as a hold's voters: the set
-    /// this worker uses, kept across restarts as a voter's pin is.
-    chosen: Option<Vec<WorkerId>>,
-    /// The universe it stored, and whether it still catches up, kept
-    /// across restarts as the data directory keeps them.
-    stored: Vec<WorkerId>,
-    /// Stored while it has not caught up: the workers its admissions listed
-    /// and those it asked, which a later start asks and waits for too.
-    catch_up_list: BTreeSet<WorkerId>,
-    catching_up: bool,
-    /// The worker that admitted it: a link to it is open from then on.
-    by: Option<WorkerId>,
-    /// The worker whose start admitted this start, once one did.
-    admitted_by: Option<WorkerId>,
-    /// Whether this start joins again, as it learned in limbo that the
-    /// start that admitted it is gone.
-    rejoins: bool,
-    /// The set a member named when this worker asked it to grant another.
-    named: Option<Vec<WorkerId>>,
-    /// The set this worker asks for, and the members that granted it.
-    asking: (Vec<WorkerId>, BTreeSet<WorkerId>),
-    /// The set it used the object on, once a majority granted it.
-    used: Option<Vec<WorkerId>>,
-    /// Its voter's state beside the pin, kept across restarts, and its
-    /// candidate's.
-    vote: growth::Vote,
-    /// Per asker, its question whose answer was not complete: listing,
-    /// the place after what the answer named, and whether it asked for all.
-    kept: BTreeMap<WorkerId, (u64, Option<Place>, bool)>,
-    /// How it joins, as its operator set it up, kept across restarts.
-    join: growth::Joining,
-}
-
-impl Worker {
-    fn new(id: WorkerId, incarnation: u64, pace: u64, files: Blobs) -> Self {
-        Worker {
-            core: Recorded::new(core(id, incarnation, files)),
-            incarnation,
-            pace,
-            up: true,
-            ticks: 0,
-            runs: 0,
-            running: BTreeSet::new(),
-            attempts: BTreeMap::new(),
-            calls: BTreeMap::new(),
-            chosen: None,
-            stored: Vec::new(),
-            catch_up_list: BTreeSet::new(),
-            catching_up: false,
-            by: None,
-            admitted_by: None,
-            rejoins: false,
-            named: None,
-            asking: Default::default(),
-            used: None,
-            vote: growth::Vote::default(),
-            kept: BTreeMap::new(),
-            join: growth::Joining::default(),
-        }
-    }
-}
-
-impl Worker {
-    fn pins(&self) -> &Pins {
-        self.core.machine.pins.as_ref().expect("the pins machine")
-    }
-}
-
-/// The `view` machine of a start of worker `id`: `listed` is the list of
-/// members that its admission gave, `None` for one that starts a group.
-fn view_machine(id: WorkerId, incarnation: u64, listed: Option<Vec<WorkerId>>) -> ViewMachine {
-    let membership = Membership::new(
-        id,
-        addr(id),
-        Meta::new(),
-        Config::default(),
-        NodeDraws::new(DrawKey::derive(b"core bus"), id, incarnation),
-    );
-    ViewMachine::new(membership, listed)
-}
-
-fn core(id: WorkerId, incarnation: u64, files: Blobs) -> Core {
-    let mut core = Core::new(
-        super::calls::Calls::new(DrawKey::derive(b"core bus"), Default::default()),
-        BTreeMap::from([(blobs::NAME.to_string(), files)]),
-        Some(Pins::new(id, incarnation)),
-    );
-    core.view = Some(view_machine(id, incarnation, None));
-    core
 }
 
 /// The bus. See the module documentation.
@@ -400,6 +310,8 @@ pub(crate) struct Bus {
     gone: Option<WorkerId>,
     /// The blobs of every worker.
     blobs: blobs::Field,
+    /// The links between workers.
+    lives: Lives,
 }
 
 impl Bus {
@@ -428,6 +340,7 @@ impl Bus {
             lasting: false,
             gone: None,
             blobs: blobs::Field::new(seed, n),
+            lives: Lives::default(),
         };
         for id in 1..=n {
             let pace = 1 + bus.rng.below(3);
@@ -564,19 +477,22 @@ impl Bus {
         let copies = if faulty && self.rng.chance(20) { 2 } else { 1 };
         for _ in 0..copies {
             let delay = 1 + self.rng.below(30);
-            self.at(
-                delay,
-                Event::Deliver {
-                    from,
-                    to,
-                    message: message.clone(),
-                },
-            );
+            let (life, message) = (self.life(from, to), message.clone());
+            let frame = Event::Deliver {
+                from,
+                to,
+                life,
+                message,
+            };
+            self.post(from, to, delay, frame);
         }
     }
 
     fn handle(&mut self, event: Event) {
         self.log.push(format!("{} {event:?}", self.now));
+        let Some(event) = self.arrived(event) else {
+            return;
+        };
         match event {
             Event::Tick(id) => {
                 let w = self.workers.get_mut(&id).expect("a worker");
@@ -601,7 +517,9 @@ impl Bus {
                     self.at(0, Event::Crash(id));
                 }
             }
-            Event::Deliver { from, to, message } => {
+            Event::Deliver {
+                from, to, message, ..
+            } => {
                 if self.workers[&to].up {
                     self.input(
                         to,
@@ -620,6 +538,7 @@ impl Bus {
                 after,
                 all,
                 pushed,
+                life,
             } => {
                 if !self.workers[&to].up {
                     return self.unsent(from, to);
@@ -645,7 +564,7 @@ impl Bus {
                     _ => (p.digests(from, none), p.answers_in_full(from)),
                 };
                 if self.lost() {
-                    self.close(from, to);
+                    self.break_link(from, to);
                     return;
                 }
                 // One not complete is completed by a push.
@@ -654,13 +573,13 @@ impl Bus {
                     false => {
                         let at = (Object::Hold(HOLD.into()), Vec::new());
                         let next = set.as_ref().map(|_| at).or(after.clone());
-                        w.kept.insert(from, (id, next, all));
+                        w.kept.insert((from, life), (id, next, all));
                         let (asker, start, lost) = (from, id, false);
                         let input = pins::Input::Incomplete { asker, start, lost };
                         self.input(to, Input::Pins(input));
                     }
                     true => {
-                        w.kept.remove(&from);
+                        w.kept.remove(&(from, life));
                     }
                 }
                 // Its asker may fetch that view after this worker's changed.
@@ -673,19 +592,19 @@ impl Bus {
                     whole,
                 };
                 self.input(to, Input::Pins(answered));
+                // The answer goes back over the link the question came by.
                 let delay = 1 + self.rng.below(30);
-                self.at(
-                    delay,
-                    Event::PinAnswer {
-                        from: to,
-                        to: from,
-                        id,
-                        after,
-                        set,
-                        knows,
-                        complete,
-                    },
-                );
+                let answer = Event::PinAnswer {
+                    from: to,
+                    to: from,
+                    id,
+                    after,
+                    set,
+                    knows,
+                    complete,
+                    life,
+                };
+                self.post(to, from, delay, answer);
             }
             Event::WorkersQuery {
                 from,
@@ -693,12 +612,13 @@ impl Bus {
                 id,
                 universe,
                 view,
+                life,
             } => {
                 if !self.workers[&to].up {
                     return self.unsent(from, to);
                 }
                 if self.lost() {
-                    return self.close(from, to);
+                    return self.break_link(from, to);
                 }
                 let alone = Pins::new(to, 1);
                 let p = match self.plant {
@@ -711,9 +631,10 @@ impl Bus {
                     id,
                     universe: universe.map(|a| p.ranges(pins::List::Universe, from, &a)),
                     view: view.map(|a| p.ranges(pins::List::View, from, &a)),
+                    life,
                 };
                 let delay = 1 + self.rng.below(30);
-                self.at(delay, names);
+                self.post(to, from, delay, names);
             }
             Event::Workers {
                 from,
@@ -721,6 +642,7 @@ impl Bus {
                 id,
                 universe,
                 view,
+                ..
             } => {
                 if self.workers[&to].up {
                     let names = pins::Input::Workers {
@@ -741,6 +663,7 @@ impl Bus {
                 set,
                 knows,
                 complete,
+                ..
             } => {
                 if self.workers[&to].up {
                     let at = (Object::Hold(HOLD.into()), Vec::new());
@@ -775,7 +698,7 @@ impl Bus {
                     .get_mut(&at)
                     .expect("a worker")
                     .kept
-                    .remove(&gone);
+                    .retain(|(asker, _), _| *asker != gone);
                 if self.workers[&at].up {
                     self.input(at, Input::Pins(pins::Input::Gone(gone)));
                 }
@@ -786,13 +709,15 @@ impl Bus {
                 to,
                 set,
                 epoch,
-            } => self.propose(from, to, set, epoch),
+                life,
+            } => self.propose((from, to, life), set, epoch),
             Event::Proposed {
                 from,
                 to,
                 set,
                 epoch,
                 answer,
+                ..
             } => self.proposed(from, to, set, epoch, answer),
             Event::Start(id) => self.start_worker(id),
             Event::Admit { id, start } => {
@@ -847,6 +772,8 @@ impl Bus {
                         Some(after) => self.at(after, Event::Restart(id)),
                         None => self.gone = Some(id),
                     }
+                    let workers: Vec<WorkerId> = self.workers.keys().copied().collect();
+                    self.lives.ended(id, workers);
                     self.blobs_crashed(id);
                 }
             }
@@ -868,9 +795,10 @@ impl Bus {
                 to,
                 key,
                 left,
+                life,
             } => {
                 if self.workers[&to].up {
-                    self.request(from, (call, attempt), to, key, left);
+                    self.request(from, (call, attempt), (to, life), key, left);
                 }
             }
             Event::Blob(event) => self.blob_event(event),
@@ -879,6 +807,7 @@ impl Bus {
                 call,
                 attempt,
                 answer,
+                ..
             } => self.attempted(to, call, attempt, answer),
             Event::Deadline { at, call, attempt } => self.attempted(
                 at,

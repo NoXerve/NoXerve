@@ -122,8 +122,6 @@ pub(super) struct Field {
     step: usize,
     /// The blobs whose pins a worker's storage failed to take.
     unsaved: BTreeSet<(WorkerId, BlobId)>,
-    /// The life each link is in, and the time its last message arrives.
-    links: BTreeMap<(WorkerId, WorkerId), (u64, u64)>,
     /// Whether the step being carried out failed to store something.
     failed: bool,
     /// Whether the last write to end left its blob whole.
@@ -172,7 +170,6 @@ impl Field {
             starts: 0,
             step: 1 + (seed % 8) as usize,
             unsaved: BTreeSet::new(),
-            links: BTreeMap::new(),
             failed: false,
             whole: false,
             read: 0,
@@ -224,13 +221,9 @@ impl Field {
         blobs
     }
 
-    /// Worker `id` crashes: its links break, its writes end.
+    /// Worker `id` crashes, and its writes end. Its links break with every
+    /// other link of its start ([`super::lives`]).
     pub(super) fn reset(&mut self, id: WorkerId) {
-        for ((a, b), (life, _)) in &mut self.links {
-            if *a == id || *b == id {
-                *life += 1;
-            }
-        }
         self.writing.remove(&id);
         // What a write had pinned stays pinned, and nobody was told.
         for n in 0..BLOBS {
@@ -240,14 +233,6 @@ impl Field {
         }
         self.collecting.remove(&id);
         self.unsaved.retain(|(w, _)| *w != id);
-    }
-
-    /// The link between two workers breaks, in both directions.
-    fn break_link(&mut self, a: WorkerId, b: WorkerId) {
-        self.saw("a link broke");
-        for pair in [(a, b), (b, a)] {
-            self.links.entry(pair).or_default().0 += 1;
-        }
     }
 
     /// Whether `hash` is stored undamaged on worker `id`.
@@ -290,7 +275,8 @@ impl Bus {
     /// before it. Also the link's life, or `None` if the link breaks.
     fn on_link(&mut self, from: WorkerId, to: WorkerId) -> Option<(u64, u64)> {
         if self.blob_chance(15) {
-            self.blobs.break_link(from, to);
+            self.blobs.saw("a link broke");
+            self.break_link(from, to);
             for (at, other) in [(from, to), (to, from)] {
                 if self.workers[&at].up {
                     self.blobs_input(at, Input::Closed(vec![other]));
@@ -299,9 +285,8 @@ impl Bus {
             return None;
         }
         let delay = 1 + self.blobs.rng.below(30);
-        let (life, last) = self.blobs.links.entry((from, to)).or_default();
-        *last = (*last + 1).max(self.now + delay);
-        Some((*last - self.now, *life))
+        let at = self.lives.arrival(self.now, from, to, delay);
+        Some((at - self.now, self.life(from, to)))
     }
 
     fn send_blob(&mut self, from: WorkerId, to: WorkerId, message: BlobMessage) {
@@ -316,8 +301,7 @@ impl Bus {
         let pins = crate::blob::about(&message).is_some();
         let path = if pins && self.blob_chance(150) {
             self.blobs.saw("a message took a second link");
-            let life = self.blobs.links.entry((from, to)).or_default().0;
-            Some((1 + self.blobs.rng.below(400), life))
+            Some((1 + self.blobs.rng.below(400), self.life(from, to)))
         } else {
             self.on_link(from, to)
         };
@@ -716,7 +700,7 @@ impl Bus {
 
     /// Whether what was sent in life `life` of the link still arrives.
     fn arrives(&self, from: WorkerId, to: WorkerId, life: u64) -> bool {
-        self.workers[&to].up && self.blobs.links[&(from, to)].0 == life
+        self.workers[&to].up && self.life(from, to) == life
     }
 
     pub(super) fn blob_event(&mut self, event: Event) {

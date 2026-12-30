@@ -123,7 +123,7 @@ fn a_worker_that_knows_one_first_set_in_use_asks_it_before_its_own_pin() {
         };
         assert_eq!(bus.set_known(1), Some(asks), "{plant:?}");
         let promised = bus.workers[&1].vote.promised;
-        bus.propose(2, 1, own.clone(), promised + 1);
+        bus.propose((2, 1, bus.life(2, 1)), own.clone(), promised + 1);
         let granted = bus.workers[&1].vote.promised > promised;
         assert_eq!(granted, plant != Plant::None, "{plant:?}");
     }
@@ -147,7 +147,7 @@ fn a_pinned_voter_stands_on_no_set_that_grew() {
         }
         bus.workers.get_mut(&1).unwrap().vote.certified = Some(vec![4]);
         let promised = bus.workers[&1].vote.promised;
-        bus.propose(2, 1, own.clone(), promised + 1);
+        bus.propose((2, 1, bus.life(2, 1)), own.clone(), promised + 1);
         let granted = bus.workers[&1].vote.promised > promised;
         assert_eq!(granted, plant == Plant::None, "{plant:?}");
     }

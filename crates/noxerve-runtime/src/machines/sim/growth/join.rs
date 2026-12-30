@@ -223,6 +223,8 @@ impl Bus {
             (join.start, join.failed, join.set_down) = (start, false, false);
             join.missed.clear();
         }
+        // Its door lets it in once it is admitted, or founds.
+        self.workers.get_mut(&id).expect("a worker").let_in = false;
         let admission = self.attempt(id);
         // Its data directory gives the start its universe and its mark of
         // not having caught up before any admission: a start that waits
@@ -297,6 +299,7 @@ impl Bus {
         let w = self.workers.get_mut(&id).expect("a worker");
         (w.join.failed, w.up) = (true, false);
         let others: Vec<WorkerId> = self.workers.keys().copied().collect();
+        self.lives.ended(id, others.iter().copied());
         for at in others.into_iter().filter(|&w| w != id) {
             let delay = 1 + self.rng.below(30);
             self.at(delay, Event::Gone { at, gone: id });
@@ -351,5 +354,39 @@ impl Bus {
         };
         let start = self.workers[&id].incarnation;
         self.at(after, Event::EnterGroup { id, by, start });
+        // Its door lets it in, and what waited there comes now.
+        self.let_in(id);
     }
+}
+
+/// A start that nobody admits takes no frame in before its door lets it
+/// in. The members' probes of its earlier start wait at its door, nothing
+/// answers them, and the members find that start gone. Planted, the door
+/// lets every frame in, the new start answers for the earlier one, and the
+/// members keep it in their views. So, in seed 208163100, a member kept a
+/// gone start alive, and its gossip took the new start into its group with
+/// no admission, where it never caught up.
+#[test]
+fn a_start_nobody_admitted_takes_no_gossip_in() {
+    let mut bus = Bus::growth(1, 3, 30_000, false, Plant::None);
+    bus.run(20_000);
+    let joined = |bus: &Bus, id| Bus::joined(&bus.workers[&id]);
+    assert!((1..=3).all(|id| joined(&bus, id)), "a group of three");
+    // Worker 3 starts again, given no address that could admit it, and
+    // goes on asking.
+    let w = bus.workers.get_mut(&3).expect("a worker");
+    (w.join.addresses, w.join.waits) = (Vec::new(), true);
+    bus.handle(Event::Crash(3));
+    bus.run(bus.now + 5_000);
+    assert!(bus.workers[&3].up, "started again");
+    assert!(bus.unadmitted(3), "in no group");
+    let views = bus.views();
+    assert!(
+        [1, 2].iter().all(|m| !views[m].contains(&3)),
+        "the members find its earlier start gone: {views:?}"
+    );
+    assert!(
+        !bus.workers[&3].held.is_empty(),
+        "their probes came to its door"
+    );
 }

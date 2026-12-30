@@ -375,16 +375,15 @@ impl Bus {
         for &to in &voters {
             for _ in 0..self.copies() {
                 let delay = self.rng.below(30);
-                let set = set.clone();
-                self.at(
-                    delay,
-                    Event::Propose {
-                        from: id,
-                        to,
-                        set,
-                        epoch,
-                    },
-                );
+                let (set, life) = (set.clone(), self.life(id, to));
+                let propose = Event::Propose {
+                    from: id,
+                    to,
+                    set,
+                    epoch,
+                    life,
+                };
+                self.post(id, to, delay, propose);
             }
         }
     }
@@ -444,10 +443,10 @@ impl Bus {
 
     /// Voter `to` answers worker `from`'s request for `set` and `epoch`,
     /// once its worker caught up (rules 1 and 2).
+    /// It answers over the link, of life `life`, that the request came by.
     pub(in crate::machines::sim) fn propose(
         &mut self,
-        from: WorkerId,
-        to: WorkerId,
+        (from, to, life): (WorkerId, WorkerId, u64),
         set: Vec<WorkerId>,
         epoch: u64,
     ) {
@@ -550,16 +549,15 @@ impl Bus {
         for _ in 0..self.copies() {
             let delay = self.rng.below(30);
             let (set, answer) = (set.clone(), answer.clone());
-            self.at(
-                delay,
-                Event::Proposed {
-                    from: to,
-                    to: from,
-                    set,
-                    epoch,
-                    answer,
-                },
-            );
+            let proposed = Event::Proposed {
+                from: to,
+                to: from,
+                set,
+                epoch,
+                answer,
+                life,
+            };
+            self.post(to, from, delay, proposed);
         }
     }
 

@@ -153,9 +153,37 @@ PLANTS = {
             "        {\n",
         )
     ],
+    # A link carries its frames in order (docs/protocol.md, section 3).
+    # Here the bus lets one link's frames overtake each other, so a push
+    # can come before the answer it completes, and the asker waits for it
+    # for ever.
+    "a-link-reorders-its-frames": [
+        (
+            RUNTIME + "machines/sim/lives.rs",
+            "        let last = self.last.entry((from, to)).or_default();\n",
+            f"        if {on_runtime('a-link-reorders-its-frames')} {{\n"
+            "            return now + delay;\n"
+            "        }\n"
+            "        let last = self.last.entry((from, to)).or_default();\n",
+        )
+    ],
+    # A start's door lets no frame in before it is admitted (joining.rs).
+    # Here the bus gives a start that nobody admitted every frame, so a
+    # member's gossip takes it into a group without an admission.
+    "the-door-lets-every-frame-in": [
+        (
+            RUNTIME + "machines/sim/lives.rs",
+            "        if w.up && !w.let_in {\n",
+            f"        if w.up && !w.let_in && !{on_runtime('the-door-lets-every-frame-in')} {{\n",
+        )
+    ],
 }
 
 CHECKS = {
+    "a-link-reorders-its-frames": FAILS + "-p noxerve-runtime --lib -- --exact "
+    "machines::sim::growth::a_push_never_overtakes_the_answer_it_completes",
+    "the-door-lets-every-frame-in": FAILS + "-p noxerve-runtime --lib -- --exact "
+    "machines::sim::growth::join::a_start_nobody_admitted_takes_no_gossip_in",
     "unsent-forgets-the-event-that-overtook-it": FAILS
     + "-p noxerve-runtime --lib -- --exact "
     "machines::pins::tests::unsent::an_event_that_overtook_an_unsent_question_asks_it_again",
