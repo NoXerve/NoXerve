@@ -720,8 +720,8 @@ impl WorkerBuilder {
     /// service check it for the action `admit`, and those of any other
     /// service it calls for `connect`. A peer reads its claims before
     /// it is admitted. A secret the group shares goes to
-    /// [`shared_secret`](Self::shared_secret) instead: the
-    /// worker does not start with bytes that are no credential here.
+    /// [`shared_secret`](Self::shared_secret) instead, as the worker
+    /// does not start with bytes that are no credential here.
     pub fn credential(mut self, credential: impl Into<Vec<u8>>) -> Self {
         self.credential = credential.into();
         self

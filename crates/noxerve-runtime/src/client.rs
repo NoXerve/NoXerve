@@ -369,9 +369,9 @@ impl Client {
         Ok(())
     }
 
-    /// Checks the worker's hello, which [`admitted`](Self::admitted) read:
-    /// that the worker proved it holds the secret of `options` and names
-    /// its service, of those `options` has.
+    /// Checks in the worker's hello, which [`admitted`](Self::admitted)
+    /// read, that the worker proved it holds the secret of `options` and
+    /// names its service, of those `options` has.
     fn answered(&self, options: &Connect) -> Result<(), ClientError> {
         let hello = self.hello.as_ref();
         let proven = |s: &SharedSecret| {
