@@ -1,4 +1,9 @@
 //! An answer to a catch-up question ([`Input::Listed`]).
+//!
+//! The worker that answers goes on from the last answer it gave, which may
+//! answer another copy of a question, asked again on an event while the
+//! first was on its way, by another view. So the last answer to a place
+//! counts: it takes the place of what came after that place.
 
 use super::*;
 

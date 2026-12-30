@@ -68,10 +68,6 @@
 //!   that is not complete keeps its place: asked again, the worker names
 //!   only what follows. A worker that lost its state and catches up learns
 //!   older pins as well: what it names before that counts for nothing.
-//!   The worker goes on from the last answer it gave, which may answer
-//!   another copy of a question, asked again on an event while the first
-//!   was on its way, by another view. So the last answer to a place counts
-//!   (module `listed`): it takes the place of what came after that place.
 //!
 //! **Why two first sets never meet.** Take two workers that joined one
 //! group. Each asked the member that admitted it, that member's own, and so
@@ -335,11 +331,10 @@ pub(crate) enum Output {
 struct Answer {
     /// The last place named.
     after: Option<Place>,
-    /// The part that named it said `more`: the part after it was asked.
+    /// The part that named it said `more`, so the next part was asked.
     more: bool,
     pins: BTreeMap<Place, PinnedSet>,
-    /// The lists of workers that this worker has to take in before the
-    /// answer counts.
+    /// The lists of workers this worker takes in before the answer counts.
     needs: BTreeSet<(List, Digest)>,
     /// The last part came.
     whole: bool,
