@@ -460,9 +460,11 @@ impl Host {
 
     /// Holds the workers this host runs, for `account` at `weight`, to the
     /// node's memory, which every host needs before it starts a worker
-    /// ([`HostError::NoNodeMemory`]). Each start takes its manifest's
-    /// memory there first, within the node's cap, or is refused before it
-    /// runs ([`HostError::NoRoom`]), and a new instance in place of one
+    /// ([`HostError::NoNodeMemory`]). Each start takes its lease there
+    /// first, its manifest's memory and what the host commits of its own
+    /// for the worker ([`NodeMemory::lease_mb`]), within the node's cap, or
+    /// is refused before it runs ([`HostError::NoRoom`]), and a new
+    /// instance in place of one
     /// that ended runs in the room its worker holds. A host covers one
     /// account. The account and its weight are the program's to give, from
     /// the account entry of the installation it starts, and a weight is at

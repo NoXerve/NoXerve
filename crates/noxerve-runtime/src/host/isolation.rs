@@ -403,17 +403,25 @@ const TABLE_ELEMENT: usize = std::mem::size_of::<usize>();
 /// together take many times the manifest's memory.
 ///
 /// A store only ever grows, and the instance it serves is dropped with it,
-/// so the budget only counts down. A growth that fails after it was allowed
-/// stays counted, which errs toward refusing.
+/// so the budget only counts what was granted. A growth that the system
+/// refuses after it was allowed, as a job object's limit does, is given
+/// back, so a refused growth never shrinks the budget for good. Any other
+/// failure of a growth stays counted, which errs toward refusing.
 #[derive(Debug)]
 pub(super) struct Budget {
     left: usize,
+    /// What the last growth allowed took, which a refusal by the system
+    /// gives back.
+    pending: usize,
 }
 
 impl Budget {
     /// A budget of `bytes` for one worker's store.
     pub(super) fn new(bytes: usize) -> Self {
-        Budget { left: bytes }
+        Budget {
+            left: bytes,
+            pending: 0,
+        }
     }
 
     /// A budget of `memory_mb` MiB, as a manifest gives it.
@@ -426,11 +434,36 @@ impl Budget {
         match self.left.checked_sub(bytes) {
             Some(left) => {
                 self.left = left;
+                self.pending = bytes;
                 true
             }
             None => false,
         }
     }
+
+    /// Gives back what the last growth took if the system refused it, which
+    /// it does only after the growth was allowed. A growth that failed
+    /// before it was asked for, past its type's limits, gives back nothing,
+    /// and what a growth that succeeded took is never given back.
+    fn refused(&mut self, error: &wasmtime::Error) {
+        let pending = std::mem::take(&mut self.pending);
+        if by_the_system(error) {
+            self.left = self.left.saturating_add(pending);
+        }
+    }
+}
+
+/// Whether `error` is the system's refusal of memory, as wasmtime 51 gives
+/// it after a growth was allowed. On Windows that is an `io::Error` from
+/// `VirtualAlloc`, on Unix the `rustix` error of `mmap` or `mprotect`, and
+/// for a table's elements an allocation that failed. Every other failure
+/// of a growth is a bare message of wasmtime's own.
+fn by_the_system(error: &wasmtime::Error) -> bool {
+    #[cfg(unix)]
+    if error.is::<rustix::io::Errno>() {
+        return true;
+    }
+    error.is::<std::io::Error>() || error.is::<wasmtime::OutOfMemory>()
 }
 
 impl wasmtime::ResourceLimiter for Budget {
@@ -440,6 +473,7 @@ impl wasmtime::ResourceLimiter for Budget {
         desired: usize,
         maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
+        self.pending = 0;
         // A growth past the memory's own maximum fails anyway, so it is
         // refused before it is counted.
         if maximum.is_some_and(|m| desired > m) {
@@ -454,11 +488,22 @@ impl wasmtime::ResourceLimiter for Budget {
         desired: usize,
         maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
+        self.pending = 0;
         if maximum.is_some_and(|m| desired > m) {
             return Ok(false);
         }
         let elements = desired.saturating_sub(current);
         Ok(self.take(elements.saturating_mul(TABLE_ELEMENT)))
+    }
+
+    fn memory_grow_failed(&mut self, error: wasmtime::Error) -> wasmtime::Result<()> {
+        self.refused(&error);
+        Ok(())
+    }
+
+    fn table_grow_failed(&mut self, error: wasmtime::Error) -> wasmtime::Result<()> {
+        self.refused(&error);
+        Ok(())
     }
 
     fn instances(&self) -> usize {

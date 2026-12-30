@@ -755,3 +755,62 @@ fn a_worker_holds_few_resources() {
         );
     }
 }
+
+/// A growth that the system refuses after the budget allowed it gives
+/// back what it took, for each type wasmtime 51 gives such a refusal, and a
+/// failure of wasmtime's own, a bare message, gives nothing back, also when
+/// it follows a growth that succeeded.
+#[test]
+fn a_growth_the_system_refuses_is_given_back() {
+    use wasmtime::ResourceLimiter;
+    const MIB: usize = 1 << 20;
+    // `VirtualAlloc` on Windows (sys/windows/mmap.rs), `mmap` and
+    // `mprotect` on Unix with wasmtime's context (sys/unix/mmap.rs), and a
+    // table's elements (vm/table.rs). 1455 is Windows's commitment limit.
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut refusals: Vec<(&str, wasmtime::Error)> = vec![
+        ("io", std::io::Error::from_raw_os_error(1455).into()),
+        ("oom", wasmtime::OutOfMemory::new(MIB).into()),
+    ];
+    #[cfg(unix)]
+    refusals.push((
+        "errno",
+        wasmtime::Error::from(rustix::io::Errno::NOMEM)
+            .context("mmap failed to allocate 0x100000 bytes"),
+    ));
+    for (kind, refusal) in refusals {
+        let mut memory = Budget::new(2 * MIB);
+        assert!(memory.memory_growing(0, 2 * MIB, None).unwrap());
+        memory.memory_grow_failed(refusal).unwrap();
+        assert!(
+            memory.memory_growing(0, 2 * MIB, None).unwrap(),
+            "{kind} was not given back"
+        );
+    }
+    let mut table = Budget::new(2 * MIB);
+    let elements = 2 * MIB / TABLE_ELEMENT;
+    assert!(table.table_growing(0, elements, None).unwrap());
+    table
+        .table_grow_failed(wasmtime::OutOfMemory::new(2 * MIB).into())
+        .unwrap();
+    assert!(table.table_growing(0, elements, None).unwrap());
+    // wasmtime's own failures, before or after a growth is allowed.
+    for message in [
+        "memory growth exceeds memory type's limits",
+        "Memory maximum size exceeded",
+        "overflow calculating new table size",
+        "Table maximum size exceeded",
+    ] {
+        let mut budget = Budget::new(2 * MIB);
+        // A growth allowed, which succeeded, and then a failure.
+        assert!(budget.memory_growing(0, MIB, None).unwrap());
+        budget
+            .memory_grow_failed(wasmtime::format_err!("{message}"))
+            .unwrap();
+        assert!(budget.memory_growing(MIB, 2 * MIB, None).unwrap());
+        assert!(
+            !budget.memory_growing(2 * MIB, 2 * MIB + 1, None).unwrap(),
+            "{message} gave back a growth that succeeded"
+        );
+    }
+}
