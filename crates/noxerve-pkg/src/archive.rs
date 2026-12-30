@@ -69,6 +69,9 @@ fn pack_checked(
         .map_err(|e| Error::Manifest(format!("reading {MANIFEST}: {e}")))?
         .replace("\r\n", "\n");
     let manifest = Manifest::parse(&manifest_text)?;
+    // Named first, so that a name that is not a plain file name writes
+    // nothing.
+    let name = manifest.file_name()?;
     let component_path = source_dir.join(&manifest.service.component);
     if !component_path.is_file() {
         return Err(Error::MissingComponent(manifest.service.component.clone()));
@@ -100,7 +103,7 @@ fn pack_checked(
     files.dedup();
 
     std::fs::create_dir_all(out_dir)?;
-    let out = out_dir.join(manifest.file_name());
+    let out = out_dir.join(name);
     let encoder = zstd::Encoder::new(std::fs::File::create(&out)?, 19)?;
     let mut tar = tar::Builder::new(encoder);
     for rel in &files {
