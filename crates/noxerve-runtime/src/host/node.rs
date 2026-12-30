@@ -14,8 +14,12 @@
 //! ended, and sums the rest. The room on a node is what its live leases
 //! hold, and nothing counts it beside them.
 //!
-//! It is outside WebAssembly by rule H2, since files, their locks and the
-//! cgroup of a process are the system's.
+//! The system may hold the processes to what the leases grant as a second
+//! layer under them, a cgroup for the node on Linux ([`NodeMemory::cgroup`])
+//! and a job object for each process on Windows ([`NodeMemory::job`]).
+//!
+//! It is outside WebAssembly by rule H2, since files, their locks, the
+//! cgroup of a process and its job object are the system's.
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions, TryLockError};
@@ -33,6 +37,10 @@ const GATE: &str = "admit";
 /// The file that holds the operator's cap, in MiB, written once.
 const CAP: &str = "cap";
 
+/// The file that holds the operator's allowance beside the cap for the
+/// node's cgroup, in MiB, written once.
+const ALLOWANCE: &str = "cgroup-allowance";
+
 /// The end of a lease's name.
 const LEASE: &str = ".lease";
 
@@ -43,6 +51,16 @@ const LEASE: &str = ".lease";
 /// whose lock is free is gone like any other. A change of format is a new
 /// one here.
 pub(super) const FORMAT: &str = "v1";
+
+/// What the host commits of its own for a worker, beside the memory its
+/// manifest gives it, in MiB, which every worker's lease counts with that
+/// memory. It is the store's own records, the worker's mesh, driver and
+/// tasks, a listener and a link. CI counted 33 to 113 KiB for a worker
+/// alone and 180 to 468 KiB for one that listens on QUIC with a link open,
+/// and the test of it fails once either passes this
+/// (`the_hosts_own_memory_for_a_worker_is_counted`). What grows past it
+/// with the guest, such as more links, is not counted yet (docs/security.md).
+pub(super) const HOST_MB: u64 = 1;
 
 /// The longest name of an account, in bytes, which its leases' names
 /// carry.
@@ -67,23 +85,7 @@ impl NodeMemory {
     pub fn open(dir: impl Into<PathBuf>, cap_mb: u64) -> Result<Self, HostError> {
         let dir = dir.into();
         noxerve_net::create_private_dir(&dir)?;
-        let _gate = gate(&dir)?;
-        match cap(&dir) {
-            Ok(held) if held == cap_mb => {}
-            Ok(held) => {
-                return Err(invalid(format!(
-                    "the node's memory at {} is capped at {held} MiB, and was opened with \
-                     {cap_mb} MiB; a cap is written once",
-                    dir.display()
-                )));
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                let new = dir.join(format!("{CAP}.new"));
-                std::fs::write(&new, format!("{cap_mb}\n"))?;
-                std::fs::rename(&new, dir.join(CAP))?;
-            }
-            Err(e) => return Err(e.into()),
-        }
+        once(&dir, CAP, cap_mb, "capped at")?;
         Ok(NodeMemory { dir })
     }
 
@@ -92,24 +94,69 @@ impl NodeMemory {
         Ok(cap(&self.dir)?)
     }
 
+    /// The room a worker whose manifest gives it `memory_mb` MiB takes in
+    /// the node's memory, in MiB, which is that memory and what the host
+    /// commits of its own for the worker.
+    pub fn lease_mb(memory_mb: u32) -> u64 {
+        lease(u64::from(memory_mb))
+    }
+
     /// Puts this process in the cgroup v2 at `path`, and limits the cgroup
-    /// to `max_mb` MiB, a layer of enforcement under the leases, which the
-    /// system's kernel holds whatever a process does. The leases count the
-    /// memory that manifests give workers, and the cgroup everything its
-    /// processes take, the host's own state too, so `max_mb` is at least
-    /// the cap, which each process that calls this checks, and the
-    /// difference is the operator's allowance for that state. The leases
-    /// still refuse every start past the cap first. On Linux only;
-    /// elsewhere it is refused.
-    pub fn cgroup(self, path: impl AsRef<Path>, max_mb: u64) -> Result<Self, HostError> {
+    /// to the cap and `allowance_mb` MiB beside it, a layer of enforcement
+    /// under the leases, which the system's kernel holds whatever a process
+    /// does. The cgroup is the node's, so its limit is the most the leases
+    /// can grant on the node, not what they hold now, and the allowance is
+    /// the operator's for the state of the node's processes that does not
+    /// grow with their workers. The allowance is the node's, written once
+    /// as the cap is, and a later call with another is refused, so the
+    /// node's processes never set two limits. The leases still refuse every
+    /// start past the cap first. On Linux only; elsewhere it is refused.
+    pub fn cgroup(self, path: impl AsRef<Path>, allowance_mb: u64) -> Result<Self, HostError> {
         let cap = self.cap_mb()?;
-        if max_mb < cap {
-            return Err(invalid(format!(
-                "the cgroup's limit of {max_mb} MiB is below the node's cap of {cap} MiB, \
-                 which the leases hold workers to"
-            )));
+        // The limit covers the cap, in the bytes memory.max takes.
+        let max_mb = cap
+            .checked_add(allowance_mb)
+            .filter(|mb| mb.checked_mul(1 << 20).is_some())
+            .ok_or_else(|| {
+                invalid(format!(
+                    "the node's cap of {cap} MiB and an allowance of {allowance_mb} MiB pass \
+                     the most a cgroup's limit takes"
+                ))
+            })?;
+        if !cfg!(target_os = "linux") {
+            return Err(no_cgroups());
         }
+        once(
+            &self.dir,
+            ALLOWANCE,
+            allowance_mb,
+            "given a cgroup's allowance of",
+        )?;
         limit(path.as_ref(), max_mb)?;
+        Ok(self)
+    }
+
+    /// Puts this process in a job object, a layer of enforcement under the
+    /// leases, whose limit on what the process commits is `allowance_mb`
+    /// MiB beside what its live leases hold. The leases decide, and the job
+    /// only enforces what they grant. Its limit rises as a lease is taken,
+    /// before the lease's worker runs, and falls as a lease is dropped,
+    /// once the worker's store is gone. A lease counts what the host
+    /// commits for its worker ([`NodeMemory::lease_mb`]), so the allowance
+    /// is the operator's for the state of the process that does not grow
+    /// with its workers, such as the engine and its compiled code, and for
+    /// the processes the process starts, which are in its job too. The job
+    /// is the process's, at the operator's allowance and with this
+    /// argument, so the allowance is per process here and per node for a
+    /// cgroup. A job nests in any job the process is in already, and the
+    /// tightest limit holds. A commit past the limit fails, and the system
+    /// ends no process for it, so a guest's memory that cannot grow is
+    /// refused to the guest, while a host's own allocation or a thread's
+    /// stack that cannot grow ends the process with every worker in it. A
+    /// process takes one allowance, and another later is refused. On
+    /// Windows only; elsewhere it is refused.
+    pub fn job(self, allowance_mb: u64) -> Result<Self, HostError> {
+        job::join(allowance_mb)?;
         Ok(self)
     }
 }
@@ -119,14 +166,16 @@ impl NodeMemory {
 pub enum NoRoom {
     /// The worker needs more than the cap, so it never starts here.
     TooLarge {
-        /// What the worker needs.
+        /// What the worker needs, its lease, which is its manifest's memory
+        /// and what the host commits of its own for it.
         needs_mb: u64,
         /// The most any account could hold.
         most_mb: u64,
     },
     /// The node's workers hold so much that the worker would pass the cap.
     Full {
-        /// What the worker needs.
+        /// What the worker needs, its lease, which is its manifest's memory
+        /// and what the host commits of its own for it.
         needs_mb: u64,
         /// What the node's workers hold.
         held_mb: u64,
@@ -178,8 +227,9 @@ impl std::fmt::Display for Refusal {
         match &self.cause {
             NoRoom::TooLarge { needs_mb, most_mb } => write!(
                 f,
-                "the node refused a worker of {account} since its {needs_mb} MiB are more \
-                 than the node's cap of {most_mb} MiB"
+                "the node refused a worker of {account} since its lease of {needs_mb} MiB, its \
+                 manifest's memory and the host's own for it, is more than the node's cap of \
+                 {most_mb} MiB"
             )?,
             NoRoom::Full {
                 needs_mb,
@@ -190,7 +240,8 @@ impl std::fmt::Display for Refusal {
                 write!(
                     f,
                     "the node refused a worker of {account} since its memory is full, with \
-                     {held_mb} MiB held of a cap of {cap_mb} MiB and {needs_mb} MiB more needed"
+                     {held_mb} MiB held of a cap of {cap_mb} MiB and a lease of {needs_mb} MiB \
+                     more needed, its manifest's memory and the host's own for it"
                 )?;
                 if let Some(over) = under_share {
                     write!(
@@ -257,11 +308,13 @@ impl Tenancy {
         }
     }
 
-    /// Takes `mb` MiB of the node's memory for the worker `peer`, as a
-    /// lease that holds it until it is dropped or its process ends, or
-    /// refuses. It blocks its thread while another start of the node holds
-    /// the gate, and reads every lease of the node.
-    pub(super) fn take(&self, mb: u64, peer: PeerId) -> Result<Lease, HostError> {
+    /// Takes the room of the worker `peer`, whose manifest gives it
+    /// `memory_mb` MiB, with what the host commits of its own for it
+    /// ([`HOST_MB`]), as a lease that holds it until it is dropped or its
+    /// process ends, or refuses. It blocks its thread while another start
+    /// of the node holds the gate, and reads every lease of the node.
+    pub(super) fn take(&self, memory_mb: u64, peer: PeerId) -> Result<Lease, HostError> {
+        let mb = lease(memory_mb);
         let dir = &self.memory.dir;
         let gate = gate(dir)?;
         let cap = cap(dir)?;
@@ -279,7 +332,17 @@ impl Tenancy {
         // Nobody else has it yet, so this takes the lock at once.
         file.lock()?;
         drop(gate);
-        Ok(Lease { _file: file, path })
+        // The process's job, if it has one, allows the room before the
+        // worker runs, or the start is refused and the lease goes.
+        if let Err(e) = job::took(mb) {
+            let _ = std::fs::remove_file(&path);
+            return Err(e);
+        }
+        Ok(Lease {
+            _file: file,
+            path,
+            mb,
+        })
     }
 
     /// Whether a start of `mb` MiB fits beside `leases` under `cap`, or
@@ -319,8 +382,9 @@ impl Tenancy {
 }
 
 /// Room that a worker holds in the node's memory. Dropped, it frees the
-/// room; when its process ends, the system lets go of its lock, and the
-/// next start that reads the leases finds it free.
+/// room, and lowers the limit of its process's job; when its process ends,
+/// the system lets go of its lock, and the next start that reads the leases
+/// finds it free.
 ///
 /// Windows locks a file's bytes against every other handle, so no other
 /// process reads a held lease, and what a lease says is in its name.
@@ -333,11 +397,14 @@ pub(super) struct Lease {
     /// removed.
     _file: File,
     path: PathBuf,
+    /// What it holds, in MiB.
+    mb: u64,
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
+        job::freed(self.mb);
     }
 }
 
@@ -567,15 +634,49 @@ fn gate(dir: &Path) -> Result<File, HostError> {
     Ok(gate)
 }
 
+/// The lease of a worker whose manifest gives it `memory_mb` MiB, in MiB,
+/// the one formula of a lease's size.
+fn lease(memory_mb: u64) -> u64 {
+    memory_mb.saturating_add(HOST_MB)
+}
+
 /// The operator's cap in `dir`, in MiB.
 fn cap(dir: &Path) -> Result<u64, Error> {
-    let text = std::fs::read_to_string(dir.join(CAP))?;
+    setting(dir, CAP)
+}
+
+/// The node-wide setting in `dir` that the file `name` holds, in MiB.
+fn setting(dir: &Path, name: &str) -> Result<u64, Error> {
+    let text = std::fs::read_to_string(dir.join(name))?;
     text.trim().parse().map_err(|_| {
         Error::new(
             ErrorKind::InvalidData,
-            format!("the node's cap is {text:?}"),
+            format!("the node's {name} is {text:?}"),
         )
     })
+}
+
+/// Writes `value` as the node-wide setting that the file `name` in `dir`
+/// holds, under the gate, if it has none yet, or refuses a value other than
+/// the one written, which `said` names. A setting is written once, so the
+/// processes of a node never judge by two.
+fn once(dir: &Path, name: &str, value: u64, said: &str) -> Result<(), HostError> {
+    let _gate = gate(dir)?;
+    match setting(dir, name) {
+        Ok(held) if held == value => Ok(()),
+        Ok(held) => Err(invalid(format!(
+            "the node's memory at {} is {said} {held} MiB, and was given {value} MiB; \
+             it is written once",
+            dir.display()
+        ))),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let new = dir.join(format!("{name}.new"));
+            std::fs::write(&new, format!("{value}\n"))?;
+            std::fs::rename(&new, dir.join(name))?;
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn invalid(why: String) -> HostError {
@@ -599,10 +700,15 @@ fn limit(path: &Path, max_mb: u64) -> Result<(), HostError> {
 /// what its system offers, and the leases hold the cap.
 #[cfg(not(target_os = "linux"))]
 fn limit(_path: &Path, _max_mb: u64) -> Result<(), HostError> {
-    Err(HostError::Io(Error::new(
+    Err(no_cgroups())
+}
+
+/// The refusal of a cgroup on a system that has none.
+fn no_cgroups() -> HostError {
+    HostError::Io(Error::new(
         ErrorKind::Unsupported,
         "cgroups are Linux's, and this system has none",
-    )))
+    ))
 }
 
 /// What the live leases in `dir` hold, in MiB, and the entries counted as
@@ -613,6 +719,8 @@ pub(super) fn held(dir: &Path) -> (u64, Vec<String>) {
     let leases = Leases::read(dir, cap(dir).unwrap()).unwrap();
     (leases.total, leases.odd)
 }
+
+mod job;
 
 #[cfg(test)]
 mod tests;

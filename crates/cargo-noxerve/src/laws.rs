@@ -123,7 +123,7 @@ impl Scratch {
         // A node of its own, with room for this one worker.
         let memory = NodeMemory::open(
             root.join("node-memory"),
-            u64::from(manifest.limits.memory_mb),
+            NodeMemory::lease_mb(manifest.limits.memory_mb),
         )
         .map_err(|e| failed(&e))?;
         let host = Host::new(None)
