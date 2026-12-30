@@ -184,6 +184,24 @@ jobs:
           fi
           case "$base" in ""|*[!0]*) ;; *) echo "no commit before this one"; exit 0 ;; esac
           sh .github/deep-paths.sh "$base"
+      # A published WIT version never changes. Each file listed in
+      # .github/wit-published.txt keeps the text it was published with, and
+      # the list only grows (docs/packages.md, "API levels"). A change is
+      # compared with where it leaves master; a push to master with the
+      # commit before it.
+      - name: Published WIT versions never change
+        env:
+          BEFORE: ${{ github.event.before }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            base=$BEFORE
+          else
+            git fetch -q origin master
+            base=$(git merge-base "${BASE:-origin/master}" HEAD)
+          fi
+          case "$base" in ""|*[!0]*) ;; *) base=HEAD ;; esac
+          sh .github/wit-frozen.sh "$base"
 
   check:
     name: Clippy, tests and end-to-end tests (${{ matrix.os }})
