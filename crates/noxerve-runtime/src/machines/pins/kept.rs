@@ -14,10 +14,13 @@ use std::collections::BTreeMap;
 
 use noxerve_placement::WorkerId;
 
-/// The questions kept, by asker and by the id of the link each came by.
+use super::{Part, Place};
+
+/// The questions kept, by asker and by the id of the link each came by,
+/// each with the place it asks after.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct KeptQuestions<Q> {
-    kept: BTreeMap<(WorkerId, u64), Q>,
+    kept: BTreeMap<(WorkerId, u64), (Q, Option<Place>)>,
 }
 
 impl<Q> Default for KeptQuestions<Q> {
@@ -29,26 +32,50 @@ impl<Q> Default for KeptQuestions<Q> {
 }
 
 impl<Q> KeptQuestions<Q> {
-    /// Keeps `question` of `asker` that came by link `link`, in place of
-    /// the one kept for that link.
-    pub(crate) fn keep(&mut self, asker: WorkerId, link: u64, question: Q) {
-        self.kept.insert((asker, link), question);
+    /// Keeps `question` of `asker`, after `after`, that came by link
+    /// `link`, in place of the one kept for that link.
+    pub(crate) fn keep(&mut self, asker: WorkerId, link: u64, question: Q, after: Option<Place>) {
+        self.kept.insert((asker, link), (question, after));
     }
 
-    /// The answer to the last question over link `link` was complete, so
-    /// none is kept for that link.
+    /// `part` answered `question` of `asker`, after `after`, that came by
+    /// link `link`. One that is not complete is kept, after the last place
+    /// the part named, or after the question's own place if it named
+    /// nothing; of a worker that lost its state, from the start, as what
+    /// it named counts for nothing. Any other is forgotten. Returns whether
+    /// it was kept.
+    pub(crate) fn answered(
+        &mut self,
+        (asker, link): (WorkerId, u64),
+        question: Q,
+        after: Option<Place>,
+        part: &Part,
+    ) -> bool {
+        if !part.incomplete() {
+            self.kept.remove(&(asker, link));
+            return false;
+        }
+        let next = (part.last_place().cloned())
+            .or(after)
+            .filter(|_| !part.is_lost());
+        self.keep(asker, link, question, next);
+        true
+    }
+
+    /// The answer to the last question over link `link` was complete, or
+    /// one that cannot be, so none is kept for that link.
     pub(crate) fn forget(&mut self, asker: WorkerId, link: u64) {
         self.kept.remove(&(asker, link));
     }
 
-    /// The questions of `asker`, each with its link, to answer again; none
-    /// is kept any more.
-    pub(crate) fn take(&mut self, asker: WorkerId) -> Vec<(u64, Q)> {
+    /// The questions of `asker`, each with its link and its place, to
+    /// answer again; none is kept any more.
+    pub(crate) fn take(&mut self, asker: WorkerId) -> Vec<(u64, Q, Option<Place>)> {
         let links: Vec<(WorkerId, u64)> = (self.kept.range((asker, 0)..=(asker, u64::MAX)))
             .map(|(key, _)| *key)
             .collect();
         (links.into_iter())
-            .filter_map(|key| self.kept.remove(&key).map(|q| (key.1, q)))
+            .filter_map(|key| self.kept.remove(&key).map(|(q, after)| (key.1, q, after)))
             .collect()
     }
 

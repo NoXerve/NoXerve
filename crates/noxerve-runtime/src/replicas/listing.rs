@@ -22,9 +22,7 @@ use noxerve_replication::tree::{Part as TreePart, Prefix, Tree};
 
 use super::*;
 use crate::hold::desk::Stored;
-use crate::machines::pins::{
-    Asked, Digest, Digests, List, Loss, PinnedSet, Place, Ranges, leaves_out,
-};
+use crate::machines::pins::{Asked, Digest, Digests, List, Loss, Part, PinnedSet, Place, Ranges};
 use crate::wire::{
     KeyPin, Knows, NodeWorkers, ObjectPins, PinPlace, RangePart, RangesAsked, RangesNamed,
     WorkersRange,
@@ -34,105 +32,87 @@ use crate::wire::{
 /// does.
 const PART: usize = 256 * 1024;
 
-/// A part of a list of pins.
-#[derive(Debug, Default)]
-struct Part {
-    pins: Vec<ObjectPins>,
-    /// About what they take in a frame.
-    bytes: usize,
-    /// There are more, which this part has no room for.
-    more: bool,
-    /// The worker that answers.
-    me: WorkerId,
-    /// The workers that name their pins to the asker as well; `None` if
-    /// none is relied on.
-    named_by: Option<Tree<WorkerId>>,
+/// Offers the pin of a key of the register `name` to `part`, and returns
+/// whether it had room ([`Part::offer`]).
+fn add_key(part: &mut Part, name: &str, pin: KeyPin) -> bool {
+    let rivals = pin.unsure.iter().flatten().map(Vec::len).sum::<usize>();
+    let workers = pin.set.len() + pin.from.len() + pin.sealed.len() + rivals;
+    let bytes = 32 + pin.key.len() + 9 * workers;
+    let set = PinnedSet {
+        from: pin.from,
+        sealed: pin.sealed,
+        ..PinnedSet::told(pin.set, pin.unsure)
+    };
+    part.offer((Object::Register(name.to_string()), pin.key), set, bytes)
 }
 
-impl Part {
-    /// Makes room for a pin of about `bytes`, or notes that there is one
-    /// more. A pin that is larger than a part has a part of its own.
-    fn takes(&mut self, bytes: usize) -> bool {
-        self.more |= self.bytes > 0 && self.bytes + bytes > PART;
-        if !self.more {
-            self.bytes += bytes;
-        }
-        !self.more
-    }
+/// Offers the voter set of the hold `name` to `part`, and returns whether
+/// it had room ([`Part::offer`]).
+fn add_hold(part: &mut Part, name: &str, set: PinnedSet) -> bool {
+    let workers = set.set.len() + set.from.len() + set.rivals.concat().len();
+    let bytes = 48 + name.len() + 9 * workers;
+    part.offer((Object::Hold(name.to_string()), Vec::new()), set, bytes)
+}
 
-    /// Whether enough others name the pin to `set`, which seals `sealed`.
-    fn leaves_out(&self, set: &[WorkerId], sealed: &[WorkerId]) -> bool {
-        let named = |w: WorkerId| self.named_by.as_ref().is_some_and(|t| t.contains(&w));
-        leaves_out(self.me, set, sealed, named)
-    }
-
-    /// Adds the pin of a key of the register `name`, unless others name it.
-    /// Returns whether it had room.
-    fn add_key(&mut self, name: &str, pin: KeyPin) -> bool {
-        if pin.unsure.is_none() && self.leaves_out(&pin.set, &pin.sealed) {
-            return true;
-        }
-        let rivals = pin.unsure.iter().flatten().map(Vec::len).sum::<usize>();
-        let workers = pin.set.len() + pin.from.len() + pin.sealed.len() + rivals;
-        if !self.takes(32 + pin.key.len() + 9 * workers) {
-            return false;
-        }
-        match self.pins.last_mut() {
-            Some(ObjectPins::Register { name: last, keys }) if last == name => keys.push(pin),
-            _ => self.pins.push(ObjectPins::Register {
-                name: name.to_string(),
-                keys: vec![pin],
+/// The pins named, as a frame carries them.
+fn object_pins(pins: Vec<(Place, PinnedSet)>) -> Vec<ObjectPins> {
+    let mut all = Vec::new();
+    for ((object, key), set) in pins {
+        let unsure = set.unsure.then_some(set.rivals);
+        match object {
+            Object::Register(name) => {
+                let pin = KeyPin {
+                    key,
+                    set: set.set,
+                    from: set.from,
+                    sealed: set.sealed,
+                    unsure,
+                };
+                match all.last_mut() {
+                    Some(ObjectPins::Register { name: last, keys }) if *last == name => {
+                        keys.push(pin);
+                    }
+                    _ => all.push(ObjectPins::Register {
+                        name,
+                        keys: vec![pin],
+                    }),
+                }
+            }
+            Object::Hold(name) => all.push(ObjectPins::Hold {
+                name,
+                voters: set.set,
+                from: set.from,
+                pinned: set.pinned,
+                unsure,
             }),
         }
-        true
     }
+    all
+}
 
-    /// The answer with these pins, of a worker that `lost` its state or
-    /// `waits` for a newcomer or its own first view, and has seen `nearby`
-    /// on its node.
-    fn answer(
-        self,
-        id: u64,
-        after: Option<PinPlace>,
-        knows: Digests,
-        lost: bool,
-        waits: bool,
-        nearby: Option<NodeWorkers>,
-    ) -> PinsMessage {
-        PinsMessage::Answer {
-            id,
-            after,
-            pins: self.pins,
-            more: self.more,
-            knows: Knows {
-                universe: knows.universe.to_vec(),
-                view: knows.view.to_vec(),
-                losses: knows.losses.to_vec(),
-            },
-            complete: !self.more && !lost && !waits,
-            lost,
-            nearby,
-        }
-    }
-
-    /// Adds the voter set of the hold `name`, unless others name it.
-    /// Returns whether it had room.
-    fn add_hold(&mut self, name: &str, set: PinnedSet) -> bool {
-        let workers = set.set.len() + set.from.len() + set.rivals.concat().len();
-        if set.set.is_empty() || (!set.unsure && self.leaves_out(&set.set, &[])) {
-            return true;
-        }
-        if !self.takes(48 + name.len() + 9 * workers) {
-            return false;
-        }
-        self.pins.push(ObjectPins::Hold {
-            name: name.to_string(),
-            voters: set.set,
-            from: set.from,
-            pinned: set.pinned,
-            unsure: set.unsure.then_some(set.rivals),
-        });
-        true
+/// The answer with the pins of `part`, of a worker that `lost` its state,
+/// and has seen `nearby` on its node.
+fn answer_of(
+    part: Part,
+    id: u64,
+    after: Option<PinPlace>,
+    knows: Digests,
+    lost: bool,
+    nearby: Option<NodeWorkers>,
+) -> PinsMessage {
+    PinsMessage::Answer {
+        id,
+        after,
+        more: part.more(),
+        complete: part.whole(),
+        pins: object_pins(part.into_pins()),
+        knows: Knows {
+            universe: knows.universe.to_vec(),
+            view: knows.view.to_vec(),
+            losses: knows.losses.to_vec(),
+        },
+        lost,
+        nearby,
     }
 }
 
@@ -303,17 +283,6 @@ fn pin_place((object, key): Place) -> PinPlace {
     }
 }
 
-/// The place of the last pin of `pins`, if any.
-fn last_place(pins: &[ObjectPins]) -> Option<PinPlace> {
-    pins.iter().rev().find_map(|of| match of {
-        ObjectPins::Register { name, keys } => keys.last().map(|p| PinPlace::Register {
-            name: name.clone(),
-            key: p.key.clone(),
-        }),
-        ObjectPins::Hold { name, .. } => Some(PinPlace::Hold { name: name.clone() }),
-    })
-}
-
 /// The questions whose answers were not complete, kept by the rule of
 /// [`pins::KeptQuestions`], each with the link it came by.
 #[derive(Default)]
@@ -324,8 +293,22 @@ type KeptQuestion = (Arc<Link>, Question);
 
 impl Kept {
     fn keep(&self, link: &Arc<Link>, question: Question) {
+        let after = question.after.clone().map(place);
         let mut kept = self.0.lock().expect("kept lock");
-        kept.keep(link.worker, link.id, (link.clone(), question));
+        kept.keep(link.worker, link.id, (link.clone(), question), after);
+    }
+
+    /// `part` answered `question`, which came by `link`. One not complete
+    /// is kept ([`pins::KeptQuestions::answered`]). Returns whether it was.
+    fn answered(&self, link: &Arc<Link>, question: Question, part: &Part) -> bool {
+        let after = question.after.clone().map(place);
+        let mut kept = self.0.lock().expect("kept lock");
+        kept.answered(
+            (link.worker, link.id),
+            (link.clone(), question),
+            after,
+            part,
+        )
     }
 
     fn forget(&self, link: &Link) {
@@ -333,13 +316,16 @@ impl Kept {
         kept.forget(link.worker, link.id);
     }
 
-    /// The questions of `asker` kept over links still open; none is kept
-    /// any more.
+    /// The questions of `asker` kept over links still open, each after the
+    /// place kept with it; none is kept any more.
     fn take(&self, asker: WorkerId) -> Vec<KeptQuestion> {
         let taken = self.0.lock().expect("kept lock").take(asker);
         (taken.into_iter())
-            .map(|(_, kept)| kept)
-            .filter(|(link, _)| !link.is_closed())
+            .filter(|(_, (link, _), _)| !link.is_closed())
+            .map(|(_, (link, question), after)| {
+                let after = after.map(pin_place);
+                (link, Question { after, ..question })
+            })
             .collect()
     }
 
@@ -616,7 +602,7 @@ impl Replicas {
             let mut picked = mesh.pins(|p| p.view_with(asker));
             let (part, knows, waits) = loop {
                 let part = match lost {
-                    true => Ok(Part::default()),
+                    true => Ok(Part::lost(this.me)),
                     false => this.part(&mesh, &question, (asker, &picked)).await,
                 };
                 let part = match part {
@@ -639,21 +625,13 @@ impl Replicas {
                 picked = now;
             };
             let nearby = this.nearby_named(&mesh);
-            // One not complete is completed by a push, after what it named;
-            // one of a worker that lost its state names nothing that counts.
-            let incomplete = !part.more && (lost || waits);
-            let after = last_place(&part.pins).or(question.after.clone());
-            let next = Question {
-                after: after.filter(|_| !lost),
-                ..question.clone()
-            };
-            match incomplete {
-                true => this.kept.keep(&link, next),
-                false => this.kept.forget(&link),
-            }
+            let mut part = part;
+            part.waits(waits);
+            // One not complete is completed by a push.
+            let incomplete = this.kept.answered(&link, question.clone(), &part);
             let (view, fresh) = (knows.view, !pushed && question.after.is_none());
-            let whole = !part.more && !incomplete;
-            let answer = part.answer(question.id, question.after, knows, lost, waits, nearby);
+            let whole = part.whole();
+            let answer = answer_of(part, question.id, question.after, knows, lost, nearby);
             let _ = link.post(&Frame::Pins(answer));
             // Its asker may fetch that view after this worker's changed.
             let answered = pins::Input::Answered {
@@ -696,7 +674,14 @@ impl Replicas {
         let lost = mesh.state.is_amnesic();
         let after = question.after.clone();
         let view = knows.view;
-        let answer = Part::default().answer(question.id, after, knows, lost, true, None);
+        let answer = answer_of(
+            Part::empty(mesh.state.me),
+            question.id,
+            after,
+            knows,
+            lost,
+            None,
+        );
         let _ = link.post(&Frame::Pins(answer));
         let fresh = !pushed && question.after.is_none();
         let whole = true;
@@ -733,16 +718,7 @@ impl Replicas {
         question: &Question,
         (asker, view): (WorkerId, &Tree<WorkerId>),
     ) -> std::io::Result<Part> {
-        let named_by = (!question.all).then(|| {
-            let mut others = view.clone();
-            others.remove(&asker);
-            others
-        });
-        let mut part = Part {
-            me: self.me,
-            named_by,
-            ..Part::default()
-        };
+        let mut part = Part::new(self.me, asker, question.all, view, PART);
         let after = question.after.clone().map(place);
         // The last key named of the object, if any; `None` if all of it is
         // named.
@@ -771,7 +747,7 @@ impl Replicas {
                 };
                 part = mesh.driver.block(read).await.flatten()?;
             }
-            if part.more {
+            if part.more() {
                 return Ok(part);
             }
         }
@@ -788,7 +764,7 @@ impl Replicas {
             } else {
                 None
             };
-            if set.is_some_and(|set| !part.add_hold(name, set)) {
+            if set.is_some_and(|set| !add_hold(&mut part, name, set)) {
                 break;
             }
         }
@@ -818,7 +794,7 @@ impl Replicas {
                 unsure: (r.register.is_recovering() && d.from.is_empty())
                     .then(|| r.register.rivals().to_vec()),
             };
-            if !part.add_key(name, pin) {
+            if !add_key(part, name, pin) {
                 return;
             }
         }
@@ -850,7 +826,7 @@ fn stored_register(
             from: d.from,
             sealed: d.sealed.map_or_else(Vec::new, |s| s.to),
         };
-        if !pin.set.is_empty() && !part.add_key(name, pin) {
+        if !pin.set.is_empty() && !add_key(part, name, pin) {
             break;
         }
     }

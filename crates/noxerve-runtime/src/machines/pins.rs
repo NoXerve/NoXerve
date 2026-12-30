@@ -132,6 +132,7 @@ pub(crate) use lists::{Asked, Loss, Ranges, loss_tree_of, ranges_of, tree_of};
 pub(crate) use named::{
     Digest, Digests, Key, Learned, List, NamedSet, Object, PinnedSet, Place, leaves_out,
 };
+pub(crate) use part::Part;
 use unheard::Gates;
 
 mod choice;
@@ -139,6 +140,7 @@ mod kept;
 mod listed;
 mod lists;
 mod named;
+mod part;
 mod reads;
 mod step;
 mod unheard;

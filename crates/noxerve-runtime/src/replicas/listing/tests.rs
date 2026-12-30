@@ -26,8 +26,9 @@ async fn the_pins_of_an_object_no_longer_declared_are_found() {
 
     let registers = data.join("registers");
     let read = |name: &str, after: Option<&[u8]>| {
-        let mut part = Part::default();
-        stored_register(&registers, name, after, &mut part).map(|()| part.pins)
+        let none = crate::machines::pins::tree_of([]);
+        let mut part = Part::new(1, 2, true, &none, PART);
+        stored_register(&registers, name, after, &mut part).map(|()| object_pins(part.into_pins()))
     };
     let pins = read("r", None).unwrap();
     let [ObjectPins::Register { name, keys }] = &pins[..] else {
@@ -108,11 +109,8 @@ fn join(n: usize, objects: usize, keys: usize) -> Cost {
             pins::Output::Ask { id, to, after, all } => {
                 assert_eq!((&after, all), (&None, false), "each is asked once");
                 send(declared.query(id, false, after, all, None));
-                let mut part = Part {
-                    me: to,
-                    named_by: Some(crate::machines::pins::tree_of(group.iter().copied())),
-                    ..Part::default()
-                };
+                let view = crate::machines::pins::tree_of(group.iter().copied());
+                let mut part = Part::new(to, me, false, &view, PART);
                 let mut at = 0;
                 for name in &declared.registers {
                     for k in 0..keys {
@@ -123,16 +121,16 @@ fn join(n: usize, objects: usize, keys: usize) -> Cost {
                             sealed: Vec::new(),
                             unsure: None,
                         };
-                        assert!(part.add_key(name, pin));
+                        assert!(add_key(&mut part, name, pin));
                         at += 1;
                     }
                 }
                 for name in &declared.holds {
-                    assert!(part.add_hold(name, PinnedSet::first(set(at))));
+                    assert!(add_hold(&mut part, name, PinnedSet::first(set(at))));
                     at += 1;
                 }
                 let knows = other.digests(me, crate::machines::pins::loss_tree_of([]).digest());
-                match send(part.answer(id, None, knows, false, false, None)) {
+                match send(answer_of(part, id, None, knows, false, None)) {
                     PinsMessage::Answer {
                         id, pins, knows, ..
                     } => pins::Input::Listed {

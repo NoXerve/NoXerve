@@ -640,15 +640,19 @@ fn a_joiner_that_comes_back_while_the_only_holder_is_down_waits_for_it() {
     assert_eq!(run_one(166, 5, true, Plant::None), None);
 }
 
-/// In each of these runs a worker that caught up waited for ever, as a
-/// push came before the answer it completes, which went before it on one
+/// In each of these runs a worker that caught up once waited for ever, as
+/// a push came before the answer it completes, which went before it on one
 /// link. The bus let frames of one link overtake each other, which a link
 /// never does (docs/protocol.md, section 3). The asker ignored the push,
 /// whose place was not yet the last it had, and then took the answer as
 /// one still to be completed. Found by the nightly sweep of 29 December
-/// 2026, at five, seven and nine workers.
+/// 2026, at five, seven and nine workers. Each run ends whole now, as the
+/// bus keeps the order of a link. An asker would also ask again for a push
+/// past its place (docs/protocol.md, section 9.5), so these runs no longer
+/// show a bus that reorders, which `the_frames_of_one_link_arrive_in_the_order_they_went`
+/// checks.
 #[test]
-fn a_push_never_overtakes_the_answer_it_completes() {
+fn the_runs_where_a_push_overtook_its_answer_end_whole() {
     let runs = [
         (208_161_152, 5, false),
         (208_169_654, 5, false),

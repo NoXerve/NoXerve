@@ -1,15 +1,18 @@
 //! Every order of one catch-up over one link, over the real `pins` state
-//! machine and the rule by which a worker keeps the questions it answered
-//! not complete ([`KeptQuestions`]). Once nothing is on its way, the asker
+//! machine, the real rule of what a part of an answer names ([`Part`]) and
+//! the real rule by which a worker keeps the questions it answered not
+//! complete ([`KeptQuestions`]). Once nothing is on its way, the asker
 //! waits for nobody.
 //!
 //! Worker 1 lost its state and asks workers 2 and 3 for their pins. Each
 //! pair of workers has one link, which carries its frames in order, both
 //! ways. A worker answers each question by a task of its own, and the
 //! tasks end in any order, each with the answer its state gives as it ends.
-//! It keeps the last question of each link whose answer was not complete,
-//! after what that answer named, and answers it again once its answer can
-//! be complete (a push). A list of workers is named as its question comes.
+//! It offers the pins it holds after the question's place, in order, to a
+//! part, as the runtime's driver reads them, and keeps the last question of
+//! each link whose answer was not complete, to answer it again once its
+//! answer can be complete (a push). A list of workers is named as its
+//! question comes.
 //!
 //! Worker 2 holds pins at three places. Worker 3 is not in its view at
 //! first, and holds none. Its entry into 2's view turns the pin at the last
@@ -18,12 +21,22 @@
 //! 2's first view comes to be complete at any step. The world closes
 //! another link of 1 to 2 at most twice, and 1 asks again for what that
 //! link carried; nothing went over it, so each time two copies of a
-//! question are on their way at once.
+//! question are on their way at once. Each search runs with parts that hold
+//! every pin, and with parts that hold one, which say `more`.
 //!
-//! Not modelled are answers in parts, which the scripted tests of the `pins`
-//! machine take apart; links that close and take what they carry, which
-//! the growth simulations have, as a question asked again on the link that
-//! opens is one more copy here; and starts, of the asker or of the others.
+//! The model checks that the catch-up ends, and not what it learns. Worker
+//! 3 holds no pin of its own set, so the pin that 2 leaves out once 3 is in
+//! its view is one that nobody names, which no group whose workers keep
+//! their state has. What a catch-up learns is checked by the searches of
+//! first sets and of a lost set, and by the scripted tests of the `pins`
+//! machine.
+//!
+//! A link keeps the order of its frames, and a catch-up relies on it, as
+//! a search that lets answers overtake each other shows.
+//!
+//! Not modelled are links that close and take what they carry, which the
+//! growth simulations have, as a question asked again on the link that
+//! opens is one more copy here, and starts, of the asker or of the others.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -32,8 +45,8 @@ use noxerve_machine::Machine;
 use noxerve_placement::WorkerId;
 
 use super::pins::{
-    Asked, Digests, Input, KeptQuestions, List, Object, Output, PinnedSet, Pins, Place, Ranges,
-    leaves_out, loss_tree_of,
+    Asked, Digests, Input, KeptQuestions, List, Object, Output, Part, PinnedSet, Pins, Place,
+    Ranges, loss_tree_of,
 };
 
 /// The worker that catches up.
@@ -53,6 +66,16 @@ const LINK: u64 = 1;
 
 /// How often the world closes another link of the asker to the holder.
 const CLOSES: u8 = 2;
+
+/// What a pin takes in a part.
+const PIN: usize = 2;
+
+/// What a part of one pin may take. A pin larger than a part has a part of
+/// its own.
+const ONE_PIN: usize = 1;
+
+/// What a part that holds every pin may take.
+const EVERY_PIN: usize = 1_000;
 
 /// The most worlds a search visits before it gives up.
 const LIMIT: usize = 2_000_000;
@@ -80,6 +103,7 @@ enum Reply {
     Pins {
         after: Option<Place>,
         pins: Vec<(Place, PinnedSet)>,
+        more: bool,
         knows: Digests,
         complete: bool,
     },
@@ -95,7 +119,8 @@ struct Answerer {
     pins: Pins,
     /// The pins it holds, by place.
     holds: Vec<(Place, PinnedSet)>,
-    kept: KeptQuestions<Question>,
+    /// The questions it keeps, each by whether it asks for all pins.
+    kept: KeptQuestions<bool>,
     /// The questions its tasks answer, and whether each is a push; sorted,
     /// as they end in any order.
     tasks: Vec<(Question, bool)>,
@@ -119,11 +144,23 @@ enum Step {
     Complete,
     /// Another link of the asker to the holder closes.
     Close,
+    /// The first two frames on the way back from a worker change places.
+    Swap(WorkerId),
+}
+
+/// What a search lets a run do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Rules {
+    /// What a part may take.
+    budget: usize,
+    /// Frames on the way back from a worker may overtake each other.
+    reorder: bool,
 }
 
 /// A state of the run.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct World {
+    rules: Rules,
     asker: Pins,
     workers: BTreeMap<WorkerId, Answerer>,
     entered: bool,
@@ -152,7 +189,7 @@ fn answerer(me: WorkerId, view: &[WorkerId], holds: Vec<(Place, PinnedSet)>) -> 
 }
 
 impl World {
-    fn new() -> Self {
+    fn new(rules: Rules) -> Self {
         let set = |s: &[WorkerId]| PinnedSet::first(s.to_vec());
         let holds = vec![
             (at(0), set(&[2, 3])),
@@ -166,6 +203,7 @@ impl World {
         asker.step(Input::View(vec![1, 2, 3]), &mut Vec::new());
         asker.step(Input::Complete, &mut Vec::new());
         let mut w = World {
+            rules,
             asker,
             workers: BTreeMap::from([(HOLDER, answerer(HOLDER, &[1, 2], holds)), (THIRD, third)]),
             entered: false,
@@ -211,8 +249,8 @@ impl World {
         w.pins.step(input, &mut out);
         for o in out {
             if let Output::Push(asker) = o {
-                for (_, question) in w.kept.take(asker) {
-                    w.tasks.push((question, true));
+                for (_, all, after) in w.kept.take(asker) {
+                    w.tasks.push((Question { after, all }, true));
                 }
                 w.tasks.sort();
             }
@@ -221,49 +259,39 @@ impl World {
 
     /// Worker `id` answers `question`, as the runtime's driver does.
     fn answer(&mut self, id: WorkerId, question: Question, pushed: bool) {
+        let budget = self.rules.budget;
         let w = self.workers.get_mut(&id).expect("a worker");
         let p = &w.pins;
-        let in_view = |v| v != ASKER && p.sees(v);
+        let view = p.view_with(ASKER);
+        let mut part = Part::new(id, ASKER, question.all, &view, budget);
         let after = |place: &Place| question.after.as_ref().is_none_or(|a| place > a);
-        let pins: Vec<(Place, PinnedSet)> = (w.holds.iter())
-            .filter(|(place, _)| after(place))
-            .filter(|(_, s)| question.all || !leaves_out(id, &s.set, &[], in_view))
-            .cloned()
-            .collect();
-        let knows = p.digests(ASKER, loss_tree_of([]).digest());
-        let incomplete = !p.answers_in_full(ASKER);
-        // One not complete is completed by a push, after what it named.
-        let next = Question {
-            after: (pins.last().map(|(place, _)| place.clone())).or(question.after.clone()),
-            ..question.clone()
-        };
-        match incomplete {
-            true => w.kept.keep(ASKER, LINK, next),
-            false => w.kept.forget(ASKER, LINK),
+        for (place, set) in w.holds.iter().filter(|(place, _)| after(place)) {
+            if !part.offer(place.clone(), set.clone(), PIN) {
+                break;
+            }
         }
+        let knows = p.digests(ASKER, loss_tree_of([]).digest());
+        part.waits(!p.answers_in_full(ASKER));
+        let (all, place) = (question.all, question.after.clone());
+        let incomplete = w.kept.answered((ASKER, LINK), all, place, &part);
+        let whole = part.whole();
         w.back.push_back(Reply::Pins {
             after: question.after.clone(),
-            pins,
+            more: part.more(),
+            complete: whole,
+            pins: part.into_pins(),
             knows,
-            complete: !incomplete,
         });
         let answered = Input::Answered {
             asker: ASKER,
             view: knows.view,
             fresh: !pushed && question.after.is_none(),
-            whole: !incomplete,
+            whole,
         };
         self.give_worker(id, answered);
         if incomplete {
-            let start = LISTING;
-            self.give_worker(
-                id,
-                Input::Incomplete {
-                    asker: ASKER,
-                    start,
-                    lost: false,
-                },
-            );
+            let (asker, start, lost) = (ASKER, LISTING, false);
+            self.give_worker(id, Input::Incomplete { asker, start, lost });
         }
     }
 
@@ -281,6 +309,9 @@ impl World {
             }
             if !w.back.is_empty() {
                 steps.push(Step::Reply(id));
+            }
+            if self.rules.reorder && w.back.len() > 1 {
+                steps.push(Step::Swap(id));
             }
         }
         if !self.entered {
@@ -324,6 +355,7 @@ impl World {
                     Reply::Pins {
                         after,
                         pins,
+                        more,
                         knows,
                         complete,
                     } => Input::Listed {
@@ -332,7 +364,7 @@ impl World {
                         start: 1,
                         after,
                         pins,
-                        more: false,
+                        more,
                         knows,
                         complete,
                         lost: false,
@@ -359,6 +391,10 @@ impl World {
                 self.closes -= 1;
                 self.give_asker(Input::Closed(HOLDER));
             }
+            Step::Swap(id) => {
+                let w = self.workers.get_mut(&id).expect("a worker");
+                w.back.swap(0, 1);
+            }
         }
     }
 }
@@ -375,11 +411,11 @@ struct Found {
 }
 
 /// Visits every world, depth first.
-fn search() -> Found {
+fn search(rules: Rules) -> Found {
     let mut found = Found::default();
     let mut seen = BTreeSet::new();
     let mut path = Vec::new();
-    visit(World::new(), &mut seen, &mut path, &mut found);
+    visit(World::new(rules), &mut seen, &mut path, &mut found);
     found
 }
 
@@ -408,6 +444,12 @@ fn visit(w: World, seen: &mut BTreeSet<u64>, path: &mut Vec<Step>, found: &mut F
     }
 }
 
+/// Both sizes of parts, and frames on the way back that keep their order
+/// or not.
+fn rules(reorder: bool) -> [Rules; 2] {
+    [EVERY_PIN, ONE_PIN].map(|budget| Rules { budget, reorder })
+}
+
 /// With every order of tasks and frames, and two links that close, the
 /// asker catches up once nothing is on its way. It finds the asker that
 /// ignores an answer after a place past the last it has, and asks nothing
@@ -416,12 +458,41 @@ fn visit(w: World, seen: &mut BTreeSet<u64>, path: &mut Vec<Step>, found: &mut F
 /// pins, and a link that closes asks for what follows the third. The
 /// answer to the second copy, after the third worker entered the view,
 /// names two, so the answer to the third question and its push follow a
-/// place past the last the asker has, and nothing else is on its way.
-/// The search visits about 9,200 worlds, in well under a second.
+/// place past the last the asker has, and nothing else is on its way. With
+/// parts of one pin, it finds a part that names nothing as it has no room,
+/// and says `more` (the plant `a-part-without-room-names-nothing`). The
+/// asker takes the next such part for a late copy, and asks nothing more.
+/// It finds a link that lets its answers overtake each other as well (the
+/// plant `a-link-reorders-its-answers`), as the next test shows.
 #[test]
 fn a_catch_up_ends_once_nothing_is_on_its_way() {
-    let found = search();
-    assert!(found.ended > 0, "{found:?}");
-    assert!(found.stuck.is_none(), "{found:?}");
-    eprintln!("{} worlds, {} ended", found.states, found.ended);
+    for rules in rules(false) {
+        let found = search(rules);
+        eprintln!("{rules:?}: {} worlds, {} ended", found.states, found.ended);
+        assert!(found.ended > 0, "{rules:?}: {found:?}");
+        assert!(found.stuck.is_none(), "{rules:?}: {found:?}");
+    }
+}
+
+/// A catch-up relies on the order of a link (docs/protocol.md, section
+/// 9.5, parts). With parts of one pin, two links that close leave copies
+/// of the question for the second part on their way, and the asker asks
+/// for the third part once one copy is answered. The holder answers that
+/// question, not complete as its first view is not, and keeps it to push.
+/// Then it answers a later copy, whose part says `more`, and so forgets
+/// the question kept. If that part overtakes the one before it, the asker
+/// takes it for a late copy, and the part not complete as the end of the
+/// answer. It waits for a push that the holder no longer keeps.
+#[test]
+fn a_catch_up_relies_on_the_order_of_a_link() {
+    let rules = Rules {
+        budget: ONE_PIN,
+        reorder: true,
+    };
+    let found = search(rules);
+    eprintln!("{rules:?}: {found:?}");
+    let stuck = found
+        .stuck
+        .expect("a catch-up that ends with answers out of order");
+    assert!(stuck.contains(&Step::Swap(HOLDER)), "{stuck:?}");
 }

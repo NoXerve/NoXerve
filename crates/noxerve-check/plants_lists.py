@@ -4,9 +4,10 @@ asks too few, or only those placement ranks first, an answer counted
 before its list is taken in, the first answer to a place counted where
 its worker goes on from the last, an answer past the asker's place that
 asks nothing, a late copy of a part that asks for the next part again,
-digest trees that keep what is no longer
-so, a view served as it is now instead of as an answer named it, and a
-replica that takes the set an epoch request names as the key's own.
+a part that names nothing as it has no room, answers of a link that
+overtake each other, digest trees that keep what is no longer so, a
+view served as it is now instead of as an answer named it, and a replica
+that takes the set an epoch request names as the key's own.
 Each check runs through fails.sh, so that a plant that does not build
 fails as itself and not as found.
 """
@@ -205,6 +206,30 @@ PLANTS = {
             "        let last = self.last.entry((from, to)).or_default();\n",
         )
     ],
+    # A part holds at least one pin, so a pin larger than a part has a
+    # part of its own (docs/protocol.md, section 9.5, parts). Here such a
+    # part names nothing and says `more`, and the asker takes the next one
+    # for a late copy of it, and asks nothing more.
+    "a-part-without-room-names-nothing": [
+        (
+            RUNTIME + "machines/pins/part.rs",
+            "        self.more |= self.bytes > 0 && self.bytes + bytes > self.budget;\n",
+            "        self.more |= (self.bytes > 0\n"
+            f"            || {on_runtime('a-part-without-room-names-nothing')})\n"
+            "            && self.bytes + bytes > self.budget;\n",
+        )
+    ],
+    # A link carries its frames in order, and a catch-up relies on it
+    # (docs/protocol.md, section 9.5, parts). Here the answers of a link
+    # in the model of a catch-up overtake each other.
+    "a-link-reorders-its-answers": [
+        (
+            RUNTIME + "machines/catch_up.rs",
+            "    [EVERY_PIN, ONE_PIN].map(|budget| Rules { budget, reorder })\n",
+            f"    let reorder = reorder || {on_runtime('a-link-reorders-its-answers')};\n"
+            "    [EVERY_PIN, ONE_PIN].map(|budget| Rules { budget, reorder })\n",
+        )
+    ],
     # A start's door lets no frame in before it is admitted (joining.rs).
     # Here the bus gives a start that nobody admitted every frame, so a
     # member's gossip takes it into a group without an admission.
@@ -245,6 +270,10 @@ CHECKS = {
     + " && "
     + FAILS
     + "-p noxerve-runtime --lib -- --exact "
+    "machines::catch_up::a_catch_up_ends_once_nothing_is_on_its_way",
+    "a-part-without-room-names-nothing": FAILS + "-p noxerve-runtime --lib -- --exact "
+    "machines::catch_up::a_catch_up_ends_once_nothing_is_on_its_way",
+    "a-link-reorders-its-answers": FAILS + "-p noxerve-runtime --lib -- --exact "
     "machines::catch_up::a_catch_up_ends_once_nothing_is_on_its_way",
     "asks-a-part-again": FAILS + "-p noxerve-runtime --lib -- --exact "
     "machines::pins::tests::push::a_late_copy_of_a_part_asks_nothing_more",
