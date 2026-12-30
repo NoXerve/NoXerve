@@ -219,7 +219,7 @@ fn the_last_answer_to_a_place_counts_as_its_worker_goes_on_from_it() {
     m.step(listed(2, 20, None, keys(41), true, &all), &mut Vec::new());
     m.step(listed(1, 30, None, keys(41), true, &all), &mut Vec::new());
     assert_eq!(m.awaited(), [4]);
-    // 4 crashes: its last link closes, and the question finds no way.
+    // 4 crashes. Its last link closes, and the question finds no way.
     let mut out = Vec::new();
     m.step(Input::Gone(4), &mut out);
     m.step(Input::Unsent(4), &mut out);
@@ -255,4 +255,113 @@ fn the_last_answer_to_a_place_counts_as_its_worker_goes_on_from_it() {
     };
     assert_eq!(learned.len(), 41);
     assert!(m.awaited().is_empty());
+}
+
+/// The places of the questions to worker 2 in `out`, by the key of each.
+fn asked_after(out: &[Output]) -> Vec<Option<u8>> {
+    let after = |o: &Output| match o {
+        Output::Ask { to: 2, after, .. } => Some(after.as_ref().map(|(_, k)| k[0])),
+        _ => None,
+    };
+    out.iter().filter_map(after).collect()
+}
+
+/// A part of worker 2's answer to worker 1, of start `start`, after the
+/// key `after`, with `keys`.
+fn part(
+    start: Incarnation,
+    after: Option<u8>,
+    keys: std::ops::Range<u8>,
+    more: bool,
+    complete: bool,
+) -> Input {
+    Input::Listed {
+        id: 7,
+        from: 2,
+        start,
+        after: after.map(|k| at_key(&[k])),
+        pins: keys.map(|k| (at_key(&[k]), first(vec![2]))).collect(),
+        more,
+        knows: knows(1, &[1, 2]),
+        complete,
+        lost: false,
+    }
+}
+
+/// Worker 1 catches up and asks worker 2, the only other.
+fn asking_two() -> Pins {
+    let mut m = Pins::new(1, 7);
+    m.restore([2], true);
+    let mut out = Vec::new();
+    m.step(Input::Complete, &mut out);
+    m.step(catch_up(vec![], false), &mut out);
+    assert_eq!(asked_after(&out), [None]);
+    m
+}
+
+/// One link, whose answers come in the order they went. Two copies of the
+/// first question are on their way. The answer to the first names 41 pins,
+/// and an event asks for what follows its last place. The answer to the
+/// second copy, by a view that grew, names 36 and starts the answer over.
+/// So the answer to the later question, and its push, follow a place past
+/// the last this worker has. Each is ignored and asks again for what
+/// follows the place it has, and that answer counts. Before, both were
+/// ignored, nothing was on its way, and the catch-up waited for ever.
+#[test]
+fn an_answer_past_the_place_this_worker_has_asks_again_from_it() {
+    let mut m = asking_two();
+    let mut out = Vec::new();
+    m.step(Input::Closed(2), &mut out);
+    assert_eq!(asked_after(&out), [None], "a second copy");
+    m.step(part(1, None, 0..41, false, false), &mut Vec::new());
+    let mut out = Vec::new();
+    m.step(Input::Closed(2), &mut out);
+    assert_eq!(asked_after(&out), [Some(40)]);
+    m.step(part(1, None, 0..36, false, false), &mut Vec::new());
+    for complete in [false, true] {
+        let mut out = Vec::new();
+        m.step(part(1, Some(40), 0..0, false, complete), &mut out);
+        assert_eq!(asked_after(&out), [Some(35)], "the catch-up waits for ever");
+    }
+    let mut out = Vec::new();
+    m.step(part(1, Some(35), 0..0, false, true), &mut out);
+    let [Output::Learned(learned)] = &out[..] else {
+        panic!("{out:?}");
+    };
+    assert_eq!(learned.len(), 36);
+}
+
+/// A copy of a part that said `more` comes after the part after it was
+/// asked. It names nothing new, and asks nothing more, as that question
+/// is on its way.
+#[test]
+fn a_late_copy_of_a_part_asks_nothing_more() {
+    let mut m = asking_two();
+    let mut out = Vec::new();
+    m.step(part(1, None, 0..2, true, false), &mut out);
+    assert_eq!(asked_after(&out), [Some(1)]);
+    let mut out = Vec::new();
+    m.step(part(1, None, 0..2, true, false), &mut out);
+    assert!(asked_after(&out).is_empty(), "it asked twice");
+    let mut out = Vec::new();
+    m.step(part(1, Some(1), 2..3, false, true), &mut out);
+    let [Output::Learned(learned)] = &out[..] else {
+        panic!("{out:?}");
+    };
+    assert_eq!(learned.len(), 3);
+}
+
+/// An answer of an earlier start of worker 2 comes after one of its later
+/// start. It counts for nothing, as the later start pushes its own.
+#[test]
+fn an_answer_of_an_earlier_start_counts_for_nothing() {
+    let mut m = asking_two();
+    m.step(part(5, None, 0..2, false, false), &mut Vec::new());
+    let mut out = Vec::new();
+    m.step(part(4, Some(1), 0..0, false, true), &mut out);
+    assert!(out.is_empty(), "{out:?}");
+    assert_eq!(m.awaited(), [2]);
+    let mut out = Vec::new();
+    m.step(part(5, Some(1), 0..0, false, true), &mut out);
+    assert!(matches!(&out[..], [Output::Learned(_)]), "{out:?}");
 }

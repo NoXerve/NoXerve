@@ -2,7 +2,9 @@
 other, each with the check that must find it. They are a catch-up that
 asks too few, or only those placement ranks first, an answer counted
 before its list is taken in, the first answer to a place counted where
-its worker goes on from the last, digest trees that keep what is no longer
+its worker goes on from the last, an answer past the asker's place that
+asks nothing, a late copy of a part that asks for the next part again,
+digest trees that keep what is no longer
 so, a view served as it is now instead of as an answer named it, and a
 replica that takes the set an epoch request names as the key's own.
 Each check runs through fails.sh, so that a plant that does not build
@@ -12,6 +14,7 @@ fails as itself and not as found.
 from plants_paths import FAILS, RUNTIME, on_runtime
 
 PINS = RUNTIME + "machines/pins/step.rs"
+LISTED = RUNTIME + "machines/pins/listed.rs"
 LISTS = RUNTIME + "machines/pins/lists.rs"
 CHOICE = RUNTIME + "machines/pins/choice.rs"
 
@@ -159,12 +162,34 @@ PLANTS = {
     # does, and the push that follows the last one waits for ever.
     "counts-the-first-answer-to-a-place": [
         (
-            RUNTIME + "machines/pins/listed.rs",
-            "        if answer.whole || after > answer.after {\n",
+            LISTED,
+            "        if answer.whole {\n",
             "        if answer.whole\n"
-            "            || after > answer.after\n"
-            f"            || ({on_runtime('counts-the-first-answer-to-a-place')} && after != answer.after)\n"
+            f"            || ({on_runtime('counts-the-first-answer-to-a-place')} && after < answer.after)\n"
             "        {\n",
+        )
+    ],
+    # An answer after a place past the last the asker has is ignored, and
+    # asks that worker again for what follows the place the asker has
+    # (docs/protocol.md, section 9.5, parts). Here it asks nothing, and the
+    # asker waits for an answer that no question brings.
+    "ignores-an-answer-past-its-place": [
+        (
+            LISTED,
+            "            self.ask_each([from].iter(), out);\n            return;\n",
+            f"            if !{on_runtime('ignores-an-answer-past-its-place')} {{\n"
+            "                self.ask_each([from].iter(), out);\n"
+            "            }\n"
+            "            return;\n",
+        )
+    ],
+    # A copy of a part that said `more`, which comes once the part after it
+    # was asked, asks nothing. Here it asks that part once more.
+    "asks-a-part-again": [
+        (
+            LISTED,
+            "        let again = answer.more",
+            f"        let again = !{on_runtime('asks-a-part-again')} && answer.more",
         )
     ],
     # A link carries its frames in order (docs/protocol.md, section 3).
@@ -214,6 +239,11 @@ CHECKS = {
     "counts-the-first-answer-to-a-place": FAILS
     + "-p noxerve-runtime --lib -- --exact "
     "machines::pins::tests::push::the_last_answer_to_a_place_counts_as_its_worker_goes_on_from_it",
+    "ignores-an-answer-past-its-place": FAILS
+    + "-p noxerve-runtime --lib -- --exact "
+    "machines::pins::tests::push::an_answer_past_the_place_this_worker_has_asks_again_from_it",
+    "asks-a-part-again": FAILS + "-p noxerve-runtime --lib -- --exact "
+    "machines::pins::tests::push::a_late_copy_of_a_part_asks_nothing_more",
     "asks-too-few": FOUR,
     "counts-a-list-unreconciled": FOUR,
     "keeps-a-stale-set-hash": FOUR,

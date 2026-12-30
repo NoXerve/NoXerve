@@ -577,7 +577,8 @@ fn the_voters_of_a_named_set_are_seen() {
 /// A list of pins in parts: each is asked for after the last place of the
 /// one before, counts once, and counts only with the last one. An answer
 /// that is not complete keeps its place; that of a worker that lost its
-/// state, or whose links closed, starts over.
+/// state, or whose links closed, starts over, and a part past the place
+/// it has asks again from that place.
 #[test]
 fn a_list_of_pins_comes_in_parts() {
     let part = |after: Option<&[u8]>, keys: &[&[u8]], more, complete, lost| Input::Listed {
@@ -614,7 +615,11 @@ fn a_list_of_pins_comes_in_parts() {
     assert_eq!(next(&mut out), Some(Some(b"a".to_vec())));
     m.step(Input::Gone(2), &mut out);
     m.step(part(Some(b"a"), &[b"b"], false, true, false), &mut out);
-    assert_eq!(next(&mut out), None, "the part before went with its link");
+    assert_eq!(
+        next(&mut out),
+        Some(None),
+        "the part before went with its link"
+    );
     m.step(part(None, &[b"a", b"b"], true, false, false), &mut out);
     out.clear();
     m.step(part(Some(b"b"), &[b"c"], false, true, false), &mut out);
