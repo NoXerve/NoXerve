@@ -6,6 +6,7 @@ use super::*;
 
 mod archives;
 mod components;
+mod imports;
 
 const MANIFEST_TEXT: &str = r#"
 [service]
@@ -209,7 +210,7 @@ fn defaults_apply() {
     assert_eq!(m.storage.cache, None);
     assert_eq!(m.needs.features, vec!["gpu"]);
     assert_eq!(m.needs.at_least["ram-mb"], 4096);
-    assert_eq!(m.file_name(), "org.noxerve.hello-0.1.0.nox");
+    assert_eq!(m.file_name().unwrap(), "org.noxerve.hello-0.1.0.nox");
     assert_eq!(
         m.law_of(Some("test:hello/greet@0.1.0"), "echo"),
         Some(&FunctionLaw::from(Law::ReadOnly))

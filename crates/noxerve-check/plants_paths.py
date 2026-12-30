@@ -22,6 +22,7 @@ PLACEMENT = "crates/noxerve-placement/src/"
 NET = "crates/noxerve-net/src/"
 ISOLATION = RUNTIME + "host/isolation.rs"
 TOOL = "crates/cargo-noxerve/src/"
+PKG = "crates/noxerve-pkg/src/"
 CREDENTIAL = "crates/noxerve-credential/src/"
 DATATYPE = "crates/noxerve-datatype/src/"
 

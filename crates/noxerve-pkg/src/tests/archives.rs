@@ -136,3 +136,44 @@ fn a_crlf_manifest_packs_as_its_lf_form() {
     assert_eq!(ia.digest, ib.digest);
     assert_eq!(ia.manifest, ib.manifest);
 }
+
+#[test]
+fn a_version_that_is_no_plain_file_name_is_refused_before_anything_is_written() {
+    let with_version = |version: &str| {
+        MANIFEST_TEXT.replace("version = \"0.1.0\"", &format!("version = {version:?}"))
+    };
+    for version in [
+        "1/../../escape",
+        "1\\..\\..\\escape",
+        "..",
+        ".",
+        "",
+        "1:x",
+        "1 x",
+    ] {
+        let src = source(&with_version(version), "service");
+        let work = tempfile::tempdir().unwrap();
+        let err = pack(src.path(), &work.path().join("out")).unwrap_err();
+        assert!(matches!(err, Error::Manifest(_)), "{version:?}: {err}");
+        assert_eq!(
+            std::fs::read_dir(work.path()).unwrap().count(),
+            0,
+            "{version:?} wrote something"
+        );
+    }
+
+    // A version of the usual kind packs as before, into the folder given.
+    for (version, name) in [
+        ("0.1.0", "org.noxerve.hello-0.1.0.nox"),
+        (
+            "1.0.0-rc.1+build.5",
+            "org.noxerve.hello-1.0.0-rc.1+build.5.nox",
+        ),
+    ] {
+        let src = source(&with_version(version), "service");
+        let out = tempfile::tempdir().unwrap();
+        let package = pack(src.path(), out.path()).unwrap();
+        assert_eq!(package, out.path().join(name));
+        assert_eq!(inspect(&package).unwrap().manifest.service.version, version);
+    }
+}

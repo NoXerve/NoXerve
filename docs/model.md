@@ -27,7 +27,9 @@ This page owns the words the other documents use for NoXerve's parts, the two bo
 
 **Today.** The service boundary is the WIT in [`wit/noxerve.wit`](../wit/noxerve.wit), at version `0.1.0`; the first release of the WebAssembly library ships `1.1.0`, level 1 ([packages.md](packages.md#api-levels)). The host boundary is a Rust trait in today's code, the driver's interfaces ([platform.md](platform.md#todays-rust-traits)), and the `noxerve:host` world is drafted in [`wit/host/host.wit`](../wit/host/host.wit), unstable at `0.1.0`, with a test that fails when it and the driver's interfaces drift apart.
 
-## Four version numbers, each with one owner
+<a id="four-version-numbers-each-with-one-owner"></a>
+
+## Five version numbers, each with one owner
 
 | Number | Names | Checked or rolled out | Where |
 |---|---|---|---|
@@ -35,6 +37,7 @@ This page owns the words the other documents use for NoXerve's parts, the two bo
 | **API level** | `noxerve:platform@1.L`, what a service may import | at pack, and when a worker loads; a group runs at one level between its services' `min-level` and `target-level` | [packages.md](packages.md#api-levels) |
 | **NoXerve release** | a signed package of NoXerve | rolled out by NoxSystem | [updates.md](updates.md#updating-noxerve-itself) |
 | **Service version** | a service's `.nox` | rolled out by the same cutover as a NoXerve release | [updates.md](updates.md) |
+| **Host interface version** | `noxerve:host`, what NoXerve imports from the host (planned) | a NoXerve package names the lowest it needs and a host program package the versions it serves; each NoXerve release runs on every version that the release two before it needed | [host-interface.md](host-interface.md#starting-from-two-slots-updating-by-signed-packages) |
 
 Each number moves on its own. A NoXerve release may add an API level, and states the range of protocol versions it speaks; a service version declares the API levels it needs.
 

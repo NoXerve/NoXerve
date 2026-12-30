@@ -1,0 +1,13 @@
+# The published WIT package versions that this repository carries, one per
+# line, as the file that holds it, the package version and the SHA-256 of
+# the file's text when it was published. .github/wit-frozen.sh checks that
+# each file still has that text. Lines are only added, never changed or
+# removed (docs/packages.md, "API levels").
+#
+# Level 1, with the refusal gives-way of its hold.
+wit/noxerve.wit noxerve:platform@0.1.0 949eae99bb1bcfef8f7fa6463ef2f40c7d50931eab9ccf8bc0141e66632dfba9
+# The WASI interfaces that the host serves for wasi:filesystem, as WASI
+# publishes them.
+crates/noxerve-runtime/wit/spaces/deps/clocks.wit wasi:clocks@0.2.12 6ed8aa65bb8cbe224a0b2cbac9fc1b3bd25bdb17eda5ae0d23c983ed31c447cc
+crates/noxerve-runtime/wit/spaces/deps/filesystem.wit wasi:filesystem@0.2.12 e675f261017bf9b4fa7df5b9701023fe0249ede71021ac1bf978748e62edcda8
+crates/noxerve-runtime/wit/spaces/deps/io.wit wasi:io@0.2.12 96e206d00076fa0480df32c5bcf255a3fa4862805ac2f6b8537a781cce54f433

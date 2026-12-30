@@ -64,6 +64,7 @@ from plants_paths import (
     PLACEMENT,
     NET,
     TOOL,
+    PKG,
     FAILS,
     FAILS_ON_SEED_1,
     CREDENTIAL,
@@ -75,8 +76,11 @@ import plants_credential
 import plants_datatype
 import plants_ends
 import plants_host
+import plants_joint
 import plants_reconcile
+import plants_secrets
 import plants_register
+import plants_wit
 from plants_links import PLANTS as LINK_PLANTS
 from plants_replication import PLANTS as REPLICATION_PLANTS
 
@@ -529,45 +533,19 @@ PLANTS |= {
     ],
 }
 
-# A secret lets a hello in only for the action it asks, as a credential
-# does (docs/protocol.md, section 9.7). The plant lets any secret the
-# worker holds let any hello in.
+# A package is named by its manifest's id and version only when they make
+# one plain file name, so that no version names a file outside the folder
+# the package is written to.
 PLANTS |= {
-    "secret-ignores-role": [
+    "packs-under-any-name": [
         (
-            RUNTIME + "joining/gate.rs",
-            "secrets.allow(conn, self.peer_side, &hello.proof, joins)",
-            "secrets.allow(conn, self.peer_side, &hello.proof, joins)\n"
-            f"                || ({on('secret-ignores-role')} && secrets.allow(conn, self.peer_side, &hello.proof, !joins))",
-        )
-    ],
-    # The worker that opened a link admits the answer only if it proves
-    # the secret the worker proved there (docs/protocol.md, section 9.7).
-    # The plant takes any answer that names the service it dialed.
-    "answer-proof-ignored": [
-        (
-            RUNTIME + "joining/gate.rs",
-            "&& proved.verify(conn, Side::Accepted, &hello.proof),",
-            f"&& ({on('answer-proof-ignored')} || proved.verify(conn, Side::Accepted, &hello.proof)),",
-        )
-    ],
-    # A link opened toward a named service is answered by a worker of that
-    # service, whatever it proves or presents. The plant takes an answer of
-    # any service.
-    "answer-of-another-service": [
-        (
-            RUNTIME + "joining/gate.rs",
-            "if named.is_some_and(|t| hello.service.as_deref() != Some(t)) {",
-            f"if !{on('answer-of-another-service')} && named.is_some_and(|t| hello.service.as_deref() != Some(t)) {{",
-        )
-    ],
-    # A peer calls a worker only as a caller, whichever side opened the
-    # link. The plant serves the calls of a callee the worker dialed.
-    "callee-calls": [
-        (
-            RUNTIME + "mesh.rs",
-            "Frame::Call(call) if !link.calls() => {",
-            f"Frame::Call(call) if !link.calls() && !{on('callee-calls')} => {{",
+            PKG + "archive.rs",
+            "    let name = manifest.file_name()?;\n",
+            f"    let name = if {on('packs-under-any-name')} {{\n"
+            '        format!("{}-{}.nox", manifest.service.id, manifest.service.version)\n'
+            "    } else {\n"
+            "        manifest.file_name()?\n"
+            "    };\n",
         )
     ],
 }
@@ -742,14 +720,8 @@ CHECKS = {
     "law-checks-always-pass": "crates/noxerve-check/laws-guest.sh " + FAILS
     + "-p cargo-noxerve --test laws "
     "pack_refuses_a_read_only_function_that_answers_two_ways -- --exact",
-    "secret-ignores-role": FAILS + "-p noxerve-runtime --test proofs "
-    "a_secret_lets_a_hello_in_only_for_what_it_grants -- --exact",
-    "answer-proof-ignored": FAILS + "-p noxerve-runtime --lib -- --exact "
-    "secret::tests::toward::an_answer_admits_only_the_callee_that_proves_the_secret",
-    "answer-of-another-service": FAILS + "-p noxerve-runtime --lib -- --exact "
-    "secret::tests::toward::an_answer_of_another_service_than_the_one_dialed_is_refused",
-    "callee-calls": FAILS + "-p noxerve-runtime --lib -- --exact "
-    "secret::tests::toward::an_answer_admits_only_the_callee_that_proves_the_secret",
+    "packs-under-any-name": FAILS + "-p noxerve-pkg --lib tests::archives::"
+    "a_version_that_is_no_plain_file_name_is_refused_before_anything_is_written -- --exact",
 }
 
 # By name: the test that finds the bug, a library test of
@@ -882,6 +854,12 @@ PLANTS |= plants_credential.PLANTS
 CHECKS |= plants_credential.CHECKS
 PLANTS |= plants_datatype.PLANTS
 CHECKS |= plants_datatype.CHECKS
+PLANTS |= plants_wit.PLANTS
+CHECKS |= plants_wit.CHECKS
+PLANTS |= plants_joint.PLANTS
+CHECKS |= plants_joint.CHECKS
+PLANTS |= plants_secrets.PLANTS
+CHECKS |= plants_secrets.CHECKS
 TESTS |= plants_ends.TESTS
 
 SEEDED = [
@@ -979,7 +957,7 @@ def main():
             if text.count(old) != 1:
                 sys.exit(f"{name}: {file} has its place {text.count(old)} times: {old!r}")
             texts[file] = text.replace(old, new)
-    roots = (REPLICATION, MEMBERSHIP, RUNTIME, PLACEMENT, CREDENTIAL, NET, DATATYPE)
+    roots = (REPLICATION, MEMBERSHIP, RUNTIME, PLACEMENT, CREDENTIAL, NET, DATATYPE, PKG)
     for root in tuple(crate + "lib.rs" for crate in roots) + (TOOL + "main.rs",):
         texts[root] = (texts.get(root) or (ROOT / root).read_text()) + SWITCH
     for file, text in texts.items():

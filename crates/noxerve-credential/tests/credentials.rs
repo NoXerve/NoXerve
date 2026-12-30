@@ -815,3 +815,180 @@ fn block_features_find_external_signatures() {
     let c = c.attenuate(&Restrictions::none().read_only()).unwrap();
     assert_eq!(c.block_features(2), Some(BlockFeatures::default()));
 }
+
+/// Read-only calls, until the epoch passes `EPOCH`, which the credentials
+/// of the tests of `narrowed_to` are narrowed to.
+fn reader() -> Restrictions {
+    Restrictions::none().epoch(EPOCH).read_only()
+}
+
+/// The Datalog source of the block that `attenuate` adds with `r`.
+fn source_of(r: &Restrictions) -> String {
+    alice().attenuate(r).unwrap().block_source(1).unwrap()
+}
+
+#[test]
+fn a_credential_is_narrowed_by_a_block_of_its_restrictions() {
+    let issued = alice();
+    assert!(!issued.narrowed_to(&reader()));
+    // The issuer's restrictions are in the issued block, which counts for
+    // none.
+    let claims = Claims::new("alice", EPOCH).restrictions(reader());
+    let restricted = Credential::issue(&issuer(), &claims).unwrap();
+    assert!(!restricted.narrowed_to(&reader()));
+
+    let narrowed = issued.attenuate(&reader()).unwrap();
+    assert!(narrowed.narrowed_to(&reader()));
+    let hinted = Restrictions::none().hints([CallHint::ReadOnly]);
+    for other in [
+        Restrictions::none().read_only(),
+        Restrictions::none().epoch(EPOCH),
+        Restrictions::none().epoch(EPOCH + 1).read_only(),
+        reader().hints([CallHint::ReadOnly]),
+        hinted.clone(),
+    ] {
+        assert!(!narrowed.narrowed_to(&other), "{other:?}");
+    }
+
+    // More blocks, before it or after it, leave it narrowed.
+    let further = narrowed.attenuate(&hinted).unwrap();
+    assert!(further.narrowed_to(&reader()) && further.narrowed_to(&hinted));
+    let later = issued
+        .attenuate(&hinted)
+        .unwrap()
+        .attenuate(&reader())
+        .unwrap();
+    assert!(later.narrowed_to(&reader()) && later.narrowed_to(&hinted));
+    let unread = Credential::from_bytes(&later.to_bytes()).unwrap();
+    assert!(unread.narrowed_to(&reader()));
+
+    // The same checks are the same block, whoever wrote it.
+    let block = BlockBuilder::new().code(source_of(&reader())).unwrap();
+    assert!(with_block(block).narrowed_to(&reader()));
+}
+
+#[test]
+fn a_block_that_trusts_more_narrows_nothing() {
+    let source = source_of(&reader());
+    // The same checks in a block that trusts the blocks before it.
+    let block = BlockBuilder::new()
+        .code(&source)
+        .unwrap()
+        .scope(biscuit_auth::builder::Scope::Previous);
+    let c = with_block(block);
+    assert_eq!(c.block_features(1), Some(SCOPES));
+    assert!(!c.narrowed_to(&reader()));
+    // Checks that trust more, a key or the blocks before them, are other
+    // checks.
+    for trusting in [datalog_key(9), "previous".to_owned()] {
+        let code = source.replace("7;", &format!("7 trusting {trusting};"));
+        assert_ne!(code, source);
+        let c = with_block(BlockBuilder::new().code(&code).unwrap());
+        assert!(c.block_features(1).unwrap().trust_scopes, "{code}");
+        assert!(!c.narrowed_to(&reader()), "{code}");
+    }
+    // So are facts and rules beside them.
+    for more in [r#"right("x");"#, r#"allowed($x) <- right($x);"#] {
+        let c = with_block(
+            BlockBuilder::new()
+                .code(format!("{more}\n{source}"))
+                .unwrap(),
+        );
+        assert_eq!(c.block_features(1), Some(BlockFeatures::default()));
+        assert!(!c.narrowed_to(&reader()), "{more}");
+    }
+}
+
+#[test]
+fn a_third_party_block_narrows_nothing() {
+    let block = BlockBuilder::new().code(source_of(&reader())).unwrap();
+    let c = with_third_party_block(block);
+    let signed = BlockFeatures {
+        external_signature: true,
+        ..BlockFeatures::default()
+    };
+    assert_eq!(c.block_features(1), Some(signed));
+    assert!(!c.narrowed_to(&reader()));
+    // A block of its own after it narrows it.
+    let c = c.attenuate(&reader()).unwrap();
+    assert_eq!(c.block_features(2), Some(BlockFeatures::default()));
+    assert!(c.narrowed_to(&reader()));
+}
+
+#[test]
+fn a_block_is_read_from_its_encoding_not_its_print() {
+    // One check whose string the token library prints as the two checks
+    // of the block, since it prints strings as they are.
+    let r = Restrictions::none().read_only().hints([CallHint::ReadOnly]);
+    let source = source_of(&r);
+    let string = source
+        .strip_prefix("check if action(\"")
+        .and_then(|s| s.strip_suffix("\");\n"))
+        .unwrap();
+    let params = std::collections::HashMap::from([(
+        "p".to_owned(),
+        biscuit_auth::builder::Term::Str(string.to_owned()),
+    )]);
+    let block = BlockBuilder::new()
+        .code_with_params("check if action({p})", params, Default::default())
+        .unwrap();
+    let forged = with_block(block);
+    assert_eq!(forged.block_source(1).unwrap(), source);
+    assert_eq!(forged.block_features(1), Some(BlockFeatures::default()));
+    assert!(!forged.narrowed_to(&r));
+}
+
+#[test]
+fn each_restriction_is_written_in_one_form() {
+    // The checks of section 14.3 of the protocol, which `narrowed_to`
+    // compares a block's checks with, so that the form cannot drift.
+    let none = Restrictions::none;
+    let peer = format!("hex:{}", "01".repeat(32));
+    let admit = r#"action("admit"), service("org.x.kv") or action("admit"), name("org.x.kv")"#;
+    let empty_grants = Restrictions {
+        grants: Some(BTreeSet::new()),
+        ..none()
+    };
+    for (r, source) in [
+        (none(), String::new()),
+        (none().epoch(3), "check if epoch($e), $e <= 3".into()),
+        (none().peers([[1; 32]]), format!("check if peer({peer})")),
+        (none().peers([]), "check if peer($x), false".into()),
+        (
+            none().actions([Action::Read, Action::Call]),
+            r#"check if action("call") or action("read")"#.into(),
+        ),
+        (none().actions([]), "check if action($x), false".into()),
+        (
+            none().targets([t("org.x.kv")]),
+            r#"check if service("org.x.kv") or name("org.x.kv")"#.into(),
+        ),
+        (
+            none().targets([t("org.x.*")]),
+            r#"check if name($n), $n.starts_with("org.x.")"#.into(),
+        ),
+        (none().targets([Target::any()]), String::new()),
+        (none().targets([]), "check if name($x), false".into()),
+        (
+            none()
+                .grant(Action::Admit, [t("org.x.kv")])
+                .grant(Action::Connect, [Target::any()]),
+            format!(r#"check if {admit} or action("connect")"#),
+        ),
+        (empty_grants, "check if action($x), false".into()),
+        (
+            none().hints([CallHint::ReadOnly]),
+            r#"check if hint("read-only")"#.into(),
+        ),
+        (none().hints([]), "check if hint($x), false".into()),
+    ] {
+        let source = if source.is_empty() {
+            source
+        } else {
+            source + ";\n"
+        };
+        assert_eq!(source_of(&r), source, "{r:?}");
+        let narrowed = alice().attenuate(&r).unwrap();
+        assert!(narrowed.narrowed_to(&r), "{r:?}");
+    }
+}

@@ -112,7 +112,7 @@ async fn describes_and_calls_another_service() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let host = Arc::new(Host::new(None).unwrap());
+    let host = Arc::new(crate::host::tests::test_host());
     let hello = hellos(&host, &dir.path().join("hello")).await;
     let ids: Vec<_> = hello.iter().map(Worker::id).collect();
     let directory = Services::new(vec![entry(HELLO, &hello, &[GREET])]);
@@ -200,7 +200,7 @@ async fn sessions_stay_on_their_worker() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let host = Arc::new(Host::new(None).unwrap());
+    let host = Arc::new(crate::host::tests::test_host());
     let hello = hellos(&host, &dir.path().join("hello")).await;
     let directory = Services::new(vec![entry(HELLO, &hello, &[GREET])]);
     let mut console = console(&dir.path().join("console"), Kernel::new(directory)).await;
