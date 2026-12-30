@@ -116,15 +116,8 @@ async fn client_keyed(
     key: Arc<PeerKey>,
     admission: Vec<u8>,
 ) -> Result<Client, ClientError> {
-    let mut c = Client::connect(
-        at,
-        &Connect {
-            key: Some(key),
-            credential: admission,
-            ..Connect::default()
-        },
-    )
-    .await?;
+    let mut c =
+        Client::connect(at, &Connect::new().with_key(key).with_credential(admission)).await?;
     // The worker answers once it admitted the hello.
     c.call("ledger.open", vec![]).await?;
     Ok(c)

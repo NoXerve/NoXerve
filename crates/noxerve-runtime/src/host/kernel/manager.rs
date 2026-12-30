@@ -52,6 +52,7 @@ impl WorkerState {
         let (pedigree, _root, _) = self.begin(function, &args);
         let (answer, _, _) = send(
             &mesh,
+            None,
             &addrs,
             function,
             args,

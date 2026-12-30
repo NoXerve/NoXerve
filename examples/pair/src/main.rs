@@ -6,13 +6,17 @@
 //! through the first:
 //!
 //! ```text
-//! pair --name ada --secret 'open sesame, the shared secret'
-//! pair --name bob --secret 'open sesame, the shared secret' --join quic://127.0.0.1:<port>
+//! SECRET=$(openssl rand -hex 16)
+//! pair --name ada --secret "$SECRET"
+//! pair --name bob --secret "$SECRET" --join quic://127.0.0.1:<port>
 //! ```
 //!
 //! Each process admits only peers that prove they hold the same secret,
-//! workers and clients alike; the secret itself never leaves the process, and prints the join, update and leave events it
-//! sees. When a peer joins, each side calls the other, borrows the other's
+//! workers and clients alike. It grants both joining and connecting, so a
+//! client given it could join the group too, and a deployment gives its
+//! clients a secret that grants connecting alone. The secret itself never
+//! leaves the process. Each process prints the join, update and leave
+//! events it sees. When a peer joins, each side calls the other, borrows the other's
 //! counter (a callable) and invokes it, writes to the shared map `notes`
 //! and the register `topic`, reads what the other wrote, and announces
 //! that it is ready with a new detail. A process leaves the group when its
@@ -26,8 +30,8 @@ use std::time::Duration;
 
 use clap::Parser;
 use noxerve_runtime::{
-    Decision, Detail, Event, Failure, Functions, Gone, Reply, Request, Role, SharedSecret, Value,
-    Worker, WorkerId,
+    Decision, Detail, Event, Failure, Functions, Gone, Grants, Reply, Request, Role, SharedSecret,
+    Value, Worker, WorkerId,
 };
 use tokio::io::AsyncBufReadExt;
 
@@ -78,7 +82,9 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let secret = SharedSecret::new(args.secret.into_bytes())?;
     let mut builder = Worker::builder(SERVICE)
         .listen(&args.listen)
-        .admit_shared_secret(secret)
+        // The pair's one secret. The workers join by it, and a client that
+        // is given it connects.
+        .shared_secret(secret, Grants::ADMIT_AND_CONNECT)
         .detail("name", &args.name)
         .map("notes")
         .register("topic")

@@ -9,7 +9,8 @@ use noxerve_credential::{Target, TrustSet};
 
 use super::*;
 use crate::mesh::pool::tests::{closes, on};
-use crate::mesh::tests::{Fed, alone_checking, hello_of, link_adopted};
+use crate::mesh::tests::{Fed, alone_checking, alone_checking_by, hello_of, link_adopted};
+use crate::worker::{Admit, Asked, Presented};
 
 const SERVICE: &str = "org.example.starts";
 /// The trust set's revocation epoch.
@@ -126,6 +127,14 @@ async fn decided(mesh: &Mesh, credentials: &Credentials) {
 /// A mesh that runs, and decides again on each change.
 async fn started(credentials: &Credentials) -> (Arc<Mesh>, mpsc::UnboundedReceiver<Job>) {
     let (mesh, jobs) = alone_checking(Arc::new(PeerKey::generate().unwrap()), credentials.clone());
+    run(mesh, jobs).await
+}
+
+/// `mesh`, run.
+async fn run(
+    mesh: Arc<Mesh>,
+    jobs: mpsc::UnboundedReceiver<Job>,
+) -> (Arc<Mesh>, mpsc::UnboundedReceiver<Job>) {
     let any = "quic://127.0.0.1:0".parse().unwrap();
     let listener = crate::serve::listen(Arc::new(PeerKey::generate().unwrap()), &any)
         .await
@@ -167,6 +176,27 @@ async fn a_raised_epoch_closes_the_member_links_it_revokes() {
     refused(&old, "epoch").await;
     decided(&mesh, &creds).await;
     assert!(admitted(&new));
+    mesh.leave().await;
+}
+
+/// A member is a caller. A member that a change leaves no longer a caller
+/// is refused and its link closed, also where the program still takes it
+/// as the callee of the link this worker opened.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_that_is_no_longer_a_caller_is_closed() {
+    let creds = credentials();
+    let admit: Admit = Arc::new(|p: &Presented<'_>| match p.asked {
+        Asked::Callee => crate::Decision::Allow,
+        _ => crate::admit_by_credential(p),
+    });
+    let key = Arc::new(PeerKey::generate().unwrap());
+    let (mesh, jobs) = alone_checking_by(key, creds.clone(), admit);
+    let (mesh, _jobs) = run(mesh, jobs).await;
+    let old = peer(&mesh, ("worker-old", "workers"), EPOCH, hello_of(1), ADMIT);
+    assert!(greeted(&old).await);
+    assert!(old.link.is_member());
+    creds.set_trust(creds.trust().at_epoch(EPOCH + 1)).unwrap();
+    refused(&old, "no longer admits it as a caller").await;
     mesh.leave().await;
 }
 

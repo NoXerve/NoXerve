@@ -1976,8 +1976,10 @@ name = "noxerve-example-local"
 version = "0.1.0-dev"
 dependencies = [
  "clap",
+ "libc",
  "noxerve-machine",
  "noxerve-runtime",
+ "rustix",
  "tokio",
 ]
 

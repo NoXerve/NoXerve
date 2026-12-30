@@ -155,6 +155,9 @@ def group():
         for i, name in enumerate(["w0", "w1", "w2"]):
             sock = os.path.join(root, f"{name}.sock")
             args = [exe, "--data", os.path.join(root, name), "--socket", sock]
+            # The group's secret, which the first worker makes. A worker
+            # joins only if it proves it.
+            args += ["--secret", os.path.join(root, "group.secret")]
             args += ["--pace-ms", str(PACE_MS)]
             if i > 0:
                 args += ["--join", workers["w0"]["listen"]]

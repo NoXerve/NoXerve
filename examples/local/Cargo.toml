@@ -24,3 +24,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-
 # The worker needs Unix sockets; elsewhere the program only says so.
 [target.'cfg(unix)'.dependencies]
 noxerve-runtime.workspace = true
+# O_NOFOLLOW and O_NONBLOCK, to open the group's secret without following
+# a link or waiting on a pipe.
+libc = "0.2"
+# A rename that never replaces, to publish the group's secret whole.
+rustix = { version = "1", features = ["fs"] }

@@ -78,6 +78,7 @@ import plants_ends
 import plants_host
 import plants_joint
 import plants_reconcile
+import plants_secrets
 import plants_register
 import plants_wit
 from plants_links import PLANTS as LINK_PLANTS
@@ -857,6 +858,8 @@ PLANTS |= plants_wit.PLANTS
 CHECKS |= plants_wit.CHECKS
 PLANTS |= plants_joint.PLANTS
 CHECKS |= plants_joint.CHECKS
+PLANTS |= plants_secrets.PLANTS
+CHECKS |= plants_secrets.CHECKS
 TESTS |= plants_ends.TESTS
 
 SEEDED = [
