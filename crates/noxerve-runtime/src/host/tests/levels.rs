@@ -60,7 +60,7 @@ fn platform_imports(host: &Host, component: &wasmtime::component::Component) -> 
 
 #[test]
 fn a_component_at_level_two_links_every_interface_of_level_two() {
-    let host = Host::new(None).unwrap();
+    let host = crate::host::tests::test_host();
     let user = host
         .compile(&component(LEVEL_TWO, "user"), ApiLevel::SECOND)
         .unwrap();
@@ -94,7 +94,7 @@ fn a_component_at_level_two_links_every_interface_of_level_two() {
 
 #[test]
 fn a_component_of_a_level_one_package_cannot_use_level_two() {
-    let host = Host::new(None).unwrap();
+    let host = crate::host::tests::test_host();
     let wasm = component(LEVEL_TWO, "user");
     // Refused at load, naming the interface and the level it needs.
     let refused = host.compile(&wasm, ApiLevel::FIRST).unwrap_err();

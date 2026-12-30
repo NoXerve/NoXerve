@@ -1,6 +1,7 @@
 """The bugs that plants.py plants in the host, which keeps compiled code
 private to its account, one service per process, coarse clocks for its guests, a
-worker's memory and resource table counted in total, canonical NaNs and
+worker's memory and resource table counted in total, the node's memory
+held to its cap, canonical NaNs and
 the list of WebAssembly features (docs/security.md), and invocations that
 give up the store while they wait and extend the chain in place. Each entry names the
 file, the text there, and the text that plants the bug, and each check
@@ -147,6 +148,15 @@ PLANTS = {
             f"law_refusal(reads && !{on('invoker-skips-the-law')}, name.local_id)",
         )
     ],
+    # A start reads the node's leases but leaves what they hold out of the
+    # cap's sum, so nothing holds the node's workers to the cap together.
+    "node-cap-skipped": [
+        (
+            RUNTIME + "host/node.rs",
+            "            total: leases.total,\n",
+            f"            total: if {on('node-cap-skipped')} {{ 0 }} else {{ leases.total }},\n",
+        )
+    ],
     "resource-table-unbounded": [
         (
             RUNTIME + "host/renew.rs",
@@ -195,6 +205,8 @@ CHECKS = {
     "invoker-skips-the-law": FAILS + "-p noxerve-runtime --lib "
     "worker::callable::tests::a_reading_invoker_refuses_another_workers_callable_itself "
     "-- --exact",
+    "node-cap-skipped": FAILS + "-p noxerve-runtime --lib "
+    "host::node::tests::a_start_past_the_nodes_cap_is_refused -- --exact",
     "resource-table-unbounded": FAILS + "-p noxerve-runtime --lib "
     "host::isolation::tests::callables_past_the_resource_cap_are_given_all_or_none -- --exact",
 }

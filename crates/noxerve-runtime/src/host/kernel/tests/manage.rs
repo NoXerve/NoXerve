@@ -84,7 +84,7 @@ async fn manage_calls_the_service_manager() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let host = Arc::new(Host::new(None).unwrap());
+    let host = Arc::new(crate::host::tests::test_host());
     let hello = hellos(&host, &dir.path().join("hello")).await;
     let calls = Arc::new(Mutex::new(Vec::new()));
     let m = manager(deployment(&hello), calls.clone()).await;
