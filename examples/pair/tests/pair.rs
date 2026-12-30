@@ -98,10 +98,7 @@ impl Drop for Running {
 async fn client(addr: &str) -> Client {
     Client::connect(
         addr,
-        &Connect {
-            secret: Some(SharedSecret::new(SECRET).unwrap()),
-            ..Connect::default()
-        },
+        &Connect::new().with_secret(SharedSecret::new(SECRET).unwrap()),
     )
     .await
     .unwrap()

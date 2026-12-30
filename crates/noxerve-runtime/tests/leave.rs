@@ -89,7 +89,7 @@ async fn a_worker_that_left_takes_no_write() {
         let refused = match what.strip_prefix("hold ") {
             Some("release") => ended == "NotHeld",
             Some(_) => ended == "Stopped",
-            None => ended.contains("kind: Unavailable") && ended.contains("the worker stopped"),
+            None => ended.contains("kind: Refused") && ended.contains("the worker stopped"),
         };
         assert!(refused, "{what}: {ended}");
     }

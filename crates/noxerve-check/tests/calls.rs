@@ -5,10 +5,12 @@
 use noxerve_check::bus::seeds;
 use noxerve_check::calls::{self, CallsMutant, Params, Report};
 
-/// Seeds `0..200` pass: an order runs once while its record is kept,
+/// Seeds `0..200` pass. An order runs once while its record is kept,
 /// every answer is a run's outcome, retries draw what their first try
-/// drew for the same attempt, and every root call ends. Over the seeds,
-/// orders run, replay, refuse, retry and redraw.
+/// drew for the same pick, a call that ends refused was claimed and run
+/// nowhere, a note runs once at most, and every root call ends. Over the
+/// seeds, orders run, replay, end by their record, retry and redraw, and
+/// servers at their limit refuse.
 #[test]
 fn seeds_pass() {
     let mut total = Report::default();
@@ -20,7 +22,9 @@ fn seeds_pass() {
                 total.charged += r.charged;
                 total.runs += r.runs;
                 total.replays += r.replays;
-                total.refused += r.refused;
+                total.settled += r.settled;
+                total.busy += r.busy;
+                total.notes += r.notes;
                 total.uncertain += r.uncertain;
                 total.retries += r.retries;
                 total.redraws += r.redraws;
@@ -30,13 +34,15 @@ fn seeds_pass() {
         }
     }
     eprintln!(
-        "calls bus: {} roots, {} charged, {} runs, {} replays, {} refused, {} uncertain, \
-         {} retries, {} redraws, {} crashes",
+        "calls bus: {} roots, {} charged, {} notes, {} runs, {} replays, {} settled, \
+         {} busy, {} uncertain, {} retries, {} redraws, {} crashes",
         total.roots,
         total.charged,
+        total.notes,
         total.runs,
         total.replays,
-        total.refused,
+        total.settled,
+        total.busy,
         total.uncertain,
         total.retries,
         total.redraws,
@@ -44,7 +50,9 @@ fn seeds_pass() {
     );
     assert!(failed.is_empty(), "failing seeds:\n{}", failed.join("\n"));
     assert!(total.replays > 0, "no call was replayed");
-    assert!(total.refused > 0, "no call was refused");
+    assert!(total.settled > 0, "no call was ended by its record");
+    assert!(total.busy > 0, "no server refused a call at its limit");
+    assert!(total.notes > 0, "no note was sent");
     assert!(total.retries > 0, "no call was retried");
     assert!(total.redraws > 0, "no retry drew again");
     assert!(total.crashes > 0, "nothing crashed");
@@ -69,17 +77,36 @@ fn running_without_records_is_found() {
 }
 
 /// Draws that count a worker's own choices, instead of naming the
-/// attempt, draw other workers for a retried call.
+/// pick, draw other workers for a retried call.
 #[test]
 fn draws_by_count_are_found() {
     finds(CallsMutant::DrawByCount, "drew");
 }
 
-fn finds(mutant: CallsMutant, what: &str) {
+/// A call that ends refused after an attempt that may have run hides an
+/// outcome not known. Servers at their limit often, so that calls end so.
+#[test]
+fn a_refusal_that_hides_an_unknown_outcome_is_found() {
     let p = Params {
-        mutant,
+        busy: 500,
         ..Params::default()
     };
+    finds_in(p, CallsMutant::RefusalHidesUnknown, "ended refused");
+}
+
+/// A server that claims an order's key before it admits the call refuses
+/// it, at its limit, after the claim, so the refusal would hide a claim.
+#[test]
+fn a_claim_before_admission_is_found() {
+    finds(CallsMutant::ClaimsBeforeAdmission, "after it claimed");
+}
+
+fn finds(mutant: CallsMutant, what: &str) {
+    finds_in(Params::default(), mutant, what);
+}
+
+fn finds_in(p: Params, mutant: CallsMutant, what: &str) {
+    let p = Params { mutant, ..p };
     let found = (0..200).find_map(|seed| calls::run(p, seed).err().map(|e| (seed, e)));
     let (seed, e) = found.expect("the bus finds the planted bug");
     let line = first_line(&e);

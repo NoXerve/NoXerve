@@ -41,8 +41,17 @@ impl Mesh {
         // A link opened before the worker listens names no address, so
         // that it is no link between members.
         hello.listen = self.listen.get().filter(|_| link.named).cloned();
-        if let Some(secret) = &self.secret {
-            let side = Side::of(link.opened);
+        // On a link it opened, it proves the secret set for the service it
+        // opened it toward. On one it accepted, the secret the peer
+        // proved, and none if the peer proved none.
+        let side = Side::of(link.opened);
+        let theirs = link.hello.get().map_or(&[][..], |h| &h.proof[..]);
+        let toward = link.toward.as_deref().unwrap_or(&self.service);
+        let secret = self.secret.as_ref().and_then(|s| match side {
+            Side::Opened => s.toward(&self.service, toward),
+            Side::Accepted => s.answer(&*link.conn, theirs),
+        });
+        if let Some(secret) = secret {
             match secret.prove(&*link.conn, side, &self.key.peer_id()) {
                 Ok(proof) => hello.proof = proof,
                 Err(_) => {

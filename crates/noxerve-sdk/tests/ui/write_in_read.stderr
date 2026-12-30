@@ -34,12 +34,13 @@ help: the trait `MayChange` is implemented for `Changes`
    |
    | impl MayChange for Changes {}
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^
-note: required by a bound in `Greeter::<'call, G>::invoke`
-  --> tests/ui/write_in_read.rs:6:1
+note: required by a bound in `noxerve::View::invoke::{anon_assoc#0}`
+  --> src/view.rs
    |
- 6 | #[noxerve::service]
-   | ^^^^^^^^^^^^^^^^^^^ required by this bound in `Greeter::<'call, G>::invoke`
-   = note: this error originates in the attribute macro `noxerve::service` (in Nightly builds, run with -Z macro-backtrace for more info)
+   | pub trait View: OfGrade {
+...
+   |         Self::Grade: MayChange,
+   |                      ^^^^^^^^^ required by this bound in `View::invoke::{anon_assoc#0}`
 
 error[E0277]: a function that takes `&self` reads, and changes nothing, but this changes something
   --> tests/ui/write_in_read.rs:21:31

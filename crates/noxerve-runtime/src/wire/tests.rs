@@ -157,6 +157,10 @@ fn frames_round_trip() {
         id: 6,
         result: Err(Failure::new(FailureKind::Unavailable, "unknown").settled()),
     }));
+    round_trip(Frame::Reply(Reply {
+        id: 7,
+        result: Err(Failure::refused("worker at its limit")),
+    }));
     round_trip(Frame::Invoke(Invoke {
         id: 5,
         target: Target::Named(7),

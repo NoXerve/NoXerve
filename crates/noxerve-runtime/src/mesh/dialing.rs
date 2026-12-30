@@ -31,7 +31,8 @@ pub(super) struct Dialing {
 /// the address is free for a new dial at that moment.
 struct Waiting {
     mesh: Arc<Mesh>,
-    addr: String,
+    /// The address, and the other service the dial is toward, if any.
+    key: (String, Option<String>),
     dialing: Arc<Dialing>,
     dial: Option<Dial>,
 }
@@ -59,8 +60,8 @@ impl Drop for Waiting {
         let mut dials = self.mesh.dials.lock().expect("dials lock");
         let others = Arc::strong_count(&self.dialing) > 1;
         let ours = |d: &Weak<Dialing>| std::ptr::eq(d.as_ptr(), Arc::as_ptr(&self.dialing));
-        if !others && dials.get(&self.addr).is_some_and(ours) {
-            dials.remove(&self.addr);
+        if !others && dials.get(&self.key).is_some_and(ours) {
+            dials.remove(&self.key);
         }
         drop(dials);
         if others {
@@ -85,7 +86,19 @@ impl Mesh {
         addr: &str,
         member: Option<WorkerId>,
     ) -> Result<Arc<Link>, Unreached> {
-        let mut waiting = self.waiting(addr);
+        self.reach_toward(addr, member, None).await
+    }
+
+    /// [`reach`](Self::reach), toward the other service `toward`, if the
+    /// worker at `addr` runs one. Only dials toward the same service share
+    /// one.
+    pub(super) async fn reach_toward(
+        self: &Arc<Self>,
+        addr: &str,
+        member: Option<WorkerId>,
+        toward: Option<&str>,
+    ) -> Result<Arc<Link>, Unreached> {
+        let mut waiting = self.waiting(addr, toward);
         let waited = self.unless_gone(addr, member, waiting.outcome()).await;
         drop(waiting);
         match waited? {
@@ -98,16 +111,18 @@ impl Mesh {
         }
     }
 
-    /// A wait for the dial under way to `addr`, or for a new one.
-    fn waiting(self: &Arc<Self>, addr: &str) -> Waiting {
+    /// A wait for the dial under way to `addr` toward `toward`, or for a
+    /// new one.
+    fn waiting(self: &Arc<Self>, addr: &str, toward: Option<&str>) -> Waiting {
+        let key = (addr.to_string(), toward.map(str::to_string));
         let mut dials = self.dials.lock().expect("dials lock");
         let waiting = |dialing: Arc<Dialing>, dial: Option<Dial>| Waiting {
             mesh: self.clone(),
-            addr: addr.to_string(),
+            key: key.clone(),
             dialing,
             dial,
         };
-        if let Some(dialing) = dials.get(addr).and_then(Weak::upgrade) {
+        if let Some(dialing) = dials.get(&key).and_then(Weak::upgrade) {
             return waiting(dialing, None);
         }
         let (tell, outcome) = watch::channel(None);
@@ -116,14 +131,14 @@ impl Mesh {
             outcome,
         });
         let me = Arc::downgrade(&dialing);
-        dials.insert(addr.to_string(), me.clone());
-        let (mesh, at) = (self.clone(), addr.to_string());
+        dials.insert(key.clone(), me.clone());
+        let mesh = self.clone();
         let dial: Dial = Box::pin(async move {
-            let reached = mesh.dial_now(&at).await;
+            let reached = mesh.dial_now(&key.0, key.1.as_deref()).await;
             // A caller that comes from now on dials anew.
             let mut dials = mesh.dials.lock().expect("dials lock");
-            if dials.get(&at).is_some_and(|d| d.ptr_eq(&me)) {
-                dials.remove(&at);
+            if dials.get(&key).is_some_and(|d| d.ptr_eq(&me)) {
+                dials.remove(&key);
             }
             drop(dials);
             tell.send_replace(Some(reached));
@@ -138,10 +153,14 @@ impl Mesh {
         reaching.get(addr).copied().unwrap_or(0)
     }
 
-    /// The dial to `addr` that [`Dialing`] runs. It reports to the links
-    /// machine once it ends by itself, and a dial stopped before then
-    /// tells it nothing.
-    async fn dial_now(self: &Arc<Self>, addr: &str) -> Result<Arc<Link>, Unreached> {
+    /// The dial to `addr`, toward `toward`, that [`Dialing`] runs. It
+    /// reports to the links machine once it ends by itself, and a dial
+    /// stopped before then tells it nothing.
+    async fn dial_now(
+        self: &Arc<Self>,
+        addr: &str,
+        toward: Option<&str>,
+    ) -> Result<Arc<Link>, Unreached> {
         let unavailable = |why: String| Failure::new(FailureKind::Unavailable, why);
         let not_now = Unreached::not_now;
         let unreachable = |failure| Unreached {
@@ -149,7 +168,7 @@ impl Mesh {
             unreachable: true,
         };
         self.may_dial().map_err(not_now)?;
-        if let Some(link) = self.pooled_at(addr) {
+        if let Some(link) = self.pooled_at(addr, toward) {
             return Ok(link);
         }
         #[cfg(test)]
@@ -188,7 +207,7 @@ impl Mesh {
                 )));
             }
         };
-        let link = self.adopt(conn);
+        let link = self.adopt_toward(conn, true, None, toward.map(str::to_string));
         link.dialed.set(addr.to_string()).ok();
         // The peer answered: it can be reached, whatever it says.
         if let Err(f) = self.greeted(&link).await {

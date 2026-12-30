@@ -9,10 +9,23 @@
 //! vote on one instance of it, and lend it to local clients.
 //!
 //! ```text
-//! local --data a --socket /tmp/a.sock
-//! local --data b --socket /tmp/b.sock --join quic://127.0.0.1:<port>
-//! local --data c --socket /tmp/c.sock --join quic://127.0.0.1:<port>
+//! local --data a --socket /tmp/a.sock --secret a/group.secret
+//! local --data b --socket /tmp/b.sock --secret a/group.secret --join quic://127.0.0.1:<port>
+//! local --data c --socket /tmp/c.sock --secret a/group.secret --join quic://127.0.0.1:<port>
 //! ```
+//!
+//! A hello asks one of two things, and the worker lets it in by one rule.
+//! A hello of this service asks to join the group, and the worker admits
+//! it only if it proves the group's secret, the file `--secret`, which the
+//! first worker makes of 32 random bytes and the others read. Keep it in a
+//! directory only this user can write, such as the first worker's
+//! `--data`. A worker uses a file that is there only if it is a regular
+//! file of this user, of 32 bytes, that no other user can read or write.
+//! That secret grants joining alone. Every other hello, a client's or a worker's of
+//! another service, asks to connect, and the worker admits it only over
+//! the Unix socket, from a program that the kernel says runs as `--uid`.
+//! Without `--secret`, the worker admits no other worker of its service,
+//! and so runs alone.
 //!
 //! A client on the same node, such as a Python program using
 //! `clients/python`, connects to a socket. The worker admits it only if
@@ -95,6 +108,11 @@ struct Args {
     /// The time between two of the worker's hold rounds, in milliseconds.
     #[arg(long, default_value_t = 100)]
     pace_ms: u64,
+    /// The file of the group's secret, which workers of this service prove
+    /// to join. Made of 32 random bytes, readable by this user only, if
+    /// there is no such file. Without it, the worker runs alone.
+    #[arg(long)]
+    secret: Option<PathBuf>,
     /// Admit local clients that run as this user; by default, the owner of
     /// `--data`.
     #[arg(long)]
@@ -133,8 +151,8 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 
     use noxerve_runtime::credential::{Policy, TrustSet};
     use noxerve_runtime::{
-        Credentials, Decision, Event, Functions, HoldEvent, HoldOptions, Law, Reply, Role, Scope,
-        Value, Who, Worker,
+        Credentials, Decision, Event, Functions, Grants, HoldEvent, HoldOptions, Law, Reply, Role,
+        Scope, SharedSecret, Value, Who, Worker,
     };
 
     std::fs::create_dir_all(&args.data)?;
@@ -195,20 +213,35 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         .listen(format!("unix://{}", args.socket.display()))
         .node(args.node.clone())
         .hold_with(HOLD, options)
-        .lend(HOLD)
-        .admit(move |p| match (p.role, p.local) {
-            (Role::Worker { same_group, .. }, _) if *same_group => Decision::Allow,
-            (Role::Client, Some(local)) => {
-                let pid = local.pid.map_or("?".into(), |p| p.to_string());
-                if local.uid == uid {
-                    say!("admit uid {} pid {pid}", local.uid);
-                    Decision::Allow
-                } else {
-                    say!("refuse uid {} pid {pid}", local.uid);
-                    Decision::Deny(format!("uid {} may not call this worker", local.uid))
+        .lend(HOLD);
+    if let Some(path) = &args.secret {
+        let secret = SharedSecret::new(group_secret(path)?)?;
+        builder = builder.shared_secret(secret, Grants::ADMIT);
+    }
+    builder = builder
+        .admit(move |p| {
+            let joins = matches!(p.role, Role::Worker { service, .. } if service == SERVICE);
+            match (joins, p.local) {
+                // The group's secret grants joining, and only it does.
+                (true, _) if p.shared_secret == Some(true) => Decision::Allow,
+                (true, _) => {
+                    Decision::Deny("a worker of this service proves the group's secret".into())
                 }
+                // Connecting is for programs of this node that run as `uid`.
+                (false, Some(local)) => {
+                    let pid = local.pid.map_or("?".into(), |p| p.to_string());
+                    if local.uid == uid {
+                        say!("admit uid {} pid {pid}", local.uid);
+                        Decision::Allow
+                    } else {
+                        say!("refuse uid {} pid {pid}", local.uid);
+                        Decision::Deny(format!("uid {} may not call this worker", local.uid))
+                    }
+                }
+                (false, None) => Decision::Deny(
+                    "only programs of this node connect, over its Unix socket".into(),
+                ),
             }
-            _ => Decision::Deny("only workers of this group, and local clients".into()),
         })
         .on_event(|e| {
             if let Event::ViewChanged(view) = e {
@@ -261,6 +294,79 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// The group's secret in the file at `path`. The first worker makes it of
+/// 32 random bytes, readable by its user only. It writes them whole to a
+/// file of its own, of a random name, then renames that in place, unless
+/// a file is there already, so that no worker reads a part, the file never
+/// has a second name, and whoever renames first made the secret. Workers
+/// may start together. A file that is there, which another user may have
+/// made first, is used only if it is a regular file of this user with no
+/// other name, that no other user can read or write, of exactly 32 bytes.
+/// It is opened without following a symbolic link and without waiting,
+/// so that a pipe put there is refused and does not hold the worker.
+#[cfg(unix)]
+fn group_secret(path: &std::path::Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    use rustix::io::Errno;
+    const LEN: usize = 32;
+    let named = |e: std::io::Error| format!("--secret {}: {e}", path.display());
+    let mut random = std::fs::File::open("/dev/urandom")?;
+    let mut bytes = vec![0; LEN];
+    random.read_exact(&mut bytes)?;
+    let mut tag = [0; 8];
+    random.read_exact(&mut tag)?;
+    let tag: String = tag.iter().map(|b| format!("{b:02x}")).collect();
+    let mut fresh = path.as_os_str().to_owned();
+    fresh.push(format!(".{tag}.new"));
+    let fresh = std::path::PathBuf::from(fresh);
+    let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(flags)
+        .open(&fresh)
+        .map_err(named)?;
+    // This process made the file, so it is of the user this one runs as.
+    let me = file.metadata()?.uid();
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    drop(file);
+    let renamed = renameat_with(CWD, fresh.as_path(), CWD, path, RenameFlags::NOREPLACE);
+    match renamed {
+        Ok(()) => return Ok(bytes),
+        Err(e) => {
+            std::fs::remove_file(&fresh)?;
+            if e != Errno::EXIST {
+                return Err(named(e.into()).into());
+            }
+        }
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)
+        .map_err(named)?;
+    let there = file.metadata()?;
+    let ours = there.file_type().is_file()
+        && there.nlink() == 1
+        && there.uid() == me
+        && there.mode() & 0o077 == 0
+        && there.len() == LEN as u64;
+    if !ours {
+        return Err(format!(
+            "--secret {}: not a regular file of this user with one name, of {LEN} bytes, that only it can read",
+            path.display()
+        )
+        .into());
+    }
+    file.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
 /// An Ed25519 public key, from 64 hex digits.
 #[cfg_attr(not(unix), allow(dead_code))]
 fn public_key(hex: &str) -> Result<[u8; 32], String> {
@@ -285,5 +391,40 @@ async fn wait_for_quit(mut other: impl FnMut(&str)) {
     tokio::select! {
         () = stdin => {}
         _ = tokio::signal::ctrl_c() => {}
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::io::Read;
+
+    /// Workers that start together with one file of the group's secret
+    /// each get the same secret, made by one of them, and the file has one
+    /// name and nothing beside it.
+    #[test]
+    fn starters_at_once_share_one_secret() {
+        let mut tag = [0; 8];
+        let mut random = std::fs::File::open("/dev/urandom").unwrap();
+        random.read_exact(&mut tag).unwrap();
+        let tag: String = tag.iter().map(|b| format!("{b:02x}")).collect();
+        let dir = std::env::temp_dir().join(format!("noxerve-local-{tag}"));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("group.secret");
+        let start = std::sync::Barrier::new(8);
+        let secrets: Vec<Vec<u8>> = std::thread::scope(|s| {
+            let starters: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        super::group_secret(&path).unwrap()
+                    })
+                })
+                .collect();
+            starters.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert!(secrets.iter().all(|s| s == &secrets[0]), "{secrets:?}");
+        let names: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+        assert_eq!(names.len(), 1, "{names:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

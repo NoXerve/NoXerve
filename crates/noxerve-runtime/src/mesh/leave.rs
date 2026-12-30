@@ -103,10 +103,10 @@ impl Leaving {
     }
 }
 
-/// Why a worker that leaves takes no write and no call.
+/// Why a worker that leaves takes no write and no call. It is a refusal,
+/// as nothing of it ran, and another worker may take it.
 pub(crate) fn refusal() -> Failure {
-    Failure::new(
-        FailureKind::Unavailable,
+    Failure::refused(
         "the worker stopped: it leaves its group or has left it, and takes no more writes and calls",
     )
 }

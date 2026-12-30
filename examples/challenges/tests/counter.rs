@@ -5,10 +5,19 @@
 
 use std::sync::Arc;
 
-use noxerve_example_challenges::cluster::{Cluster, eventually};
+use noxerve_example_challenges::cluster::{Cluster, on_news};
 use noxerve_example_challenges::counter::{self, CasCounter, MergeCounter, Outcome};
 
 const SERVICE: &str = "org.example.challenges.counter";
+
+/// Waits until every counter reads `total`, each looking again when a
+/// count reaches its worker.
+async fn until_total(what: &str, counters: &[Option<MergeCounter>], total: i64) {
+    for (i, m) in counters.iter().enumerate() {
+        let m = m.as_ref().expect("a counter");
+        on_news(&format!("worker {i} {what}"), &m.news, || m.read() == total).await;
+    }
+}
 
 async fn bump(counters: &[Option<MergeCounter>], i: usize, n: usize) {
     let c = counters[i].as_ref().unwrap();
@@ -28,10 +37,7 @@ async fn the_merge_counter_counts_on_both_sides_of_a_partition() {
         bump(&counters, i, 10).await;
         total += 10;
     }
-    eventually("every worker reads 30", || {
-        counters.iter().flatten().all(|m| m.read() == total)
-    })
-    .await;
+    until_total("reads 30", &counters, total).await;
 
     // Both sides keep counting while they cannot reach each other; each
     // reads at least its own side's count.
@@ -43,10 +49,7 @@ async fn the_merge_counter_counts_on_both_sides_of_a_partition() {
     assert!(counters[0].as_ref().unwrap().read() >= 37);
     c.net.heal();
     c.until_views(&[0, 1, 2]).await;
-    eventually("every worker reads the total", || {
-        counters.iter().flatten().all(|m| m.read() == total)
-    })
-    .await;
+    until_total("reads the total", &counters, total).await;
 
     // A worker restarts without its data: it counts under a new life, and
     // the old life's count, kept by the others, still adds up.
@@ -57,10 +60,7 @@ async fn the_merge_counter_counts_on_both_sides_of_a_partition() {
     bump(&counters, 1, 3).await;
     total += 3;
     c.until_views(&[0, 1, 2]).await;
-    eventually("every worker reads the total after the restart", || {
-        counters.iter().flatten().all(|m| m.read() == total)
-    })
-    .await;
+    until_total("reads the total after the restart", &counters, total).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

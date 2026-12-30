@@ -21,6 +21,8 @@ members = ["."]
 
 [dependencies]
 libfuzzer-sys = "0.4"
+# Only to append arbitrary blocks to credentials, as any holder can.
+biscuit-auth = { version = "7", default-features = false }
 bytes = "1"
 ed25519-dalek = "3"
 noxerve-credential = { path = "../crates/noxerve-credential" }
@@ -118,6 +120,13 @@ bench = false
 [[bin]]
 name = "threshold"
 path = "fuzz_targets/threshold.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "narrowed"
+path = "fuzz_targets/narrowed.rs"
 test = false
 doc = false
 bench = false

@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use noxerve_runtime::client::{Client, ClientError, Connect};
 use noxerve_runtime::{
-    Decision, Event, FailureKind, Functions, Gone, JoinError, RefusedReason, Reply, Role,
+    Decision, Event, FailureKind, Functions, Gone, Grants, JoinError, RefusedReason, Reply, Role,
     SharedSecret, Value, Worker, WorkerError,
 };
 use tokio::sync::broadcast;
@@ -55,7 +55,10 @@ fn functions() -> Functions {
 
 async fn worker(name: &str, secret: &[u8], join: Option<&str>) -> Result<Worker, WorkerError> {
     let mut b = Worker::builder("org.example.pair")
-        .admit_shared_secret(SharedSecret::new(secret).unwrap())
+        .shared_secret(
+            SharedSecret::new(secret).unwrap(),
+            Grants::ADMIT_AND_CONNECT,
+        )
         .detail("name", name)
         .map("notes")
         .register("topic")
@@ -308,10 +311,7 @@ async fn native_workers_pair_call_lend_share_and_leave() {
     );
     let mut client = Client::connect(
         &at,
-        &Connect {
-            secret: Some(SharedSecret::new(SECRET).unwrap()),
-            ..Connect::default()
-        },
+        &Connect::new().with_secret(SharedSecret::new(SECRET).unwrap()),
     )
     .await
     .unwrap();

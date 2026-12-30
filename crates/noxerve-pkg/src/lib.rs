@@ -36,7 +36,8 @@ mod state;
 
 pub use access::Who;
 pub use archive::{
-    Inspection, inspect, pack, pack_after, read_signature, sign, signature_path, unpack, unpack_tar,
+    Inspection, inspect, inspect_component, pack, pack_after, read_signature, sign, signature_path,
+    unpack, unpack_tar,
 };
 pub use combiner::{Combiner, CombinerLaw, unchecked_combiner};
 pub use component::Interfaces as ComponentInterfaces;

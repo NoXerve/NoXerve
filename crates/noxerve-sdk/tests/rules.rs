@@ -60,4 +60,7 @@ fn rule_breaking_code_does_not_compile() {
     t.pass("tests/ui/calls/pass/*.rs");
     // An interface written in WIT, with named types, in tests/ui/shared.
     t.pass("tests/ui/shared/pass/*.rs");
+    // An interface written in WIT first, whose functions have the names of
+    // the view's primitives and of the SDK's own items, in tests/ui/names.
+    t.pass("tests/ui/names/pass/*.rs");
 }

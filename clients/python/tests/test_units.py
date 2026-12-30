@@ -206,6 +206,38 @@ def test_a_client_sends_nothing_but_its_hello_until_the_worker_said_hello():
     client.close()
 
 
+class _SilentLink(_RefusingLink):
+    """A link whose worker never says hello, until the client closes it."""
+
+    def __init__(self):
+        import threading
+
+        super().__init__()
+        self.closed = threading.Event()
+
+    def recv(self):
+        self.closed.wait()
+        return None
+
+    def close(self) -> None:
+        self.closed.set()
+
+
+def test_a_call_whose_request_never_went_out_did_not_run():
+    # The deadline passes while the client waits for the worker's hello, so
+    # the call went nowhere, and its outcome is known.
+    from noxerve import CallFailed
+    from noxerve.client import Client
+
+    link = _SilentLink()
+    client = Client(link)
+    with pytest.raises(CallFailed) as failed:
+        client.call("org.example.jobs", "jobs.whoami", deadline=0.05)
+    assert failed.value.kind == "timeout" and not failed.value.unknown
+    assert [list(f) for f in link.sent] == [["hello"]]
+    client.close()
+
+
 class _ProvingLink(_EchoLink):
     """An echo link that exports fixed bytes, as a handshake would."""
 

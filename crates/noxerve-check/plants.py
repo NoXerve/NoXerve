@@ -64,6 +64,7 @@ from plants_paths import (
     PLACEMENT,
     NET,
     TOOL,
+    PKG,
     FAILS,
     FAILS_ON_SEED_1,
     CREDENTIAL,
@@ -80,10 +81,13 @@ import plants_datatype
 import plants_drops
 import plants_ends
 import plants_host
+import plants_joint
 import plants_lists
 import plants_reconcile
+import plants_secrets
 import plants_register
 import plants_starts
+import plants_wit
 from plants_links import PLANTS as LINK_PLANTS
 from plants_replication import PLANTS as REPLICATION_PLANTS
 
@@ -485,7 +489,7 @@ PLANTS |= {
         (
             RUNTIME + "machines/calls.rs",
             "            && Self::is_last(route)\n            && route.due.is_none()\n",
-            f"            && (if {on('since-moved-on')} {{ !route.tried.is_empty() && "
+            f"            && (if {on('since-moved-on')} {{ !route.attempts.tried().is_empty() && "
             "!Self::is_last(route) } else { Self::is_last(route) && route.due.is_none() })\n",
         ),
     ],
@@ -535,6 +539,23 @@ PLANTS |= {
             "pub(crate) fn same(a: &Value, b: &Value) -> bool {\n",
             "pub(crate) fn same(a: &Value, b: &Value) -> bool {\n"
             f"if {on('law-checks-always-pass')} {{ return true; }}\n",
+        )
+    ],
+}
+
+# A package is named by its manifest's id and version only when they make
+# one plain file name, so that no version names a file outside the folder
+# the package is written to.
+PLANTS |= {
+    "packs-under-any-name": [
+        (
+            PKG + "archive.rs",
+            "    let name = manifest.file_name()?;\n",
+            f"    let name = if {on('packs-under-any-name')} {{\n"
+            '        format!("{}-{}.nox", manifest.service.id, manifest.service.version)\n'
+            "    } else {\n"
+            "        manifest.file_name()?\n"
+            "    };\n",
         )
     ],
 }
@@ -732,6 +753,8 @@ CHECKS = {
     "law-checks-always-pass": "crates/noxerve-check/laws-guest.sh " + FAILS
     + "-p cargo-noxerve --test laws "
     "pack_refuses_a_read_only_function_that_answers_two_ways -- --exact",
+    "packs-under-any-name": FAILS + "-p noxerve-pkg --lib tests::archives::"
+    "a_version_that_is_no_plain_file_name_is_refused_before_anything_is_written -- --exact",
 }
 
 # By name: the test that finds the bug, a library test of
@@ -889,6 +912,12 @@ PLANTS |= plants_datatype.PLANTS
 CHECKS |= plants_datatype.CHECKS
 PLANTS |= plants_costs.PLANTS
 CHECKS |= plants_costs.CHECKS
+PLANTS |= plants_wit.PLANTS
+CHECKS |= plants_wit.CHECKS
+PLANTS |= plants_joint.PLANTS
+CHECKS |= plants_joint.CHECKS
+PLANTS |= plants_secrets.PLANTS
+CHECKS |= plants_secrets.CHECKS
 TESTS |= plants_ends.TESTS
 PLANTS |= plants_drops.PLANTS
 TESTS |= plants_drops.TESTS
@@ -989,7 +1018,7 @@ def main():
             if text.count(old) != 1:
                 sys.exit(f"{name}: {file} has its place {text.count(old)} times: {old!r}")
             texts[file] = text.replace(old, new)
-    roots = (REPLICATION, MEMBERSHIP, RUNTIME, PLACEMENT, CREDENTIAL, NET, DATATYPE, BENCH)
+    roots = (REPLICATION, MEMBERSHIP, RUNTIME, PLACEMENT, CREDENTIAL, NET, DATATYPE, PKG, BENCH)
     for root in tuple(crate + "lib.rs" for crate in roots) + (TOOL + "main.rs",):
         texts[root] = (texts.get(root) or (ROOT / root).read_text()) + SWITCH
     for file, text in texts.items():

@@ -19,8 +19,12 @@ fn applied(answer: Result<Value, Failure>) -> String {
 
 /// Whether `charge` ran for the order `closure`, on any worker.
 fn charged(park: &Park) -> bool {
-    let seen = park.seen.lock().unwrap();
-    seen.notes.iter().any(|(_, n)| n == "charge:closure")
+    noted(&park.seen.lock().unwrap(), "charge:closure")
+}
+
+/// Whether the guest noted `note`, on any worker.
+fn noted(seen: &Seen, note: &str) -> bool {
+    seen.notes.iter().any(|(_, n)| n == note)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -89,16 +93,45 @@ async fn a_callable_that_calls_back_into_its_invoker_runs_while_its_invoker_wait
         // still waits, and calls `charge` on `b`, which waits on the
         // invocation in the first case. Each wait gives up its worker, so
         // the chain comes back into both. That it ends with its answer is
-        // the proof, as a wait that held its worker would never be
-        // answered. When the target is `a` itself, its own callable runs
-        // there as another task.
+        // the proof, as a wait that held its worker ends only at its
+        // deadline, without the answer. When the target is `a` itself, its
+        // own callable runs there as another task.
         let args = vec![
             Value::Bytes(target),
             Value::Text("probe.apply-changing".into()),
             Value::Text(format!("closure-{case}")),
             Value::Bytes(to_b.clone()),
         ];
-        let ran = applied(call(a, "probe.lend-routed", args).await);
+        let waiting = format!("apply:waiting:closure-{case}");
+        let answered = format!("apply:answered:closure-{case}");
+        // No deadline passes until `apply-changing` waits on the
+        // invocation, or until the call answers first, so whether the
+        // invocation began is settled before any wait can end late.
+        hold(&workers, true);
+        let mut lent = {
+            let a = a.clone();
+            tokio::spawn(async move { call(&a, "probe.lend-routed", args).await })
+        };
+        let early = tokio::select! {
+            got = &mut lent => Some(got.unwrap()),
+            () = park.until(|s| noted(s, &waiting)) => None,
+        };
+        hold(&workers, false);
+        // An invocation that began is waited for to its end, which its
+        // note shows, as well as the call. A wait that holds its worker
+        // ends only at the invocation's own deadline, which may come after
+        // the call's, and a test that failed before then would leave the
+        // runtime waiting at its end for the thread that still waits,
+        // with no tick left to end it.
+        let got = match early {
+            Some(got) => got,
+            None => {
+                let got = lent.await.unwrap();
+                park.until(|s| noted(s, &answered)).await;
+                got
+            }
+        };
+        let ran = applied(got);
         assert!(ran.contains("text:ran"), "{case}: {ran}");
         // `charge` ran on `b` while `apply-changing` waited on the
         // callable, which the order of the notes shows.
@@ -206,9 +239,14 @@ async fn a_chain_through_invocations_deeper_than_its_bound_is_refused() {
     // to `hops`. Fifteen of them make a chain of 16, the bound.
     let deepest = text_answer(call(a, "probe.deepen", vec![Value::Int(14)]).await);
     assert_eq!(deepest.as_deref(), Ok("text:bottom"), "{deepest:?}");
+    // The step past the bound is refused before it runs. The callables
+    // before it ran, and pass the refusal up, so `deepen` hears an outcome
+    // not known.
     let refused = text_answer(call(a, "probe.deepen", vec![Value::Int(15)]).await).unwrap_err();
     assert!(
-        refused.contains("Refused") && refused.contains("at most 16 deep"),
+        refused.contains("Unavailable")
+            && refused.contains("passed up a refusal")
+            && refused.contains("at most 16 deep"),
         "{refused}"
     );
 }
@@ -262,4 +300,43 @@ async fn a_kept_stream_writes_only_in_calls_that_change_something() {
         Value::Map([("ok".to_string(), Value::Text("ac".into()))].into()),
         "the call that reads wrote nothing, and the one that waited wrote after it"
     );
+}
+
+/// A call with an effect key that its worker refuses at its limit leaves
+/// the key unclaimed, since the worker admits a call before it claims the
+/// key. Once there is room, the same call runs, once, and a copy of it
+/// replays its answer.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the calls guest, named by NOXERVE_CALLS_GUEST"]
+async fn a_call_refused_at_its_limit_leaves_its_key_unclaimed() {
+    let park = Arc::new(Park::default());
+    let dir = tempfile::tempdir().unwrap();
+    let workers = group(&host(&park), dir.path(), 1).await;
+    let a = &workers[0];
+    // `a` is full. Every slot runs a wait, and its queue is full too.
+    let full = tasks::TASK_SLOTS + tasks::WAITING;
+    let mut waits = Vec::new();
+    for i in 0..full {
+        waits.push(start(a, "probe.wait", vec![Value::Text(format!("a{i}"))]));
+    }
+    park.until(|s| s.parked.len() == tasks::TASK_SLOTS).await;
+    let mut waiting = a.mesh().in_flight.waiting.subscribe();
+    waiting.wait_for(|&n| n == tasks::WAITING).await.unwrap();
+    let order = || vec![Value::Text("k1".into())];
+    let refused = call(a, "probe.charge", order()).await.unwrap_err();
+    assert_eq!(refused.kind, FailureKind::Refused, "{refused}");
+    let mut released = 0;
+    while released < full {
+        park.until(|s| s.parked.values().any(|(_, r)| r.is_some()))
+            .await;
+        released += park.release_all("ok");
+    }
+    for got in waits {
+        assert!(got.await.unwrap().is_ok());
+    }
+    let charged = call(a, "probe.charge", order()).await;
+    assert!(charged.is_ok(), "{charged:?}");
+    assert_eq!(call(a, "probe.charge", order()).await, charged);
+    let notes = park.seen.lock().unwrap().notes.clone();
+    assert_eq!(notes, [(a.id(), "charge:k1".to_string())]);
 }

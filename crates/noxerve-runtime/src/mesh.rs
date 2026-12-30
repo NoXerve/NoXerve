@@ -40,6 +40,7 @@ mod direct;
 mod gossip;
 mod greet;
 mod invoke;
+pub(crate) use invoke::Unstarted;
 pub(crate) mod leave;
 pub(crate) mod limbo;
 mod lineage;
@@ -85,7 +86,7 @@ use crate::machines::view::{self, ViewMachine};
 use crate::machines::{self, calls, links};
 use crate::pedigree::{KeptRoots, Pedigree, RootGuard, Roots};
 use crate::replicas::Replicas;
-use crate::secret::SharedSecret;
+use crate::secret::Secrets;
 use crate::serve::{Job, worker_id};
 use crate::wire::{
     self, Admitted, BlobFrame, Call, DESCRIBE, DROP_SESSION, Desc, FUNCTIONS, Failure, FailureKind,
@@ -102,6 +103,10 @@ pub const CALL_DEADLINE: Duration = Duration::from_secs(10);
 /// members' heartbeats, so a worker whose loop runs late or stalls delays
 /// its own probes and accuses nobody for it.
 pub(crate) const ROUND: Duration = view::ROUND;
+
+/// Why a call from a peer this worker admitted only as the callee it
+/// dialed is refused.
+pub(crate) const NO_CALLER: &str = "this worker dialed the peer, and does not admit it as a caller";
 
 /// The largest frame the mesh sends.
 pub(crate) const MAX_FRAME: usize = noxerve_net::DEFAULT_MAX_FRAME_SIZE;
@@ -161,8 +166,8 @@ pub(crate) struct MeshConfig {
     pub lending: BTreeMap<String, Arc<Lending>>,
     /// What this worker presents for admission.
     pub credential: Vec<u8>,
-    /// The secret the group shares, if it admits by one.
-    pub secret: Option<SharedSecret>,
+    /// The shared secrets the worker admits by, if any.
+    pub secret: Option<Secrets>,
     /// Facts about this worker, gossiped to the group.
     pub detail: Detail,
     /// Metadata the runtime library announces besides the fixed entries,
@@ -209,7 +214,7 @@ pub(crate) struct Mesh {
     /// The effect records this worker wrote.
     pub(crate) effects: Effects,
     credential: Vec<u8>,
-    secret: Option<SharedSecret>,
+    secret: Option<Secrets>,
     detail: Mutex<Detail>,
     announced: Mutex<BTreeMap<String, String>>,
     /// How this worker's program says it is doing, and whether this worker
@@ -283,7 +288,7 @@ pub(crate) struct Mesh {
     over: AtomicBool,
     /// The dial under way to each address, shared by those that wait for
     /// its outcome.
-    dials: Mutex<BTreeMap<String, Weak<dialing::Dialing>>>,
+    dials: Mutex<BTreeMap<(String, Option<String>), Weak<dialing::Dialing>>>,
     /// By address, how many wait for a dial or dial now (tests only).
     #[cfg(test)]
     reaching: Arc<Mutex<BTreeMap<String, usize>>>,
@@ -1089,6 +1094,7 @@ impl Mesh {
 
     /// Takes in a connection this worker opened: its hello first, then
     /// frames until it closes.
+    #[cfg(test)]
     pub(crate) fn adopt(self: &Arc<Self>, conn: Box<dyn Connection>) -> Arc<Link> {
         self.adopt_with(conn, true, None)
     }
@@ -1107,6 +1113,18 @@ impl Mesh {
         opened: bool,
         hop: Option<relay::Hop>,
     ) -> Arc<Link> {
+        self.adopt_toward(conn, opened, hop, None)
+    }
+
+    /// [`adopt_with`](Self::adopt_with), for a connection this worker
+    /// opened toward the other service `toward`, if it opened it to one.
+    fn adopt_toward(
+        self: &Arc<Self>,
+        conn: Box<dyn Connection>,
+        opened: bool,
+        hop: Option<relay::Hop>,
+        toward: Option<String>,
+    ) -> Arc<Link> {
         let conn: Arc<dyn Connection> = Arc::from(conn);
         let (out, outbox) = mpsc::unbounded_channel::<Outgoing>();
         let (bulk, bulk_box) = mpsc::unbounded_channel::<Bulk>();
@@ -1124,10 +1142,12 @@ impl Mesh {
             via: hop.map(|h| h.via),
             gone: Notify::new(),
             named: self.listen.get().is_some(),
+            toward,
             hello: OnceLock::new(),
             greeted: tokio::sync::watch::Sender::new(None),
             dialed: OnceLock::new(),
             admitted: AtomicBool::new(false),
+            calls: AtomicBool::new(false),
             member: AtomicBool::new(false),
             out,
             bulk,
@@ -1291,6 +1311,19 @@ impl Mesh {
             .unwrap_or(0)
     }
 
+    /// As [`dial`](Self::dial), to a worker of `service`, another service
+    /// than this worker's. This worker proves the secret it was given
+    /// toward that service, if any, and admits only an answer that proves
+    /// it in turn and names that service.
+    pub(crate) async fn dial_service(
+        self: &Arc<Self>,
+        addr: &str,
+        service: &str,
+    ) -> Result<Arc<Link>, Failure> {
+        let reached = self.reach_toward(addr, None, Some(service)).await;
+        reached.map_err(|u| u.failure)
+    }
+
     /// Waits until the peer of `link`, which this worker opened, has said hello and is admitted.
     /// A link that closes first, or writes no frame for a whole round of membership, fails.
     async fn greeted(&self, link: &Arc<Link>) -> Result<(), Failure> {
@@ -1312,12 +1345,25 @@ impl Mesh {
         Err(failure)
     }
 
-    fn pooled_at(&self, addr: &str) -> Option<Arc<Link>> {
+    /// A link this worker dialed at `addr`, toward the other service
+    /// `toward` or toward its own, that is open. One toward another
+    /// service is to a worker whose hello named that service, so that an
+    /// address that now leads to a worker of yet another service never
+    /// lends it the link.
+    fn pooled_at(&self, addr: &str, toward: Option<&str>) -> Option<Arc<Link>> {
+        let named = |l: &Link| {
+            toward.is_none_or(|s| l.hello.get().and_then(|h| h.service.as_deref()) == Some(s))
+        };
         self.pool
             .lock()
             .expect("pool lock")
             .values()
-            .find(|l| l.dialed.get().is_some_and(|a| a == addr) && !l.is_closed())
+            .find(|l| {
+                l.dialed.get().is_some_and(|a| a == addr)
+                    && l.toward.as_deref() == toward
+                    && named(l)
+                    && !l.is_closed()
+            })
             .cloned()
     }
 
@@ -1410,7 +1456,7 @@ impl Mesh {
     // ----- frames ----------------------------------------------------------
 
     /// What this worker checks the hello on `link` by.
-    fn gate(&self, link: &Link) -> joining::Gate<'_> {
+    fn gate<'a>(&'a self, link: &'a Link) -> joining::Gate<'a> {
         joining::Gate {
             me: self.me,
             service: &self.service,
@@ -1419,6 +1465,7 @@ impl Mesh {
             credentials: self.credentials.as_ref(),
             secret: self.secret.as_ref(),
             peer_side: crate::secret::Side::of(link.opened).other(),
+            toward: link.toward.as_deref(),
             named: link.named,
         }
     }
@@ -1433,7 +1480,12 @@ impl Mesh {
                     self.refuse(link, 0, RefusedReason::Denied, message);
                     return;
                 }
-                let (member, decision, keyed) = self.gate(link).decide_keyed(&*link.conn, &hello);
+                let joining::Decided {
+                    member,
+                    decision,
+                    calls,
+                    keyed,
+                } = self.gate(link).decide_keyed(&*link.conn, &hello);
                 let incarnation = hello.incarnation.filter(|_| member);
                 let _ = link.hello.set(hello);
                 if let Decision::Deny(why) = decision {
@@ -1460,6 +1512,7 @@ impl Mesh {
                     self.roots.lifetime(link.worker, incarnation);
                 }
                 link.admitted.store(true, Ordering::Relaxed);
+                link.calls.store(calls, Ordering::Relaxed);
                 link.member.store(member, Ordering::Relaxed);
                 if member {
                     self.pool_greeted(link);
@@ -1501,6 +1554,14 @@ impl Mesh {
                 link.conn.abort();
             }
             _ if !link.is_admitted() => {}
+            // A peer admitted only as the callee this worker dialed asks
+            // nothing of it.
+            Frame::Call(call) if !link.calls() => {
+                link.drain.owe();
+                link.reply(call.id, Err(Failure::new(FailureKind::Denied, NO_CALLER)));
+            }
+            Frame::Join(_) | Frame::WatchStart(_) | Frame::LocalHold(_) | Frame::RelayOpen(_)
+                if !link.calls() => {}
             Frame::Join(join) => self.answer(link, join.id),
             Frame::WatchStart(watch) => self.watch_start(link, watch),
             Frame::Admitted(_) | Frame::Joining(_) | Frame::StartGone(_) => {}
@@ -1829,8 +1890,8 @@ impl Mesh {
     }
 
     /// Hands a call to this worker. A call of a function that names an
-    /// effect key runs through the key's records: at most once for the
-    /// key, whichever worker of the group it reaches.
+    /// effect key runs through the key's records, at most once for the
+    /// key, whichever worker of the group it reaches ([`effects::run`]).
     pub(crate) async fn call_local(
         self: &Arc<Self>,
         function: String,
@@ -1857,19 +1918,16 @@ impl Mesh {
                 format!("expected at least {} argument(s)", key.param + 1),
             ));
         };
-        let all = args.clone();
-        let caller = from.caller.clone();
-        let account = caller.as_deref().map(|c| (&c.issuer, c.subject.as_str()));
-        let body = self.send_job(function, args, handles, from, deadline);
+        let admit = self.admits(&function, &args, &handles, &from, deadline);
         effects::run(
             self,
-            account,
+            &from,
             &key.function,
             &value,
-            &all,
+            &args,
             pedigree,
             deadline,
-            body,
+            admit,
         )
         .await
     }
@@ -2062,12 +2120,19 @@ pub(crate) struct Link {
     /// This side's hello named its listen address: it spoke as a worker,
     /// not as a client.
     named: bool,
+    /// The other service this worker opened the link toward, if it dialed
+    /// a worker of one; `None` for its own.
+    toward: Option<String>,
     hello: OnceLock<Hello>,
     /// `true` once the peer has said hello and is admitted, `false` once it
     /// was refused or the link closed without.
     greeted: tokio::sync::watch::Sender<Option<bool>>,
     dialed: OnceLock<String>,
     admitted: AtomicBool,
+    /// Whether this side admitted the peer as a caller, which it must be
+    /// to have this worker serve anything but its replies and the
+    /// callables this worker lent on the link.
+    calls: AtomicBool,
     member: AtomicBool,
     out: mpsc::UnboundedSender<Outgoing>,
     /// Large items, sent a frame at a time whenever `out` is empty.
@@ -2122,6 +2187,11 @@ impl Link {
     /// Whether this side admitted the peer.
     fn is_admitted(&self) -> bool {
         self.admitted.load(Ordering::Relaxed)
+    }
+
+    /// Whether this side admitted the peer as a caller.
+    fn calls(&self) -> bool {
+        self.calls.load(Ordering::Relaxed) && self.is_admitted()
     }
 
     /// The incarnation the peer's hello named: which start of its worker

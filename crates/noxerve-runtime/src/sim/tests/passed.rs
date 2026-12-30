@@ -319,7 +319,7 @@ impl Group {
                     let wrote = notes.put(name.as_bytes(), &Value::Int(n), vec![]).await;
                     if before {
                         let refused = wrote.expect_err("no write is told done any more");
-                        assert_eq!(refused.kind, FailureKind::Unavailable);
+                        assert_eq!(refused.kind, FailureKind::Refused);
                         return;
                     }
                     world.sleep(millis(world.draw(5))).await;

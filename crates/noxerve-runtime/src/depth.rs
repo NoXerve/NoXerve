@@ -309,6 +309,7 @@ const MODULES: &[(&str, &[&str])] = &[
             "mesh/pool/drain.rs",
             "mesh/post.rs",
             "mesh/relay.rs",
+            "mesh/relay/member.rs",
             "mesh/routing.rs",
         ],
     ),

@@ -29,6 +29,9 @@
 //! a member a worker cannot link to, by the same scores and the links that
 //! members list.
 //!
+//! The [`tries`] module keeps the attempts of one call, the workers it
+//! tried, which attempts count, and what they say of its outcome.
+//!
 //! The [`draw`] module makes every random choice a function of a group's
 //! seed and the position of the computation that draws it: a call's
 //! request id, or a worker's own round. A retried or replayed call draws
@@ -49,6 +52,7 @@ pub mod hierarchy;
 mod rank;
 pub mod relays;
 pub mod select;
+pub mod tries;
 
 use std::sync::Arc;
 

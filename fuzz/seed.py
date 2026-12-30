@@ -173,6 +173,15 @@ def threshold():
     write("threshold", bytes.fromhex(vectors["revocations"])[:-64])
 
 
+def narrowed():
+    # Short inputs, each byte one choice of the structured target, which
+    # the fuzzer grows: the empty one, and two that start with read-only
+    # restrictions and add blocks around them.
+    write("narrowed", b"")
+    write("narrowed", bytes([0, 0, 1, 2, 0, 0, 0, 0, 1, 0, 1, 0, 2, 0, 1, 0, 1, 1, 1, 0, 0, 0, 0, 2, 0]))
+    write("narrowed", bytes([0, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 0, 0, 0, 1, 0, 0, 1, 2, 0, 0, 0]))
+
+
 for make in (
     frame,
     datatype,
@@ -185,6 +194,7 @@ for make in (
     signing,
     hold,
     threshold,
+    narrowed,
 ):
     make()
 print("seeded", ", ".join(sorted(p.name for p in CORPUS.iterdir())))

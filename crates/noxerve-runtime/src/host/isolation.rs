@@ -20,6 +20,7 @@ use wasmtime::{Config, WasmFeatures};
 use wasmtime_wasi::{HostMonotonicClock, HostWallClock};
 
 use super::HostError;
+use super::room::{Ask, Binds, Past, Rule};
 
 /// The step of the clocks a guest reads: 1 ms. A cache hit and a cache
 /// miss differ by about 100 ns, so one reading cannot tell them apart, and
@@ -243,7 +244,7 @@ pub(super) const MIN_SHARE: usize = 8;
 /// its link proved. A call that came on no link, from the worker's own
 /// code or its program, counts as the worker's.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Account {
+pub(crate) enum Account {
     /// A credential's subject, under its issuer's key.
     Subject([u8; 32], String),
     /// A peer, as its link proved it.
@@ -253,7 +254,7 @@ pub(super) enum Account {
 }
 
 /// The account of a call made by `caller`, on a link from `peer`.
-pub(super) fn account_of(
+pub(crate) fn account_of(
     caller: Option<&crate::credentials::Caller>,
     peer: Option<noxerve_net::PeerId>,
 ) -> Account {
@@ -264,77 +265,74 @@ pub(super) fn account_of(
     }
 }
 
-/// The handles that callers' calls have staged in a worker's resource
-/// table, by account. Half of the table is the guest's own, for the
-/// handles it makes itself (its callables, hold tokens, files and
-/// streams), and callers' staged handles share the other half. Within
-/// it, an account may hold at most the half divided by one more than the
-/// number of accounts with calls staged, its own included, and never
-/// less than [`MIN_SHARE`]. So one caller alone holds at most half of
-/// the callers' part. An account that holds some already does not take
-/// the last [`MIN_SHARE`] entries, so a call of an account not yet staged
-/// always has room for that many. A call that would go past any of these
-/// limits is refused as busy before anything is staged, and its room
-/// comes back as calls end. A call with more callables than half of the
-/// callers' part could never be staged, and is refused as invalid.
+/// A part of a worker that accounts share, such as the callers' part of
+/// a resource table ([`Staging`]) or the budget for the copies of calls
+/// that wait for another run of their effect key. One rule holds for every
+/// such part, the rule of room ([`super::room::Rule`]) with every weight
+/// 1, since the host has no weights of callers yet, and shares that always
+/// bind and keep room for one account more. An account may hold at most
+/// the part divided by one more than the number of accounts that hold
+/// some, its own included, and never less than [`MIN_SHARE`]. So one
+/// account alone holds at most half of it. An account that holds some
+/// already does not take the last [`MIN_SHARE`] of it, so an account that
+/// holds none always has room for that many.
 #[derive(Debug)]
-pub(super) struct Staging {
-    /// The callers' part of the table.
+pub(crate) struct Shares<A> {
     part: usize,
-    held: std::collections::BTreeMap<Account, usize>,
+    held: std::collections::BTreeMap<A, usize>,
     total: usize,
 }
 
-impl Staging {
-    /// The staging of a worker whose manifest gives it `memory_mb` MiB.
-    pub(super) fn of_megabytes(memory_mb: u32) -> Self {
-        let cap = resource_cap(memory_mb);
-        Staging {
-            part: cap - cap / 2,
+impl<A: Ord + Clone> Shares<A> {
+    /// The shares of `part`, none held.
+    pub(crate) fn of(part: usize) -> Self {
+        Shares {
+            part,
             held: Default::default(),
             total: 0,
         }
     }
 
-    /// The most that `account` may hold now.
-    fn share(&self, account: &Account) -> usize {
-        let others = self.held.keys().filter(|a| *a != account).count();
-        (self.part / (others + 2)).max(MIN_SHARE)
+    /// The rule of room over the part.
+    fn rule(&self) -> Rule {
+        Rule {
+            part: self.part as u64,
+            floor: MIN_SHARE as u64,
+            kept: MIN_SHARE as u64,
+            newcomer: 1,
+            binds: Binds::Always,
+        }
     }
 
-    /// Takes room for `n` handles of a call of `account`, or refuses.
-    fn take(&mut self, account: &Account, n: usize) -> Result<(), HostError> {
+    /// Takes `n` of the part for `account`, or says which bound it would
+    /// pass.
+    pub(crate) fn take(&mut self, account: &A, n: usize) -> Result<(), Past> {
+        let mine = self.held.get(account).copied().unwrap_or(0);
+        let others = self.held.keys().filter(|a| *a != account).count();
+        let ask = Ask {
+            n: n as u64,
+            mine: mine as u64,
+            weight: 1,
+            others: others as u64,
+            total: self.total as u64,
+        };
+        self.rule().admits(ask)?;
         if n == 0 {
             return Ok(());
-        }
-        if n > self.part / 2 {
-            return Err(HostError::TooManyHandles(self.part / 2));
-        }
-        let mine = self.held.get(account).copied().unwrap_or(0);
-        // The last few entries wait for an account that holds none.
-        let room = if mine > 0 {
-            self.part.saturating_sub(MIN_SHARE)
-        } else {
-            self.part
-        };
-        if self.total + n > room {
-            return Err(HostError::Busy(format!(
-                "the worker holds as many handles from callers as it takes ({room})"
-            )));
-        }
-        let share = self.share(account);
-        if mine + n > share {
-            return Err(HostError::Busy(format!(
-                "this caller has as many handles staged on the worker as its share ({share})"
-            )));
         }
         *self.held.entry(account.clone()).or_default() += n;
         self.total += n;
         Ok(())
     }
 
-    /// Gives back the room of `n` handles of `account`.
-    fn give_back(&mut self, account: &Account, n: usize) {
+    /// How much of the part is held, by every account.
+    #[cfg(test)]
+    pub(crate) fn total(&self) -> usize {
+        self.total
+    }
+
+    /// Gives back `n` of the part that `account` held.
+    pub(crate) fn give_back(&mut self, account: &A, n: usize) {
         if let Some(mine) = self.held.get_mut(account) {
             *mine -= n.min(*mine);
             if *mine == 0 {
@@ -342,6 +340,44 @@ impl Staging {
             }
         }
         self.total -= n.min(self.total);
+    }
+}
+
+/// The handles that callers' calls have staged in a worker's resource
+/// table, by account. Half of the table is the guest's own, for the
+/// handles it makes itself (its callables, hold tokens, files and
+/// streams), and callers' staged handles share the other half, by the
+/// rule of [`Shares`]. A call that would go past any of its limits is
+/// refused as busy before anything is staged, and its room comes back as
+/// calls end. A call with more callables than half of the callers' part
+/// could never be staged, and is refused as invalid.
+#[derive(Debug)]
+pub(super) struct Staging(Shares<Account>);
+
+impl Staging {
+    /// The staging of a worker whose manifest gives it `memory_mb` MiB.
+    pub(super) fn of_megabytes(memory_mb: u32) -> Self {
+        let cap = resource_cap(memory_mb);
+        let part = cap - cap / 2;
+        Staging(Shares::of(part))
+    }
+
+    /// Takes room for `n` handles of a call of `account`, or refuses.
+    fn take(&mut self, account: &Account, n: usize) -> Result<(), HostError> {
+        self.0.take(account, n).map_err(|past| match past {
+            Past::Never(most) => HostError::TooManyHandles(most as usize),
+            Past::Room { room, .. } => HostError::Busy(format!(
+                "the worker holds as many handles from callers as it takes ({room})"
+            )),
+            Past::Share(share) => HostError::Busy(format!(
+                "this caller has as many handles staged on the worker as its share ({share})"
+            )),
+        })
+    }
+
+    /// Gives back the room of `n` handles of `account`.
+    fn give_back(&mut self, account: &Account, n: usize) {
+        self.0.give_back(account, n);
     }
 }
 
@@ -392,17 +428,25 @@ const TABLE_ELEMENT: usize = std::mem::size_of::<usize>();
 /// together take many times the manifest's memory.
 ///
 /// A store only ever grows, and the instance it serves is dropped with it,
-/// so the budget only counts down. A growth that fails after it was allowed
-/// stays counted, which errs toward refusing.
+/// so the budget only counts what was granted. A growth that the system
+/// refuses after it was allowed, as a job object's limit does, is given
+/// back, so a refused growth never shrinks the budget for good. Any other
+/// failure of a growth stays counted, which errs toward refusing.
 #[derive(Debug)]
 pub(super) struct Budget {
     left: usize,
+    /// What the last growth allowed took, which a refusal by the system
+    /// gives back.
+    pending: usize,
 }
 
 impl Budget {
     /// A budget of `bytes` for one worker's store.
     pub(super) fn new(bytes: usize) -> Self {
-        Budget { left: bytes }
+        Budget {
+            left: bytes,
+            pending: 0,
+        }
     }
 
     /// A budget of `memory_mb` MiB, as a manifest gives it.
@@ -415,11 +459,36 @@ impl Budget {
         match self.left.checked_sub(bytes) {
             Some(left) => {
                 self.left = left;
+                self.pending = bytes;
                 true
             }
             None => false,
         }
     }
+
+    /// Gives back what the last growth took if the system refused it, which
+    /// it does only after the growth was allowed. A growth that failed
+    /// before it was asked for, past its type's limits, gives back nothing,
+    /// and what a growth that succeeded took is never given back.
+    fn refused(&mut self, error: &wasmtime::Error) {
+        let pending = std::mem::take(&mut self.pending);
+        if by_the_system(error) {
+            self.left = self.left.saturating_add(pending);
+        }
+    }
+}
+
+/// Whether `error` is the system's refusal of memory, as wasmtime 51 gives
+/// it after a growth was allowed. On Windows that is an `io::Error` from
+/// `VirtualAlloc`, on Unix the `rustix` error of `mmap` or `mprotect`, and
+/// for a table's elements an allocation that failed. Every other failure
+/// of a growth is a bare message of wasmtime's own.
+fn by_the_system(error: &wasmtime::Error) -> bool {
+    #[cfg(unix)]
+    if error.is::<rustix::io::Errno>() {
+        return true;
+    }
+    error.is::<std::io::Error>() || error.is::<wasmtime::OutOfMemory>()
 }
 
 impl wasmtime::ResourceLimiter for Budget {
@@ -429,6 +498,7 @@ impl wasmtime::ResourceLimiter for Budget {
         desired: usize,
         maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
+        self.pending = 0;
         // A growth past the memory's own maximum fails anyway, so it is
         // refused before it is counted.
         if maximum.is_some_and(|m| desired > m) {
@@ -443,11 +513,22 @@ impl wasmtime::ResourceLimiter for Budget {
         desired: usize,
         maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
+        self.pending = 0;
         if maximum.is_some_and(|m| desired > m) {
             return Ok(false);
         }
         let elements = desired.saturating_sub(current);
         Ok(self.take(elements.saturating_mul(TABLE_ELEMENT)))
+    }
+
+    fn memory_grow_failed(&mut self, error: wasmtime::Error) -> wasmtime::Result<()> {
+        self.refused(&error);
+        Ok(())
+    }
+
+    fn table_grow_failed(&mut self, error: wasmtime::Error) -> wasmtime::Result<()> {
+        self.refused(&error);
+        Ok(())
     }
 
     fn instances(&self) -> usize {

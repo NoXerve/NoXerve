@@ -35,7 +35,8 @@ impl Mesh {
     /// The two ends must agree on which it is: an effect record under a
     /// root of this worker would end with this start, while the caller's
     /// call goes on. So a member's call without its root, and any other
-    /// call with one, is refused before anything of it runs.
+    /// call with one, is refused before anything of it runs, with
+    /// `invalid`, as its sender would send it alike to any worker.
     pub(super) fn pedigree_of(
         &self,
         link: &Arc<Link>,
@@ -61,8 +62,8 @@ impl Mesh {
         }
         if link.is_member() || root.is_some() || mark.is_some() {
             return Err(Failure::new(
-                FailureKind::Unavailable,
-                "not run: a call carries its request, root and mark between two workers of one group, and only there",
+                FailureKind::Invalid,
+                "a call carries its request, root and mark between two workers of one group, and only there",
             ));
         }
         let (p, guard) = self.roots.open(request);

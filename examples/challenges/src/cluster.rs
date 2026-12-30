@@ -11,12 +11,13 @@
 //! happens ([`say`]), past the test harness's capture, so that the log of
 //! a test that hangs shows what it waits for and what it saw last.
 
-use std::future::Future;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use noxerve_runtime::{Event, Worker, WorkerBuilder, WorkerId};
+use noxerve_runtime::watch::{Change, Watch};
+use noxerve_runtime::{Event, Value, Worker, WorkerBuilder, WorkerId};
 use tokio::sync::Notify;
 use tokio::sync::broadcast::error::RecvError;
 
@@ -284,7 +285,9 @@ impl Drop for Cluster {
 }
 
 /// Waits until `done` holds, checking it after each short pause; panics
-/// after [`PATIENCE`].
+/// after [`PATIENCE`]. Only for a fact that no event of the runtime
+/// library tells. Every other wait ends on the event that tells it
+/// ([`on_news`], [`on_watch`], a view, an answer).
 pub async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
     let give_up = tokio::time::Instant::now() + PATIENCE;
     say(format_args!("waits for {what}"));
@@ -319,24 +322,42 @@ pub async fn on_news(what: &str, news: &Notify, mut done: impl FnMut() -> bool) 
     say(format_args!("saw {what}"));
 }
 
-/// Waits until `check` returns `Some`, running it after each short pause;
-/// panics after [`PATIENCE`].
-pub async fn eventually_async<T, F, Fut>(what: &str, mut check: F) -> T
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = Option<T>>,
-{
+/// What a watch delivered so far. It holds each key the watch holds now,
+/// with its value, and whether the watch was synced, so that it held
+/// everything the replica that serves it held when it answered.
+#[derive(Debug, Default)]
+pub struct Watched {
+    /// The keys it holds, and their values.
+    pub entries: BTreeMap<Vec<u8>, Value>,
+    /// Whether it was synced once.
+    pub synced: bool,
+}
+
+/// Waits until `done` holds of what `watch` delivered, looking again after
+/// each batch it delivers and at no other time, as a program that follows
+/// the map does; returns what it delivered. Panics after [`PATIENCE`],
+/// which only keeps a broken test from hanging, and if the worker stops.
+pub async fn on_watch(
+    what: &str,
+    watch: &mut Watch,
+    mut done: impl FnMut(&Watched) -> bool,
+) -> Watched {
     let give_up = tokio::time::Instant::now() + PATIENCE;
+    let mut seen = Watched::default();
     say(format_args!("waits for {what}"));
-    loop {
-        if let Some(t) = check().await {
-            say(format_args!("saw {what}"));
-            return t;
+    while !done(&seen) {
+        let batch = tokio::time::timeout_at(give_up, watch.next())
+            .await
+            .unwrap_or_else(|_| panic!("gave up waiting for {what}"))
+            .unwrap_or_else(|| panic!("the worker stopped before {what}"));
+        seen.synced |= batch.synced;
+        for change in batch.changes {
+            match change {
+                Change::Put { key, value } => seen.entries.insert(key, value.value),
+                Change::Removed { key } => seen.entries.remove(&key),
+            };
         }
-        assert!(
-            tokio::time::Instant::now() < give_up,
-            "gave up waiting for {what}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    say(format_args!("saw {what}"));
+    seen
 }

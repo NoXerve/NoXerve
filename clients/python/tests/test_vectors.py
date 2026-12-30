@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from noxerve import ProtocolError, Refused, datatype, link
+from noxerve import CallFailed, ProtocolError, Refused, datatype, link
 from noxerve import client as client_module
 from noxerve.client import (
     ACCEPT,
@@ -321,6 +321,26 @@ def test_calls_as_the_client_sends_them(still):
         ],
         FRAMES["call from a client to any worker, naming the credential presented before"],
     ]
+
+
+def test_a_refusal_and_an_unknown_outcome_as_the_client_reads_them(still):
+    """A refusal is definite, since nothing of the call ran. `unavailable`
+    says that the call may or may not have run."""
+    worker = _Worker(
+        {
+            8: [FRAMES["reply unavailable and settled, an outcome that is not known"]],
+            9: [FRAMES["reply refused by a worker at its limit, which did not start the call"]],
+        }
+    )
+    client = _Numbered(worker, 8)
+    with pytest.raises(CallFailed) as unknown:
+        client.call(SERVICE, "pay.charge", deadline=5.0)
+    assert unknown.value.kind == "unavailable" and unknown.value.unknown
+    with pytest.raises(CallFailed) as refused:
+        client.call(SERVICE, "pay.charge", deadline=5.0)
+    assert (refused.value.kind, refused.value.message) == ("refused", "worker at its limit")
+    assert not refused.value.unknown
+    client.close()
 
 
 def test_a_request_id_has_16_bytes():

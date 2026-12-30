@@ -109,7 +109,7 @@ jobs:
         env:
           ONLY: ${{ inputs.only }}
         run: |
-          all='["model", "waits model", "waits graphs 0", "waits graphs 1", "waits graphs 2", "waits graphs 3", "waits graphs 4", "waits graphs 5", "waits graphs 6", "waits graphs 7", "move model", "epoch model", "register model", "register growth", "register growth walks", "register loss walks", "first set", "first set four", "first set downs", "lost set", "growth", "reconcile model", "stem model", "decree model 1", "decree model 2", "decree model 3", "decree model 4", "decree model 5", "decree model deep", "decree rivals", "decree plants", "outcome breaks", "joins", "calls", "planted bugs", "planted models 0", "planted models 1", "planted models 2", "planted models 3", "suspicions", "seeds 0", "seeds 1", "seeds 2", "seeds 3"]'
+          all='["model", "joint model", "waits model", "waits graphs 0", "waits graphs 1", "waits graphs 2", "waits graphs 3", "waits graphs 4", "waits graphs 5", "waits graphs 6", "waits graphs 7", "move model", "epoch model", "register model", "register growth", "register growth walks", "register loss walks", "first set", "first set four", "first set downs", "lost set", "growth", "reconcile model", "stem model", "decree model 1", "decree model 2", "decree model 3", "decree model 4", "decree model 5", "decree model deep", "decree rivals", "decree plants", "outcome breaks", "joins", "calls", "planted bugs", "planted models 0", "planted models 1", "planted models 2", "planted models 3", "suspicions", "seeds 0", "seeds 1", "seeds 2", "seeds 3"]'
           jobs='["growth sweep", "first set every order", "lost set at once", "lost set while down"]'
           if [ -z "$ONLY" ]; then
             echo "checks=$all" >> "$GITHUB_OUTPUT"
@@ -137,11 +137,11 @@ jobs:
     # The deep decree check is a bounded search of worlds too large to
     # finish. It fails on a counterexample, and gates nothing. The waits
     # model's nightly searches take up to 15 minutes each. The planted
-    # bugs' jobs get 1.5 times what they took, rounded up to 5 minutes: 21
-    # for the unit tests, checks and bus seeds (run 51647329139), at most
+    # bugs' jobs get 1.5 times what they took, rounded up to 5 minutes: 31
+    # for the unit tests, checks and bus seeds (run 52340206501), at most
     # 25 for a fourth of the models.
     continue-on-error: ${{ matrix.check == 'decree model deep' }}
-    timeout-minutes: ${{ matrix.check == 'decree model deep' && 200 || matrix.check == 'waits model' && 240 || matrix.check == 'planted bugs' && 35 || startsWith(matrix.check, 'planted models') && 38 || 60 }}
+    timeout-minutes: ${{ matrix.check == 'decree model deep' && 200 || matrix.check == 'waits model' && 240 || matrix.check == 'planted bugs' && 50 || startsWith(matrix.check, 'planted models') && 38 || 60 }}
     strategy:
       fail-fast: false
       matrix:
@@ -272,6 +272,29 @@ jobs:
           NOXERVE_MODEL_FAULTS: "1"
           NOXERVE_MODEL_STATES: "800000000"
         run: cargo test --release --locked -p noxerve-check --test outcome_model -- _design --include-ignored --nocapture --test-threads 1
+      # One check at a time, each under a memory and a time limit.
+      - name: Joint actions model, nightly
+        if: ${{ matrix.check == 'joint model' }}
+        env:
+          NOXERVE_MODEL_FAULTS: "1"
+          NOXERVE_MODEL_STATES: "50000000"
+        run: |
+          cargo test --release --locked -p noxerve-check --test joint_model --no-run
+          list=$(cargo test --release --locked -p noxerve-check --test joint_model -- --list --format terse) || {
+            echo "::error::the joint actions model does not list its checks"
+            exit 1
+          }
+          checks=$(printf '%s\n' "$list" | sed -n 's/: test$//p')
+          [ -n "$checks" ] || { echo "::error::the joint actions model lists no checks"; exit 1; }
+          ulimit -v 15000000
+          failed=0
+          for check in $checks; do
+            echo "::group::$check"
+            timeout 10m /usr/bin/time -f "$check: %e s, %M KB at most" cargo test --release --locked -p noxerve-check \
+              --test joint_model -- --exact "$check" --nocapture --test-threads=1 || { echo "$check failed: $?"; failed=1; }
+            echo "::endgroup::"
+          done
+          exit $failed
       - name: How an attempt for a hold ends, two faults
         if: ${{ !cancelled() && matrix.check == 'model' }}
         env:

@@ -1636,6 +1636,7 @@ dependencies = [
 name = "noxerve-fuzz"
 version = "0.0.0"
 dependencies = [
+ "biscuit-auth",
  "bytes",
  "ed25519-dalek",
  "libfuzzer-sys",

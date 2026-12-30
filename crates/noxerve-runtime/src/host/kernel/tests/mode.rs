@@ -77,7 +77,7 @@ imports = []
 
 #[tokio::test]
 async fn only_the_kernel_linker_has_the_kernel_interfaces() {
-    let host = Host::new(None).unwrap();
+    let host = crate::host::tests::test_host();
     let shell = host
         .compile(
             &component(SHELL_WIT, "shell"),
@@ -162,8 +162,8 @@ async fn a_worker_starts_in_kernel_mode_only_with_both() {
     let dir = tempfile::tempdir().unwrap();
     // A host runs one service: the console and the hello service get one
     // each.
-    let console_host = Arc::new(Host::new(None).unwrap());
-    let hello_host = Arc::new(Host::new(None).unwrap());
+    let console_host = Arc::new(crate::host::tests::test_host());
+    let hello_host = Arc::new(crate::host::tests::test_host());
     let wasm = |manifest: Manifest, root: &str| {
         let host = match manifest.service.id.as_str() {
             CONSOLE => &console_host,

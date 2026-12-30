@@ -36,6 +36,15 @@
 /// folders through `wasi:filesystem`, at the fixed names of the guest view
 /// (crates/noxerve-layout), and coarse clocks. That part is not repeated
 /// here.
+///
+/// This is the first draft. The design is docs/host-interface.md, which
+/// proposes `noxerve:host@0.2.0` (planned) beside it. NoXerve exports one
+/// `run`, the worker's one loop, which waits on the completions of typed
+/// streams and async calls and hands the host each step's output in one
+/// write, so crossings are counted by completion, never by frame. The
+/// service and NoXerve keep separate stores, and the host forwards the
+/// calls between them. The comment of each interface below says what 0.2
+/// keeps, folds into a stream or drops.
 package noxerve:host@0.1.0;
 
 /// Types the interfaces share.
@@ -57,6 +66,10 @@ interface types {
 /// The clock that the worker's pacer reads, and timers: `Platform::now`,
 /// `sleep_until` and `sleep`. Every wait of a worker is a count of the
 /// pacer's ticks, so these are all the time a worker reads.
+///
+/// In 0.2 this interface goes. NoXerve reads no clock. It declares paces
+/// by period, and the host's one timer for the worker gives a stream of
+/// ticks, each with the whole periods that passed (`pace`).
 interface clock {
     /// A mark on the host's monotonic clock, in nanoseconds from a point
     /// the host chooses.
@@ -78,6 +91,10 @@ interface clock {
 /// Seeds: randomness for the keys and incarnations a worker does not have
 /// yet (`Platform::random`). Every other draw of NoXerve comes from a seed,
 /// so a run that records the seeds and the clock replays a worker exactly.
+///
+/// 0.2 keeps it, called once at a start. NoXerve derives every secret it
+/// draws during that start from the seed, its incarnation among them, and
+/// the host makes every secret key (`keys`).
 interface random {
     use types.{error};
 
@@ -88,6 +105,11 @@ interface random {
 /// The worker's stable storage: whole files, under the worker's own
 /// folder of the node's state (`Storage`). A path is relative to that
 /// folder, and never leaves it.
+///
+/// In 0.2 this becomes `store`. NoXerve keeps its durable state as a log
+/// of batches it frames and checksums, and the host gives `append`,
+/// `truncate`, `replace` for whole files and `remove`, each synced before
+/// it completes, `read` by range and `read-dir`. `lock` stays.
 interface files {
     use types.{error};
 
@@ -121,6 +143,10 @@ interface files {
 
 /// Secret keys, kept by the host and used by handle: a worker never holds
 /// the bytes of its key (`PeerKey`).
+///
+/// 0.2 keeps it, with `sign` over a list of messages, and without `open`
+/// and `generate`. The host makes the worker's key and gives it at the
+/// worker's start, so NoXerve never makes a secret key (rule H3).
 interface keys {
     use types.{error};
 
@@ -144,6 +170,14 @@ interface keys {
 /// nodes, and on one node Unix sockets and shared memory (`Link`,
 /// `Listener` and `Connection`). The host runs each handshake with the
 /// worker's key; which peers to talk to is the worker's decision.
+///
+/// In 0.2 this splits in two. `address` listens, dials and opens relayed
+/// links over lists, and gives how each dial ended on a stream of its
+/// own. `transport` carries every link of the worker on two streams,
+/// departures and arrivals, with credit in each direction, so one write
+/// or read moves every frame that is ready. The TLS verifier's question
+/// about each peer is proposed to cross as an arrival that NoXerve
+/// answers before any frame.
 interface link {
     use keys.{key};
 
@@ -251,6 +285,8 @@ interface link {
 
 /// Where the worker's log lines go: NoXerve forms each line, and the host
 /// writes it as it is.
+///
+/// In 0.2 the lines go on one stream, many in one write.
 interface log {
     /// Severity.
     enum level { trace, debug, info, warn, error }
@@ -260,6 +296,11 @@ interface log {
 }
 
 /// What NoXerve, linked into a worker, imports from its host.
+///
+/// In 0.2 the world also exports `worker.run`, the worker's one loop, and
+/// `noxerve:platform`, to which the host forwards the service's calls, and
+/// imports `pace` and `instance`; kernel mode adds `workers` and
+/// `program`.
 world noxerve {
     import clock;
     import random;

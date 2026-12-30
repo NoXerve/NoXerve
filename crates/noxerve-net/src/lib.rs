@@ -26,12 +26,16 @@
 //! over it and gives a [`Connection`] like any other, which the member in
 //! between can neither read nor change.
 
-// Only the shared-memory region (`shm::region`) and the Windows access
-// lists of private directories (`private::windows`) allow `unsafe` code.
+// Only the shared-memory region (`shm::region`), the Windows access lists
+// of private directories (`private::windows`) and the Windows job object
+// that limits a process's memory (`job`) allow `unsafe` code.
 #![deny(unsafe_code)]
 
 mod addr;
 mod frame;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod job;
 mod peer;
 mod private;
 mod quic;
@@ -80,6 +84,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 
 pub use addr::LinkAddr;
+#[cfg(windows)]
+pub use job::ProcessJob;
 pub use peer::{KeyError, PeerId, PeerKey};
 pub use private::create_private_dir;
 pub use quic::QuicLink;

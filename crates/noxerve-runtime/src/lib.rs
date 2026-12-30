@@ -31,11 +31,12 @@
 //! * [`worker_home`]: a directory and peer key per worker, for hosts that
 //!   run several workers on one machine.
 //!
-//! A native worker with one function, admitting only peers that prove
-//! they hold the group's shared secret (the secret never crosses a link):
+//! A worker whose function is Rust code, admitting only the workers of
+//! its group, which prove they hold the group's shared secret. The secret
+//! never crosses a link, and it grants joining alone.
 //!
 //! ```no_run
-//! use noxerve_runtime::{Event, Functions, Reply, SharedSecret, Worker};
+//! use noxerve_runtime::{Event, Functions, Grants, Reply, SharedSecret, Worker};
 //!
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 //! // At least 16 random bytes, the same in every worker of the group.
@@ -45,7 +46,8 @@
 //!     .listen("quic://0.0.0.0:43100")
 //!     .advertise("quic://192.168.1.11:43100") // the address the others dial
 //!     .join("quic://192.168.1.10:43100") // any member; leave out to start a group
-//!     .admit_shared_secret(secret)
+//!     .shared_secret(secret, Grants::ADMIT)
+//!     .admit_shared_secret()
 //!     .on_event(|event| {
 //!         if let Event::Joined(peer) = event {
 //!             println!("{} joined", peer.worker);
@@ -121,12 +123,12 @@ pub use hold::{
 };
 pub use mesh::leave::Handover;
 pub use mesh::relay::RelayLimits;
-pub use secret::{MIN_SECRET, PROOF_LABEL, SharedSecret, ShortSecret, Side};
+pub use secret::{Grants, MIN_SECRET, PROOF_LABEL, SharedSecret, ShortSecret, Side};
 pub use serve::{ServeError, WorkerChoice, WorkerHome, worker_home, worker_id};
 pub use watch::{Cursor, Watch};
 pub use wire::{Admitted, Failure, FailureKind, RefusedReason};
 pub use worker::{
-    Callable, Decision, Detail, Drained, Event, Founder, Founding, Functions, Gone, Health,
+    Asked, Callable, Decision, Detail, Drained, Event, Founder, Founding, Functions, Gone, Health,
     JoinError, Keys, PeerInfo, Presented, Reply, Request, Role, Store, Swap, Wasm, Worker,
     WorkerBuilder, WorkerError, admit_by_credential,
 };

@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex};
 
 use noxerve_runtime::watch::Change;
 use noxerve_runtime::{Failure, FailureKind, Store, Swap, Value, Worker, WorkerBuilder};
+use tokio::sync::Notify;
 
 use crate::values::{int, int_of};
 
@@ -47,6 +48,8 @@ pub struct MergeCounter {
     key: Vec<u8>,
     mine: AtomicI64,
     total: Arc<Mutex<BTreeMap<Vec<u8>, i64>>>,
+    /// Wakes whoever waits on a count that reached this worker.
+    pub news: Arc<Notify>,
     _watch: tokio::task::JoinHandle<()>,
 }
 
@@ -59,16 +62,21 @@ impl MergeCounter {
         let mut watch = counts.watch(b"", None)?;
         let total: Arc<Mutex<BTreeMap<Vec<u8>, i64>>> = Arc::default();
         let seen = total.clone();
+        let news = Arc::new(Notify::new());
+        let wake = news.clone();
         let task = tokio::spawn(async move {
             while let Some(batch) = watch.next().await {
-                let mut seen = seen.lock().expect("counts lock");
-                for change in batch.changes {
-                    if let Change::Put { key, value } = change
-                        && let Ok(n) = int(&value.value)
-                    {
-                        seen.insert(key, n);
+                {
+                    let mut seen = seen.lock().expect("counts lock");
+                    for change in batch.changes {
+                        if let Change::Put { key, value } = change
+                            && let Ok(n) = int(&value.value)
+                        {
+                            seen.insert(key, n);
+                        }
                     }
                 }
+                wake.notify_waiters();
             }
         });
         Ok(MergeCounter {
@@ -76,6 +84,7 @@ impl MergeCounter {
             key: format!("{}/{life:016x}", worker.id()).into_bytes(),
             mine: AtomicI64::new(0),
             total,
+            news,
             _watch: task,
         })
     }

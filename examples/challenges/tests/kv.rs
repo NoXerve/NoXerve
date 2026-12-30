@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use noxerve_example_challenges::cluster::{Cluster, eventually, say};
+use noxerve_example_challenges::cluster::{Cluster, on_news, say};
 use noxerve_example_challenges::history::{History, Op};
 use noxerve_example_challenges::kv::{self, Client};
 use noxerve_runtime::Worker;
@@ -82,9 +82,13 @@ async fn linearizable_through_crashes_restarts_and_lost_links() {
 
     // Clients run while links drop and a worker crashes.
     let clients = spawn_clients(&c, &history, 1, 15);
-    eventually("some operations", || history.events().len() >= 10).await;
+    let recorded = |n: usize| {
+        let history = history.clone();
+        move || history.events().len() >= n
+    };
+    on_news("some operations", &history.news, recorded(10)).await;
     c.net.sever();
-    eventually("more operations", || history.events().len() >= 20).await;
+    on_news("more operations", &history.news, recorded(20)).await;
     c.crash(2).await;
     for task in clients {
         let _ = task.await;
@@ -94,10 +98,7 @@ async fn linearizable_through_crashes_restarts_and_lost_links() {
     c.restart(2, true).await;
     c.until_views(&[0, 1, 2]).await;
     let clients = spawn_clients(&c, &history, 10, 10);
-    eventually("operations after the restart", || {
-        history.events().len() >= 60
-    })
-    .await;
+    on_news("operations after the restart", &history.news, recorded(60)).await;
     c.net.sever_slot(0);
     for task in clients {
         task.await.unwrap();

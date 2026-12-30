@@ -225,8 +225,9 @@ Each example's README has the full commands and output.
 ### Two workers
 
 ```sh
-cargo run -p noxerve-example-pair -- --name ada --secret s3cret --listen quic://127.0.0.1:43100
-cargo run -p noxerve-example-pair -- --name bob --secret s3cret --listen quic://127.0.0.1:43101 --join quic://127.0.0.1:43100
+SECRET=$(openssl rand -hex 16)
+cargo run -p noxerve-example-pair -- --name ada --secret "$SECRET" --listen quic://127.0.0.1:43100
+cargo run -p noxerve-example-pair -- --name bob --secret "$SECRET" --listen quic://127.0.0.1:43101 --join quic://127.0.0.1:43100
 ```
 
 ```console
@@ -291,7 +292,7 @@ replicas = 3
 
 Start with [docs/README.md](docs/README.md), and with [docs/model.md](docs/model.md) for the words, boundaries, versions and owners every document uses. Highlights:
 
-- [Model](docs/model.md): service, worker, group, node, host, program and client in one meaning each; the two WIT boundaries; the four version numbers; one owner per mechanism; the node's file tree
+- [Model](docs/model.md): service, worker, group, node, host, program and client in one meaning each; the two WIT boundaries; the five version numbers; one owner per mechanism; the node's file tree
 
 - [Concepts](docs/concepts.md): every term, in one meaning: protocol, NoXerve, host, node, worker, client, service manager, group, view, admission
 - [Architecture](docs/architecture.md): the protocol and NoXerve, the host and its WebAssembly virtual machine, workers, joining, and how a call travels

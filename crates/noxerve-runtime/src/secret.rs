@@ -9,6 +9,10 @@
 //! any other. `R` and `P` bind it to the side that sends it, so the peer
 //! cannot send a proof back as its own, even under the same peer key. The
 //! receiver compares in constant time.
+//!
+//! A worker admits by secrets that each grant `admit`, `connect` or both
+//! ([`Grants`]), and a proof lets a hello in only for what its secret
+//! grants.
 
 use noxerve_net::{Connection, LinkError, PeerId};
 use ring::hmac;
@@ -20,9 +24,10 @@ pub const PROOF_LABEL: &[u8] = b"EXPORTER-noxerve hello proof";
 /// The fewest bytes a shared secret has.
 pub const MIN_SECRET: usize = 16;
 
-/// A secret that the workers of a group, and the clients they admit,
-/// share. Its bytes stay in this process: links carry only proofs that
-/// are good for one connection.
+/// A secret that the workers of a group share, or that they share with
+/// the programs that connect to them, granting what a worker says it
+/// grants ([`Grants`]). Its bytes stay in this process, and links carry
+/// only proofs that are good for one connection.
 ///
 /// Draw it at random. The side that opens a link sends its proof before it
 /// knows who answered, so whoever answers at the address, also one posing
@@ -145,6 +150,10 @@ impl std::fmt::Debug for Redacted<'_> {
         write!(f, "<{} bytes>", self.0.len())
     }
 }
+
+mod grants;
+pub use grants::Grants;
+pub(crate) use grants::Secrets;
 
 #[cfg(test)]
 mod tests;

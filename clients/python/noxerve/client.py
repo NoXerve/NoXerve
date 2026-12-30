@@ -124,7 +124,7 @@ def _call_until(deadline: float) -> float:
 
 
 def _not_sent() -> CallFailed:
-    return CallFailed("timeout", "the deadline passed before the request went out")
+    return CallFailed("timeout", "the deadline passed before the request went out", sent=False)
 
 
 def _request_id(request: bytes | None) -> None:
@@ -726,7 +726,8 @@ class Client:
         covers the wait for the worker's hello as well as for the result,
         and the worker is told the time that is left of it. Raises
         :class:`~noxerve.errors.CallFailed` if the call fails, with
-        ``timeout`` once the deadline passed.
+        ``timeout`` once the deadline passed, and with ``refused`` when a
+        worker refused to start it, so that nothing of it ran.
         """
         end = _call_until(deadline)
         _request_id(request)

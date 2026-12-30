@@ -147,8 +147,16 @@ impl Mesh {
         let Some(hello) = link.hello.get() else {
             return;
         };
-        if let (_, Decision::Deny(why)) = self.gate(link).decide(&*link.conn, hello) {
-            self.refuse(link, 0, RefusedReason::Denied, why);
+        let decided = self.gate(link).decide_keyed(&*link.conn, hello);
+        match decided.decision {
+            Decision::Deny(why) => self.refuse(link, 0, RefusedReason::Denied, why),
+            // A member is a caller, or no longer a member.
+            Decision::Allow if link.is_member() && !decided.calls => {
+                let why = "the worker no longer admits it as a caller".to_string();
+                self.refuse(link, 0, RefusedReason::Denied, why);
+            }
+            // It calls from now on only if it is still a caller.
+            Decision::Allow => link.calls.store(decided.calls, Ordering::Relaxed),
         }
     }
 }

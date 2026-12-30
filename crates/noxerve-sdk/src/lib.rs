@@ -67,6 +67,8 @@
 //! * [`State`]: declared replicated state, read and written as [`Value`]s,
 //!   opened with `self.state(name)`, which only a function that changes
 //!   may write;
+//! * [`View`]: the view's primitives, `state`, `invoke` and `manage`, which
+//!   are a trait's so that every name on `self` is the service's own;
 //! * [`Payload::encode`] and [`Payload::decode`]: NoxDataType values in and
 //!   out of the WIT `payload` record; and `?` turns an [`Error`] into the
 //!   `String` error a service's own functions often return;
@@ -114,6 +116,7 @@ mod payload;
 mod state;
 pub mod storage;
 pub mod value;
+mod view;
 
 pub use algebra::{CommutativeMonoid, Lattice, Monoid};
 pub use bindings::noxerve::platform0_1_0::peer::CallerInfo as Caller;
@@ -127,7 +130,8 @@ pub use bindings::noxerve::platform0_1_0::peer::CallerInfo as Caller;
 /// * A failure that is not unknown is every case but the two below
 ///   ([`Error::is_unknown`] is false). NoXerve refuses a call before it
 ///   runs with `NotFound`, `Denied` (authority), `Invalid`, `Refused` (a
-///   limit), `Cycle` or `ReadOnly`, and such a refusal took no effect.
+///   limit, of this worker or of the worker the call went to), `Cycle` or
+///   `ReadOnly`, and such a refusal took no effect.
 ///   `Remote` is the function's own failure, made with [`bail!`]. But a
 ///   function passes a failure up with `?` in the kind it came with, so
 ///   every one of these kinds may also come from a function that changes
@@ -159,6 +163,7 @@ pub use noxerve_datatype::{CallableIndex, Value};
 pub use noxerve_sdk_macros::{laws, service};
 pub use platform::types::{Callable, Payload, WorkerId};
 pub use state::State;
+pub use view::View;
 
 /// The files a service sees: the fixed folders of [`layout::guest`].
 pub mod layout {
@@ -233,7 +238,9 @@ impl From<platform::types::Error> for Error {
 }
 
 /// An [`Error`] as level 1's error, for code that still gives one. The
-/// cases level 1 lacks become the nearest it has.
+/// cases level 1 lacks become the nearest it has. A refusal and a cycle
+/// are `unavailable`, with a text that says which, as the host gives a
+/// refusal to level 1 too.
 impl From<Error> for platform::types::Error {
     fn from(e: Error) -> platform::types::Error {
         use platform::types::Error as One;
@@ -547,7 +554,7 @@ macro_rules! join {
 pub mod prelude {
     pub use crate::algebra::{Max, Min, SetUnion, Sum};
     pub use crate::calls::{FloatSum, Spread};
-    pub use crate::{Callable, Error, Result, bail, debug, error, info, join, seeded, trace};
+    pub use crate::{Callable, Error, Result, View, bail, debug, error, info, join, seeded, trace};
 }
 
 /// Used by the code that [`service`] and [`laws`] generate. Not a stable

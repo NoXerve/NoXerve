@@ -13,8 +13,10 @@
 //! placed anywhere after its invocation or left out.
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use tokio::sync::Notify;
 
 /// What an operation did, as the client saw it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -54,6 +56,8 @@ pub struct Event {
 pub struct History {
     clock: AtomicU64,
     events: Mutex<Vec<Event>>,
+    /// Wakes whoever waits on an operation recorded.
+    pub news: Arc<Notify>,
 }
 
 impl History {
@@ -78,6 +82,7 @@ impl History {
             call,
             ret,
         });
+        self.news.notify_waiters();
     }
 
     /// The events recorded so far.

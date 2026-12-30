@@ -18,6 +18,8 @@ use serde_json::{Value as Json, json};
 mod crafted;
 #[path = "vectors/floors.rs"]
 mod floors;
+#[path = "vectors/narrowed.rs"]
+mod narrowed;
 #[path = "vectors/revoked.rs"]
 mod revoked;
 
@@ -410,6 +412,12 @@ fn lifts_match() {
             case["name"]
         );
     }
+}
+
+#[test]
+fn narrowed_match() {
+    let file = load();
+    assert_eq!(file["narrowed"], narrowed::cases(&file["credentials"]));
 }
 
 #[test]
@@ -949,13 +957,14 @@ fn generate_vectors() {
         .collect();
 
     let file = json!({
-        "about": "Caller credentials (docs/protocol.md, section 14). Issuer secrets are RFC 8032 test keys. Each credential is made by `issue` or `attenuate` with the given next key (an Ed25519 secret), or crafted with the token library; `bytes` is the Biscuit token, `chain` the revocation ids of its blocks (the last is the credential's id), `blocks` each block's Datalog as the reference library prints it, and `scope`, for a credential that a trust set of both issuers at epoch 0 accepts, the `subject`, `subject_epoch` and `epoch` the checker reads from its issued block's encoding, which a revocation of any id of its chain covers. No check reads a clock: `issued` is a date for people (seconds since the Unix epoch), and a credential is valid while the trust set's `epoch` is at most its own, and while its `subject_epoch` (0 without one) is at least its subject's floor. Each check gives a trust set (its revocation epoch, public keys, revoked credential ids each with the scope it revokes in, its `subject`, `subject_epoch` and `epoch`, and the floor of each subject that has one), a policy, a request, and the expected result: `allow` with the subject, groups and credential id, or the refusal's name, with the id it names for `revoked`. A check without `credential` presents `zeros` zero bytes. Each lift gives a trust set held and one offered, each with its epoch, floors, revoked ids with their scopes and revoked issuer keys, and the revocation the one offered lifts while nothing else in it refuses what that refused, or null. A revoked id may leave once the set refuses, by its epoch or a floor, every credential its scope covers, its scope may change only to one of the same subject with a subject epoch and an epoch at least its own unless the set refuses all the scope held covered, and a revoked issuer key never leaves.",
+        "about": "Caller credentials (docs/protocol.md, section 14). Issuer secrets are RFC 8032 test keys. Each credential is made by `issue` or `attenuate` with the given next key (an Ed25519 secret), or crafted with the token library; `bytes` is the Biscuit token, `chain` the revocation ids of its blocks (the last is the credential's id), `blocks` each block's Datalog as the reference library prints it, and `scope`, for a credential that a trust set of both issuers at epoch 0 accepts, the `subject`, `subject_epoch` and `epoch` the checker reads from its issued block's encoding, which a revocation of any id of its chain covers. No check reads a clock: `issued` is a date for people (seconds since the Unix epoch), and a credential is valid while the trust set's `epoch` is at most its own, and while its `subject_epoch` (0 without one) is at least its subject's floor. Each check gives a trust set (its revocation epoch, public keys, revoked credential ids each with the scope it revokes in, its `subject`, `subject_epoch` and `epoch`, and the floor of each subject that has one), a policy, a request, and the expected result: `allow` with the subject, groups and credential id, or the refusal's name, with the id it names for `revoked`. A check without `credential` presents `zeros` zero bytes. Each lift gives a trust set held and one offered, each with its epoch, floors, revoked ids with their scopes and revoked issuer keys, and the revocation the one offered lifts while nothing else in it refuses what that refused, or null. A revoked id may leave once the set refuses, by its epoch or a floor, every credential its scope covers, its scope may change only to one of the same subject with a subject epoch and an epoch at least its own unless the set refuses all the scope held covered, and a revoked issuer key never leaves. Each narrowed case gives a credential, restrictions, and whether the credential is narrowed to them, which it is if a block after its issued one holds exactly the checks that attenuation writes for them, as decoded from the encoding, with no fact, no rule, no string added twice, no trust scope, no public key and no external signature.",
         "issuers": issuers,
         "credentials": credentials,
         "checks": checks,
         "targets": targets,
         "invalid_targets": invalid_targets,
         "lifts": revoked::lifts(),
+        "narrowed": narrowed::cases(&file_credentials),
     });
     let text = serde_json::to_string_pretty(&file).unwrap() + "\n";
     std::fs::write(vectors_path(), text).unwrap();

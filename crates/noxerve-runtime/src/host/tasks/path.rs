@@ -80,20 +80,14 @@ mod tests {
         ));
         let deep: Vec<String> = (0..DEPTH as u64).map(invocation).collect();
         let refused = chain(&deep, "p.last").unwrap_err();
-        assert!(matches!(
-            refused.local,
-            Some(crate::wire::Local::Refused(_))
-        ));
+        assert_eq!(refused.kind, crate::wire::FailureKind::Refused);
     }
 
     #[test]
     fn a_chain_in_place_deeper_than_its_bound_is_refused() {
         let deep: Vec<String> = (0..DEPTH).map(|i| format!("p.f{i}")).collect();
         let refused = chain(&deep, "p.last").unwrap_err();
-        assert!(matches!(
-            refused.local,
-            Some(crate::wire::Local::Refused(_))
-        ));
+        assert_eq!(refused.kind, crate::wire::FailureKind::Refused);
         assert!(chain(&deep[1..], "p.last").is_ok());
     }
 }

@@ -112,7 +112,7 @@ async fn describes_and_calls_another_service() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let host = Arc::new(Host::new(None).unwrap());
+    let host = Arc::new(crate::host::tests::test_host());
     let hello = hellos(&host, &dir.path().join("hello")).await;
     let ids: Vec<_> = hello.iter().map(Worker::id).collect();
     let directory = Services::new(vec![entry(HELLO, &hello, &[GREET])]);
@@ -200,7 +200,7 @@ async fn sessions_stay_on_their_worker() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let host = Arc::new(Host::new(None).unwrap());
+    let host = Arc::new(crate::host::tests::test_host());
     let hello = hellos(&host, &dir.path().join("hello")).await;
     let directory = Services::new(vec![entry(HELLO, &hello, &[GREET])]);
     let mut console = console(&dir.path().join("console"), Kernel::new(directory)).await;
@@ -368,6 +368,53 @@ async fn the_callee_law_decides_resends() {
         .unwrap();
     assert_eq!(unpack(s, &mut r).0, text("done"));
     assert_eq!(runs.idempotent.load(Ordering::SeqCst), 2);
+}
+
+/// A worker alone in its group, of service `org.example.fading`, whose
+/// idempotent `fading.put` fails as if its worker were unreachable the
+/// first time any such worker runs it, and as if it had no such function
+/// after.
+async fn fading_worker(runs: &Arc<AtomicUsize>) -> Worker {
+    let runs = runs.clone();
+    let functions = Functions::new().add_with("fading.put", Law::Idempotent, move |_| {
+        let first = runs.fetch_add(1, Ordering::SeqCst) == 0;
+        async move {
+            let (kind, why) = if first {
+                (FailureKind::Unavailable, "the first run fails")
+            } else {
+                (FailureKind::NotFound, "no such function here")
+            };
+            Err::<Reply, _>(Failure::new(kind, why))
+        }
+    });
+    Worker::builder("org.example.fading")
+        .admit(|_| Decision::Allow)
+        .functions(functions)
+        .start()
+        .await
+        .unwrap()
+}
+
+/// A call to another service whose first send went out and gave no
+/// answer, and whose next send a worker answers with a failure that says
+/// it ran nothing there, fails as not known, since the first may have run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failure_that_ran_nothing_after_an_unknown_send_is_unknown() {
+    if crate::testdata::skip() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let runs = Arc::new(AtomicUsize::new(0));
+    let workers = [fading_worker(&runs).await, fading_worker(&runs).await];
+    let directory = Services::new(vec![entry("org.example.fading", &workers, &[])]);
+    let mut console = console(&dir.path().join("console"), Kernel::new(directory)).await;
+    let s = console.store.data_mut();
+    let args = payload(s, vec![]);
+    let r = dynamic::Host::call(s, "org.example.fading".into(), "fading.put".into(), args)
+        .await
+        .unwrap();
+    assert!(matches!(r, Err(WitError::Unavailable(_))), "{r:?}");
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]

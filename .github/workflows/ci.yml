@@ -23,12 +23,16 @@
 # Pushes, pull requests and the nightly run always run everything.
 name: CI
 
+# A change to prose or images alone runs nothing, except to the graphs of the
+# examples, which the check job draws again and compares (.github/graphs.sh).
+# A later pattern overrides an earlier one, so imgs/graphs comes last, and
+# .github is named so that it never hangs on whether `**` takes dot folders.
 on:
   push:
     branches: [master]
-    paths-ignore: ["**.md", "docs/**", "imgs/**", "LICENSE", ".gitignore"]
+    paths: ["**", ".github/**", "!**.md", "!docs/**", "!imgs/**", "!LICENSE", "!.gitignore", "imgs/graphs/**"]
   pull_request:
-    paths-ignore: ["**.md", "docs/**", "imgs/**", "LICENSE", ".gitignore"]
+    paths: ["**", ".github/**", "!**.md", "!docs/**", "!imgs/**", "!LICENSE", "!.gitignore", "imgs/graphs/**"]
   # Nightly: the scale checks at 5,000 members and 10,000 nodes, and the
   # benchmarks against their baseline.
   schedule:
@@ -184,6 +188,24 @@ jobs:
           fi
           case "$base" in ""|*[!0]*) ;; *) echo "no commit before this one"; exit 0 ;; esac
           sh .github/deep-paths.sh "$base"
+      # A published WIT version never changes. Each file listed in
+      # .github/wit-published.txt keeps the text it was published with, and
+      # the list only grows (docs/packages.md, "API levels"). A change is
+      # compared with where it leaves master; a push to master with the
+      # commit before it.
+      - name: Published WIT versions never change
+        env:
+          BEFORE: ${{ github.event.before }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            base=$BEFORE
+          else
+            git fetch -q origin master
+            base=$(git merge-base "${BASE:-origin/master}" HEAD)
+          fi
+          case "$base" in ""|*[!0]*) ;; *) base=HEAD ;; esac
+          sh .github/wit-frozen.sh "$base"
 
   check:
     name: Clippy, tests and end-to-end tests (${{ matrix.os }})
@@ -238,6 +260,22 @@ jobs:
             cargo test --locked -p noxerve-pkg --test vectors -- --ignored --exact generate_vectors
             git diff --exit-code spec/vectors/pkg.json || { echo "::error::generating spec/vectors/pkg.json gave other bytes than the committed file (run $run)"; exit 1; }
           done
+      # The graphs of the examples, drawn again with `cargo noxerve graph`
+      # from the components built above, must be exactly the files in
+      # imgs/graphs, byte for byte (.github/graphs.sh). When they are not,
+      # the graphs it drew are uploaded, ready to commit. The packer reads
+      # what a graph shows, so a run of either crate draws them.
+      - name: Example graphs, drawn again
+        id: graphs
+        if: ${{ runner.os == 'Linux' && (!needs.pick.outputs.packages || contains(needs.pick.outputs.packages, 'cargo-noxerve') || contains(needs.pick.outputs.packages, 'noxerve-pkg')) }}
+        run: sh .github/graphs.sh
+      - name: The example graphs as drawn
+        if: ${{ failure() && steps.graphs.outcome == 'failure' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: graphs-${{ github.run_number }}
+          path: imgs/graphs
+          retention-days: 14
       # Design principle 16: the modules and the waits of each hot path, read
       # from the stack of the frames it causes, against a limit. The modules
       # of the runtime library are measured; the SDK and the WIT boundary

@@ -14,15 +14,30 @@
 //!   call is a root of the caller's start; the caller's **mark** is its
 //!   oldest open root, and travels on every call. A caller chooses the
 //!   server for each attempt by two choices over the draws of the root's
-//!   request and the attempt's index, and tries up to three attempts.
-//! - **Servers** (`1..=servers`) run `shop.buy` and `pay.charge`. To run
-//!   `shop.buy`, a server calls `pay.charge(order, amount)`, a `once`
-//!   function whose effect key is the order, under the child request that
-//!   the parent's request and the arguments give, choosing its server the
-//!   same way, up to three attempts. To run `pay.charge`, a server goes
-//!   through the order's effect record, as the runtime library does: read
-//!   the slot, collect it, take the [`effect::step`], write it by
-//!   compare-and-set, run the function once claimed, record the outcome.
+//!   request and the pick's index, and tries up to three attempts, never
+//!   twice on one server. Now and then a root call is `note.send`, a
+//!   `once` function with no effect key, which goes to one server and is
+//!   never repeated.
+//! - **Servers** (`1..=servers`) run `shop.buy`, `pay.charge` and
+//!   `note.send`. To run `shop.buy`, a server calls `pay.charge(order,
+//!   amount)`, a `once` function whose effect key is the order, under the
+//!   child request that the parent's request and the arguments give,
+//!   choosing its server the same way, up to three attempts. A server
+//!   first admits a call, and only then reads, claims or runs anything of
+//!   it. A server at its limit refuses a call at admission, and its caller
+//!   sends the call on to a server it has not tried, whatever the law. A
+//!   refusal is no attempt, since nothing ran. Every caller keeps its
+//!   attempts with NoXerve's own [`tries`]. A call ends refused only if
+//!   no attempt of it may have run; after one that may have, it ends
+//!   unavailable. To run `pay.charge`, a server goes through the order's
+//!   effect record, as NoXerve's own code does. It reads the slot,
+//!   collects it, takes the [`effect::step`], writes it by
+//!   compare-and-set, runs the function once claimed, and records the
+//!   outcome. Once a copy has read the record, it is never refused, as
+//!   another copy may run, and a server with no room for it answers
+//!   unavailable. A copy that waits for another run gives up its
+//!   admission, and is admitted again before it claims. Once it claimed,
+//!   it runs.
 //!   The slots are registers kept by every server's [`RegisterReplica`];
 //!   the bus folds the 1024 slots of a function onto two registers, so
 //!   that records share a slot as they do under load.
@@ -49,8 +64,13 @@
 //! - **Replays are outcomes.** Every answer of `pay.charge` is the outcome
 //!   of a run of its order, or says that the run may or may not have taken
 //!   effect.
-//! - **Retries repeat their draws.** Every draw for a request and an
-//!   attempt index is the same wherever and whenever it is made.
+//! - **Retries repeat their draws.** Every draw for a request and a pick's
+//!   index is the same wherever and whenever it is made.
+//! - **A refusal hides nothing.** A server refuses only a call that has
+//!   claimed nothing. A call that ends refused never reached a server that
+//!   claimed or ran it; and a root call that ended refused reaches none
+//!   after.
+//! - **Once is once.** A `note.send` runs at most once for its request.
 //! - **Progress.** Every root call ends.
 //!
 //! The same seed always gives the same event log.
@@ -62,6 +82,7 @@ use noxerve_machine::hex;
 use noxerve_placement::WorkerId;
 use noxerve_placement::balance::{call_pair, two_choices};
 use noxerve_placement::draw::DrawKey;
+use noxerve_placement::tries::{self, Attempts, Said};
 use noxerve_replication::Incarnation;
 use noxerve_replication::effect::{ArgsHash, Claim, KeyHash, Known, RequestId, Root, Slot};
 use noxerve_replication::register::{
@@ -84,9 +105,15 @@ pub enum CallsMutant {
     /// `pay.charge` runs without its effect record, as a call layer that
     /// takes it for idempotent.
     NoRecords,
-    /// Draws count the server's own choices instead of the attempt's index:
+    /// Draws count the server's own choices instead of the pick's index:
     /// a retried call draws other workers.
     DrawByCount,
+    /// A call ends refused after an attempt that may have run, as though
+    /// nothing ran.
+    RefusalHidesUnknown,
+    /// A server claims an order's key before it admits the call, and
+    /// refuses it at its limit only when it comes to run.
+    ClaimsBeforeAdmission,
 }
 
 /// The parameters of a run. Times are microseconds of true time.
@@ -111,6 +138,9 @@ pub struct Params {
     pub loss: u64,
     /// Chance, per mille, at each fault round, that a member crashes.
     pub crash: u64,
+    /// Chance, per mille, while faults last, that a server is at its limit
+    /// when a call reaches it, and refuses it.
+    pub busy: u64,
     /// When the faults end.
     pub fault_until: u64,
     /// When every root call must have ended.
@@ -131,6 +161,7 @@ impl Default for Params {
             breaks: 120,
             loss: 50,
             crash: 60,
+            busy: 100,
             fault_until: 300_000,
             end: 20_000_000,
             mutant: CallsMutant::None,
@@ -149,8 +180,13 @@ pub struct Report {
     pub runs: u64,
     /// Answers of `pay.charge` replayed from a record.
     pub replays: u64,
-    /// Calls refused: the key bound to other arguments, or the root over.
-    pub refused: u64,
+    /// Calls that their record ended, as the key bound to other arguments, or
+    /// the root over.
+    pub settled: u64,
+    /// Calls refused by a server at its limit.
+    pub busy: u64,
+    /// Runs of `note.send`.
+    pub notes: u64,
     /// Runs recorded as having perhaps taken effect.
     pub uncertain: u64,
     /// Attempts after the first, of both functions.
@@ -163,11 +199,12 @@ pub struct Report {
     pub log: Vec<String>,
 }
 
-/// The two functions.
+/// The three functions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Function {
     Buy,
     Charge,
+    Note,
 }
 
 impl Function {
@@ -175,7 +212,14 @@ impl Function {
         match self {
             Function::Buy => "shop.buy",
             Function::Charge => "pay.charge",
+            Function::Note => "note.send",
         }
+    }
+
+    /// Whether a call of it may run again, as all but `note.send`, a
+    /// `once` function with no effect key, may.
+    fn may_repeat(self) -> bool {
+        self != Function::Note
     }
 }
 
@@ -184,7 +228,10 @@ impl Function {
 enum Answer {
     /// The outcome of a run, as recorded.
     Done(Vec<u8>),
-    /// Refused: the key holds other arguments, or the root is over.
+    /// Ended by its record, as the key holds other arguments, or the root is
+    /// over.
+    Settled,
+    /// Refused by a server at its limit, before anything of it happened.
     Refused,
     /// The link broke, or the callee stopped: may or may not have run.
     Unavailable,
@@ -291,8 +338,8 @@ struct Task {
     amount: u64,
     request: RequestId,
     root: Root,
-    /// `shop.buy`: the child call's attempt, and its call number.
-    attempt: u32,
+    /// For `shop.buy`, the child call's tries, and its call number.
+    tries: Tries,
     child: Option<u64>,
     /// `pay.charge`: the key, the arguments, the claim and the phase.
     key: KeyHash,
@@ -304,6 +351,10 @@ struct Task {
     phases: u64,
     orphan: bool,
     outcome: Vec<u8>,
+    /// The server admitted it and holds what it needs to run.
+    admitted: bool,
+    /// It claimed its key, or ran.
+    claimed: bool,
 }
 
 struct Server {
@@ -324,11 +375,72 @@ struct Server {
 }
 
 struct Pending {
+    function: Function,
     root: Root,
     order: u64,
     amount: u64,
-    attempt: u32,
+    tries: Tries,
     to: WorkerId,
+}
+
+/// The attempts of one call, kept as NoXerve keeps them.
+#[derive(Clone, Debug, Default)]
+struct Tries {
+    /// The servers tried, which are never tried again, and the attempts
+    /// that count.
+    attempts: Attempts,
+    /// What the attempts say of the call's outcome.
+    tried: tries::Tried<Answer>,
+}
+
+impl Tries {
+    /// What `answer` says of the call's outcome.
+    fn said(answer: &Answer) -> Said {
+        match answer {
+            Answer::Done(_) | Answer::Settled => Said::Answer,
+            Answer::Refused => Said::Refused,
+            Answer::Unavailable => Said::Unknown,
+        }
+    }
+
+    /// The index of the next pick, which names its draws, the count of
+    /// every server chosen so far, refused or not.
+    fn pick(&self) -> u32 {
+        u32::try_from(self.attempts.tried().len()).expect("few picks")
+    }
+
+    /// An attempt goes to server `to`.
+    fn send(&mut self, to: WorkerId) {
+        self.attempts.send(to);
+        self.tried.sent(to, Answer::Unavailable);
+    }
+
+    /// The attempt at `to` gave `answer`. Says whether the call goes on
+    /// to another server, of the `servers` there are, for a function that
+    /// may run again if `may_repeat`, as NoXerve's calls go on.
+    fn goes_on(&mut self, to: WorkerId, answer: &Answer, servers: usize, may_repeat: bool) -> bool {
+        let said = Self::said(answer);
+        self.attempts.ended(said);
+        self.tried.ended(to, said, Some(answer));
+        self.attempts.tried().len() < servers && self.attempts.goes_on(said, may_repeat, ATTEMPTS)
+    }
+
+    /// The call's answer when its last attempt gave `last`, a refusal only
+    /// if no attempt may have run.
+    fn answer(&self, last: Answer, mutant: CallsMutant) -> Answer {
+        if mutant == CallsMutant::RefusalHidesUnknown {
+            return last;
+        }
+        let said = Self::said(&last);
+        let last = if said == Said::Answer {
+            Ok(last)
+        } else {
+            Err(last)
+        };
+        match self.tried.answer(last, said) {
+            Ok(a) | Err(a) => a,
+        }
+    }
 }
 
 struct Caller {
@@ -363,13 +475,21 @@ pub struct Bus {
     runs: BTreeMap<u64, Run>,
     outcomes: BTreeMap<u64, BTreeSet<Vec<u8>>>,
     drawn: BTreeMap<(RequestId, u32), (u64, u64)>,
+    /// The requests a server claimed or ran a call of, with the start that
+    /// sent the call. Copies from other parents' attempts are other calls.
+    reached: BTreeSet<(RequestId, WorkerId, Incarnation)>,
+    /// The requests of root calls that ended refused.
+    ended_refused: BTreeSet<RequestId>,
+    /// The runs of each `note.send` request.
+    notes: BTreeMap<RequestId, u32>,
     report: Report,
     error: Option<String>,
 }
 
 const PACE: u64 = 1_000;
-const ATTEMPTS: u32 = 3;
+const ATTEMPTS: usize = 3;
 const UNCERTAIN: &[u8] = b"may or may not have taken effect";
+const NOTED: &[u8] = b"noted";
 
 fn server_id(i: usize) -> WorkerId {
     i as WorkerId + 1
@@ -431,6 +551,9 @@ impl Bus {
             runs: BTreeMap::new(),
             outcomes: BTreeMap::new(),
             drawn: BTreeMap::new(),
+            reached: BTreeSet::new(),
+            ended_refused: BTreeSet::new(),
+            notes: BTreeMap::new(),
             report: Report::default(),
             error: None,
         };
@@ -535,16 +658,17 @@ impl Bus {
         }
     }
 
-    /// Chooses the server for `attempt` of `request`, by two choices over
-    /// the draws of the request and the attempt, and checks that the draws
-    /// are those of every earlier choice for the same attempt.
+    /// Chooses the server for pick `attempt` of `request`, by two choices
+    /// over the draws of the request and the pick, among those not
+    /// `tried`, and checks that the draws are those of every earlier choice
+    /// for the same pick.
     fn choose(
         &mut self,
         local: Option<WorkerId>,
         loads: &BTreeMap<WorkerId, u64>,
         request: &RequestId,
-        attempt: u32,
-        count: u64,
+        (attempt, count): (u32, u64),
+        tried: &[WorkerId],
     ) -> WorkerId {
         let n = if self.p.mutant == CallsMutant::DrawByCount {
             u32::try_from(count).unwrap_or(u32::MAX)
@@ -564,7 +688,11 @@ impl Bus {
                 self.drawn.insert((*request, attempt), pair);
             }
         }
-        let members: Vec<WorkerId> = (0..self.p.servers).map(server_id).collect();
+        let members: Vec<WorkerId> = (0..self.p.servers)
+            .map(server_id)
+            .filter(|w| !tried.contains(w))
+            .collect();
+        let local = local.filter(|w| !tried.contains(w));
         two_choices(
             &members,
             local,
@@ -583,6 +711,41 @@ impl Bus {
                 s.known.over.insert((from, i));
             }
             *last = inc;
+        }
+    }
+
+    /// Checks a call of `request` that the start `from` sent and that ends
+    /// with `answer`. A refusal says that no server claimed or ran it.
+    fn ends(
+        &mut self,
+        request: RequestId,
+        from: (WorkerId, Incarnation),
+        answer: &Answer,
+        root: bool,
+    ) {
+        if *answer != Answer::Refused {
+            return;
+        }
+        if self.reached.contains(&(request, from.0, from.1)) {
+            self.fail(format!(
+                "request {} ended refused, after a server claimed or ran it",
+                hex(&request)
+            ));
+        }
+        if root {
+            self.ended_refused.insert(request);
+        }
+    }
+
+    /// A server claims or runs a call of `request` that the start `from`
+    /// sent, a root call's if `root`.
+    fn reaches(&mut self, request: RequestId, from: (WorkerId, Incarnation), root: bool) {
+        self.reached.insert((request, from.0, from.1));
+        if root && self.ended_refused.contains(&request) {
+            self.fail(format!(
+                "request {} reached a server after it ended refused",
+                hex(&request)
+            ));
         }
     }
 
@@ -668,6 +831,7 @@ fn decode(found: &Option<Vec<u8>>) -> Slot {
 fn describe(a: &Answer) -> String {
     match a {
         Answer::Done(o) => String::from_utf8_lossy(o).into_owned(),
+        Answer::Settled => "settled".into(),
         Answer::Refused => "refused".into(),
         Answer::Unavailable => "unavailable".into(),
     }

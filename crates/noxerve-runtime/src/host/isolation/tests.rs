@@ -23,7 +23,7 @@ fn a_host_runs_workers_of_one_service_only() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let host = Arc::new(Host::new(None).unwrap());
+    let host = Arc::new(crate::host::tests::test_host());
     let wasm = |id: &str, n: &str| {
         Wasm::new(
             host.clone(),
@@ -220,7 +220,7 @@ fn component_model_async_is_level_two() {
 /// WebAssembly at all are refused by wasmtime, not as a feature.
 #[test]
 fn a_component_within_its_level_compiles() {
-    let host = Host::new(None).unwrap();
+    let host = crate::host::tests::test_host();
     let allowed = "(memory 1) (memory 1)
         (global i32 (i32.add (i32.const 1) (i32.const 2)))
         (table 1 funcref)
@@ -242,7 +242,7 @@ fn a_component_within_its_level_compiles() {
 /// by chip without the engine's setting.
 #[test]
 fn a_float_operation_gives_the_canonical_nan() {
-    let host = Host::new(None).unwrap();
+    let host = crate::host::tests::test_host();
     let wasm = wat::parse_str(
         r#"(component
             (core module $m
@@ -340,7 +340,7 @@ memory-mb = 1
 
 /// Hosts the component of the text `wat` as a worker with 1 MiB of memory.
 async fn spawn_in_one_mib(wat: &str) -> Result<crate::host::Hosted, HostError> {
-    let host = Host::new(None).unwrap();
+    let host = crate::host::tests::test_host();
     let root = tempfile::tempdir().unwrap();
     let manifest = noxerve_pkg::Manifest::parse(ONE_MIB).unwrap();
     let wasm = wat::parse_str(wat).unwrap();
@@ -412,7 +412,7 @@ async fn a_worker_has_few_instances_and_memories() {
 /// within the budget succeeds. The worker has 1 MiB, 16 pages.
 #[test]
 fn growth_past_the_budget_fails_without_a_trap() {
-    let host = Host::new(None).unwrap();
+    let host = crate::host::tests::test_host();
     let wasm = wat::parse_str(
         r#"(component
             (core module $m
@@ -518,7 +518,7 @@ const TAKES_A_CALLABLE: &str = r#"(component
 async fn bad_calls_with_an_owned_callable_leave_no_handle_behind() {
     use crate::callables::{CallableRef, Handle};
     use noxerve_datatype::{CallableIndex, Value};
-    let host = Host::new(None).unwrap();
+    let host = crate::host::tests::test_host();
     let root = tempfile::tempdir().unwrap();
     let mut manifest = noxerve_pkg::Manifest::parse(ONE_MIB).unwrap();
     manifest.interfaces.exports = vec!["test:take/take@0.1.0".into()];
@@ -658,8 +658,8 @@ async fn one_caller_cannot_fill_a_workers_resource_table() {
         "one caller alone holds half of the callers' part"
     );
     let e = stage_waiting(state, &ada, callables(4)).unwrap_err();
-    assert_eq!(e.failure().kind, crate::wire::FailureKind::Unavailable);
-    assert!(e.failure().message.starts_with("refused: busy"), "{e}");
+    assert_eq!(e.failure().kind, crate::wire::FailureKind::Refused);
+    assert!(e.failure().message.starts_with("busy"), "{e}");
     waiting.push(stage_waiting(state, &bob, callables(4)).unwrap());
     // The guest's own half is whole.
     for local_id in 0..part as u64 {
@@ -687,7 +687,7 @@ async fn one_caller_cannot_fill_a_workers_resource_table() {
 async fn calls_and_invocations_take_their_callers_room() {
     use crate::callables::{CallableRef, Handle};
     use noxerve_datatype::{CallableIndex, Value};
-    let host = Host::new(None).unwrap();
+    let host = crate::host::tests::test_host();
     let root = tempfile::tempdir().unwrap();
     let mut manifest = noxerve_pkg::Manifest::parse(ONE_MIB).unwrap();
     manifest.interfaces.exports = vec!["test:take/take@0.1.0".into()];
@@ -752,6 +752,65 @@ fn a_worker_holds_few_resources() {
         assert!(
             matches!(refused, Err(ResourceTableError::Full)),
             "{memory_mb} MiB: {refused:?}"
+        );
+    }
+}
+
+/// A growth that the system refuses after the budget allowed it gives
+/// back what it took, for each type wasmtime 51 gives such a refusal, and a
+/// failure of wasmtime's own, a bare message, gives nothing back, also when
+/// it follows a growth that succeeded.
+#[test]
+fn a_growth_the_system_refuses_is_given_back() {
+    use wasmtime::ResourceLimiter;
+    const MIB: usize = 1 << 20;
+    // `VirtualAlloc` on Windows (sys/windows/mmap.rs), `mmap` and
+    // `mprotect` on Unix with wasmtime's context (sys/unix/mmap.rs), and a
+    // table's elements (vm/table.rs). 1455 is Windows's commitment limit.
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut refusals: Vec<(&str, wasmtime::Error)> = vec![
+        ("io", std::io::Error::from_raw_os_error(1455).into()),
+        ("oom", wasmtime::OutOfMemory::new(MIB).into()),
+    ];
+    #[cfg(unix)]
+    refusals.push((
+        "errno",
+        wasmtime::Error::from(rustix::io::Errno::NOMEM)
+            .context("mmap failed to allocate 0x100000 bytes"),
+    ));
+    for (kind, refusal) in refusals {
+        let mut memory = Budget::new(2 * MIB);
+        assert!(memory.memory_growing(0, 2 * MIB, None).unwrap());
+        memory.memory_grow_failed(refusal).unwrap();
+        assert!(
+            memory.memory_growing(0, 2 * MIB, None).unwrap(),
+            "{kind} was not given back"
+        );
+    }
+    let mut table = Budget::new(2 * MIB);
+    let elements = 2 * MIB / TABLE_ELEMENT;
+    assert!(table.table_growing(0, elements, None).unwrap());
+    table
+        .table_grow_failed(wasmtime::OutOfMemory::new(2 * MIB).into())
+        .unwrap();
+    assert!(table.table_growing(0, elements, None).unwrap());
+    // wasmtime's own failures, before or after a growth is allowed.
+    for message in [
+        "memory growth exceeds memory type's limits",
+        "Memory maximum size exceeded",
+        "overflow calculating new table size",
+        "Table maximum size exceeded",
+    ] {
+        let mut budget = Budget::new(2 * MIB);
+        // A growth allowed, which succeeded, and then a failure.
+        assert!(budget.memory_growing(0, MIB, None).unwrap());
+        budget
+            .memory_grow_failed(wasmtime::format_err!("{message}"))
+            .unwrap();
+        assert!(budget.memory_growing(MIB, 2 * MIB, None).unwrap());
+        assert!(
+            !budget.memory_growing(2 * MIB, 2 * MIB + 1, None).unwrap(),
+            "{message} gave back a growth that succeeded"
         );
     }
 }

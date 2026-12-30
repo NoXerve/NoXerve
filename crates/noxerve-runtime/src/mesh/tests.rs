@@ -235,8 +235,16 @@ pub(super) fn alone_checking(
     key: Arc<PeerKey>,
     credentials: Credentials,
 ) -> (Arc<Mesh>, mpsc::UnboundedReceiver<Job>) {
+    alone_checking_by(key, credentials, Arc::new(crate::admit_by_credential))
+}
+
+/// The same, with the admission decision `admit`.
+pub(super) fn alone_checking_by(
+    key: Arc<PeerKey>,
+    credentials: Credentials,
+    admit: Admit,
+) -> (Arc<Mesh>, mpsc::UnboundedReceiver<Job>) {
     let driver = crate::driver::Driver::os(key.clone());
-    let admit: Admit = Arc::new(crate::admit_by_credential);
     let checking = (driver, admit, Some(credentials));
     alone_full(key, BTreeMap::new(), Arc::default(), checking)
 }
@@ -532,8 +540,8 @@ async fn a_call_whose_root_does_not_fit_its_sender_is_refused() {
         let sent = fed.sent.lock().unwrap();
         sent.iter().any(|f| {
             matches!(f, Frame::Reply(r) if r.id == id
-                    && matches!(&r.result, Err(f) if f.kind == FailureKind::Unavailable
-                        && f.message.starts_with("not run")))
+                    && matches!(&r.result, Err(f) if f.kind == FailureKind::Invalid
+                        && f.message.contains("root and mark")))
         })
     };
     let (member, tx) = link_from(&mesh, peer, 7 << 32);
@@ -787,7 +795,7 @@ async fn two_workers_route_calls_lend_callables_and_replicate_state() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let host = Arc::new(Host::new(None).unwrap());
+    let host = Arc::new(crate::host::tests::test_host());
     let (a, worker_a, at_a) = worker(&host, &dir.path().join("a"), None).await;
     let (b, worker_b, at_b) = worker(&host, &dir.path().join("b"), Some(&at_a)).await;
     until("both see both", || {

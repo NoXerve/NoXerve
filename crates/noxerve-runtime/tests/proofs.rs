@@ -3,7 +3,10 @@
 //! peer, also while it joins, the secret never crosses a link, and a proof
 //! of it is good on its own connection, and for its own side, only. A
 //! hello carries an admission credential or none, and only a worker that
-//! was admitted can say that a later start passed this one.
+//! was admitted can say that a later start passed this one. A secret lets
+//! a peer in only for what it grants, so a hello of the worker's service
+//! needs one that grants `admit`, and every other hello one that grants
+//! `connect`.
 
 // The tests act as programs do: they wait on the clock.
 #![allow(clippy::disallowed_methods)]
@@ -17,12 +20,14 @@ use noxerve_runtime::client::{Client, ClientError, Connect};
 use noxerve_runtime::net::{Connection, Link, LinkError, Listener, QuicLink};
 use noxerve_runtime::wire::{self, Frame, Hello, Refused};
 use noxerve_runtime::{
-    Founding, Functions, PROOF_LABEL, PeerId, PeerKey, RefusedReason, Reply, SharedSecret, Side,
-    Value, Worker, WorkerBuilder,
+    Decision, Founding, Functions, Grants, JoinError, PROOF_LABEL, PeerId, PeerKey, Presented,
+    RefusedReason, Reply, SharedSecret, Side, Value, Worker, WorkerBuilder, WorkerError,
 };
 
 const SERVICE: &str = "org.example.proofs";
 const SECRET: &[u8] = b"the secret this group shares";
+/// The secret the group gives its clients, which grants `connect` alone.
+const CLIENTS: &[u8] = b"the secret this group gives its clients";
 /// A detail of the worker, which a peer it has not admitted must not see.
 const NAME: &str = "a name only the group sees";
 
@@ -34,7 +39,12 @@ async fn within<T>(future: impl Future<Output = T>) -> T {
 
 fn builder() -> WorkerBuilder {
     Worker::builder(SERVICE)
-        .admit_shared_secret(SharedSecret::new(SECRET).unwrap())
+        .shared_secret(
+            SharedSecret::new(SECRET).unwrap(),
+            Grants::ADMIT_AND_CONNECT,
+        )
+        .shared_secret(SharedSecret::new(CLIENTS).unwrap(), Grants::CONNECT)
+        .admit_shared_secret()
         .detail("name", NAME)
         .functions(Functions::new().add("p.ping", |_| async { Ok(Reply::new(Value::Null)) }))
 }
@@ -151,11 +161,9 @@ async fn honest_client(
         conn: dial(worker, key).await,
         sent: sent.clone(),
     };
-    let options = Connect {
-        key: Some(key.clone()),
-        secret: Some(SharedSecret::new(SECRET).unwrap()),
-        ..Connect::default()
-    };
+    let options = Connect::new()
+        .with_key(key.clone())
+        .with_secret(SharedSecret::new(SECRET).unwrap());
     let client = within(Client::with(Box::new(conn), &options)).await;
     let first = sent.lock().unwrap()[0].clone();
     (client, first)
@@ -218,10 +226,7 @@ async fn a_credential_that_is_no_admission_credential_is_refused() {
     raw.credential = b"a raw secret where a credential goes".to_vec();
     refused_alone(&*conn, &Frame::Hello(raw)).await;
 
-    let options = Connect {
-        credential: b"a raw secret where a credential goes".to_vec(),
-        ..Connect::default()
-    };
+    let options = Connect::new().with_credential(b"a raw secret where a credential goes".to_vec());
     let refused = Client::connect(&w.addrs()[0], &options).await.err();
     assert!(
         matches!(refused, Some(ClientError::Invalid(_))),
@@ -350,11 +355,9 @@ async fn a_proof_sent_back_as_the_other_side_is_refused() {
     let conn = within(conn.connect(&at.parse().unwrap(), None))
         .await
         .unwrap();
-    let options = Connect {
-        key: Some(key.clone()),
-        secret: Some(SharedSecret::new(SECRET).unwrap()),
-        ..Connect::default()
-    };
+    let options = Connect::new()
+        .with_key(key.clone())
+        .with_secret(SharedSecret::new(SECRET).unwrap());
     let taken = within(Client::with(conn, &options)).await;
     assert!(
         matches!(taken, Err(ClientError::Protocol(_))),
@@ -368,10 +371,8 @@ async fn a_proof_sent_back_as_the_other_side_is_refused() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wrong_secret_is_refused() {
     let w = worker().await;
-    let options = Connect {
-        secret: Some(SharedSecret::new(b"a wrong guess of the secret".to_vec()).unwrap()),
-        ..Connect::default()
-    };
+    let wrong = SharedSecret::new(b"a wrong guess of the secret".to_vec()).unwrap();
+    let options = Connect::new().with_secret(wrong);
     let refused = within(Client::connect(&w.addrs()[0], &options))
         .await
         .err()
@@ -385,6 +386,199 @@ async fn a_wrong_secret_is_refused() {
             }
         ),
         "{refused}"
+    );
+    w.shutdown().await;
+}
+
+/// A secret lets a hello in only for what it grants. A client that holds
+/// the secret that grants `connect` alone connects, and the worker proves
+/// that secret back; a hello of the worker's own service, as a member's,
+/// that proves it is refused and learns nothing. And a client that proves
+/// a secret that grants `admit` alone is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_secret_lets_a_hello_in_only_for_what_it_grants() {
+    let w = worker().await;
+    let options = Connect::new().with_secret(SharedSecret::new(CLIENTS).unwrap());
+    let mut client = Client::connect(&w.addrs()[0], &options).await.unwrap();
+    client.call("p.ping", vec![]).await.unwrap();
+
+    let key = PeerKey::generate().unwrap();
+    let conn = dial(&w, &key).await;
+    let exported = conn.export(PROOF_LABEL).unwrap();
+    let proof = SharedSecret::new(CLIENTS).unwrap();
+    let proof = proof.proof(&exported, Side::Opened, &key.peer_id());
+    let member = Hello {
+        service: Some(SERVICE.into()),
+        digest: Some(String::new()),
+        listen: Some("quic://127.0.0.1:9".into()),
+        incarnation: Some(1),
+        proof: proof.to_vec(),
+        ..Hello::client()
+    };
+    refused_alone(&*conn, &Frame::Hello(member)).await;
+    w.shutdown().await;
+
+    let members = Worker::builder(SERVICE)
+        .shared_secret(SharedSecret::new(SECRET).unwrap(), Grants::ADMIT)
+        .admit_shared_secret()
+        .listen("quic://127.0.0.1:0")
+        .start()
+        .await
+        .unwrap();
+    let options = Connect::new().with_secret(SharedSecret::new(SECRET).unwrap());
+    let refused = Client::connect(&members.addrs()[0], &options).await.err();
+    assert!(
+        matches!(
+            refused,
+            Some(ClientError::Refused {
+                reason: RefusedReason::Denied,
+                ..
+            })
+        ),
+        "a client with a secret that grants admit alone: {refused:?}"
+    );
+    members.shutdown().await;
+}
+
+/// A worker that holds the group's secret, which grants `admit`, joins.
+/// One that holds only the clients' secret proves nothing toward its own
+/// service and is refused. A worker given two secrets that grant `admit`
+/// does not start, since it proves one, nor one given a connect secret
+/// toward its own service, toward which it proves the group's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_with_the_groups_secret_joins() {
+    let w = worker().await;
+    let joined = builder()
+        .listen("quic://127.0.0.1:0")
+        .join(w.addrs()[0].clone());
+    let joined = joined.start().await.unwrap();
+    assert!(joined.admitted().is_some(), "it started a group of its own");
+
+    let clients = SharedSecret::new(CLIENTS).unwrap();
+    let outside = Worker::builder(SERVICE)
+        .shared_secret(clients.clone(), Grants::CONNECT)
+        .admit_shared_secret()
+        .listen("quic://127.0.0.1:0")
+        .join(w.addrs()[0].clone());
+    let outside = outside.start().await.err();
+    assert!(
+        matches!(
+            outside,
+            Some(WorkerError::Join(JoinError::Refused {
+                reason: RefusedReason::Denied,
+                ..
+            }))
+        ),
+        "a connect secret joined: {outside:?}"
+    );
+    let own = Worker::builder(SERVICE)
+        .shared_secret(SharedSecret::new(SECRET).unwrap(), Grants::ADMIT)
+        .connect_secret(SERVICE, clients.clone())
+        .admit_shared_secret()
+        .start()
+        .await;
+    assert!(
+        matches!(own, Err(WorkerError::Invalid(_))),
+        "a connect secret toward its own service started"
+    );
+
+    let two = Worker::builder(SERVICE)
+        .shared_secret(SharedSecret::new(SECRET).unwrap(), Grants::ADMIT)
+        .shared_secret(clients, Grants::ADMIT_AND_CONNECT)
+        .admit_shared_secret()
+        .start()
+        .await;
+    assert!(
+        matches!(two, Err(WorkerError::Invalid(_))),
+        "two group secrets started"
+    );
+    joined.shutdown().await;
+    w.shutdown().await;
+}
+
+/// Adding a secret never chooses the admission decision, so a decision
+/// the program gives holds whatever the order of the calls.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_custom_decision_holds_in_any_order() {
+    let custom = |_: &Presented<'_>| Decision::Deny("custom".into());
+    let secret = || SharedSecret::new(SECRET).unwrap();
+    let b = || Worker::builder(SERVICE).listen("quic://127.0.0.1:0");
+    let orders = [
+        b().admit(custom)
+            .shared_secret(secret(), Grants::ADMIT_AND_CONNECT)
+            .connect_secret("org.example.other", secret()),
+        b().shared_secret(secret(), Grants::ADMIT_AND_CONNECT)
+            .connect_secret("org.example.other", secret())
+            .admit(custom),
+    ];
+    for builder in orders {
+        let w = builder.start().await.unwrap();
+        let options = Connect::new().with_secret(secret());
+        let refused = Client::connect(&w.addrs()[0], &options).await.err();
+        assert!(
+            matches!(&refused, Some(ClientError::Refused { message, .. }) if message == "custom"),
+            "{refused:?}"
+        );
+        w.shutdown().await;
+    }
+}
+
+/// A client that holds the group's secret, which grants `admit` and
+/// `connect`, connects as a client. One that names the service it expects
+/// goes on only if the worker names it too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_with_the_groups_secret_connects_as_a_client() {
+    let w = worker().await;
+    let options = Connect::new()
+        .with_secret(SharedSecret::new(SECRET).unwrap())
+        .with_service(SERVICE);
+    let mut client = Client::connect(&w.addrs()[0], &options).await.unwrap();
+    let got = client.call("p.ping", vec![]).await.unwrap();
+    assert_eq!(got.value, Value::Null);
+    let elsewhere = options.with_service("org.example.elsewhere");
+    let refused = Client::connect(&w.addrs()[0], &elsewhere).await.err();
+    assert!(
+        matches!(refused, Some(ClientError::Protocol(_))),
+        "a worker of another service was taken: {refused:?}"
+    );
+    w.shutdown().await;
+}
+
+/// A proof answers a proof. A client that another route admits, here the
+/// kernel over a Unix socket, and that proved no secret, gets the worker's
+/// hello with no proof, and so nothing to test guesses of a secret
+/// against.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_proved_no_secret_gets_no_proof() {
+    use noxerve_runtime::net::UnixLink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let at = format!("unix://{}", dir.path().join("w.sock").display());
+    let w = builder()
+        .listen(at.clone())
+        .admit(|p| {
+            if p.shared_secret == Some(true) || p.local.is_some() {
+                Decision::Allow
+            } else {
+                Decision::Deny("not admitted".into())
+            }
+        })
+        .start()
+        .await
+        .unwrap();
+    let key = Arc::new(PeerKey::generate().unwrap());
+    let conn = UnixLink::new(key).connect(&at.parse().unwrap(), None).await;
+    let conn = conn.unwrap();
+    send(&*conn, &hello(Vec::new())).await;
+    let first = wire::decode(&conn.recv().await.unwrap().unwrap()).unwrap();
+    let Frame::Hello(told) = &first else {
+        panic!("a client admitted by the kernel received {first:?}");
+    };
+    assert_eq!(told.service.as_deref(), Some(SERVICE));
+    assert!(
+        told.proof.is_empty(),
+        "the worker proved a secret to a peer that proved none"
     );
     w.shutdown().await;
 }
