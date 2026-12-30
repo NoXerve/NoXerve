@@ -6,6 +6,7 @@ use super::*;
 
 mod archives;
 mod components;
+mod imports;
 
 const MANIFEST_TEXT: &str = r#"
 [service]

@@ -26,12 +26,16 @@
 //! * `cargo noxerve credential prepare`: a credential for a threshold
 //!   issuer key to sign;
 //! * `cargo noxerve place <key>`: shows which workers placement picks for a
-//!   key, as every worker computes it.
+//!   key, as every worker computes it;
+//! * `cargo noxerve graph <package-or-dir>...`: draws the architecture of
+//!   each service from what its package declares, and the calls between
+//!   them (see the `graph` module).
 //!
 //! Installed with `cargo install --path crates/cargo-noxerve`, cargo runs it as
 //! `cargo noxerve`. Running and calling services is the work of programs that
 //! embed the runtime library, such as a service manager and a shell.
 
+mod graph;
 mod laws;
 mod threshold;
 mod used;
@@ -175,6 +179,21 @@ enum Command {
         /// node that starts a group without a seed uses.
         #[arg(long)]
         seed: Option<String>,
+    },
+    /// Draw the architecture of services as SVG, from what their packages
+    /// declare: what each exports, the features it imports, what its
+    /// manifest declares, and the services it calls. Given several, also
+    /// draw the calls between them (system.svg).
+    Graph {
+        /// The .nox files, or service directories as `pack` takes them.
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+        /// Where to write <id>-<version>.svg for each service.
+        #[arg(short, long, default_value = ".")]
+        out: PathBuf,
+        /// Print the graphs as nested lists of lines instead.
+        #[arg(long)]
+        text: bool,
     },
 }
 
@@ -320,6 +339,7 @@ fn run(command: Command) -> Result<(), Error> {
                 noxerve_placement::place(&salt, &view, service.as_bytes(), key.as_bytes(), k);
             println!("{picked:?}");
         }
+        Command::Graph { inputs, out, text } => graph::run(&inputs, &out, text)?,
     }
     Ok(())
 }
