@@ -75,6 +75,7 @@ import plants_credential
 import plants_datatype
 import plants_ends
 import plants_host
+import plants_joint
 import plants_reconcile
 import plants_register
 from plants_links import PLANTS as LINK_PLANTS
@@ -831,6 +832,8 @@ PLANTS |= plants_credential.PLANTS
 CHECKS |= plants_credential.CHECKS
 PLANTS |= plants_datatype.PLANTS
 CHECKS |= plants_datatype.CHECKS
+PLANTS |= plants_joint.PLANTS
+CHECKS |= plants_joint.CHECKS
 TESTS |= plants_ends.TESTS
 
 SEEDED = [
