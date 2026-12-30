@@ -1,7 +1,8 @@
 """The bugs that plants.py plants in the lists that workers name to each
 other, each with the check that must find it. They are a catch-up that
 asks too few, or only those placement ranks first, an answer counted
-before its list is taken in, digest trees that keep what is no longer
+before its list is taken in, the first answer to a place counted where
+its worker goes on from the last, digest trees that keep what is no longer
 so, a view served as it is now instead of as an answer named it, and a
 replica that takes the set an epoch request names as the key's own.
 Each check runs through fails.sh, so that a plant that does not build
@@ -153,6 +154,19 @@ PLANTS = {
             "        {\n",
         )
     ],
+    # The last answer to a place counts, as the worker that answered goes
+    # on from it (docs/protocol.md, section 9.5, parts). Here the first one
+    # does, and the push that follows the last one waits for ever.
+    "counts-the-first-answer-to-a-place": [
+        (
+            RUNTIME + "machines/pins/listed.rs",
+            "        if answer.whole || after > answer.after {\n",
+            "        if answer.whole\n"
+            "            || after > answer.after\n"
+            f"            || ({on_runtime('counts-the-first-answer-to-a-place')} && after != answer.after)\n"
+            "        {\n",
+        )
+    ],
     # A link carries its frames in order (docs/protocol.md, section 3).
     # Here the bus lets one link's frames overtake each other, so a push
     # can come before the answer it completes, and the asker waits for it
@@ -197,6 +211,9 @@ CHECKS = {
     "unsent-forgets-the-event-that-overtook-it": FAILS
     + "-p noxerve-runtime --lib -- --exact "
     "machines::pins::tests::unsent::an_event_that_overtook_an_unsent_question_asks_it_again",
+    "counts-the-first-answer-to-a-place": FAILS
+    + "-p noxerve-runtime --lib -- --exact "
+    "machines::pins::tests::push::the_last_answer_to_a_place_counts_as_its_worker_goes_on_from_it",
     "asks-too-few": FOUR,
     "counts-a-list-unreconciled": FOUR,
     "keeps-a-stale-set-hash": FOUR,

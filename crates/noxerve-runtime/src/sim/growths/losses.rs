@@ -461,6 +461,29 @@ fn seed_20817012_keeps_a_member_through_every_fault() {
     assert!(met.lost > 0, "{met:?}");
 }
 
+/// Seed 20817012 of five replicas, as workers join while others lose
+/// their state. Machine 3 lost its state, crashed as it caught up and came
+/// back with what it stored, and machine 4 crashed and came back as it
+/// was asked. Events asked 4's new start twice, and it answered both
+/// copies before its first view was complete, the second with fewer pins,
+/// as its view had grown between. Its push followed the last of them, while
+/// machine 3 counted the first, took the push for none of its answer, and
+/// caught up never. The last answer to a place counts now, and each start
+/// is restored within the bound.
+#[test]
+fn seed_20817012_of_five_replicas_counts_the_last_answer_to_a_place() {
+    let met = one_run(20_817_012, ALL, 1);
+    assert!(met.lost > 0, "{met:?}");
+}
+
+/// Seed 20818022 of three replicas, the same as seed 20817012 of five at
+/// machine 1: the second answer of machine 4's new start named no pin.
+#[test]
+fn seed_20818022_counts_the_last_answer_to_a_place() {
+    let met = one_run(20_818_022, FIRST, 1);
+    assert!(met.lost > 0, "{met:?}");
+}
+
 /// The limit that section 9.7 of the protocol states, that a group whose
 /// every member lost its state or crashed starts again only from a start
 /// set to found. Machine 1 loses its state and is admitted by machine 2,

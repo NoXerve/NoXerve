@@ -168,3 +168,80 @@ fn an_answer_in_parts_is_owed_until_its_last_part() {
     m.step(Input::Gone(4), &mut out);
     assert!(m.owed().reading.is_empty(), "its last link closed");
 }
+
+/// The sequence of seed 20817012 of five replicas, at the worker that
+/// lost its state. The worker it waits for crashes and starts again, and
+/// events ask the new start twice before either answer comes. It answers
+/// both copies before its first view is complete, not complete, the first
+/// by a view without worker 2 and the second, once 2 entered it, with
+/// fewer pins, as it leaves out more. Its push names what follows the last
+/// place of the second, as it goes on from the last answer it gave. The
+/// last answer to a place counts, so the push completes it, and the
+/// catch-up ends. Before, the first one counted, the push followed another
+/// place, and the catch-up waited for ever.
+#[test]
+fn the_last_answer_to_a_place_counts_as_its_worker_goes_on_from_it() {
+    let all = [1, 2, 3, 4];
+    let keys = |n: u8| -> Vec<(Place, PinnedSet)> {
+        (0..n)
+            .map(|k| (at_key(&[k]), first(vec![1, 2, 4])))
+            .collect()
+    };
+    let listed =
+        |from, start, after: Option<u8>, pins, complete, seen: &[WorkerId]| Input::Listed {
+            id: 18,
+            from,
+            start,
+            after: after.map(|k| at_key(&[k])),
+            pins,
+            more: false,
+            knows: knows(3, seen),
+            complete,
+            lost: false,
+        };
+    let mut m = Pins::new(3, 18);
+    m.restore([1, 2, 4], true);
+    let mut out = Vec::new();
+    let lost = true;
+    let (declares, members) = (true, all.to_vec());
+    m.step(
+        Input::CatchUp {
+            declares,
+            members,
+            lost,
+        },
+        &mut out,
+    );
+    assert_eq!(asks(&out), [1, 2, 4]);
+    m.step(Input::View(all.to_vec()), &mut Vec::new());
+    m.step(listed(2, 20, None, keys(41), true, &all), &mut Vec::new());
+    m.step(listed(1, 30, None, keys(41), true, &all), &mut Vec::new());
+    assert_eq!(m.awaited(), [4]);
+    // 4 crashes: its last link closes, and the question finds no way.
+    let mut out = Vec::new();
+    m.step(Input::Gone(4), &mut out);
+    m.step(Input::Unsent(4), &mut out);
+    assert_eq!(asks(&out), [4]);
+    // Its next start links, and is asked; a link of it closes while the
+    // other is open, and it is asked again.
+    let mut out = Vec::new();
+    m.step(Input::Linked(4), &mut out);
+    m.step(Input::Closed(4), &mut out);
+    assert_eq!(asks(&out), [4, 4]);
+    m.step(
+        listed(4, 13, None, keys(41), false, &[1, 3, 4]),
+        &mut Vec::new(),
+    );
+    m.step(listed(4, 13, None, keys(36), false, &all), &mut Vec::new());
+    let mut out = Vec::new();
+    m.step(Input::Complete, &mut out);
+    assert!(asks(&out).is_empty(), "it waits for the push: {out:?}");
+    // The push follows the last place of the last answer.
+    let mut out = Vec::new();
+    m.step(listed(4, 13, Some(35), vec![], true, &all), &mut out);
+    let [Output::Learned(learned)] = &out[..] else {
+        panic!("the catch-up waits for ever: {out:?}");
+    };
+    assert_eq!(learned.len(), 41);
+    assert!(m.awaited().is_empty());
+}

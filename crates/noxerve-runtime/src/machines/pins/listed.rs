@@ -47,19 +47,36 @@ impl Pins {
                 ..Answer::default()
             };
         }
-        // Two answers to one question count once.
-        if answer.whole || answer.after != after {
+        // The worker goes on from the last answer it gave, a push too, and
+        // that may answer another copy of a question, one that events asked
+        // again while the first was on its way, with other pins, as its view
+        // changed between. So the last answer to a place counts: one that
+        // follows a place this worker has the answer up to takes the place
+        // of what came after that place. One that follows a place past the
+        // last it has would leave a gap.
+        if answer.whole || after > answer.after {
             return;
         }
+        // The same part again asks nothing: the part after it was asked.
+        let again = answer.more && answer.after.as_ref() == pins.last().map(|(p, _)| p);
+        if after.is_none() {
+            // The views of the answer before are the worker's no more.
+            answer.needs.clear();
+        }
+        answer
+            .pins
+            .retain(|place, _| after.as_ref().is_some_and(|a| place <= a));
+        answer.after.clone_from(&after);
         // One that is not complete is completed by a push, of what follows:
         // nothing asks that worker again.
         if let Some((place, _)) = pins.last() {
             answer.after = Some(place.clone());
         }
         answer.pins.extend(pins);
+        answer.more = more;
         answer.lost = lost_too;
         answer.needs.insert((List::View, knows.view));
-        if more && answer.after != after {
+        if more && !again {
             self.ask_each([from].iter(), out);
         } else if !more && (complete || lost_too) {
             answer.needs.insert((List::Universe, knows.universe));
