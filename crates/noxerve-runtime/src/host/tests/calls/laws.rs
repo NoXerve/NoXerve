@@ -19,8 +19,12 @@ fn applied(answer: Result<Value, Failure>) -> String {
 
 /// Whether `charge` ran for the order `closure`, on any worker.
 fn charged(park: &Park) -> bool {
-    let seen = park.seen.lock().unwrap();
-    seen.notes.iter().any(|(_, n)| n == "charge:closure")
+    noted(&park.seen.lock().unwrap(), "charge:closure")
+}
+
+/// Whether the guest noted `note`, on any worker.
+fn noted(seen: &Seen, note: &str) -> bool {
+    seen.notes.iter().any(|(_, n)| n == note)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -89,16 +93,45 @@ async fn a_callable_that_calls_back_into_its_invoker_runs_while_its_invoker_wait
         // still waits, and calls `charge` on `b`, which waits on the
         // invocation in the first case. Each wait gives up its worker, so
         // the chain comes back into both. That it ends with its answer is
-        // the proof, as a wait that held its worker would never be
-        // answered. When the target is `a` itself, its own callable runs
-        // there as another task.
+        // the proof, as a wait that held its worker ends only at its
+        // deadline, without the answer. When the target is `a` itself, its
+        // own callable runs there as another task.
         let args = vec![
             Value::Bytes(target),
             Value::Text("probe.apply-changing".into()),
             Value::Text(format!("closure-{case}")),
             Value::Bytes(to_b.clone()),
         ];
-        let ran = applied(call(a, "probe.lend-routed", args).await);
+        let waiting = format!("apply:waiting:closure-{case}");
+        let answered = format!("apply:answered:closure-{case}");
+        // No deadline passes until `apply-changing` waits on the
+        // invocation, or until the call answers first, so whether the
+        // invocation began is settled before any wait can end late.
+        hold(&workers, true);
+        let mut lent = {
+            let a = a.clone();
+            tokio::spawn(async move { call(&a, "probe.lend-routed", args).await })
+        };
+        let early = tokio::select! {
+            got = &mut lent => Some(got.unwrap()),
+            () = park.until(|s| noted(s, &waiting)) => None,
+        };
+        hold(&workers, false);
+        // An invocation that began is waited for to its end, which its
+        // note shows, as well as the call. A wait that holds its worker
+        // ends only at the invocation's own deadline, which may come after
+        // the call's, and a test that failed before then would leave the
+        // runtime waiting at its end for the thread that still waits,
+        // with no tick left to end it.
+        let got = match early {
+            Some(got) => got,
+            None => {
+                let got = lent.await.unwrap();
+                park.until(|s| noted(s, &answered)).await;
+                got
+            }
+        };
+        let ran = applied(got);
         assert!(ran.contains("text:ran"), "{case}: {ran}");
         // `charge` ran on `b` while `apply-changing` waited on the
         // callable, which the order of the notes shows.
