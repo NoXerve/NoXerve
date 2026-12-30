@@ -23,6 +23,7 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::sync::broadcast::error::RecvError;
 
+use crate::host::isolation::Account;
 use crate::mesh::Origin;
 use crate::{Failure, FailureKind, Functions, Reply, Value, Worker};
 
@@ -72,8 +73,9 @@ impl Ledger {
 }
 
 /// `pay.charge(order, amount)`: keyed by the order. An order whose name
-/// starts with `fail` fails with `unavailable` on its first run; an order
-/// in `held` waits to be woken.
+/// starts with `fail` fails with `unavailable` on its first run, and one
+/// whose name starts with `refuse` passes up a refusal on its first run;
+/// an order in `held` waits to be woken.
 fn functions(ledger: &Arc<Ledger>) -> Functions {
     let ledger = ledger.clone();
     Functions::new().add_keyed("pay.charge", 0, move |req| {
@@ -102,6 +104,9 @@ fn functions(ledger: &Arc<Ledger>) -> Functions {
                     FailureKind::Unavailable,
                     "the first run fails",
                 ));
+            }
+            if order.starts_with("refuse") && n == 1 {
+                return Err(Failure::refused("worker at its limit"));
             }
             Ok(Reply::new(Value::Text(format!(
                 "charged {amount} for {order} on run {n}"
@@ -268,6 +273,37 @@ async fn a_copy_on_another_worker_is_woken_by_the_end_of_the_run() {
     }
 }
 
+/// A retry of a key that runs on A comes to B, whose caller holds all its
+/// share of the copies that wait. The retry has read the key's record, and
+/// the run on A goes on, so its answer is `unavailable`, an outcome not
+/// known, never `refused`, which would say that the call ran nowhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_past_its_waiting_share_is_unknown_not_refused() {
+    let ledger = Arc::new(Ledger::default());
+    let workers = group(&ledger, None).await;
+    let (a, b) = (workers[0].clone(), workers[1].clone());
+    ledger.held.lock().unwrap().push("o-share".into());
+    let first = {
+        let a = a.clone();
+        tokio::spawn(async move {
+            a.call(a.id(), "pay.charge", args("o-share", 5), vec![])
+                .await
+        })
+    };
+    ledger.begun("o-share").await;
+    // A copy made on B itself counts as the worker's own.
+    let filled = b.mesh().effects.fill_copies(&Account::Worker);
+    assert!(filled > 0);
+    let copy = within(call_far(&b, args("o-share", 5))).await.unwrap_err();
+    assert_eq!(copy.kind, FailureKind::Unavailable, "{copy}");
+    ledger.release();
+    within(first).await.unwrap().unwrap();
+    assert_eq!(ledger.runs("o-share"), 1);
+    for w in workers {
+        w.shutdown().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_run_is_final_and_other_arguments_conflict() {
     let ledger = Arc::new(Ledger::default());
@@ -295,6 +331,31 @@ async fn a_failed_run_is_final_and_other_arguments_conflict() {
         .unwrap_err();
     assert_eq!(conflict.kind, FailureKind::Invalid, "{conflict}");
     assert_eq!(ledger.runs("fail-1"), 1);
+    for w in workers {
+        w.shutdown().await;
+    }
+}
+
+/// A run that passes up a refusal ran. Its key is taken once, and every
+/// copy answers with the run's failure, `failed`, never with `refused`,
+/// which would say that nothing ran.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_that_a_run_passes_up_takes_its_key_once() {
+    let ledger = Arc::new(Ledger::default());
+    let workers = group(&ledger, None).await;
+    let first = workers[0]
+        .call_any("pay.charge", args("refuse-1", 5), vec![])
+        .await
+        .unwrap_err();
+    assert_eq!(first.kind, FailureKind::Failed, "{first}");
+    for w in &workers {
+        let again = w
+            .call(workers[1].id(), "pay.charge", args("refuse-1", 5), vec![])
+            .await
+            .unwrap_err();
+        assert_eq!(again, first);
+    }
+    assert_eq!(ledger.runs("refuse-1"), 1);
     for w in workers {
         w.shutdown().await;
     }

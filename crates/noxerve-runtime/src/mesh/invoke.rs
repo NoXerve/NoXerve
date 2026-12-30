@@ -2,12 +2,30 @@
 //! 9.4), and giving calls to this worker's own functions.
 
 use super::*;
+use crate::serve::Told;
 
 /// The name that an invocation has among the calls of the call that makes
 /// it. Its arguments are the callable's owner and local id, and the
 /// argument: so a call that runs again, with the same callable, makes the
 /// same invocation.
 const INVOKE: &str = "callables.invoke";
+
+/// A call given to this worker's functions, admitted and not started.
+/// Dropped, it ends unstarted.
+pub(crate) struct Unstarted {
+    go: oneshot::Sender<()>,
+    answer: oneshot::Receiver<Answer>,
+    driver: Arc<Driver>,
+    deadline: Deadline,
+}
+
+impl Unstarted {
+    /// Starts the call, and waits for its answer.
+    pub(crate) async fn run(self) -> Answer {
+        let _ = self.go.send(());
+        wait(&self.driver, self.answer, self.deadline).await
+    }
+}
 
 impl Mesh {
     /// Gives a call to this worker's functions, and waits for its answer.
@@ -32,10 +50,83 @@ impl Mesh {
                 pedigree: from.pedigree,
                 deadline,
                 path: crate::host::in_place_path(),
+                told: None,
                 reply,
             })
             .map_err(|_| Failure::new(FailureKind::Unavailable, "the worker stopped"))?;
         wait(&self.driver, answer, deadline).await
+    }
+
+    /// The admission of a call of `function` with `args`, `handles` and
+    /// `from`, as [`effects::run`] asks for it, once or more. Each takes
+    /// copies of the callables, which it gives back if the call never
+    /// starts.
+    pub(super) fn admits<'a>(
+        &'a self,
+        function: &'a str,
+        args: &'a [Value],
+        handles: &'a [Handle],
+        from: &'a Origin,
+        deadline: Deadline,
+    ) -> impl effects::Admit + 'a {
+        move || {
+            let handles = handles.iter().map(Handle::duplicate).collect();
+            let (function, args) = (function.to_string(), args.to_vec());
+            self.admit_job(function, args, handles, from.clone(), deadline)
+        }
+    }
+
+    /// Gives a call to this worker's functions, to start only when told,
+    /// and waits until the worker admits it. Gives the call, admitted and
+    /// unstarted, or the failure that ended it before, such as a refusal
+    /// at the worker's limit. Nothing of the call ran then, and nothing of
+    /// it changed. A call with an effect key is admitted so before it
+    /// claims its key, so that such a refusal leaves the key's record as
+    /// it was.
+    pub(super) async fn admit_job(
+        &self,
+        function: String,
+        args: Vec<Value>,
+        handles: Vec<Handle>,
+        from: Origin,
+        deadline: Deadline,
+    ) -> Result<Unstarted, Failure> {
+        let (reply, answer) = oneshot::channel();
+        let (admitted, was_admitted) = oneshot::channel();
+        let (go, told) = oneshot::channel();
+        self.jobs
+            .send(Job::Call {
+                function,
+                args,
+                handles,
+                sessions: from.sessions,
+                local: from.local,
+                caller: from.caller,
+                peer: from.peer,
+                pedigree: from.pedigree,
+                deadline,
+                path: crate::host::in_place_path(),
+                told: Some(Told { admitted, go: told }),
+                reply,
+            })
+            .map_err(|_| Failure::new(FailureKind::Unavailable, "the worker stopped"))?;
+        match self.driver.within(deadline, was_admitted).await {
+            Ok(Ok(())) => Ok(Unstarted {
+                go,
+                answer,
+                driver: self.driver.clone(),
+                deadline,
+            }),
+            // Ended before it was admitted, and its answer says why.
+            Ok(Err(_)) => Err(match wait(&self.driver, answer, deadline).await {
+                Err(f) => f,
+                Ok(_) => Failure::new(FailureKind::Failed, "the call ran unadmitted"),
+            }),
+            Err(_) => Err(Failure::new(
+                FailureKind::Timeout,
+                "the deadline passed before the call started",
+            )),
+        }
     }
 
     /// Invokes a callable held by this worker, wherever it lives, for the

@@ -141,6 +141,19 @@ interface probe {
     /// Law: read-only. Writes `b` to the file `keep` keeps, and gives
     /// `b:ok`, or `b:` and the kind of error.
     scribble: async func() -> string;
+    /// Law: once, with the effect key `order`. Notes `book:start:<order>`,
+    /// waits until the test releases `tag`, notes `book:<order>`, and
+    /// gives `booked <order>`.
+    book: async func(order: string, tag: string) -> string;
+    /// A ticket a client keeps as a session.
+    resource ticket {
+        /// A ticket named `name`.
+        constructor(name: string);
+        /// Its name.
+        name: func() -> string;
+    }
+    /// Law: once. Takes the ticket `t`, and gives its name.
+    punch: async func(t: ticket) -> string;
 }
 
 world guest {

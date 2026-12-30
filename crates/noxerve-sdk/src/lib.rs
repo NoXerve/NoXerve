@@ -130,7 +130,8 @@ pub use bindings::noxerve::platform0_1_0::peer::CallerInfo as Caller;
 /// * A failure that is not unknown is every case but the two below
 ///   ([`Error::is_unknown`] is false). NoXerve refuses a call before it
 ///   runs with `NotFound`, `Denied` (authority), `Invalid`, `Refused` (a
-///   limit), `Cycle` or `ReadOnly`, and such a refusal took no effect.
+///   limit, of this worker or of the worker the call went to), `Cycle` or
+///   `ReadOnly`, and such a refusal took no effect.
 ///   `Remote` is the function's own failure, made with [`bail!`]. But a
 ///   function passes a failure up with `?` in the kind it came with, so
 ///   every one of these kinds may also come from a function that changes
@@ -237,7 +238,9 @@ impl From<platform::types::Error> for Error {
 }
 
 /// An [`Error`] as level 1's error, for code that still gives one. The
-/// cases level 1 lacks become the nearest it has.
+/// cases level 1 lacks become the nearest it has. A refusal and a cycle
+/// are `unavailable`, with a text that says which, as the host gives a
+/// refusal to level 1 too.
 impl From<Error> for platform::types::Error {
     fn from(e: Error) -> platform::types::Error {
         use platform::types::Error as One;

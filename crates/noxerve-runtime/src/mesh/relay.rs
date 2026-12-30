@@ -76,6 +76,7 @@ use noxerve_net::{Carrier, RelaySession};
 use noxerve_placement::relays::{self, Candidate, DIALS, RELAY_TRIES};
 
 use self::ends::{Ends, Given, Opening, Pending, doubted, given_up};
+pub(crate) use self::member::Callables;
 use super::*;
 use crate::wire::{
     META_PEER, META_VIA, META_VIA_DIALLED, RelayClose, RelayCredit, RelayData, RelayOpen,
@@ -637,72 +638,6 @@ impl Mesh {
             }
         };
         self.relayed_link(id, direct).await
-    }
-
-    /// Calls `function` on worker `target` of this service, with no key.
-    /// If the link is relayed and a relay fails during the call, a
-    /// function whose law allows it (`repeat`) is called again through the
-    /// next relay; a `once` function is not. `sent` is set as soon as the
-    /// call goes out on a link: until then it has surely not run.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn call_member(
-        self: &Arc<Self>,
-        target: WorkerId,
-        function: &str,
-        args: Vec<Value>,
-        handles: Vec<Handle>,
-        presenting: Option<&crate::credentials::Presenting>,
-        deadline: Deadline,
-        repeat: bool,
-        pedigree: Option<&crate::pedigree::Pedigree>,
-        sent: &mut bool,
-    ) -> Answer {
-        let mut handles = Some(handles);
-        let mut tries = 0;
-        loop {
-            let link = match self.driver.within(deadline, self.member_link(target)).await {
-                Ok(link) => link?,
-                Err(_) => {
-                    return Err(Failure::new(
-                        FailureKind::Timeout,
-                        format!("the deadline passed before a link to worker {target} opened"),
-                    ));
-                }
-            };
-            *sent = true;
-            tries += 1;
-            let again = repeat && link.relayed && tries < RELAY_TRIES;
-            // Callables in the arguments go with the last attempt; the
-            // others pass copies.
-            let these = if again {
-                handles
-                    .as_ref()
-                    .map(|h| h.iter().map(Handle::duplicate).collect())
-            } else {
-                handles.take()
-            }
-            .unwrap_or_default();
-            let answer = link
-                .call(
-                    function,
-                    args.clone(),
-                    these,
-                    None,
-                    presenting,
-                    deadline,
-                    repeat,
-                    pedigree,
-                )
-                .await;
-            match answer {
-                Err(f)
-                    if again
-                        && f.kind == FailureKind::Unavailable
-                        && link.is_closed()
-                        && !self.driver.passed(deadline) => {}
-                other => return other,
-            }
-        }
     }
 
     /// The peer ID that membership gives for worker `id`.
@@ -1602,6 +1537,7 @@ mod attempt;
 mod ends;
 #[cfg(test)]
 mod listed;
+mod member;
 mod onward;
 #[cfg(test)]
 pub(super) mod probes;

@@ -3,13 +3,15 @@
 //!
 //! A call waits for every attempt that is under way, and for the machine to
 //! move it on when the worker it waits for is in doubt. The first
-//! answer is the call's. An attempt that a worker answers with `timeout`
-//! when the call's own deadline is at most [`SKEW`] ticks away ends the
-//! call: the worker saw the deadline that every attempt shares pass. One
-//! that comes sooner is the callee's own, and the call is tried again as
-//! its law allows. The attempts still under way then end on their own:
-//! they finish the records of an effect key, and say how the worker they
-//! went to is doing.
+//! answer is the call's. A failure that says a worker ran nothing of the
+//! call, a refusal among them, is the call's failure only if no other
+//! attempt may have run, or still runs ([`calls::Tried`]). An attempt that a worker
+//! answers with `timeout` when the call's own deadline is at most [`SKEW`]
+//! ticks away ends the call: the worker saw the deadline that every
+//! attempt shares pass. One that comes sooner is the callee's own, and the
+//! call is tried again as its law allows. The attempts still under way
+//! then end on their own, as they finish the records of an effect key and
+//! say how the worker they went to is doing.
 
 use std::future::poll_fn;
 use std::task::Poll;
@@ -173,8 +175,8 @@ impl Mesh {
     }
 
     /// Drives a call the `calls` state machine routes: each attempt it
-    /// asks for, until it gives the answer. Each takes copies of the
-    /// callables in the arguments. It goes to the workers of
+    /// asks for, until it gives the answer. Each send that goes out takes
+    /// copies of the callables in the arguments. It goes to the workers of
     /// `order` first, or by load without one, and runs on this worker only
     /// if it may (`here`). `first` is the number of its first attempt.
     #[allow(clippy::too_many_arguments)]
@@ -212,12 +214,15 @@ impl Mesh {
         };
         let (mut call, mut next) = self.begin_route(route)?;
         let (function, args): (Arc<str>, Arc<[Value]>) = (function.into(), args.into());
+        let handles: Arc<[Handle]> = handles.into();
         let mut attempts: Vec<Attempt> = Vec::new();
         let mut answer = None;
+        let mut tried = calls::Tried::default();
         loop {
             match next.take() {
                 Some(calls::Output::Send { target, .. }) => {
-                    let these = handles.iter().map(Handle::duplicate).collect();
+                    tried.sent(target);
+                    let these = handles.clone();
                     let (mesh, from) = (self.clone(), from.clone());
                     let (function, args) = (function.clone(), args.clone());
                     attempts.push(Box::pin(async move {
@@ -229,9 +234,9 @@ impl Mesh {
                     for attempt in attempts {
                         self.driver.spawn(async move { drop(attempt.await) });
                     }
-                    return answer.expect("an attempt ended");
+                    return tried.answer(answer.expect("an attempt ended"));
                 }
-                Some(calls::Output::Fail(_, f)) => return Err(f),
+                Some(calls::Output::Fail(_, f)) => return tried.answer(Err(f)),
                 _ => {}
             }
             tokio::select! {
@@ -246,6 +251,7 @@ impl Mesh {
                     // function or a call it made gives, and is tried again.
                     let timeout = failure.as_ref().is_some_and(|f| f.kind == FailureKind::Timeout);
                     let late = ended.sent && timeout && !self.early(deadline);
+                    tried.attempted(ended.target, ended.sent, failure.as_ref());
                     answer = Some(ended.answer);
                     let ended = calls::Input::Attempted {
                         id: call.id,
@@ -263,7 +269,7 @@ impl Mesh {
                 Some(moved) = call.moves.recv() => next = Some(moved),
                 // The last attempt waits for news of a worker that lives.
                 () = self.driver.until(deadline), if attempts.is_empty() => {
-                    return answer.expect("an attempt ended");
+                    return tried.answer(answer.expect("an attempt ended"));
                 }
             }
         }
@@ -285,10 +291,8 @@ impl Mesh {
                 Ok((Call { mesh, id, moves }, Some(first)))
             }
             Some(calls::Output::Fail(_, f)) => Err(f),
-            _ => Err(Failure::new(
-                FailureKind::Unavailable,
-                "the call was not routed",
-            )),
+            // Nothing went out, so it is a refusal.
+            _ => Err(Failure::refused("the call was not routed")),
         }
     }
 
@@ -323,12 +327,13 @@ impl Mesh {
         target: WorkerId,
         function: &str,
         args: &[Value],
-        handles: Vec<Handle>,
+        handles: Arc<[Handle]>,
         from: Origin,
         deadline: Deadline,
         repeat: bool,
     ) -> Ended {
         if target == self.me {
+            let handles = handles.iter().map(Handle::duplicate).collect();
             let call =
                 self.call_local(function.to_string(), args.to_vec(), handles, from, deadline);
             let answer = self.counted(target, call).await;
@@ -344,7 +349,7 @@ impl Mesh {
             target,
             function,
             args.to_vec(),
-            handles,
+            relay::Callables::Copies(handles),
             presenting.as_ref(),
             deadline,
             repeat,

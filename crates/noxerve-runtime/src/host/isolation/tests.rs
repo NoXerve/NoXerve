@@ -658,8 +658,8 @@ async fn one_caller_cannot_fill_a_workers_resource_table() {
         "one caller alone holds half of the callers' part"
     );
     let e = stage_waiting(state, &ada, callables(4)).unwrap_err();
-    assert_eq!(e.failure().kind, crate::wire::FailureKind::Unavailable);
-    assert!(e.failure().message.starts_with("refused: busy"), "{e}");
+    assert_eq!(e.failure().kind, crate::wire::FailureKind::Refused);
+    assert!(e.failure().message.starts_with("busy"), "{e}");
     waiting.push(stage_waiting(state, &bob, callables(4)).unwrap());
     // The guest's own half is whole.
     for local_id in 0..part as u64 {

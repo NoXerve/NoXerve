@@ -17,7 +17,7 @@ use stateright::{Checker, Model};
 const BUS: &str = "861364fe9eee28380e2c4b28a7ea797b05cf8cceb0cf472e58f64a7aae5b0cfb";
 
 /// The hash of the event log of seed 7 of the bus of calls.
-const CALLS: &str = "4e0e3520498f39255daadd1315ea09866f411da119920c1457582df89a20ca1e";
+const CALLS: &str = "46fdaccee9034e7913253dbfb1dd2386bfc4efd7d5b438751b1e4c5cb05bd4bb";
 
 /// The distinct states of the votes model without faults.
 const VOTES: usize = 222;

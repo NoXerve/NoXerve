@@ -48,6 +48,7 @@ use noxerve_datatype::Value;
 use noxerve_placement::WorkerId;
 use serde::{Deserialize, Serialize};
 
+mod failure;
 mod hello;
 mod invoke;
 mod join;
@@ -1513,24 +1514,22 @@ pub struct Failure {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub settled: bool,
     /// What this process knows of the failure beyond its kind, which no
-    /// frame carries yet: a call it refused, or the chain of a cycle.
+    /// frame carries yet, the chain of a cycle or a refusal of a change in
+    /// a call that reads.
     #[serde(skip)]
     pub(crate) local: Option<Local>,
 }
 
 /// The start of the message of a refusal of a change in a call whose law
-/// is `read-only`. Until the wire has a kind for refusals, such a refusal
-/// travels as `invalid`, which is never sent again, with this message.
+/// is `read-only`. Every worker would refuse it alike, so it travels as
+/// `invalid`, which is never sent again, with this message.
 pub(crate) const READ_ONLY: &str = "read-only: ";
 
 /// What a [`Failure`] says beyond its kind, inside the process it arose
-/// in. On the wire a refusal is `unavailable`, and a cycle and a refusal
-/// of a change in a call that reads are `invalid`, with the same message.
+/// in. On the wire a cycle and a refusal of a change in a call that reads
+/// are `invalid`, with the same message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Local {
-    /// The worker refused to start the call, which never ran, for this
-    /// reason.
-    Refused(String),
     /// The call would come back to a function still waiting on its chain:
     /// the chain's functions, the first one called first.
     Cycle(Vec<String>),
@@ -1545,7 +1544,8 @@ pub(crate) enum Local {
 pub enum FailureKind {
     /// The function, callable or worker does not exist.
     NotFound,
-    /// The worker cannot answer right now.
+    /// No answer came, as when a link closed under the call or the worker
+    /// stopped, so the call may or may not have run.
     Unavailable,
     /// The caller may not call it.
     Denied,
@@ -1556,6 +1556,10 @@ pub enum FailureKind {
     /// The worker trapped or failed while running the call, or the
     /// function returned an error of the platform.
     Failed,
+    /// A worker refused to start the call, for a reason of its own, such
+    /// as its limits. Nothing of the call ran or changed there, so the
+    /// caller may send it to another worker, or report it.
+    Refused,
 }
 
 impl std::fmt::Display for FailureKind {
@@ -1567,6 +1571,7 @@ impl std::fmt::Display for FailureKind {
             FailureKind::Invalid => "invalid",
             FailureKind::Timeout => "timeout",
             FailureKind::Failed => "failed",
+            FailureKind::Refused => "refused",
         })
     }
 }
@@ -1579,18 +1584,6 @@ impl Failure {
             message: message.into(),
             settled: false,
             local: None,
-        }
-    }
-
-    /// A worker's refusal to start a call, for the reason `why`. The call
-    /// never ran, so another worker may run it if the callee's law allows.
-    pub(crate) fn refused(why: impl std::fmt::Display) -> Self {
-        let why = why.to_string();
-        Failure {
-            kind: FailureKind::Unavailable,
-            message: format!("refused: {why}"),
-            settled: false,
-            local: Some(Local::Refused(why)),
         }
     }
 
@@ -1629,10 +1622,11 @@ impl Failure {
         }
     }
 
-    /// Whether another worker may succeed where this one failed. A settled
-    /// outcome answers the same anywhere, so it is never sent again.
+    /// Whether another worker may succeed where this one failed, since no
+    /// answer came or the worker refused the call. A settled outcome
+    /// answers the same anywhere, so it is never sent again.
     pub fn is_retryable(&self) -> bool {
-        !self.settled && matches!(self.kind, FailureKind::Unavailable | FailureKind::Timeout)
+        !self.settled && (self.is_unknown() || self.kind == FailureKind::Refused)
     }
 }
 

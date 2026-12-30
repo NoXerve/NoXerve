@@ -244,7 +244,7 @@ pub(super) const MIN_SHARE: usize = 8;
 /// its link proved. A call that came on no link, from the worker's own
 /// code or its program, counts as the worker's.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Account {
+pub(crate) enum Account {
     /// A credential's subject, under its issuer's key.
     Subject([u8; 32], String),
     /// A peer, as its link proved it.
@@ -254,7 +254,7 @@ pub(super) enum Account {
 }
 
 /// The account of a call made by `caller`, on a link from `peer`.
-pub(super) fn account_of(
+pub(crate) fn account_of(
     caller: Option<&crate::credentials::Caller>,
     peer: Option<noxerve_net::PeerId>,
 ) -> Account {
@@ -265,42 +265,35 @@ pub(super) fn account_of(
     }
 }
 
-/// The handles that callers' calls have staged in a worker's resource
-/// table, by account. Half of the table is the guest's own, for the
-/// handles it makes itself (its callables, hold tokens, files and
-/// streams), and callers' staged handles share the other half, by the
-/// rule of room ([`super::room::Rule`]) with every weight 1, since the
-/// host has no weights of callers yet, and shares that always bind and
-/// keep room for one account more. Within it, an account may hold at
-/// most the half divided by one more than the number of accounts with
-/// calls staged, its own included, and never less than [`MIN_SHARE`]. So
-/// one caller alone holds at most half of the callers' part. An account
-/// that holds some already does not take the last [`MIN_SHARE`] entries,
-/// so a call of an account not yet staged always has room for that many.
-/// A call that would go past any of these limits is refused as busy
-/// before anything is staged, and its room comes back as calls end. A
-/// call with more callables than half of the callers' part could never be
-/// staged, and is refused as invalid.
+/// A part of a worker that accounts share, such as the callers' part of
+/// a resource table ([`Staging`]) or the budget for the copies of calls
+/// that wait for another run of their effect key. One rule holds for every
+/// such part, the rule of room ([`super::room::Rule`]) with every weight
+/// 1, since the host has no weights of callers yet, and shares that always
+/// bind and keep room for one account more. An account may hold at most
+/// the part divided by one more than the number of accounts that hold
+/// some, its own included, and never less than [`MIN_SHARE`]. So one
+/// account alone holds at most half of it. An account that holds some
+/// already does not take the last [`MIN_SHARE`] of it, so an account that
+/// holds none always has room for that many.
 #[derive(Debug)]
-pub(super) struct Staging {
-    /// The callers' part of the table.
+pub(crate) struct Shares<A> {
     part: usize,
-    held: std::collections::BTreeMap<Account, usize>,
+    held: std::collections::BTreeMap<A, usize>,
     total: usize,
 }
 
-impl Staging {
-    /// The staging of a worker whose manifest gives it `memory_mb` MiB.
-    pub(super) fn of_megabytes(memory_mb: u32) -> Self {
-        let cap = resource_cap(memory_mb);
-        Staging {
-            part: cap - cap / 2,
+impl<A: Ord + Clone> Shares<A> {
+    /// The shares of `part`, none held.
+    pub(crate) fn of(part: usize) -> Self {
+        Shares {
+            part,
             held: Default::default(),
             total: 0,
         }
     }
 
-    /// The rule of room over the callers' part.
+    /// The rule of room over the part.
     fn rule(&self) -> Rule {
         Rule {
             part: self.part as u64,
@@ -311,8 +304,9 @@ impl Staging {
         }
     }
 
-    /// Takes room for `n` handles of a call of `account`, or refuses.
-    fn take(&mut self, account: &Account, n: usize) -> Result<(), HostError> {
+    /// Takes `n` of the part for `account`, or says which bound it would
+    /// pass.
+    pub(crate) fn take(&mut self, account: &A, n: usize) -> Result<(), Past> {
         let mine = self.held.get(account).copied().unwrap_or(0);
         let others = self.held.keys().filter(|a| *a != account).count();
         let ask = Ask {
@@ -322,20 +316,7 @@ impl Staging {
             others: others as u64,
             total: self.total as u64,
         };
-        match self.rule().admits(ask) {
-            Ok(()) => {}
-            Err(Past::Never(most)) => return Err(HostError::TooManyHandles(most as usize)),
-            Err(Past::Room { room, .. }) => {
-                return Err(HostError::Busy(format!(
-                    "the worker holds as many handles from callers as it takes ({room})"
-                )));
-            }
-            Err(Past::Share(share)) => {
-                return Err(HostError::Busy(format!(
-                    "this caller has as many handles staged on the worker as its share ({share})"
-                )));
-            }
-        }
+        self.rule().admits(ask)?;
         if n == 0 {
             return Ok(());
         }
@@ -344,8 +325,14 @@ impl Staging {
         Ok(())
     }
 
-    /// Gives back the room of `n` handles of `account`.
-    fn give_back(&mut self, account: &Account, n: usize) {
+    /// How much of the part is held, by every account.
+    #[cfg(test)]
+    pub(crate) fn total(&self) -> usize {
+        self.total
+    }
+
+    /// Gives back `n` of the part that `account` held.
+    pub(crate) fn give_back(&mut self, account: &A, n: usize) {
         if let Some(mine) = self.held.get_mut(account) {
             *mine -= n.min(*mine);
             if *mine == 0 {
@@ -353,6 +340,44 @@ impl Staging {
             }
         }
         self.total -= n.min(self.total);
+    }
+}
+
+/// The handles that callers' calls have staged in a worker's resource
+/// table, by account. Half of the table is the guest's own, for the
+/// handles it makes itself (its callables, hold tokens, files and
+/// streams), and callers' staged handles share the other half, by the
+/// rule of [`Shares`]. A call that would go past any of its limits is
+/// refused as busy before anything is staged, and its room comes back as
+/// calls end. A call with more callables than half of the callers' part
+/// could never be staged, and is refused as invalid.
+#[derive(Debug)]
+pub(super) struct Staging(Shares<Account>);
+
+impl Staging {
+    /// The staging of a worker whose manifest gives it `memory_mb` MiB.
+    pub(super) fn of_megabytes(memory_mb: u32) -> Self {
+        let cap = resource_cap(memory_mb);
+        let part = cap - cap / 2;
+        Staging(Shares::of(part))
+    }
+
+    /// Takes room for `n` handles of a call of `account`, or refuses.
+    fn take(&mut self, account: &Account, n: usize) -> Result<(), HostError> {
+        self.0.take(account, n).map_err(|past| match past {
+            Past::Never(most) => HostError::TooManyHandles(most as usize),
+            Past::Room { room, .. } => HostError::Busy(format!(
+                "the worker holds as many handles from callers as it takes ({room})"
+            )),
+            Past::Share(share) => HostError::Busy(format!(
+                "this caller has as many handles staged on the worker as its share ({share})"
+            )),
+        })
+    }
+
+    /// Gives back the room of `n` handles of `account`.
+    fn give_back(&mut self, account: &Account, n: usize) {
+        self.0.give_back(account, n);
     }
 }
 

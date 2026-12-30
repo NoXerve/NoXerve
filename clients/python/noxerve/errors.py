@@ -30,12 +30,24 @@ class Refused(NoxerveError):
 
 class CallFailed(NoxerveError):
     """A request failed: `kind` is one of not-found, unavailable, denied, invalid,
-    timeout and failed (section 9.1)."""
+    timeout, failed and refused (section 9.1). ``unavailable`` and ``timeout``
+    say that the call may or may not have run, unless the request never
+    went out (`sent` false). ``refused`` is definite. Every worker the call
+    went to refused to start it, and nothing of it ran or changed, so the
+    caller may send it again or report it."""
 
-    def __init__(self, kind: str, message: str):
+    def __init__(self, kind: str, message: str, sent: bool = True):
         super().__init__(f"{kind}: {message}")
         self.kind = kind
         self.message = message
+        self.sent = sent
+
+    @property
+    def unknown(self) -> bool:
+        """Whether the call may or may not have run, as when no answer came,
+        or it came too late. A request that never went out ran nowhere, and
+        every other kind, ``refused`` among them, is definite."""
+        return self.sent and self.kind in ("unavailable", "timeout")
 
 
 class HoldError(NoxerveError):

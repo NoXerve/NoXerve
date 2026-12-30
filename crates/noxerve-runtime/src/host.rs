@@ -47,11 +47,11 @@ mod calls;
 mod elements;
 mod guest;
 mod holds;
-mod isolation;
+pub(crate) mod isolation;
 mod kernel;
 mod node;
 mod renew;
-mod room;
+pub(crate) mod room;
 mod tasks;
 
 #[cfg(test)]
@@ -253,16 +253,19 @@ impl HostError {
 
     /// The failure a caller sees.
     pub fn failure(&self) -> Failure {
+        // A refusal, since the call or the worker never started here, and
+        // a worker with room may run it.
         if let HostError::Busy(_) | HostError::NoRoom(_) = self {
-            // A refusal, so the call or the worker never started.
             return Failure::refused(self);
         }
         let kind = match self {
             HostError::NoSuchFunction(_) => FailureKind::NotFound,
-            HostError::Level(_) => FailureKind::Unavailable,
             // A component that uses a feature off its level's list is
             // wrong for that level, as a value of the wrong type is.
+            // A package whose level no node of its kind serves is a defect
+            // of the package, the same on every worker.
             HostError::Types { .. }
+            | HostError::Level(_)
             | HostError::Data(_)
             | HostError::Feature { .. }
             | HostError::TooManyHandles(_) => FailureKind::Invalid,
@@ -275,6 +278,9 @@ impl HostError {
     }
 }
 
+/// What a level-1 call gives for `f`. Level 1's error has no case for a
+/// refusal and keeps its cases, so a refusal is `unavailable`, with a text
+/// that begins `refused: `.
 impl From<Failure> for CallError {
     fn from(f: Failure) -> Self {
         match f.kind {
@@ -284,6 +290,7 @@ impl From<Failure> for CallError {
             FailureKind::Invalid => CallError::Invalid(f.message),
             FailureKind::Timeout => CallError::Timeout,
             FailureKind::Failed => CallError::Remote(f.message),
+            FailureKind::Refused => CallError::Unavailable(format!("refused: {}", f.message)),
         }
     }
 }
@@ -302,12 +309,12 @@ impl From<CallError> for Failure {
 }
 
 /// What a level-2 call gives for `f`. A call ends by its deadline, so a
-/// timeout is `cancelled`; a refusal or a cycle on this worker keeps its
-/// own case, which its local part names.
+/// timeout is `cancelled`; a refusal, by this worker or another, is
+/// `refused`; a cycle on this worker keeps its own case, which its local
+/// part names.
 impl From<Failure> for CallFailure {
     fn from(f: Failure) -> Self {
         match f.local {
-            Some(crate::wire::Local::Refused(why)) => return CallFailure::Refused(why),
             Some(crate::wire::Local::Cycle(path)) => return CallFailure::Cycle(path),
             Some(crate::wire::Local::ReadOnly(m)) => return CallFailure::ReadOnly(m),
             None => {}
@@ -319,6 +326,7 @@ impl From<Failure> for CallFailure {
             FailureKind::Invalid => CallFailure::Invalid(f.message),
             FailureKind::Timeout => CallFailure::Cancelled,
             FailureKind::Failed => CallFailure::Remote(f.message),
+            FailureKind::Refused => CallFailure::Refused(f.message),
         }
     }
 }

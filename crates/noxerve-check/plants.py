@@ -478,7 +478,7 @@ PLANTS |= {
         (
             RUNTIME + "machines/calls.rs",
             "            && Self::is_last(route)\n            && route.due.is_none()\n",
-            f"            && (if {on('since-moved-on')} {{ !route.tried.is_empty() && "
+            f"            && (if {on('since-moved-on')} {{ !route.attempts.tried().is_empty() && "
             "!Self::is_last(route) } else { Self::is_last(route) && route.due.is_none() })\n",
         ),
     ],

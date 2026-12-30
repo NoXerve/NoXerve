@@ -1,6 +1,7 @@
 //! The rule of room of `docs/users.md`, by which accounts share a fixed
 //! room by their weights. One rule serves every room the host shares between
-//! accounts, the callers' part of a worker's resource table and the
+//! accounts, the callers' part of a worker's resource table, a worker's
+//! budget for the copies of calls that wait for another run, and the
 //! memory of a node's workers, each with its own sizes and its own answer
 //! to when shares bind.
 
@@ -54,7 +55,7 @@ pub(super) struct Ask {
 
 /// Why an ask was refused. Each names the bound it would pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Past {
+pub(crate) enum Past {
     /// More than the account could hold even alone, so the ask is never
     /// granted, whatever ends.
     Never(u64),

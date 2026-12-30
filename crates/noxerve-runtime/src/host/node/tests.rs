@@ -172,10 +172,7 @@ async fn a_start_past_the_nodes_cap_is_refused() {
     );
     // A refusal is definite, and the same failure as a busy worker's.
     let failure = HostError::NoRoom(Box::new(full)).failure();
-    assert!(matches!(
-        failure.local,
-        Some(crate::wire::Local::Refused(_))
-    ));
+    assert_eq!(failure.kind, crate::wire::FailureKind::Refused, "{failure}");
     // Room taken back from alice, her oldest worker first, is bob's.
     drop(hers.remove(0));
     assert_eq!(taken(&node), 96);

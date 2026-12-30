@@ -83,10 +83,10 @@ interface call {
     variant failure {
         /// The function, service or state does not exist.
         not-found(string),
-        /// No worker could answer, after the repetitions the callee's law
-        /// allows. For a `once` function the text says whether it may
-        /// have run. A refusal by another worker comes as this, with a
-        /// text that begins `refused:`, until the wire has a kind for it.
+        /// The call may or may not have run. No worker answered, after
+        /// the repetitions the callee's law allows, or an attempt that may
+        /// have run came before a worker refused the call or said it has
+        /// no such function.
         unavailable(string),
         /// The manifest does not grant this.
         denied(string),
@@ -98,8 +98,11 @@ interface call {
         /// The call was cancelled: its deadline passed, or the call this
         /// task runs for was cancelled.
         cancelled,
-        /// This worker refused to start the call: it is at its limit, for
-        /// example. The call never started. The text says why.
+        /// A worker refused to start the call, this one, or each worker
+        /// the call went to, as when it is at its limit. Nothing of the
+        /// call ran or changed, so the caller may send it again, or report
+        /// it. A refusal that the call's run met and passed up comes as
+        /// `unavailable` instead. The text says why.
         refused(string),
         /// The call would come back to a function still waiting on its
         /// chain in this worker: the chain's functions, the first one

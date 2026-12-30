@@ -3,11 +3,12 @@ private to its account, one service per process, coarse clocks for its guests, a
 worker's memory and resource table counted in total, the node's memory
 held to its cap, canonical NaNs and
 the list of WebAssembly features (docs/security.md), and invocations that
-give up the store while they wait and extend the chain in place. Each entry names the
+give up the store while they wait and extend the chain in place, and
+refusals that stay definite on the wire. Each entry names the
 file, the text there, and the text that plants the bug, and each check
 ends well only if a test finds it."""
 
-from plants_paths import FAILS, ISOLATION, RUNTIME, on
+from plants_paths import FAILS, ISOLATION, PLACEMENT, RUNTIME, on
 
 PLANTS = {
     # A call, or an invocation, stages its callables without taking room
@@ -33,8 +34,8 @@ PLANTS = {
     "no-guest-reserve": [
         (
             ISOLATION,
-            "part: cap - cap / 2,",
-            f"part: if {on('no-guest-reserve')} {{ cap }} else {{ cap - cap / 2 }},",
+            "let part = cap - cap / 2;",
+            f"let part = if {on('no-guest-reserve')} {{ cap }} else {{ cap - cap / 2 }};",
         )
     ],
     # A call whose arguments do not convert gives back only the callables
@@ -148,6 +149,59 @@ PLANTS = {
             f"law_refusal(reads && !{on('invoker-skips-the-law')}, name.local_id)",
         )
     ],
+    # A refusal goes out as `unavailable`, an unknown outcome, as it did
+    # before the wire had a kind for it.
+    "refusal-as-unavailable": [
+        (
+            RUNTIME + "wire/failure.rs",
+            "            kind: FailureKind::Refused,\n            message: why.to_string(),",
+            f"            kind: if {on('refusal-as-unavailable')} {{ FailureKind::Unavailable }} "
+            "else { FailureKind::Refused },\n            message: why.to_string(),",
+        )
+    ],
+    # A call whose last attempt was refused fails with the refusal, though
+    # an attempt before it may have run.
+    "refusal-hides-an-unknown-outcome": [
+        (
+            PLACEMENT + "tries.rs",
+            "(Err(_), Some(unknown)) if said.ran_nothing() => Err(unknown.clone()),",
+            "(Err(_), Some(unknown)) if said.ran_nothing() "
+            f"&& !{on('refusal-hides-an-unknown-outcome')} => Err(unknown.clone()),",
+        )
+    ],
+    # A routed call whose last attempt was refused fails with the refusal,
+    # as its driver drops what the attempts before it said.
+    "routed-refusal-hides-an-unknown-outcome": [
+        (
+            RUNTIME + "mesh/routing.rs",
+            "                    return tried.answer(answer.expect(\"an attempt ended\"));\n"
+            "                }\n                Some(calls::Output::Fail(_, f))",
+            "                    let answer = answer.expect(\"an attempt ended\");\n"
+            f"                    return if {on('routed-refusal-hides-an-unknown-outcome')} "
+            "{ answer } else { tried.answer(answer) };\n"
+            "                }\n                Some(calls::Output::Fail(_, f))",
+        )
+    ],
+    # A refusal that a run passed up stays `refused`, though the run may
+    # have changed something before it.
+    "passed-up-refusal-definite": [
+        (
+            RUNTIME + "wire/failure.rs",
+            "Said::Unknown if !self.is_unknown() => Failure::new(",
+            "Said::Unknown if !self.is_unknown() "
+            f"&& !{on('passed-up-refusal-definite')} => Failure::new(",
+        )
+    ],
+    # A refused attempt counts as a try, so a call that may not repeat
+    # stops at the first worker that refuses it, though nothing ran.
+    "refusal-uses-a-try": [
+        (
+            PLACEMENT + "tries.rs",
+            "if matches!(said, Said::Unsent | Said::Refused) {",
+            "if said == Said::Unsent || said == Said::Refused "
+            f"&& !{on('refusal-uses-a-try')} {{",
+        )
+    ],
     # A start reads the node's leases but leaves what they hold out of the
     # cap's sum, so nothing holds the node's workers to the cap together.
     "node-cap-skipped": [
@@ -209,4 +263,19 @@ CHECKS = {
     "host::node::tests::a_start_past_the_nodes_cap_is_refused -- --exact",
     "resource-table-unbounded": FAILS + "-p noxerve-runtime --lib "
     "host::isolation::tests::callables_past_the_resource_cap_are_given_all_or_none -- --exact",
+    "refusal-as-unavailable": FAILS + "-p noxerve-runtime --lib "
+    "host::tests::refusals::every_local_refusal_is_refused -- --exact",
+    "passed-up-refusal-definite": FAILS + "-p noxerve-runtime --lib "
+    "host::tests::refusals::a_refusal_that_a_run_passes_up_is_unknown -- --exact",
+    "refusal-uses-a-try": FAILS + "-p noxerve-runtime --lib "
+    "machines::calls::tests::refusals::a_refused_attempt_counts_as_none_and_its_worker_is_not_tried_again "
+    "-- --exact",
+    "refusal-hides-an-unknown-outcome": FAILS + "-p noxerve-placement --lib "
+    "tries::tests::after_an_unknown_attempt_no_failure_that_ran_nothing_is_the_calls "
+    "-- --exact",
+    # Its test needs the calls guest, which calls-guest.sh builds first.
+    "routed-refusal-hides-an-unknown-outcome": "crates/noxerve-check/calls-guest.sh " + FAILS
+    + "-p noxerve-runtime --lib host::tests::calls::admission::"
+    "a_routed_call_refused_after_an_unknown_attempt_is_unknown "
+    "-- --ignored --exact",
 }

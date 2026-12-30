@@ -202,7 +202,24 @@ fn route(key: Option<Vec<u8>>) -> Route {
     }
 }
 
+/// A ticket a client keeps as a session.
+struct Ticket {
+    name: String,
+}
+
+impl probe::GuestTicket for Ticket {
+    fn new(name: String) -> Self {
+        Ticket { name }
+    }
+
+    fn name(&self) -> String {
+        self.name.clone()
+    }
+}
+
 impl probe::Guest for Guest {
+    type Ticket = Ticket;
+
     async fn echo(x: Item) -> Item {
         x
     }
@@ -519,6 +536,17 @@ impl probe::Guest for Guest {
 
     async fn scribble() -> String {
         format!("b:{}", write_kept(b"b"))
+    }
+
+    async fn book(order: String, tag: String) -> String {
+        park::note(&format!("book:start:{order}"));
+        park::park(tag).await;
+        park::note(&format!("book:{order}"));
+        format!("booked {order}")
+    }
+
+    async fn punch(t: probe::Ticket) -> String {
+        t.get::<Ticket>().name.clone()
     }
 
     async fn within(key: Vec<u8>, tag: String, shorten: u64) -> Result<Vec<String>, String> {
