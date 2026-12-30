@@ -73,19 +73,19 @@ fn one_set_in_every_order(rank: &'static [WorkerId]) {
 }
 
 #[test]
-#[ignore = "hundreds of thousands of states"]
+#[ignore = "millions of states"]
 fn one_set_in_every_order_if_the_founder_ranks_first() {
     one_set_in_every_order(RANKS[0]);
 }
 
 #[test]
-#[ignore = "hundreds of thousands of states"]
+#[ignore = "millions of states"]
 fn one_set_in_every_order_if_the_founder_ranks_second() {
     one_set_in_every_order(RANKS[1]);
 }
 
 #[test]
-#[ignore = "hundreds of thousands of states"]
+#[ignore = "millions of states"]
 fn one_set_in_every_order_if_the_founder_ranks_last() {
     one_set_in_every_order(RANKS[2]);
 }

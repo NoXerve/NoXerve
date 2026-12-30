@@ -2,7 +2,8 @@
 
 use std::collections::BTreeSet;
 use std::hash::{Hash, Hasher};
-use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 use noxerve_placement::WorkerId;
 
@@ -21,7 +22,7 @@ pub(super) struct Found {
 }
 
 /// The steps that led to a world, the last one first.
-struct Way(Option<(Step, Rc<Way>)>);
+struct Way(Option<(Step, Arc<Way>)>);
 
 impl Way {
     fn steps(&self) -> Vec<Step> {
@@ -97,53 +98,50 @@ impl Hasher for Fx {
 
 /// Every world, deep first, up to `limit` of them.
 pub(super) fn search(rank: &[WorkerId], rules: Rules, limit: usize) -> Found {
-    let share = Share {
-        index: 0,
-        of: 1,
-        part: 0,
-        parts: 1,
-    };
-    search_share(rank, rules, limit, share)
+    search_share(rank, rules, limit, Share { index: 0, of: 1 })
 }
 
 /// One of `of` shares of a search, the `index`-th, counted from 0: the
 /// worlds in which no worker lost its state yet, which every share sees,
 /// and those in which worker `id` lost it, starting again through worker
 /// `by`, where `id + 4 × by` leaves `index` divided by `of`. With `of` up
-/// to 4 that is the worker that lost its state alone; 8 and 16 split the
-/// losses of one worker by the worker it starts again through. Shares of
-/// different `of` can be put together: `1/16`, `9/16` and `13/16` are the
-/// losses of worker 1, through worker 4, 2 and 3.
-/// A share can be split again into `parts`: part `part` takes the losses
-/// from the worlds whose fingerprint leaves `part` divided by `parts`, so a
-/// share of one worker through one other, as `13/16`, too large for one
-/// runner, is searched in parts.
-/// A run has one loss at most, and each loss is in one share alone, so the
-/// shares together see every world, and only the worlds before a loss
-/// twice. Shares of the worlds some steps away instead would each reach
-/// most worlds again: steps taken in another order lead to one world.
+/// to 4 that is the worker that lost its state alone, which is told apart
+/// in every world after by its incarnation, so those shares see only the
+/// worlds before a loss twice. 8 and 16 split the losses of one worker by
+/// the worker it starts again through, for a worker whose losses are more
+/// worlds than one search may take, so `1/16`, `9/16` and `13/16` are the
+/// losses of worker 1, through worker 4, 2 and 3. Those shares reach most
+/// worlds after the loss again, as steps taken in another order lead to
+/// one world, and each is about as large as their whole; a run has one loss
+/// at most, so they too see every world together.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Share {
     pub(super) index: u8,
     pub(super) of: u8,
-    pub(super) part: u8,
-    pub(super) parts: u8,
 }
 
 impl Share {
-    /// Whether the share takes `step` from the world of fingerprint `from`.
-    fn takes(self, from: u64, step: &Step) -> bool {
+    /// Whether the share takes `step`.
+    fn takes(self, step: &Step) -> bool {
         match step {
             Step::Lose(id, by) => {
                 (id + 4 * by) % WorkerId::from(self.of) == WorkerId::from(self.index)
-                    && from % u64::from(self.parts) == u64::from(self.part)
             }
             _ => true,
         }
     }
 }
 
-/// The worlds of one share of a search, up to `limit` of them.
+/// A world to search, and the way to it.
+type Item = (World, Arc<Way>);
+
+/// The worlds of one share of a search, up to `limit` of them, on every
+/// core of the machine. Each thread searches deep first from a stack of
+/// its own, and passes worlds to a common pool while another thread has
+/// none. A world's fingerprint goes in one set that every thread shares,
+/// so each world is searched once, by the first thread to reach it, and
+/// the worlds searched, and their count, are those of a search on one core.
+/// Which wrong world is shown, if several are, may differ.
 pub(super) fn search_share(rank: &[WorkerId], rules: Rules, limit: usize, share: Share) -> Found {
     assert!(
         share.of == 1 || rules.losses <= 1,
@@ -151,37 +149,143 @@ pub(super) fn search_share(rank: &[WorkerId], rules: Rules, limit: usize, share:
     );
     assert!(rules.workers <= 4, "workers 1 to 4, for the shares");
     let first = World::new(rules);
-    let fingerprint = print(&first);
-    let mut seen = BTreeSet::from([fingerprint]);
-    let mut left = vec![(first, fingerprint, Rc::new(Way(None)))];
-    let mut found = Found::default();
-    while let Some((w, from, way)) = left.pop() {
-        found.states += 1;
-        if found.states % 5_000_000 == 0 {
-            eprintln!("{} states, {} to go on from", found.states, left.len());
+    let shared = Shared {
+        seen: (0..SEEN_SHARDS).map(|_| Mutex::default()).collect(),
+        pool: Mutex::new(Pool::default()),
+        wake: Condvar::new(),
+        hungry: AtomicUsize::new(0),
+        states: AtomicUsize::new(0),
+        ended: AtomicUsize::new(0),
+        stop: AtomicBool::new(false),
+        wrong: Mutex::new(None),
+        cut: AtomicBool::new(false),
+    };
+    shared.first_time(print(&first));
+    shared
+        .pool
+        .lock()
+        .expect("the pool")
+        .items
+        .push((first, Arc::new(Way(None))));
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| shared.search(rank, rules, limit, share, threads));
         }
-        if w.is_wrong() {
-            found.wrong = Some(way.steps());
-            return found;
-        }
-        if found.states >= limit {
-            found.cut = true;
-            return found;
-        }
-        found.ended += usize::from(w.ended(rules));
-        for step in w
-            .steps(rank, rules)
-            .into_iter()
-            .filter(|s| share.takes(from, s))
-        {
-            let next = w.take_step(&step, rank, rules).reduced();
-            let fingerprint = print(&next);
-            if seen.insert(fingerprint) {
-                left.push((next, fingerprint, Rc::new(Way(Some((step, way.clone()))))));
+    });
+    Found {
+        states: shared.states.into_inner(),
+        wrong: shared.wrong.into_inner().expect("the wrong way"),
+        ended: shared.ended.into_inner(),
+        cut: shared.cut.into_inner(),
+    }
+}
+
+/// Shards of the set of fingerprints seen, each under a lock of its own.
+const SEEN_SHARDS: usize = 256;
+
+/// The worlds no thread has taken yet, and how many threads wait for one.
+#[derive(Default)]
+struct Pool {
+    items: Vec<Item>,
+    waiting: usize,
+    done: bool,
+}
+
+/// What the threads of a search share.
+struct Shared {
+    seen: Vec<Mutex<BTreeSet<u64>>>,
+    pool: Mutex<Pool>,
+    wake: Condvar,
+    /// How many threads wait for worlds, read without the pool's lock.
+    hungry: AtomicUsize,
+    states: AtomicUsize,
+    ended: AtomicUsize,
+    stop: AtomicBool,
+    wrong: Mutex<Option<Vec<Step>>>,
+    cut: AtomicBool,
+}
+
+impl Shared {
+    /// Whether the world of fingerprint `print` is seen for the first time.
+    fn first_time(&self, print: u64) -> bool {
+        let shard = (print >> 56) as usize % SEEN_SHARDS;
+        self.seen[shard].lock().expect("a shard").insert(print)
+    }
+
+    /// One thread's search, until no thread has a world left or the
+    /// search stops.
+    fn search(&self, rank: &[WorkerId], rules: Rules, limit: usize, share: Share, threads: usize) {
+        let mut left: Vec<Item> = Vec::new();
+        while let Some((w, way)) = left.pop().or_else(|| self.take(threads)) {
+            if self.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let states = self.states.fetch_add(1, Ordering::Relaxed) + 1;
+            if states % 5_000_000 == 0 {
+                eprintln!("{states} states");
+            }
+            if w.is_wrong() {
+                *self.wrong.lock().expect("the wrong way") = Some(way.steps());
+                return self.end();
+            }
+            if states >= limit {
+                self.cut.store(true, Ordering::Relaxed);
+                return self.end();
+            }
+            if w.ended(rules) {
+                self.ended.fetch_add(1, Ordering::Relaxed);
+            }
+            for step in w.steps(rank, rules).into_iter().filter(|s| share.takes(s)) {
+                let next = w.take_step(&step, rank, rules).reduced();
+                if self.first_time(print(&next)) {
+                    left.push((next, Arc::new(Way(Some((step, way.clone()))))));
+                }
+            }
+            if left.len() > 1 && self.hungry.load(Ordering::Relaxed) > 0 {
+                self.give(&mut left);
             }
         }
     }
-    found
+
+    /// A world from the pool, waiting while another thread may still give
+    /// one; none once every thread waits, or the search stopped.
+    fn take(&self, threads: usize) -> Option<Item> {
+        let mut pool = self.pool.lock().expect("the pool");
+        loop {
+            if pool.done {
+                return None;
+            }
+            if let Some(item) = pool.items.pop() {
+                return Some(item);
+            }
+            pool.waiting += 1;
+            if pool.waiting == threads {
+                pool.done = true;
+                self.wake.notify_all();
+                return None;
+            }
+            self.hungry.fetch_add(1, Ordering::Relaxed);
+            pool = self.wake.wait(pool).expect("the pool");
+            self.hungry.fetch_sub(1, Ordering::Relaxed);
+            pool.waiting -= 1;
+        }
+    }
+
+    /// Passes the older half of `left` to the pool.
+    fn give(&self, left: &mut Vec<Item>) {
+        let rest = left.split_off(left.len() / 2);
+        let given = std::mem::replace(left, rest);
+        self.pool.lock().expect("the pool").items.extend(given);
+        self.wake.notify_all();
+    }
+
+    /// Stops every thread.
+    fn end(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.pool.lock().expect("the pool").done = true;
+        self.wake.notify_all();
+    }
 }
 
 /// Random walks of at most `length` steps, until they have seen `states`

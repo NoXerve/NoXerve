@@ -54,14 +54,36 @@ struct Seen {
     by: BTreeMap<u64, u32>,
     /// The world before, and which of its steps led here.
     first: Vec<(u32, u32)>,
-    /// Every world before, if the test asks which worlds are stuck.
-    before: Vec<Vec<u32>>,
+    /// Every world before, for which worlds are stuck. Per world it keeps
+    /// its last way in `ways`, and per way the world it comes from and the
+    /// world's way before, [`NONE`] for none.
+    last: Vec<u32>,
+    ways: Vec<(u32, u32)>,
     rank: &'static [WorkerId],
     rules: Rules,
     start: World,
 }
 
+/// No way, no world.
+const NONE: u32 = u32::MAX;
+
 impl Seen {
+    /// Notes that a step of world `from` leads to world `to`.
+    fn lead(&mut self, from: u32, to: u32) {
+        let before = std::mem::replace(&mut self.last[to as usize], self.ways.len() as u32);
+        self.ways.push((from, before));
+    }
+
+    /// The worlds that lead to world `to`.
+    fn before(&self, to: u32) -> impl Iterator<Item = u32> + '_ {
+        let mut way = self.last[to as usize];
+        std::iter::from_fn(move || {
+            let (from, before) = *self.ways.get(way as usize)?;
+            way = before;
+            Some(from)
+        })
+    }
+
     /// The steps that first led to world `at`.
     fn way(&self, at: u32) -> Vec<Step> {
         let mut picks = Vec::new();
@@ -86,9 +108,10 @@ impl Seen {
     }
 }
 
-/// Every world from the first, breadth first: the shortest way to a split,
-/// and whether a world is stuck. It keeps every world that it has still to
-/// visit.
+/// Every world from the first, deep first, which gives a way to a split,
+/// and whether a world is stuck. It keeps the worlds that it has still to visit, which
+/// deep first are those beside the way to the world it visits, not a whole
+/// breadth of the search.
 pub(super) fn search(rank: &'static [WorkerId], rules: Rules) -> Found {
     search_from(&World::new(), rank, rules, |_| false)
 }
@@ -111,21 +134,22 @@ pub(super) fn search_from(
     let mut seen = Seen {
         by: BTreeMap::from([(print(&first), 0)]),
         first: vec![(0, 0)],
-        before: vec![Vec::new()],
+        last: vec![NONE],
+        ways: Vec::new(),
         rank,
         rules,
         start: first.clone(),
     };
-    let mut queue = VecDeque::from([(0, first)]);
+    let mut left = vec![(0, first)];
     let mut done: Vec<u32> = Vec::new();
     let mut found = Found::default();
-    while let Some((at, w)) = queue.pop_front() {
+    while let Some((at, w)) = left.pop() {
         found.states += 1;
         if found.states % 10_000_000 == 0 {
             eprintln!(
                 "{rank:?}: {} states, {} to go on from",
                 found.states,
-                queue.len()
+                left.len()
             );
         }
         if w.split(rules) && known(&w) {
@@ -159,18 +183,18 @@ pub(super) fn search_from(
                     let to = seen.first.len() as u32;
                     e.insert(to);
                     seen.first.push((at, pick));
-                    seen.before.push(Vec::new());
-                    queue.push_back((to, next));
+                    seen.last.push(NONE);
+                    left.push((to, next));
                     to
                 }
             };
-            seen.before[to as usize].push(at);
+            seen.lead(at, to);
         }
     }
     let mut ends = vec![false; seen.first.len()];
     while let Some(w) = done.pop() {
         if !std::mem::replace(&mut ends[w as usize], true) {
-            done.extend(&seen.before[w as usize]);
+            done.extend(seen.before(w));
         }
     }
     found.stuck = (0..)

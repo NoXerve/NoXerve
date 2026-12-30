@@ -18,7 +18,7 @@
 //! own model takes them apart.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::rc::Rc;
+use std::sync::Arc;
 
 use noxerve_machine::Machine;
 use noxerve_placement::WorkerId;
@@ -115,7 +115,7 @@ impl Placed for Copy {
 struct Node {
     /// Shared with the worlds before until a step changes it: most steps
     /// leave most workers' pins as they were.
-    pins: Rc<Pins>,
+    pins: Arc<Pins>,
     copy: Copy,
     /// After a loss: the search for its set, and the sets it was told of.
     search: Option<(Search<Copy>, BTreeSet<Vec<WorkerId>>)>,
@@ -128,7 +128,7 @@ struct Node {
 
 impl Node {
     fn pins_mut(&mut self) -> &mut Pins {
-        Rc::make_mut(&mut self.pins)
+        Arc::make_mut(&mut self.pins)
     }
 
     /// Whether it answers for the key.
@@ -222,7 +222,7 @@ impl World {
             pins.step(Input::View(group.clone()), &mut out);
             pins.step(Input::Complete, &mut out);
             let node = Node {
-                pins: Rc::new(pins),
+                pins: Arc::new(pins),
                 copy: Copy::default(),
                 search: None,
                 start: 1,
@@ -627,7 +627,7 @@ impl World {
                 let mut pins = Pins::new(id, LISTING);
                 pins.restore([], true);
                 let node = Node {
-                    pins: Rc::new(pins),
+                    pins: Arc::new(pins),
                     copy: Copy::default(),
                     search: None,
                     start: 1,
@@ -645,7 +645,7 @@ impl World {
                 let n = w.node(id);
                 let mut pins = Pins::new(id, LISTING);
                 pins.restore([], true);
-                n.pins = Rc::new(pins);
+                n.pins = Arc::new(pins);
                 n.copy = Copy::default();
                 n.search = None;
                 n.start += 1;

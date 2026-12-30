@@ -101,6 +101,7 @@ jobs:
     outputs:
       checks: ${{ steps.pick.outputs.checks }}
       sweep: ${{ steps.pick.outputs.sweep }}
+      first: ${{ steps.pick.outputs.first }}
       lost: ${{ steps.pick.outputs.lost }}
       down: ${{ steps.pick.outputs.down }}
     steps:
@@ -109,10 +110,11 @@ jobs:
           ONLY: ${{ inputs.only }}
         run: |
           all='["model", "waits model", "waits graphs 0", "waits graphs 1", "waits graphs 2", "waits graphs 3", "waits graphs 4", "waits graphs 5", "waits graphs 6", "waits graphs 7", "move model", "epoch model", "register model", "register growth", "register growth walks", "register loss walks", "first set", "first set four", "first set downs", "lost set", "growth", "reconcile model", "stem model", "decree model 1", "decree model 2", "decree model 3", "decree model 4", "decree model 5", "decree model deep", "decree rivals", "decree plants", "outcome breaks", "joins", "calls", "planted bugs", "planted models 0", "planted models 1", "planted models 2", "planted models 3", "suspicions", "seeds 0", "seeds 1", "seeds 2", "seeds 3"]'
-          jobs='["growth sweep", "lost set at once", "lost set while down"]'
+          jobs='["growth sweep", "first set every order", "lost set at once", "lost set while down"]'
           if [ -z "$ONLY" ]; then
             echo "checks=$all" >> "$GITHUB_OUTPUT"
             echo "sweep=true" >> "$GITHUB_OUTPUT"
+            echo "first=true" >> "$GITHUB_OUTPUT"
             echo "lost=true" >> "$GITHUB_OUTPUT"
             echo "down=true" >> "$GITHUB_OUTPUT"
             exit 0
@@ -123,6 +125,7 @@ jobs:
           [ "$unknown" = "[]" ] || { echo "::error::no check named $unknown"; exit 1; }
           echo "checks=$(jq -cn --argjson n "$names" --argjson a "$all" '$a - ($a - $n)')" >> "$GITHUB_OUTPUT"
           echo "sweep=$(jq -cn --argjson n "$names" '$n | index("growth sweep") != null')" >> "$GITHUB_OUTPUT"
+          echo "first=$(jq -cn --argjson n "$names" '$n | index("first set every order") != null')" >> "$GITHUB_OUTPUT"
           echo "lost=$(jq -cn --argjson n "$names" '$n | index("lost set at once") != null')" >> "$GITHUB_OUTPUT"
           echo "down=$(jq -cn --argjson n "$names" '$n | index("lost set while down") != null')" >> "$GITHUB_OUTPUT"
 
@@ -397,17 +400,19 @@ jobs:
           esac
           cargo test --no-fail-fast --release --locked -p noxerve-check --test register_model -- \
             --nocapture --test-threads 1 $tests
-      - name: First sets, every order of three workers, and walks of four with cut links or a worker down
+      - name: First sets, walks of four with cut links or a worker down
         if: ${{ matrix.check == 'first set' }}
         # About 1.5 times the longest run, 19.2 minutes, build included.
         timeout-minutes: 29
         # A seed of this night, and the states of each walk. One walk at a
         # time, since several of ten million states at once take more
-        # memory than the runner has.
+        # memory than the runner has. Every order of three workers has a
+        # job of its own (first-set-shares).
         run: |
           NOXERVE_SIM_FIRST=$(( ${DAY:-$(( $(date -u +%s) / 86400 ))} )) NOXERVE_WALK_STATES=10000000 \
             cargo test --release --locked -p noxerve-runtime --lib first_set:: -- \
-            --nocapture --include-ignored --skip no_worker_down --skip four_ --test-threads 1
+            --nocapture --include-ignored --skip no_worker_down --skip four_ \
+            --skip one_set_in_every_order --test-threads 1
       - name: First sets, far walks of four workers that join at once
         if: ${{ matrix.check == 'first set four' }}
         timeout-minutes: 120
@@ -600,20 +605,21 @@ jobs:
           if-no-files-found: ignore
           retention-days: 90
 
-  # Every order of one key with a loss of state as a worker joins, with
-  # worker 1 or 3 ranked last, in two shares each, one for the losses of
-  # workers 2 and 4 and one for those of workers 1 and 3.
-  lost-set-shares:
+  # Every order of the joins and first uses of three workers, one job for
+  # each place of the founder in the rank. Each searches 18 to 19 million
+  # states deep first, with a peak of 1.4 GB; shares of one rank would each
+  # reach most of its states again, as steps taken in another order lead
+  # to one state. About 1.5 times the longest, 25 minutes, build included.
+  first-set-shares:
     needs: pick
-    if: ${{ !inputs.repeat && needs.pick.outputs.lost == 'true' }}
-    name: Protocol checks (lost set at once, worker ${{ matrix.last }} last, share ${{ matrix.share }} of 2)
+    if: ${{ !inputs.repeat && needs.pick.outputs.first == 'true' }}
+    name: Protocol checks (first set every order, founder ranks ${{ matrix.rank }})
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 38
     strategy:
       fail-fast: false
       matrix:
-        last: [1, 3]
-        share: [0, 1]
+        rank: [first, second, last]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -621,10 +627,51 @@ jobs:
         with:
           shared-key: protocol
           save-if: ${{ github.ref == 'refs/heads/master' }}
+      - run: cargo test --release --locked -p noxerve-runtime --lib --no-run
+      # The states searched, and the search's peak memory.
+      - run: |
+          /usr/bin/time -f "peak memory %M kB" \
+            cargo test --release --locked -p noxerve-runtime --lib -- --nocapture --ignored --exact \
+            machines::first_set::tests::one_set_in_every_order_if_the_founder_ranks_${{ matrix.rank }}
+
+  first-set:
+    if: ${{ always() && !inputs.repeat && needs.pick.outputs.first == 'true' }}
+    name: Protocol checks (first set every order, every rank passed)
+    needs: [pick, first-set-shares]
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.first-set-shares.result }}" = success
+
+  # Every order of one key with a loss of state as a worker joins, with
+  # worker 1 or 3 ranked last, in four shares each, one for the losses of
+  # each worker. Each searches on every core of its runner (the shares of the
+  # search say how). The largest, 46 million states, took 19 minutes,
+  # build included, with a peak of 0.7 GB.
+  lost-set-shares:
+    needs: pick
+    if: ${{ !inputs.repeat && needs.pick.outputs.lost == 'true' }}
+    name: Protocol checks (lost set at once, worker ${{ matrix.last }} last, share ${{ matrix.share }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        last: [1, 3]
+        share: ["0/4", "1/4", "2/4", "3/4"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: protocol
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - run: cargo test --release --locked -p noxerve-runtime --lib --no-run
+      # The states searched, and the search's peak memory.
       - env:
-          NOXERVE_SHARE: ${{ matrix.last }} ${{ matrix.share }}/2
+          NOXERVE_SHARE: ${{ matrix.last }} ${{ matrix.share }}
         run: |
-          cargo test --release --locked -p noxerve-runtime --lib -- --nocapture --ignored --exact \
+          /usr/bin/time -f "peak memory %M kB" \
+            cargo test --release --locked -p noxerve-runtime --lib -- --nocapture --ignored --exact \
             machines::lost_set::tests::no_loss_during_a_join_misses_a_write_in_a_share
 
   lost-set:
@@ -636,12 +683,11 @@ jobs:
       - run: test "${{ needs.lost-set-shares.result }}" = success
 
   # Every order of one key with a loss of state while another worker is
-  # down, in eight shares. They are the losses of workers 4, 2 and 3, and
-  # those of worker 1, which are the most, through worker 4, 2 and 3 (the
-  # shares of the search say how); those through 4 and 3 in two parts
-  # each, as each ran past 27 minutes whole. About 1.5 times the longest
-  # share; it ran 30 minutes with the second part of worker 1's losses
-  # through 4, build included, on a cold cache.
+  # down, in six shares, each on every core of its runner. They are the
+  # losses of workers 4, 2 and 3, and those of worker 1, which are more than one
+  # search may take, through worker 4, 2 and 3 (the shares of the search
+  # say how). The largest, 84 million states, took 20 minutes, build
+  # included, with a peak of 1.2 GB.
   lost-set-down-shares:
     needs: pick
     if: ${{ !inputs.repeat && needs.pick.outputs.down == 'true' }}
@@ -651,7 +697,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        share: ["0/4", "2/4", "3/4", "1/16 0/2", "1/16 1/2", "9/16", "13/16 0/2", "13/16 1/2"]
+        share: ["0/4", "2/4", "3/4", "1/16", "9/16", "13/16"]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -659,10 +705,13 @@ jobs:
         with:
           shared-key: protocol
           save-if: ${{ github.ref == 'refs/heads/master' }}
+      - run: cargo test --release --locked -p noxerve-runtime --lib --no-run
+      # The states searched, and the search's peak memory.
       - env:
           NOXERVE_SHARE: ${{ matrix.share }}
         run: |
-          cargo test --release --locked -p noxerve-runtime --lib -- --nocapture --ignored --exact \
+          /usr/bin/time -f "peak memory %M kB" \
+            cargo test --release --locked -p noxerve-runtime --lib -- --nocapture --ignored --exact \
             machines::lost_set::tests::no_loss_misses_a_write_while_another_worker_is_down_in_a_share
 
   lost-set-down:
