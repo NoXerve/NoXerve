@@ -148,3 +148,22 @@ impl Bus {
         }
     }
 }
+
+/// The frames of one link arrive in the order they went, whatever each
+/// would take on its own. An asker no longer waits for ever when a push
+/// overtakes the answer it completes, as it asks again for an answer past
+/// its place (docs/protocol.md, section 9.5), so the order is checked here
+/// by itself.
+#[test]
+fn the_frames_of_one_link_arrive_in_the_order_they_went() {
+    let mut lives = Lives::default();
+    let mut before = 0;
+    for (now, delay) in [(0, 30), (1, 1), (2, 12), (3, 1), (4, 29), (40, 2)] {
+        let at = lives.arrival(now, 1, 2, delay);
+        assert!(
+            at > before,
+            "sent at {now}, it arrives at {at}, before {before}"
+        );
+        before = at;
+    }
+}

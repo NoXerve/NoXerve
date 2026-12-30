@@ -194,8 +194,7 @@ PLANTS = {
     ],
     # A link carries its frames in order (docs/protocol.md, section 3).
     # Here the bus lets one link's frames overtake each other, so a push
-    # can come before the answer it completes, and the asker waits for it
-    # for ever.
+    # can come before the answer it completes.
     "a-link-reorders-its-frames": [
         (
             RUNTIME + "machines/sim/lives.rs",
@@ -228,7 +227,7 @@ PLANTS = {
 
 CHECKS = {
     "a-link-reorders-its-frames": FAILS + "-p noxerve-runtime --lib -- --exact "
-    "machines::sim::growth::a_push_never_overtakes_the_answer_it_completes",
+    "machines::sim::lives::the_frames_of_one_link_arrive_in_the_order_they_went",
     "the-door-lets-every-frame-in": FAILS + "-p noxerve-runtime --lib -- --exact "
     "machines::sim::growth::join::a_start_nobody_admitted_takes_no_gossip_in",
     "the-growth-faults-cross-the-bound": FAILS + "-p noxerve-runtime --lib -- --exact "
