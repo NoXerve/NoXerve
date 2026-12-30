@@ -31,8 +31,9 @@
 //! first sets and of a lost set, and by the scripted tests of the `pins`
 //! machine.
 //!
-//! A link keeps the order of its frames, and a catch-up relies on it, as
-//! a search that lets answers overtake each other shows.
+//! A link keeps the order of its frames, and a catch-up does not rely on
+//! it, as a search that lets answers overtake each other shows. The order
+//! only spares questions.
 //!
 //! Not modelled are links that close and take what they carry, which the
 //! growth simulations have, as a question asked again on the link that
@@ -263,9 +264,9 @@ impl World {
         let w = self.workers.get_mut(&id).expect("a worker");
         let p = &w.pins;
         let view = p.view_with(ASKER);
-        let mut part = Part::new(id, ASKER, question.all, &view, budget);
-        let after = |place: &Place| question.after.as_ref().is_none_or(|a| place > a);
-        for (place, set) in w.holds.iter().filter(|(place, _)| after(place)) {
+        let after = question.after.clone();
+        let mut part = Part::new(id, ASKER, question.all, &view, after, budget);
+        for (place, set) in &w.holds {
             if !part.offer(place.clone(), set.clone(), PIN) {
                 break;
             }
@@ -462,8 +463,6 @@ fn rules(reorder: bool) -> [Rules; 2] {
 /// parts of one pin, it finds a part that names nothing as it has no room,
 /// and says `more` (the plant `a-part-without-room-names-nothing`). The
 /// asker takes the next such part for a late copy, and asks nothing more.
-/// It finds a link that lets its answers overtake each other as well (the
-/// plant `a-link-reorders-its-answers`), as the next test shows.
 #[test]
 fn a_catch_up_ends_once_nothing_is_on_its_way() {
     for rules in rules(false) {
@@ -474,25 +473,24 @@ fn a_catch_up_ends_once_nothing_is_on_its_way() {
     }
 }
 
-/// A catch-up relies on the order of a link (docs/protocol.md, section
-/// 9.5, parts). With parts of one pin, two links that close leave copies
-/// of the question for the second part on their way, and the asker asks
-/// for the third part once one copy is answered. The holder answers that
-/// question, not complete as its first view is not, and keeps it to push.
-/// Then it answers a later copy, whose part says `more`, and so forgets
-/// the question kept. If that part overtakes the one before it, the asker
-/// takes it for a late copy, and the part not complete as the end of the
-/// answer. It waits for a push that the holder no longer keeps.
+/// The same, while the answers of a link overtake each other. A catch-up
+/// does not rely on the order of a link (docs/protocol.md, section 9.5,
+/// parts). It finds the rule by which a part that says `more` forgot the
+/// question kept for a push (the plant
+/// `forgets-a-kept-question-on-more`). With parts of one pin, two links
+/// that close leave copies of the question for the second part on their
+/// way, and the asker asks for the third part once one copy is answered.
+/// The holder answers that question, not complete as its first view is
+/// not, and keeps it to push. Then it answers a later copy, whose part says
+/// `more`, and so forgot the question kept. That part overtakes the one
+/// before it, the asker takes it for a late copy, and the part not complete
+/// as the end of the answer, and waits for a push that is no longer kept.
 #[test]
-fn a_catch_up_relies_on_the_order_of_a_link() {
-    let rules = Rules {
-        budget: ONE_PIN,
-        reorder: true,
-    };
-    let found = search(rules);
-    eprintln!("{rules:?}: {found:?}");
-    let stuck = found
-        .stuck
-        .expect("a catch-up that ends with answers out of order");
-    assert!(stuck.contains(&Step::Swap(HOLDER)), "{stuck:?}");
+fn a_catch_up_ends_with_answers_out_of_order() {
+    for rules in rules(true) {
+        let found = search(rules);
+        eprintln!("{rules:?}: {} worlds, {} ended", found.states, found.ended);
+        assert!(found.ended > 0, "{rules:?}: {found:?}");
+        assert!(found.stuck.is_none(), "{rules:?}: {found:?}");
+    }
 }

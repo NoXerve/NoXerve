@@ -4,10 +4,11 @@ asks too few, or only those placement ranks first, an answer counted
 before its list is taken in, the first answer to a place counted where
 its worker goes on from the last, an answer past the asker's place that
 asks nothing, a late copy of a part that asks for the next part again,
-a part that names nothing as it has no room, answers of a link that
-overtake each other, digest trees that keep what is no longer so, a
-view served as it is now instead of as an answer named it, and a replica
-that takes the set an epoch request names as the key's own.
+a part that names nothing as it has no room, a part that says more and
+forgets the question kept for a push, an unsure pin left out, digest
+trees that keep what is no longer so, a view served as it is now
+instead of as an answer named it, and a replica that takes the set an
+epoch request names as the key's own.
 Each check runs through fails.sh, so that a plant that does not build
 fails as itself and not as found.
 """
@@ -219,15 +220,34 @@ PLANTS = {
             "            && self.bytes + bytes > self.budget;\n",
         )
     ],
-    # A link carries its frames in order, and a catch-up relies on it
-    # (docs/protocol.md, section 9.5, parts). Here the answers of a link
-    # in the model of a catch-up overtake each other.
-    "a-link-reorders-its-answers": [
+    # A kept question is dropped only by an answer over its link that ends
+    # it, or as the link closes, and a part that says `more` leaves it
+    # (docs/protocol.md, section 9.5, parts). Here such a part forgets it,
+    # and a part that overtakes the one before it leaves the asker waiting
+    # for a push that is no longer kept.
+    "forgets-a-kept-question-on-more": [
         (
-            RUNTIME + "machines/catch_up.rs",
-            "    [EVERY_PIN, ONE_PIN].map(|budget| Rules { budget, reorder })\n",
-            f"    let reorder = reorder || {on_runtime('a-link-reorders-its-answers')};\n"
-            "    [EVERY_PIN, ONE_PIN].map(|budget| Rules { budget, reorder })\n",
+            RUNTIME + "machines/pins/kept.rs",
+            "        if part.more() {\n            return false;\n        }\n",
+            "        if part.more() {\n"
+            f"            if {on_runtime('forgets-a-kept-question-on-more')} {{\n"
+            "                self.kept.remove(&(asker, link));\n"
+            "            }\n"
+            "            return false;\n"
+            "        }\n",
+        )
+    ],
+    # A pin of a worker that cannot tell its set is named, also where
+    # others name the set (docs/protocol.md, section 9.5). Here it is left
+    # out as any other.
+    "names-no-unsure-pin": [
+        (
+            RUNTIME + "machines/pins/part.rs",
+            "        if set.set.is_empty() || (!set.unsure && self.leaves_out(&set.set, &set.sealed)) {\n",
+            "        if set.set.is_empty()\n"
+            f"            || ((!set.unsure || {on_runtime('names-no-unsure-pin')})\n"
+            "                && self.leaves_out(&set.set, &set.sealed))\n"
+            "        {\n",
         )
     ],
     # A start's door lets no frame in before it is admitted (joining.rs).
@@ -273,8 +293,10 @@ CHECKS = {
     "machines::catch_up::a_catch_up_ends_once_nothing_is_on_its_way",
     "a-part-without-room-names-nothing": FAILS + "-p noxerve-runtime --lib -- --exact "
     "machines::catch_up::a_catch_up_ends_once_nothing_is_on_its_way",
-    "a-link-reorders-its-answers": FAILS + "-p noxerve-runtime --lib -- --exact "
-    "machines::catch_up::a_catch_up_ends_once_nothing_is_on_its_way",
+    "forgets-a-kept-question-on-more": FAILS + "-p noxerve-runtime --lib -- --exact "
+    "machines::catch_up::a_catch_up_ends_with_answers_out_of_order",
+    "names-no-unsure-pin": FAILS + "-p noxerve-runtime --lib -- --exact "
+    "machines::pins::part::tests::an_unsure_pin_is_named_where_others_name_its_set",
     "asks-a-part-again": FAILS + "-p noxerve-runtime --lib -- --exact "
     "machines::pins::tests::push::a_late_copy_of_a_part_asks_nothing_more",
     "asks-too-few": FOUR,

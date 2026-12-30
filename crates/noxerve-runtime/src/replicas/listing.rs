@@ -292,14 +292,9 @@ pub(crate) struct Kept(Mutex<pins::KeptQuestions<KeptQuestion>>);
 type KeptQuestion = (Arc<Link>, Question);
 
 impl Kept {
-    fn keep(&self, link: &Arc<Link>, question: Question) {
-        let after = question.after.clone().map(place);
-        let mut kept = self.0.lock().expect("kept lock");
-        kept.keep(link.worker, link.id, (link.clone(), question), after);
-    }
-
-    /// `part` answered `question`, which came by `link`. One not complete
-    /// is kept ([`pins::KeptQuestions::answered`]). Returns whether it was.
+    /// `part` answered `question`, which came by `link`. One that a push
+    /// completes is kept ([`pins::KeptQuestions::answered`]). Returns
+    /// whether it was.
     fn answered(&self, link: &Arc<Link>, question: Question, part: &Part) -> bool {
         let after = question.after.clone().map(place);
         let mut kept = self.0.lock().expect("kept lock");
@@ -309,11 +304,6 @@ impl Kept {
             after,
             part,
         )
-    }
-
-    fn forget(&self, link: &Link) {
-        let mut kept = self.0.lock().expect("kept lock");
-        kept.forget(link.worker, link.id);
     }
 
     /// The questions of `asker` kept over links still open, each after the
@@ -578,12 +568,13 @@ impl Replicas {
                 incarnation,
             });
             if !this.record_losses(&mesh, of.as_slice()).await {
-                return Self::cannot_answer(&mesh, &link, &question, pushed);
+                let part = Part::unread(this.me);
+                return Self::cannot_answer(&mesh, &link, &question, pushed, part);
             }
             if !this.keeps_lists(&mesh) {
                 // Answered again once the workers known are stored.
-                Self::cannot_answer(&mesh, &link, &question, pushed);
-                this.kept.keep(&link, question);
+                let part = Part::unstored(this.me);
+                Self::cannot_answer(&mesh, &link, &question, pushed, part);
                 let (weak, asker) = (Arc::downgrade(&mesh), link.worker);
                 let push = Box::new(move || {
                     if let Some(mesh) = weak.upgrade() {
@@ -609,7 +600,8 @@ impl Replicas {
                     Ok(part) => part,
                     Err(e) => {
                         mesh.fault(format!("cannot read the pins: {e}"));
-                        return Self::cannot_answer(&mesh, &link, &question, pushed);
+                        let part = Part::unread(this.me);
+                        return Self::cannot_answer(&mesh, &link, &question, pushed, part);
                     }
                 };
                 let losses = this.losses_digest();
@@ -659,29 +651,28 @@ impl Replicas {
         });
     }
 
-    /// Answers `question` that this worker cannot answer, as it cannot
-    /// read or store what it answers with: the answer is not complete,
-    /// names nothing, and no push follows unless the question is kept
-    /// again, as for a store of the workers known that failed and is tried
-    /// again. The asker asks again as a link opens or closes, as to this
-    /// worker's next start. It is an answer, so it ends what this worker
-    /// owes the asker.
-    fn cannot_answer(mesh: &Arc<Mesh>, link: &Link, question: &Question, pushed: bool) {
+    /// Answers `question` that this worker cannot answer now, with `part`,
+    /// which names nothing. The answer is not complete. No push follows a
+    /// part of a worker that cannot read or store what it answers with
+    /// ([`Part::unread`]), and the asker asks again as a link opens or
+    /// closes, as to this worker's next start. One follows that of a worker
+    /// that waits for the workers it knows to be stored ([`Part::unstored`]).
+    /// It is an answer, so it ends what this worker owes the asker.
+    fn cannot_answer(
+        mesh: &Arc<Mesh>,
+        link: &Arc<Link>,
+        question: &Question,
+        pushed: bool,
+        part: Part,
+    ) {
         let asker = link.worker;
-        mesh.state.kept.forget(link);
+        mesh.state.kept.answered(link, question.clone(), &part);
         let losses = mesh.state.losses_digest();
         let knows = mesh.pins(|p| p.digests(asker, losses));
         let lost = mesh.state.is_amnesic();
         let after = question.after.clone();
         let view = knows.view;
-        let answer = answer_of(
-            Part::empty(mesh.state.me),
-            question.id,
-            after,
-            knows,
-            lost,
-            None,
-        );
+        let answer = answer_of(part, question.id, after, knows, lost, None);
         let _ = link.post(&Frame::Pins(answer));
         let fresh = !pushed && question.after.is_none();
         let whole = true;
@@ -698,7 +689,7 @@ impl Replicas {
     /// that leaves does not wait for its first view or a newcomer.
     pub(crate) fn cannot_answer_kept(mesh: &Arc<Mesh>, asker: WorkerId) {
         for (link, question) in mesh.state.kept.take(asker) {
-            Self::cannot_answer(mesh, &link, &question, true);
+            Self::cannot_answer(mesh, &link, &question, true, Part::unread(mesh.state.me));
         }
     }
 
@@ -718,8 +709,8 @@ impl Replicas {
         question: &Question,
         (asker, view): (WorkerId, &Tree<WorkerId>),
     ) -> std::io::Result<Part> {
-        let mut part = Part::new(self.me, asker, question.all, view, PART);
         let after = question.after.clone().map(place);
+        let mut part = Part::new(self.me, asker, question.all, view, after.clone(), PART);
         // The last key named of the object, if any; `None` if all of it is
         // named.
         let left = |of: Object| match &after {

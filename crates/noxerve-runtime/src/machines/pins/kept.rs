@@ -39,11 +39,14 @@ impl<Q> KeptQuestions<Q> {
     }
 
     /// `part` answered `question` of `asker`, after `after`, that came by
-    /// link `link`. One that is not complete is kept, after the last place
-    /// the part named, or after the question's own place if it named
-    /// nothing; of a worker that lost its state, from the start, as what
-    /// it named counts for nothing. Any other is forgotten. Returns whether
-    /// it was kept.
+    /// link `link`. One whose answer ends not complete, and that a push
+    /// completes, is kept, after the last place the part named, or after
+    /// the question's own place if it named nothing; of a worker that lost
+    /// its state, from the start, as what it named counts for nothing. One
+    /// whose answer ends otherwise is forgotten. A part that says `more`
+    /// leaves the question kept for the link as it was, so a part that is
+    /// late, or that went out after one made later, takes no push away.
+    /// Returns whether it was kept.
     pub(crate) fn answered(
         &mut self,
         (asker, link): (WorkerId, u64),
@@ -51,6 +54,9 @@ impl<Q> KeptQuestions<Q> {
         after: Option<Place>,
         part: &Part,
     ) -> bool {
+        if part.more() {
+            return false;
+        }
         if !part.incomplete() {
             self.kept.remove(&(asker, link));
             return false;
@@ -60,12 +66,6 @@ impl<Q> KeptQuestions<Q> {
             .filter(|_| !part.is_lost());
         self.keep(asker, link, question, next);
         true
-    }
-
-    /// The answer to the last question over link `link` was complete, or
-    /// one that cannot be, so none is kept for that link.
-    pub(crate) fn forget(&mut self, asker: WorkerId, link: u64) {
-        self.kept.remove(&(asker, link));
     }
 
     /// The questions of `asker`, each with its link and its place, to

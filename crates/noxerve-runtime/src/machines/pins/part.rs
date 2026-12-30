@@ -3,11 +3,13 @@
 //!
 //! The driver reads the pins after the question's place in order, and
 //! offers each to the part. The part holds the whole rule of what an answer
-//! names. A pin of a worker that cannot tell its set is always named, an
-//! empty set never, and any other is left out where enough of the workers
-//! in the answer's view name it ([`leaves_out`]). A part holds about its
-//! budget of bytes, and at least one pin, and says `more` once a pin has no
-//! room. The driver turns what it names into frames, and
+//! names. It names only what follows the question's place, in order. A pin
+//! of a worker that cannot tell its set is always named, an empty set
+//! never, and any other is left out where enough of the workers in the
+//! answer's view name it ([`leaves_out`]). A part holds about its budget of
+//! bytes, and at least one pin, and says `more` once a pin has no room. It
+//! says as well whether a push completes the answer. The driver turns what
+//! it names into frames, and
 //! [`KeptQuestions::answered`](super::KeptQuestions::answered) keeps the
 //! question a push answers again.
 
@@ -20,6 +22,8 @@ use super::{PinnedSet, Place, leaves_out};
 #[derive(Clone, Debug)]
 pub(crate) struct Part {
     pins: Vec<(Place, PinnedSet)>,
+    /// The place of the last pin offered, named or not, or the question's.
+    at: Option<Place>,
     /// About what they take in a frame, and what a part may take.
     bytes: usize,
     budget: usize,
@@ -31,21 +35,25 @@ pub(crate) struct Part {
     /// none is relied on.
     named_by: Option<Tree<WorkerId>>,
     /// The answer cannot be complete, as the worker waits for its first
-    /// view or a newcomer, or lost its state.
+    /// view, a newcomer or its store, lost its state, or cannot read what
+    /// it answers with.
     cannot: bool,
+    /// A push completes an answer that cannot be complete now.
+    pushed: bool,
     /// The worker lost its state, so what it names counts for nothing.
     lost: bool,
 }
 
 impl Part {
-    /// A part of the answer of `me` to `asker`, which asked for `all` pins
-    /// or for those that the workers of `view` do not name, of about
-    /// `budget` bytes.
+    /// A part of the answer of `me` to `asker`, which asked for what follows
+    /// `after`, all pins or those that the workers of `view` do not name,
+    /// of about `budget` bytes.
     pub(crate) fn new(
         me: WorkerId,
         asker: WorkerId,
         all: bool,
         view: &Tree<WorkerId>,
+        after: Option<Place>,
         budget: usize,
     ) -> Self {
         let named_by = (!all).then(|| {
@@ -55,40 +63,62 @@ impl Part {
         });
         Self {
             pins: Vec::new(),
+            at: after,
             bytes: 0,
             budget,
             more: false,
             me,
             named_by,
             cannot: false,
+            pushed: true,
             lost: false,
         }
     }
 
-    /// The part of a worker that names nothing, as it cannot read what it
-    /// answers with.
-    pub(crate) fn empty(me: WorkerId) -> Self {
+    /// The part of a worker that names nothing.
+    fn nothing(me: WorkerId) -> Self {
         Self {
             cannot: true,
-            ..Self::new(me, me, true, &super::tree_of([]), 0)
+            ..Self::new(me, me, true, &super::tree_of([]), None, 0)
         }
     }
 
+    /// The part of a worker that cannot read or store what it answers
+    /// with. It names nothing, and no push follows.
+    pub(crate) fn unread(me: WorkerId) -> Self {
+        Self {
+            pushed: false,
+            ..Self::nothing(me)
+        }
+    }
+
+    /// The part of a worker that waits for the workers it knows to be
+    /// stored. It names nothing, and a push follows, after the question's
+    /// place.
+    pub(crate) fn unstored(me: WorkerId) -> Self {
+        Self::nothing(me)
+    }
+
     /// The part of a worker that lost its state, which names nothing that
-    /// counts.
+    /// counts. A push follows, from the start.
     pub(crate) fn lost(me: WorkerId) -> Self {
         Self {
             lost: true,
-            ..Self::empty(me)
+            ..Self::nothing(me)
         }
     }
 
     /// Offers the pin at `place` to `set`, of about `bytes`. Returns whether
     /// the part had room for it, named or left out; one that had none says
     /// `more`, and the driver offers no more. A pin that is larger than a
-    /// part has a part of its own.
+    /// part has a part of its own. A place at or before the question's, or
+    /// before one offered already, is not named.
     pub(crate) fn offer(&mut self, place: Place, set: PinnedSet, bytes: usize) -> bool {
+        if self.at.as_ref().is_some_and(|at| place <= *at) {
+            return true;
+        }
         if set.set.is_empty() || (!set.unsure && self.leaves_out(&set.set, &set.sealed)) {
+            self.at = Some(place);
             return true;
         }
         self.more |= self.bytes > 0 && self.bytes + bytes > self.budget;
@@ -96,6 +126,7 @@ impl Part {
             return false;
         }
         self.bytes += bytes;
+        self.at = Some(place.clone());
         self.pins.push((place, set));
         true
     }
@@ -107,7 +138,7 @@ impl Part {
     }
 
     /// The answer cannot be complete if the worker `waits` for its first
-    /// view or a newcomer.
+    /// view or a newcomer. A push completes it.
     pub(crate) fn waits(&mut self, waits: bool) {
         self.cannot |= waits;
     }
@@ -135,11 +166,52 @@ impl Part {
     /// Whether the answer ends with this part, and is not complete. A push
     /// completes it.
     pub(crate) fn incomplete(&self) -> bool {
-        !self.more && self.cannot
+        !self.more && self.cannot && self.pushed
     }
 
     /// Whether the answer ends with this part, complete.
     pub(crate) fn whole(&self) -> bool {
         !self.more && !self.cannot
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tree_of;
+    use super::*;
+    use crate::machines::pins::Object;
+
+    fn at(k: u8) -> Place {
+        (Object::Register("r".into()), vec![k])
+    }
+
+    /// Worker 2 answers worker 1, and workers 3 and 4, in its view, are a
+    /// set it is not in. A pin to that set is left out, as they name it,
+    /// unless worker 2 cannot tell whether it is pinned to it. A pin to no
+    /// set is never named.
+    #[test]
+    fn an_unsure_pin_is_named_where_others_name_its_set() {
+        let view = tree_of([1, 2, 3, 4]);
+        let mut part = Part::new(2, 1, false, &view, None, 1_000);
+        let sure = PinnedSet::first(vec![3, 4]);
+        let unsure = PinnedSet::told(vec![3, 4], Some(vec![vec![2, 3]]));
+        assert!(part.offer(at(0), sure, 1));
+        assert!(part.offer(at(1), unsure.clone(), 1));
+        assert!(part.offer(at(2), PinnedSet::told(Vec::new(), None), 1));
+        let named: Vec<_> = part.into_pins();
+        assert_eq!(named, [(at(1), unsure)]);
+    }
+
+    /// A part names only what follows the question's place, in order.
+    #[test]
+    fn a_part_names_only_what_follows_its_place() {
+        let view = tree_of([1, 2]);
+        let mut part = Part::new(2, 1, true, &view, Some(at(1)), 1_000);
+        let set = PinnedSet::first(vec![2]);
+        for k in [0, 1, 3, 2, 4] {
+            assert!(part.offer(at(k), set.clone(), 1));
+        }
+        let places: Vec<_> = part.into_pins().into_iter().map(|(p, _)| p).collect();
+        assert_eq!(places, [at(3), at(4)]);
     }
 }

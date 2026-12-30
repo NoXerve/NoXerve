@@ -27,7 +27,14 @@ async fn the_pins_of_an_object_no_longer_declared_are_found() {
     let registers = data.join("registers");
     let read = |name: &str, after: Option<&[u8]>| {
         let none = crate::machines::pins::tree_of([]);
-        let mut part = Part::new(1, 2, true, &none, PART);
+        let mut part = Part::new(
+            1,
+            2,
+            true,
+            &none,
+            after.map(|k| (Object::Register(name.to_string()), k.to_vec())),
+            PART,
+        );
         stored_register(&registers, name, after, &mut part).map(|()| object_pins(part.into_pins()))
     };
     let pins = read("r", None).unwrap();
@@ -110,7 +117,7 @@ fn join(n: usize, objects: usize, keys: usize) -> Cost {
                 assert_eq!((&after, all), (&None, false), "each is asked once");
                 send(declared.query(id, false, after, all, None));
                 let view = crate::machines::pins::tree_of(group.iter().copied());
-                let mut part = Part::new(to, me, false, &view, PART);
+                let mut part = Part::new(to, me, false, &view, None, PART);
                 let mut at = 0;
                 for name in &declared.registers {
                     for k in 0..keys {
