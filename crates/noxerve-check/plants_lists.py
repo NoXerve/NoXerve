@@ -5,7 +5,8 @@ before its list is taken in, the first answer to a place counted where
 its worker goes on from the last, an answer past the asker's place that
 asks nothing, a late copy of a part that asks for the next part again,
 a part that names nothing as it has no room, a part that says more and
-forgets the question kept for a push, an unsure pin left out, digest
+forgets the question kept for a push, an unsure pin left out, a part that cannot yet name its pins and
+says that no push follows, digest
 trees that keep what is no longer so, a view served as it is now
 instead of as an answer named it, and a replica that takes the set an
 epoch request names as the key's own.
@@ -268,9 +269,24 @@ PLANTS = {
             "            || self.group.workers().iter().any(|(m, w)| {\n",
         )
     ],
+    # A worker that cannot yet store the workers it knows answers with no
+    # pin, and keeps the question to push once it can (replicas/listing.rs).
+    # Here its part says that no push follows, so the worker forgets the
+    # question, and the asker waits for the push that would complete it.
+    "an-unstored-part-pushes-nothing": [
+        (
+            RUNTIME + "machines/pins/part.rs",
+            "        Self {\n            pushed: true,\n            ..Self::nothing(me)\n",
+            "        Self {\n"
+            f"            pushed: !{on_runtime('an-unstored-part-pushes-nothing')},\n"
+            "            ..Self::nothing(me)\n",
+        )
+    ],
 }
 
 CHECKS = {
+    "an-unstored-part-pushes-nothing": FAILS + "-p noxerve-runtime --lib -- --exact "
+    "sim::tests::first_sets::a_worker_that_cannot_store_whom_it_knows_accepts_no_first_set",
     "a-link-reorders-its-frames": FAILS + "-p noxerve-runtime --lib -- --exact "
     "machines::sim::lives::the_frames_of_one_link_arrive_in_the_order_they_went",
     "the-door-lets-every-frame-in": FAILS + "-p noxerve-runtime --lib -- --exact "

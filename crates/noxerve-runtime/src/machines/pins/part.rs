@@ -22,8 +22,13 @@ use super::{PinnedSet, Place, leaves_out};
 #[derive(Clone, Debug)]
 pub(crate) struct Part {
     pins: Vec<(Place, PinnedSet)>,
-    /// The place of the last pin offered, named or not, or the question's.
+    /// The question's place. A pin at or before it is not named.
+    after: Option<Place>,
+    /// The place of the last pin offered after the question's, named or
+    /// not.
     at: Option<Place>,
+    /// A pin was offered at or before the place of one offered before it.
+    misordered: bool,
     /// About what they take in a frame, and what a part may take.
     bytes: usize,
     budget: usize,
@@ -63,7 +68,9 @@ impl Part {
         });
         Self {
             pins: Vec::new(),
-            at: after,
+            after,
+            at: None,
+            misordered: false,
             bytes: 0,
             budget,
             more: false,
@@ -96,7 +103,10 @@ impl Part {
     /// stored. It names nothing, and a push follows, after the question's
     /// place.
     pub(crate) fn unstored(me: WorkerId) -> Self {
-        Self::nothing(me)
+        Self {
+            pushed: true,
+            ..Self::nothing(me)
+        }
     }
 
     /// The part of a worker that lost its state, which names nothing that
@@ -111,12 +121,18 @@ impl Part {
     /// Offers the pin at `place` to `set`, of about `bytes`. Returns whether
     /// the part had room for it, named or left out; one that had none says
     /// `more`, and the driver offers no more. A pin that is larger than a
-    /// part has a part of its own. A place at or before the question's, or
-    /// before one offered already, is not named.
+    /// part has a part of its own. A place at or before the question's is
+    /// not named. One at or before a place offered already is a fault of the
+    /// driver, which reads the pins in order. It is not skipped, as an
+    /// answer would then cover its range without it, and the driver says
+    /// the part is no answer ([`Part::misordered`]).
     pub(crate) fn offer(&mut self, place: Place, set: PinnedSet, bytes: usize) -> bool {
-        if self.at.as_ref().is_some_and(|at| place <= *at) {
+        if self.after.as_ref().is_some_and(|after| place <= *after) {
             return true;
         }
+        let misordered = self.at.as_ref().is_some_and(|at| place <= *at);
+        self.misordered |= misordered;
+        debug_assert!(!misordered, "a pin offered out of order, at {place:?}");
         if set.set.is_empty() || (!set.unsure && self.leaves_out(&set.set, &set.sealed)) {
             self.at = Some(place);
             return true;
@@ -151,6 +167,11 @@ impl Part {
     /// The place of the last pin named.
     pub(crate) fn last_place(&self) -> Option<&Place> {
         self.pins.last().map(|(place, _)| place)
+    }
+
+    /// Whether a pin was offered out of order. The part is then no answer.
+    pub(crate) fn misordered(&self) -> bool {
+        self.misordered
     }
 
     /// Whether there are more pins than this part has room for.
@@ -202,16 +223,28 @@ mod tests {
         assert_eq!(named, [(at(1), unsure)]);
     }
 
-    /// A part names only what follows the question's place, in order.
+    /// A part names only what follows the question's place. A pin offered
+    /// out of order is a fault of the driver, which a build with debug
+    /// assertions stops at, and the part says so. It is not dropped.
     #[test]
     fn a_part_names_only_what_follows_its_place() {
         let view = tree_of([1, 2]);
         let mut part = Part::new(2, 1, true, &view, Some(at(1)), 1_000);
         let set = PinnedSet::first(vec![2]);
-        for k in [0, 1, 3, 2, 4] {
+        for k in [0, 1, 3] {
             assert!(part.offer(at(k), set.clone(), 1));
         }
+        assert!(!part.misordered());
+        let late = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            part.offer(at(2), set.clone(), 1)
+        }));
+        assert_eq!(late.is_err(), cfg!(debug_assertions), "{late:?}");
+        assert!(part.misordered());
+        if cfg!(debug_assertions) {
+            return;
+        }
+        assert!(part.offer(at(4), set.clone(), 1));
         let places: Vec<_> = part.into_pins().into_iter().map(|(p, _)| p).collect();
-        assert_eq!(places, [at(3), at(4)]);
+        assert_eq!(places, [at(3), at(2), at(4)]);
     }
 }

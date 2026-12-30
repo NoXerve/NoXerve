@@ -4,9 +4,11 @@
 //! complete ([`KeptQuestions`]). Once nothing is on its way, the asker
 //! waits for nobody.
 //!
-//! Worker 1 lost its state and asks workers 2 and 3 for their pins. Each
-//! pair of workers has one link, which carries its frames in order, both
-//! ways. A worker answers each question by a task of its own, and the
+//! Worker 1 lost its state and asks workers 2 and 3 for their pins. The
+//! model has one link from the asker to each worker, which carries its
+//! frames in order both ways, unless a search lets the frames on the way
+//! back be taken in any order. Other links of the asker to the holder show
+//! only as they close, and carry nothing. A worker answers each question by a task of its own, and the
 //! tasks end in any order, each with the answer its state gives as it ends.
 //! It offers the pins it holds after the question's place, in order, to a
 //! part, as the runtime's driver reads them, and keeps the last question of
@@ -137,16 +139,15 @@ enum Step {
     Ask(WorkerId),
     /// A task of a worker ends, and its answer goes.
     Answer(WorkerId, usize),
-    /// The first frame on the way back from a worker comes to the asker.
-    Reply(WorkerId),
+    /// A frame on the way back from a worker comes to the asker. It is the
+    /// first, or any one when frames may overtake each other.
+    Reply(WorkerId, usize),
     /// The third worker enters the holder's view.
     Enter,
     /// The holder's first view is complete.
     Complete,
     /// Another link of the asker to the holder closes.
     Close,
-    /// The first two frames on the way back from a worker change places.
-    Swap(WorkerId),
 }
 
 /// What a search lets a run do.
@@ -308,11 +309,11 @@ impl World {
                     steps.push(Step::Answer(id, i));
                 }
             }
-            if !w.back.is_empty() {
-                steps.push(Step::Reply(id));
-            }
-            if self.rules.reorder && w.back.len() > 1 {
-                steps.push(Step::Swap(id));
+            let ways = if self.rules.reorder { w.back.len() } else { 1 };
+            for (i, frame) in w.back.iter().enumerate().take(ways) {
+                if i == 0 || w.back[i - 1] != *frame {
+                    steps.push(Step::Reply(id, i));
+                }
             }
         }
         if !self.entered {
@@ -350,9 +351,9 @@ impl World {
                 let (question, pushed) = w.tasks.remove(i);
                 self.answer(id, question, pushed);
             }
-            Step::Reply(from) => {
+            Step::Reply(from, i) => {
                 let w = self.workers.get_mut(&from).expect("a worker");
-                let input = match w.back.pop_front().expect("a frame") {
+                let input = match w.back.remove(i).expect("a frame") {
                     Reply::Pins {
                         after,
                         pins,
@@ -391,10 +392,6 @@ impl World {
             Step::Close => {
                 self.closes -= 1;
                 self.give_asker(Input::Closed(HOLDER));
-            }
-            Step::Swap(id) => {
-                let w = self.workers.get_mut(&id).expect("a worker");
-                w.back.swap(0, 1);
             }
         }
     }

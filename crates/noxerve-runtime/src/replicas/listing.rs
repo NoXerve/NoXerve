@@ -54,6 +54,17 @@ fn add_hold(part: &mut Part, name: &str, set: PinnedSet) -> bool {
     part.offer((Object::Hold(name.to_string()), Vec::new()), set, bytes)
 }
 
+/// `part`, unless its pins were read out of order, a fault of this worker.
+/// The answer would then cover a range without each pin in it, so it is
+/// not given, and the worker says that it cannot answer.
+fn in_order(part: Part) -> std::io::Result<Part> {
+    if part.misordered() {
+        let e = "the pins were read out of order";
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e));
+    }
+    Ok(part)
+}
+
 /// The pins named, as a frame carries them.
 fn object_pins(pins: Vec<(Place, PinnedSet)>) -> Vec<ObjectPins> {
     let mut all = Vec::new();
@@ -739,7 +750,7 @@ impl Replicas {
                 part = mesh.driver.block(read).await.flatten()?;
             }
             if part.more() {
-                return Ok(part);
+                return in_order(part);
             }
         }
         for name in &question.objects.holds {
@@ -759,7 +770,7 @@ impl Replicas {
                 break;
             }
         }
-        Ok(part)
+        in_order(part)
     }
 
     /// Adds the pins of the register `name` that this worker's replicas
