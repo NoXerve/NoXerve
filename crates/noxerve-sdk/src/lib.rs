@@ -67,6 +67,8 @@
 //! * [`State`]: declared replicated state, read and written as [`Value`]s,
 //!   opened with `self.state(name)`, which only a function that changes
 //!   may write;
+//! * [`View`]: the view's primitives, `state`, `invoke` and `manage`, which
+//!   are a trait's so that every name on `self` is the service's own;
 //! * [`Payload::encode`] and [`Payload::decode`]: NoxDataType values in and
 //!   out of the WIT `payload` record; and `?` turns an [`Error`] into the
 //!   `String` error a service's own functions often return;
@@ -114,6 +116,7 @@ mod payload;
 mod state;
 pub mod storage;
 pub mod value;
+mod view;
 
 pub use algebra::{CommutativeMonoid, Lattice, Monoid};
 pub use bindings::noxerve::platform0_1_0::peer::CallerInfo as Caller;
@@ -159,6 +162,7 @@ pub use noxerve_datatype::{CallableIndex, Value};
 pub use noxerve_sdk_macros::{laws, service};
 pub use platform::types::{Callable, Payload, WorkerId};
 pub use state::State;
+pub use view::View;
 
 /// The files a service sees: the fixed folders of [`layout::guest`].
 pub mod layout {
@@ -547,7 +551,7 @@ macro_rules! join {
 pub mod prelude {
     pub use crate::algebra::{Max, Min, SetUnion, Sum};
     pub use crate::calls::{FloatSum, Spread};
-    pub use crate::{Callable, Error, Result, bail, debug, error, info, join, seeded, trace};
+    pub use crate::{Callable, Error, Result, View, bail, debug, error, info, join, seeded, trace};
 }
 
 /// Used by the code that [`service`] and [`laws`] generate. Not a stable

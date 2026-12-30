@@ -12,14 +12,6 @@ use crate::marks::{Mark, receiver_form, receiver_law, take_marks};
 use crate::wit;
 use crate::{bindings, service_world};
 
-/// The view's own methods, which no function of a service may shadow, and
-/// what each does.
-const RESERVED: [(&str, &str); 3] = [
-    ("state", "opens declared state"),
-    ("invoke", "calls a callable"),
-    ("manage", "opens the service management contract"),
-];
-
 /// The attribute's expansion, on a struct or an `impl`.
 pub(crate) fn expand(args: TokenStream, item: TokenStream) -> TokenStream {
     match syn::parse2::<syn::Item>(item.clone()) {
@@ -256,7 +248,10 @@ fn on_struct(arguments: TokenStream, item: syn::ItemStruct) -> TokenStream {
 
         impl<'call, G: #law> ::core::marker::Copy for #ty<'call, G> {}
 
-        // A call is made from a view, and checked against its grade.
+        // A call is made from a view, and checked against its grade. The
+        // view's primitives, `state`, `invoke` and `manage`, are
+        // `noxerve::View`'s, which every view of a grade has, so that every
+        // method of the view itself is the service's.
         impl<'call, G: #law> ::noxerve::calls::OfGrade for #ty<'call, G> {
             type Grade = G;
         }
@@ -266,40 +261,6 @@ fn on_struct(arguments: TokenStream, item: syn::ItemStruct) -> TokenStream {
             #[doc(hidden)]
             pub fn __noxerve_view(scope: &'call #scope) -> Self {
                 Self { __scope: scope, __law: ::core::marker::PhantomData }
-            }
-
-            /// Opens the state object declared as `[state.<name>]` in the
-            /// manifest, with this function's grade. A function that takes
-            /// `&self` reads it, and one that takes `&mut self` also writes
-            /// it. Fails with `Error::NotFound` when the manifest does not
-            /// declare it.
-            pub fn state(
-                &self,
-                name: &str,
-            ) -> ::core::result::Result<::noxerve::State<G>, ::noxerve::Error> {
-                ::noxerve::State::<G>::__open(name)
-            }
-
-            /// Calls `callable` with `args`, wherever it lives. A callable's
-            /// law is not known, so only a function that takes `&mut self`
-            /// calls one.
-            pub async fn invoke(
-                &self,
-                callable: &::noxerve::Callable,
-                args: ::noxerve::Payload,
-            ) -> ::core::result::Result<::noxerve::Payload, ::noxerve::Error>
-            where
-                G: ::noxerve::law::MayChange,
-            {
-                ::noxerve::callables::call(callable, args).await
-            }
-
-            /// The service management contract, for a service in kernel
-            /// mode, with this function's grade. A function that takes
-            /// `&self` reads the deployment, and one that takes `&mut self`
-            /// also changes it.
-            pub fn manage(&self) -> ::noxerve::kernel::Manage<G> {
-                ::noxerve::kernel::Manage::<G>::__open()
             }
         }
 
@@ -468,10 +429,13 @@ fn law_type(law: &Law) -> TokenStream {
     }
 }
 
-/// The name of the function that holds an exported function's or a hook's
-/// body, on the view of its grade.
+/// The name of the function that holds an exported function's body, on
+/// the view of its grade. Every name the attribute gives an item of the
+/// view itself begins with `__noxerve_`, and a body's with `__noxerve_fn_`,
+/// which none of the others does, so a function of any name, `view` or
+/// `start` among them, has a body that meets no other item.
 fn body_name(ident: &syn::Ident) -> syn::Ident {
-    format_ident!("__noxerve_{}", ident)
+    format_ident!("__noxerve_fn_{}", ident)
 }
 
 /// On the `impl`: the functions, on the view of each one's grade; the
@@ -531,19 +495,6 @@ fn on_impl(arguments: TokenStream, item: syn::ItemImpl) -> TokenStream {
         let ident = f.sig.ident.clone();
         if let Some(e) = receiver_form(&f) {
             push(&mut errors, e);
-            continue;
-        }
-        if let Some(what) = RESERVED.iter().find(|(name, _)| ident == name) {
-            push(
-                &mut errors,
-                syn::Error::new_spanned(
-                    &ident,
-                    format!(
-                        "`self.{}` {}, so a function of the service has another name",
-                        what.0, what.1
-                    ),
-                ),
-            );
             continue;
         }
         let mut marks = marks.into_iter();
@@ -739,6 +690,12 @@ fn on_impl(arguments: TokenStream, item: syn::ItemImpl) -> TokenStream {
         .map(|((f, law), (function, _))| stub(f, function, law, interface));
     let attrs = &item.attrs;
     quote! {
+        // The view's primitives, as methods of `self` where the functions
+        // are written. A function of the service of the same name comes
+        // first, as a type's own method does before a trait's.
+        #[allow(unused_imports)]
+        use ::noxerve::View as _;
+
         #(#attrs)*
         impl<'call, G: #law_bound> #ty<'call, G> {
             #(#on_every_view)*
