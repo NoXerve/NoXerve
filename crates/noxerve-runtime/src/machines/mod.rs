@@ -15,6 +15,8 @@ pub(crate) mod pins;
 pub(crate) mod view;
 
 #[cfg(test)]
+mod catch_up;
+#[cfg(test)]
 mod first_set;
 #[cfg(test)]
 mod lost_set;

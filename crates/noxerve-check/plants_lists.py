@@ -239,9 +239,14 @@ CHECKS = {
     "counts-the-first-answer-to-a-place": FAILS
     + "-p noxerve-runtime --lib -- --exact "
     "machines::pins::tests::push::the_last_answer_to_a_place_counts_as_its_worker_goes_on_from_it",
+    # Both the scripted run and the model find it.
     "ignores-an-answer-past-its-place": FAILS
     + "-p noxerve-runtime --lib -- --exact "
-    "machines::pins::tests::push::an_answer_past_the_place_this_worker_has_asks_again_from_it",
+    "machines::pins::tests::push::an_answer_past_the_place_this_worker_has_asks_again_from_it"
+    + " && "
+    + FAILS
+    + "-p noxerve-runtime --lib -- --exact "
+    "machines::catch_up::a_catch_up_ends_once_nothing_is_on_its_way",
     "asks-a-part-again": FAILS + "-p noxerve-runtime --lib -- --exact "
     "machines::pins::tests::push::a_late_copy_of_a_part_asks_nothing_more",
     "asks-too-few": FOUR,
