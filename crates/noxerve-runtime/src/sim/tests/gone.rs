@@ -18,7 +18,13 @@ fn a_worker_that_was_shut_down_is_silent() {
             noise,
             stops,
             ..
-        } = run(seed, Plan { stops: true });
+        } = run(
+            seed,
+            Plan {
+                stops: true,
+                ..Plan::default()
+            },
+        );
         check(seed, &ledger, sum);
         let some = &noise[..noise.len().min(5)];
         assert!(

@@ -15,24 +15,29 @@
 
 use noxerve_membership::Message;
 
+use self::queue::Queued;
 use super::*;
-use crate::wire::{BlobFrame, BlobMessage, HoldFrame, HoldMessage, StateMessage};
+use crate::wire::{BlobFrame, BlobMessage, HoldFrame, HoldMessage, PinsMessage, StateMessage};
 
 /// What a frame keeps free for what goes with one entry of a program:
 /// names, tags, the digest of a map, the lineage of a register value.
 const ROOM: usize = 4 << 10;
 
-/// And for each worker of a register key's replica set: a request names
-/// them all, and a reply those that lost their state, with the incarnation
-/// each recovered in.
-const ROOM_PER_REPLICA: usize = 40;
+/// And for each worker of a register key's replica set: what a replica shows
+/// to one that recovers names those that lost their state, with the
+/// incarnation each recovered in, and up to four sets.
+const ROOM_PER_REPLICA: usize = 88;
 
-/// The most bytes a key and its value take together, the value as it is
-/// stored, with the name of their state object: of a register whose keys
-/// have `replicas` replicas, or of a map, with 0.
-pub(crate) fn most(replicas: usize) -> usize {
-    (MAX_FRAME - ROOM).saturating_sub(replicas.saturating_mul(ROOM_PER_REPLICA))
-}
+/// The most bytes a key of a `map` and its value take together, the value as
+/// it is stored, with the name of their state object.
+pub(crate) const MAP_MOST: usize = MAX_FRAME - ROOM;
+
+/// The same for a `register`. It counts the most replicas a service may
+/// declare, not those it declares: else an entry written under one version
+/// of a package would not fit in the messages that grow or recover its key
+/// under a later one that declares more.
+pub(crate) const REGISTER_MOST: usize =
+    MAP_MOST - noxerve_pkg::MAX_REPLICAS as usize * ROOM_PER_REPLICA;
 
 /// What kept a message from going out.
 pub(crate) fn too_large(what: &str, bytes: usize) -> String {
@@ -40,10 +45,9 @@ pub(crate) fn too_large(what: &str, bytes: usize) -> String {
 }
 
 /// Whether a frame can carry an entry of `bytes` bytes, key and value, of
-/// the state object `name` to every worker that keeps it: `replicas` of
-/// them for a register, 0 for a map.
-pub(crate) fn entry_fits(name: &str, bytes: usize, replicas: usize) -> Result<(), Failure> {
-    let most = most(replicas);
+/// the state object `name` to every worker that keeps it. `most` is
+/// [`MAP_MOST`] or [`REGISTER_MOST`].
+pub(crate) fn entry_fits(name: &str, bytes: usize, most: usize) -> Result<(), Failure> {
     if name.len() + bytes <= most {
         return Ok(());
     }
@@ -123,21 +127,20 @@ fn about(frame: &Frame) -> About {
                     entry.as_ref().map(|e| e.key.clone()).unwrap_or_default(),
                     Program,
                 ),
-                StateMessage::RegisterKeysAnswer { .. } => (
-                    format!("the list of keys of [state.{name}]"),
-                    vec![],
-                    Program,
-                ),
                 StateMessage::WatchOpen { id, .. } | StateMessage::WatchClose { id } => (
                     format!("a message about a watch of [state.{name}]"),
                     id.to_be_bytes().to_vec(),
                     Program,
                 ),
+                StateMessage::RegisterRequests(_) | StateMessage::RegisterReplies(_) => (
+                    format!("a batch of messages about keys of [state.{name}]"),
+                    vec![],
+                    Program,
+                ),
                 StateMessage::MapDigest(_)
                 | StateMessage::MapHandOver { .. }
                 | StateMessage::MapHeld { .. }
-                | StateMessage::MapLeaving { .. }
-                | StateMessage::RegisterKeys { .. } => {
+                | StateMessage::MapLeaving { .. } => {
                     (format!("a message about [state.{name}]"), vec![], Program)
                 }
             }
@@ -146,13 +149,27 @@ fn about(frame: &Frame) -> About {
             let what = match message {
                 HoldMessage::Request { .. } => "a request for a vote",
                 HoldMessage::Withdraw { .. } => "a candidate's withdrawal",
-                HoldMessage::Reply { .. } | HoldMessage::Voters(_) => "a voter's answer",
+                HoldMessage::Reply { .. } | HoldMessage::Voters { .. } => "a voter's answer",
                 HoldMessage::Peer { .. } => "a candidate's message",
                 HoldMessage::Holder { .. } => "the holder's announcement",
                 HoldMessage::Proof(_) => "the proof against a voter",
+                HoldMessage::Move(_) | HoldMessage::Moved(_) => "a step of a move",
+                HoldMessage::MoveReply { .. } => "a voter's answer to a move",
+                HoldMessage::Recover { .. } => "the question of a voter that lost its state",
+                HoldMessage::Recovery { .. } => "the state of a voter",
             };
             (format!("{what} about the hold {name}"), vec![], Program)
         }
+        Frame::Pins(message) => match message {
+            PinsMessage::Query { .. } | PinsMessage::ObjectsQuery { .. } => {
+                ("the names of the state objects".into(), vec![], Program)
+            }
+            // One of several, each of one large pin or many small ones.
+            PinsMessage::Answer { .. } => ("the sets of state keys".into(), vec![], Part),
+            PinsMessage::WorkersQuery { .. } | PinsMessage::Workers { .. } => {
+                ("the list of workers seen".into(), vec![], Program)
+            }
+        },
         Frame::Blob(BlobFrame { name, message }) => {
             let what = match message {
                 BlobMessage::Pin { .. } | BlobMessage::Unpin { .. } => "a request to keep a blob",
@@ -170,7 +187,8 @@ fn about(frame: &Frame) -> About {
         | Frame::RelayRefused(_)
         | Frame::RelayData(_)
         | Frame::RelayCredit(_)
-        | Frame::RelayClose(_) => ("a frame of a relayed stream".into(), vec![], Program),
+        | Frame::RelayClose(_)
+        | Frame::RelayHeld(_) => ("a frame of a relayed stream".into(), vec![], Program),
         Frame::EffectWait(_) | Frame::EffectDone(_) => {
             ("a message about an effect".into(), vec![], Program)
         }
@@ -295,8 +313,41 @@ impl Mesh {
     }
 }
 
+pub(crate) use self::queue::Queues;
+
 /// What to do about a frame that no link took.
 pub(crate) type Failed = Box<dyn FnOnce() + Send>;
+
+/// The frames to every worker that no link took
+/// ([`Mesh::send_question`]). None goes in silence. Each is counted, and
+/// why the last to each worker did not go is kept until one goes.
+#[derive(Default)]
+pub(crate) struct Unsent {
+    count: AtomicU64,
+    why: Mutex<BTreeMap<WorkerId, String>>,
+}
+
+impl Unsent {
+    fn noted(&self, to: WorkerId, why: String) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.why.lock().expect("unsent lock").insert(to, why);
+    }
+
+    fn sent(&self, to: WorkerId) {
+        self.why.lock().expect("unsent lock").remove(&to);
+    }
+
+    /// How many frames were not sent.
+    pub(crate) fn count(&self) -> u64 {
+        self.count.load(Ordering::Relaxed)
+    }
+
+    /// By worker, why the last frame to it was not sent, if none went
+    /// since.
+    pub(crate) fn why(&self) -> BTreeMap<WorkerId, String> {
+        self.why.lock().expect("unsent lock").clone()
+    }
+}
 
 /// Sending to a worker of this service by its id. A frame goes over the
 /// pooled link, or over a new one, relayed if need be, if there is none or
@@ -310,21 +361,32 @@ impl Mesh {
 
     /// Sends `frame` to worker `to`, if a link takes it.
     pub(crate) fn send_frame(self: &Arc<Self>, to: WorkerId, frame: Frame) {
+        self.send_from_task(to, frame, None, None, false);
+    }
+
+    /// Sends `frame`, which goes to every worker, to worker `to` over the
+    /// link [`Mesh::question_link`] gives. If no link takes it, it is not
+    /// sent. That is counted, with why ([`Unsent`]), and `failed` is
+    /// called.
+    pub(crate) fn send_question(self: &Arc<Self>, to: WorkerId, frame: Frame, failed: Failed) {
         let mesh = self.clone();
         self.driver.spawn(async move {
-            let _ = mesh.deliver(to, &frame, None).await;
+            let why = match mesh.question_link(to).await {
+                Ok(link) => match link.post(&frame) {
+                    Ok(()) => return mesh.unsent.sent(to),
+                    Err(why) => why.message,
+                },
+                Err(why) => why.message,
+            };
+            mesh.unsent.noted(to, why);
+            failed();
         });
     }
 
     /// Sends a state frame to worker `to`, and calls `failed` when no link
     /// takes it.
     pub(crate) fn send_state_or(self: &Arc<Self>, to: WorkerId, frame: StateFrame, failed: Failed) {
-        let mesh = self.clone();
-        self.driver.spawn(async move {
-            if mesh.deliver(to, &Frame::State(frame), None).await.is_err() {
-                failed();
-            }
-        });
+        self.send_from_task(to, Frame::State(frame), None, Some(failed), false);
     }
 
     /// Sends a hold frame to worker `to`, as [`send_to`](Self::send_to)
@@ -349,12 +411,17 @@ impl Mesh {
         self.send_to(to, Frame::Blob(frame), failed);
     }
 
-    /// Sends `frame` to worker `to`: at once over the pooled link, or from
-    /// a task. A task calls `failed`, if given, when no link takes the
-    /// frame: never the caller, which may hold a lock that it needs. Tests
-    /// count each frame that no link took.
+    /// Sends `frame` to worker `to`, at once over the pooled link if no
+    /// frame to `to` waits, or else from a task. A task calls `failed`, if
+    /// given, when no link takes the frame, and never the caller, which may
+    /// hold a lock that it needs. Tests count each frame that no link took.
     fn send_to(self: &Arc<Self>, to: WorkerId, frame: Frame, failed: Option<Failed>) {
-        let pooled = self.pool.lock().expect("pool lock").open(to);
+        // Frames that wait for a link to `to` go first ([`queue`]).
+        let pooled = if self.queued.waits(to) {
+            None
+        } else {
+            self.pool.lock().expect("pool lock").open(to)
+        };
         let refused = match pooled.map(|link| (link.post(&frame), link)) {
             Some((Ok(()), _link)) => {
                 #[cfg(test)]
@@ -364,45 +431,31 @@ impl Mesh {
             Some((Err(why), link)) => Some((why, link)),
             None => None,
         };
-        let mesh = self.clone();
-        self.driver.spawn(async move {
-            let undelivered = mesh.deliver(to, &frame, refused).await.is_err();
-            #[cfg(test)]
-            if undelivered {
-                (mesh.undelivered.lock().expect("undelivered lock")).push(frame);
-            }
-            if undelivered && let Some(failed) = failed {
-                failed();
-            }
-        });
+        self.send_from_task(to, frame, refused, failed, true);
     }
 
-    /// Posts `frame` on a link to worker `to`. `refused` is the link that
-    /// did not take it already, and why.
-    async fn deliver(
+    /// Sends `frame` to worker `to` from a task, which calls `failed`, if
+    /// given, when no link takes it ([`queue`]). `refused` is the link
+    /// that did not take it already, and why. Tests keep the frame if
+    /// `kept` and no link takes it.
+    fn send_from_task(
         self: &Arc<Self>,
         to: WorkerId,
-        frame: &Frame,
+        frame: Frame,
         refused: Option<(Failure, Arc<Link>)>,
-    ) -> Result<(), Failure> {
-        let (why, link) = match refused {
-            Some(refused) => refused,
-            None => {
-                let link = self.member_link(to).await?;
-                match link.post(frame) {
-                    Ok(()) => {
-                        #[cfg(test)]
-                        self.sent_hold(frame, &link);
-                        return Ok(());
-                    }
-                    Err(why) => (why, link),
-                }
-            }
+        failed: Option<Failed>,
+        _kept: bool,
+    ) {
+        let queued = Queued {
+            frame,
+            failed,
+            #[cfg(test)]
+            kept: _kept,
         };
-        let _took = follow(frame, why, link, || self.member_link(to)).await?;
-        #[cfg(test)]
-        self.sent_hold(frame, &_took);
-        Ok(())
+        let mesh = self.clone();
+        self.driver.spawn(async move {
+            mesh.send_or_queue(to, queued, refused).await;
+        });
     }
 
     /// Notes that a hold frame went on `link` (tests only).
@@ -667,169 +720,6 @@ impl Drop for Owed {
     }
 }
 
+mod queue;
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A link that takes frames or refuses them as it closes, and is gone.
-    struct Fake {
-        takes: bool,
-        took: Arc<AtomicUsize>,
-    }
-
-    impl Way for Fake {
-        fn post(&self, _: &Frame) -> Result<(), Failure> {
-            if !self.takes {
-                return Err(Failure::new(FailureKind::Unavailable, "the link closed"));
-            }
-            self.took.fetch_add(1, Ordering::Relaxed);
-            Ok(())
-        }
-
-        async fn gone(&self) {}
-    }
-
-    /// Two links that broke at once both refuse a frame as they close: it
-    /// goes over a third. When no link opens, the request ends with that
-    /// failure.
-    #[tokio::test]
-    async fn a_frame_follows_the_links_that_close_until_one_takes_it() {
-        let frame = Frame::Release(crate::wire::Release {
-            export: 1,
-            count: 1,
-        });
-        let closing = || Failure::new(FailureKind::Unavailable, "the link closed");
-        let took = Arc::new(AtomicUsize::new(0));
-        let fake = |takes| Fake {
-            takes,
-            took: took.clone(),
-        };
-        let mut links = VecDeque::from([fake(false), fake(true)]);
-        let next = || std::future::ready(links.pop_front().ok_or_else(closing));
-        let sent = follow(&frame, closing(), fake(false), next).await;
-        assert_eq!(sent.map(|_| ()).map_err(|f| f.message), Ok(()));
-        assert_eq!(took.load(Ordering::Relaxed), 1);
-
-        let none = || Failure::new(FailureKind::Timeout, "no link opened");
-        let mut links = VecDeque::from([fake(false)]);
-        let next = || std::future::ready(links.pop_front().ok_or_else(none));
-        let sent = follow(&frame, closing(), fake(false), next).await;
-        assert_eq!(
-            sent.map(|_| ()).map_err(|f| f.message),
-            Err("no link opened".to_string())
-        );
-        assert_eq!(took.load(Ordering::Relaxed), 1);
-    }
-    use crate::wire::{
-        MapEntry, Recovered, RegisterAnswer, RegisterId, RegisterReply, RegisterRequest,
-        RegisterTag,
-    };
-
-    const TAG: RegisterTag = RegisterTag {
-        epoch: u64::MAX,
-        sequence: u64::MAX,
-        writer: u64::MAX,
-        incarnation: u64::MAX,
-        op: u64::MAX,
-    };
-
-    /// The largest frames about the largest entry that is taken, with the
-    /// longest lineage, for a key with `replicas` replicas that all lost
-    /// their state once.
-    fn largest(replicas: usize) -> Vec<Frame> {
-        let name = "a-name-of-some-length".to_string();
-        let key = vec![0xff; 1_000];
-        let most = (1..=MAX_FRAME)
-            .rev()
-            .find(|&n| entry_fits(&name, n, replicas).is_ok())
-            .expect("some entry fits");
-        let value = Some(vec![0xff; most - key.len()]);
-        let lineage = vec![TAG; noxerve_replication::register::LINEAGE];
-        let id = RegisterId {
-            incarnation: u64::MAX,
-            op: u64::MAX,
-            attempt: u32::MAX,
-        };
-        let reply = |answer| StateMessage::RegisterReply {
-            key: key.clone(),
-            reply: RegisterReply {
-                id,
-                incarnation: u64::MAX,
-                recovered: vec![
-                    Recovered {
-                        worker: u64::MAX,
-                        incarnation: u64::MAX,
-                    };
-                    replicas
-                ],
-                answer,
-            },
-        };
-        let entry = MapEntry {
-            key: key.clone(),
-            counter: u64::MAX,
-            writer: u64::MAX,
-            incarnation: u64::MAX,
-            value: value.clone(),
-        };
-        let messages = [
-            StateMessage::RegisterRequest {
-                key: key.clone(),
-                set: vec![u64::MAX; replicas],
-                request: RegisterRequest::Store {
-                    id,
-                    epoch: u64::MAX,
-                    tag: TAG,
-                    value: value.clone(),
-                    lineage: lineage.clone(),
-                },
-            },
-            reply(RegisterAnswer::Query {
-                tag: TAG,
-                value: value.clone(),
-                lineage: lineage.clone(),
-                adopted: true,
-                promised: TAG,
-                finished: TAG,
-            }),
-            reply(RegisterAnswer::Promise {
-                tag: TAG,
-                value,
-                lineage,
-                adopted: true,
-            }),
-            StateMessage::MapRepair {
-                delta: vec![entry.clone()],
-                digest: vec![0xff; 16 * noxerve_replication::map::BUCKETS],
-            },
-            StateMessage::WatchBatch {
-                id: u64::MAX,
-                entries: vec![entry],
-                synced: true,
-            },
-        ];
-        let frame = |message| {
-            Frame::State(StateFrame {
-                name: name.clone(),
-                message,
-            })
-        };
-        messages.into_iter().map(frame).collect()
-    }
-
-    /// An entry that is taken can go to every replica, and come back from
-    /// it, however many there are.
-    #[test]
-    fn a_frame_carries_every_entry_that_is_taken() {
-        for replicas in [1, 3, 5, 100, 1_000, 3_000] {
-            for frame in largest(replicas) {
-                let bytes = wire::encode(&frame).unwrap().len();
-                assert!(
-                    bytes <= MAX_FRAME,
-                    "{replicas} replicas: {}, {bytes} bytes",
-                    about(&frame).what
-                );
-            }
-        }
-    }
-}
+mod tests;

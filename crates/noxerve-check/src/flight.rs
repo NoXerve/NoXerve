@@ -27,7 +27,7 @@
 //! its faults make of the order of sending, and a change of encoding that
 //! changes no member's outputs changes none of them.
 //!
-//! Within one link it is the order the network keeps: a peer link is FIFO,
+//! Within one link it is the order the network keeps. A peer link is FIFO,
 //! a promise the runtime makes, so a message sent first on it arrives
 //! first. Across senders and links there is no such promise, and one order
 //! of sending for all of them is a choice of the model. A schedule in which

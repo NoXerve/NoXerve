@@ -322,10 +322,11 @@ impl World {
             for msg in queue {
                 let what = match msg {
                     Msg::Request(r) => format!("{r:?}"),
-                    Msg::Reply(r) => format!("{:?}", r.reply),
+                    Msg::Reply(r, ..) => format!("{:?}", r.reply),
                     Msg::Withdraw(round) => format!("Withdraw({round:?})"),
                     Msg::Peer(m) => format!("{m:?}"),
                     Msg::Effect(_) => "effect".into(),
+                    Msg::Recover | Msg::Recovery(_) => "recovery".into(),
                 };
                 out += &format!("  {from}->{to} {what}\n");
             }
@@ -514,7 +515,8 @@ fn granted(config: HoldConfig) -> Vec<HoldVoter> {
                 let voter = &mut voters[v(to)];
                 voter.lifetime(DEAD, 1);
                 let reply = voter.handle(DEAD, &request);
-                let signed = SignedReply::sign(reply, DEAD, &Instance::default(), 0, &ModelKey(to));
+                let signed =
+                    SignedReply::sign(reply, DEAD, &Instance::default(), 0, 0, &ModelKey(to));
                 queue.extend(holder.handle(to, signed));
             }
             Output::Withdraw(to, _) if DEAD_VOTERS.contains(&to) => {}

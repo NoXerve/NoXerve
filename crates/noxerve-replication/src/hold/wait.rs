@@ -28,7 +28,10 @@
 //! A waiter's pre-vote carries the state version it had when it asked. If
 //! the voter is free to grant and every waiter asked under an older
 //! version than the voter's, each hears `behind` once: one whose version
-//! has caught up since asks again under it.
+//! has caught up since asks again under it. A waiter that a tenure still
+//! open blocks, of a member that may hold it although the voter holds for
+//! nobody, hears whose tenure it is, once per tenure: it tells that member
+//! it is back, and the member holds the epoch or lets go of it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -60,6 +63,10 @@ pub(super) struct Waiting {
     heard: Option<((WorkerId, Stamp), BTreeSet<WorkerId>)>,
     /// A waiter that a handover made the holder: it is told so.
     handed: Option<WorkerId>,
+    /// The tenure, open here and of another member, that each waiter last
+    /// heard of while nobody held: the member and its epoch. Each waiter
+    /// hears of each such tenure that blocks it once.
+    tenures_told: BTreeMap<WorkerId, (WorkerId, Stamp)>,
     /// The members named until the voter named another or came to hold
     /// for another, each with the round of the pre-vote it named, open
     /// here again. Once a member holds here, each hears so, whatever its
@@ -157,7 +164,7 @@ impl Waiting {
     /// the voter can name it, or a better one, once it is free to grant
     /// again. A waiter that a handover made the holder is told so once, in
     /// case its take-over is lost.
-    pub(super) fn stored(&mut self, durable: VoterDurable, before: VoterDurable) {
+    pub(super) fn stored(&mut self, durable: &VoterDurable, before: &VoterDurable) {
         let Some(holder) = durable.holder.map(|h| h.worker) else {
             return;
         };
@@ -473,6 +480,9 @@ impl HoldVoter {
                     let holding = (*holder, self.durable.highest);
                     self.waiting.told = Some(holding);
                     self.waiting.heard(holding).insert(from);
+                } else if let Some(t) = self.blocks(from).filter(|t| t.holder.worker == *holder) {
+                    let tenure = (*holder, t.token);
+                    self.waiting.tenures_told.insert(from, tenure);
                 }
             }
             // A yes names it. A member named before it, which ranks after
@@ -622,11 +632,18 @@ impl HoldVoter {
             .map(|(&w, _)| w)
             .collect();
         if can.is_empty() {
-            // Free to grant, but each waiter asked under an older state
-            // version than the voter's: each hears so once, and asks again
-            // under its own version, which may have caught up since.
+            // Nobody holds, but no waiter may be named: each that asked
+            // under an older state version than the voter's hears so once,
+            // and asks again under its own version, which may have caught
+            // up since. One that a tenure still open blocks is not behind:
+            // told so, it would ask again at once under the same version,
+            // be refused for that tenure and wait again, for ever. It
+            // hears of the tenure instead (`retell`).
+            let behind = (self.waiting.open.iter())
+                .find(|&(&w, &(_, v))| matches!(self.check(w, v), Err(Refusal::Behind { .. })))
+                .map(|(&w, &(round, _))| (w, round));
             if self.holding().is_none()
-                && let Some((&w, &(round, _))) = self.waiting.open.iter().next()
+                && let Some((w, round)) = behind
             {
                 self.waiting.close(&w);
                 self.waiting.send_away(w, round);
@@ -729,7 +746,9 @@ impl HoldVoter {
     ///
     /// [`PeerMessage::Back`]: super::PeerMessage::Back
     fn retell(&mut self) -> Option<(WorkerId, HoldReply)> {
-        let holder = self.holding()?.worker;
+        let Some(holder) = self.holding().map(|h| h.worker) else {
+            return self.retell_tenure();
+        };
         let open: Vec<WorkerId> = self.waiting.open.keys().copied().collect();
         let holding = (holder, self.durable.highest);
         let heard = self.waiting.heard(holding).clone();
@@ -761,5 +780,30 @@ impl HoldVoter {
             highest: self.durable.highest,
         };
         Some((best, reply))
+    }
+
+    /// Nobody holds here, but a tenure that another member may still hold
+    /// blocks a waiter ([`blocks`](Self::blocks)): the waiter hears whose
+    /// it is, once per tenure, and tells that member it is back; the member
+    /// holds the epoch, or lets go of it, and then the next tenure that
+    /// blocks the waiter is told in turn.
+    fn retell_tenure(&mut self) -> Option<(WorkerId, HoldReply)> {
+        let Waiting {
+            open, tenures_told, ..
+        } = &mut self.waiting;
+        tenures_told.retain(|w, _| open.contains_key(w));
+        let (waiter, round, tenure) =
+            (self.waiting.open.iter()).find_map(|(&w, &(round, _))| {
+                let t = self.blocks(w)?;
+                let tenure = (t.holder.worker, t.token);
+                (self.waiting.tenures_told.get(&w) != Some(&tenure)).then_some((w, round, tenure))
+            })?;
+        self.waiting.tenures_told.insert(waiter, tenure);
+        let reply = HoldReply::PreVote {
+            round,
+            refusal: Some(Refusal::Held { holder: tenure.0 }),
+            highest: self.durable.highest,
+        };
+        Some((waiter, reply))
     }
 }

@@ -28,13 +28,19 @@
 //!
 //! # Proofs
 //!
-//! A voter that keeps its rules never votes for two holders in one epoch:
-//! it grants an epoch only above every epoch it granted, and stores it
-//! before it answers. Two votes by one key for one epoch and two holders
-//! therefore prove that the key's owner lied. Such a pair is a [`Proof`],
-//! and anyone checks it from the public key alone. Two certificates for one
-//! epoch with different holders hold such a pair for every voter in both,
-//! since two quorums meet. Under the default fault model, crash-tolerant
+//! A voter that keeps its rules never votes for two holders in one epoch
+//! within one incarnation: it grants an epoch only above every epoch it
+//! granted, and stores it before it answers. Each vote signs the voter's
+//! incarnation, so two votes by one key and one incarnation for one epoch
+//! and two holders prove that the key's owner lied. Such a pair is a
+//! [`Proof`], and anyone checks it from the public key alone. A voter that
+//! lost its state starts a new incarnation, and may sign again in an epoch
+//! whose only vote it forgot, but never in one where a certificate counts
+//! its vote: its recovery sees every such epoch. So two votes of two
+//! incarnations prove a lie only with a valid certificate that counts the
+//! first, which the proof carries. Two certificates for one epoch with
+//! different holders hold a proof for every voter that signed both, since
+//! two quorums meet. Under the default fault model, crash-tolerant
 //! majorities, a lying voter in the meet can make two certificates for one
 //! epoch, but not without signing the proof that evicts it.
 
@@ -43,8 +49,11 @@ use std::fmt;
 
 use noxerve_placement::WorkerId;
 
-use super::{HoldReply, Holder, Refusal, RoundId, SinkFence, SinkRefusal};
-use crate::Stamp;
+use super::{
+    HoldReply, HoldRequest, Holder, MoveCertificate, Refusal, RoundId, SinkFence, SinkRefusal,
+    follow,
+};
+use crate::{Incarnation, Stamp};
 
 /// A voter's public key: a 32-byte Ed25519 public key (RFC 8032).
 pub type VoterKey = [u8; 32];
@@ -244,28 +253,34 @@ impl fmt::Debug for Instance {
     }
 }
 
-fn lp(out: &mut Vec<u8>, bytes: &[u8]) {
+pub(super) fn lp(out: &mut Vec<u8>, bytes: &[u8]) {
     let len = u32::try_from(bytes.len()).expect("a field of a statement fits 4 GiB");
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(bytes);
 }
 
-fn u64s(out: &mut Vec<u8>, values: &[u64]) {
+pub(super) fn u64s(out: &mut Vec<u8>, values: &[u64]) {
     for v in values {
         out.extend_from_slice(&v.to_be_bytes());
     }
 }
 
-/// The bytes a voter signs to vote for `holder` in epoch `token` of
-/// `instance`, under trust epoch `trust`:
+/// The bytes a voter in its incarnation `voter` signs to vote for `holder`
+/// in epoch `token` of `instance`, under trust epoch `trust`:
 ///
 /// ```text
 /// "noxerve hold vote" 0x00 ‖ lp(instance) ‖ trust ‖ token.epoch ‖ token.sequence
-///   ‖ holder.worker ‖ holder.incarnation
+///   ‖ holder.worker ‖ holder.incarnation ‖ voter
 /// ```
 ///
 /// every integer as 8 bytes, big-endian.
-pub fn vote_message(instance: &Instance, trust: u64, token: Stamp, holder: Holder) -> Vec<u8> {
+pub fn vote_message(
+    instance: &Instance,
+    trust: u64,
+    token: Stamp,
+    holder: Holder,
+    voter: Incarnation,
+) -> Vec<u8> {
     let mut out = VOTE_CONTEXT.to_vec();
     lp(&mut out, instance.as_bytes());
     u64s(
@@ -276,6 +291,7 @@ pub fn vote_message(instance: &Instance, trust: u64, token: Stamp, holder: Holde
             token.sequence,
             holder.worker,
             holder.incarnation,
+            voter,
         ],
     );
     out
@@ -293,6 +309,8 @@ fn refusal_code(refusal: Option<Refusal>) -> (u8, u64) {
         Some(Refusal::NoPath) => (6, 0),
         Some(Refusal::Named { holder }) => (7, holder),
         Some(Refusal::Dead) => (8, 0),
+        Some(Refusal::Moving) => (9, 0),
+        Some(Refusal::Unproven) => (10, 0),
     }
 }
 
@@ -305,11 +323,13 @@ fn refusal_code(refusal: Option<Refusal>) -> (u8, u64) {
 /// ```
 ///
 /// with `kind` one byte (1 for a pre-vote, 2 for a release, 3 for a
-/// refusal); `refusal` one byte (0 for none, then `recovering`, `behind`,
-/// `held`, `stale`, `superseded`, `no-path`, `named`, `dead` as 1 to 8);
+/// refusal, 4 for a confirm answered yes without a vote); `refusal` one byte
+/// (0 for none, then `recovering`, `behind`, `held`, `stale`, `superseded`,
+/// `no-path`, `named`, `dead`, `moving`, `unproven` as 1 to 10);
 /// `parameter` the version of `behind`, the holder of `held` or `named`, 0
-/// otherwise; `highest` zero for a
-/// release; every other integer as 8 bytes, big-endian. `None` for a
+/// otherwise; `highest` zero for a release, and the token confirmed for a
+/// confirm, whose holder is the candidate's lifetime in the round; every
+/// other integer as 8 bytes, big-endian. `None` for a
 /// vote, which is signed by [`vote_message`].
 pub fn answer_message(
     instance: &Instance,
@@ -329,7 +349,20 @@ pub fn answer_message(
             refusal,
             highest,
         } => (round, 3, Some(refusal), highest),
-        HoldReply::Granted { .. } => return None,
+        // The bytes name the candidate and its incarnation: nobody else.
+        HoldReply::Confirmed {
+            round,
+            token,
+            holder,
+        } if holder
+            == (Holder {
+                worker: to,
+                incarnation: round.incarnation,
+            }) =>
+        {
+            (round, 4, None, token)
+        }
+        HoldReply::Confirmed { .. } | HoldReply::Granted { .. } => return None,
     };
     let (code, parameter) = refusal_code(refusal);
     let mut out = ANSWER_CONTEXT.to_vec();
@@ -348,13 +381,15 @@ pub struct VoteSeal {
     pub key: VoterKey,
     /// The trust epoch the vote was made under.
     pub trust: u64,
+    /// The voter's incarnation when it voted.
+    pub incarnation: Incarnation,
     /// The signature of the vote.
     pub signature: Signature,
 }
 
 impl fmt::Debug for VoteSeal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "VoteSeal({}..", hex(&self.key[..4]))?;
+        write!(f, "VoteSeal({}..@{}", hex(&self.key[..4]), self.incarnation)?;
         if self.trust != 0 {
             write!(f, " trust {}", self.trust)?;
         }
@@ -378,21 +413,24 @@ pub struct SignedVote {
 }
 
 impl SignedVote {
-    /// Signs a vote for `holder` in epoch `token` of `instance`.
+    /// Signs, as a voter in its incarnation `voter`, a vote for `holder`
+    /// in epoch `token` of `instance`.
     pub fn sign(
         instance: &Instance,
         trust: u64,
         token: Stamp,
         holder: Holder,
+        voter: Incarnation,
         signer: &dyn Signer,
     ) -> Self {
-        let signature = signer.sign(&vote_message(instance, trust, token, holder));
+        let signature = signer.sign(&vote_message(instance, trust, token, holder, voter));
         Self {
             token,
             holder,
             seal: VoteSeal {
                 key: signer.key(),
                 trust,
+                incarnation: voter,
                 signature,
             },
         }
@@ -400,7 +438,8 @@ impl SignedVote {
 
     /// Whether the signature is valid for `instance`.
     pub fn verify(&self, instance: &Instance, scheme: Scheme) -> bool {
-        let message = vote_message(instance, self.seal.trust, self.token, self.holder);
+        let (trust, voter) = (self.seal.trust, self.seal.incarnation);
+        let message = vote_message(instance, trust, self.token, self.holder, voter);
         scheme.verify(&self.seal.key, &message, &self.seal.signature)
     }
 }
@@ -414,6 +453,9 @@ pub struct SignedReply {
     pub key: VoterKey,
     /// The trust epoch the answer was made under.
     pub trust: u64,
+    /// The voter's incarnation, which a vote signs; an answer other than a
+    /// vote does not.
+    pub incarnation: Incarnation,
     /// The signature: of the vote ([`vote_message`]) for a grant, of the
     /// answer ([`answer_message`]) otherwise.
     pub signature: Signature,
@@ -426,17 +468,19 @@ impl fmt::Debug for SignedReply {
 }
 
 impl SignedReply {
-    /// Signs `reply`, an answer to candidate `to`, for `instance`.
+    /// Signs `reply`, an answer to candidate `to`, for `instance`, as a
+    /// voter in its incarnation `voter`.
     pub fn sign(
         reply: HoldReply,
         to: WorkerId,
         instance: &Instance,
         trust: u64,
+        voter: Incarnation,
         signer: &dyn Signer,
     ) -> Self {
         let message = match reply {
             HoldReply::Granted { token, holder, .. } => {
-                vote_message(instance, trust, token, holder)
+                vote_message(instance, trust, token, holder, voter)
             }
             _ => answer_message(instance, trust, to, &reply).expect("not a vote"),
         };
@@ -444,6 +488,7 @@ impl SignedReply {
             reply,
             key: signer.key(),
             trust,
+            incarnation: voter,
             signature: signer.sign(&message),
         }
     }
@@ -453,7 +498,7 @@ impl SignedReply {
     pub fn verify(&self, to: WorkerId, instance: &Instance, scheme: Scheme) -> bool {
         let message = match self.reply {
             HoldReply::Granted { token, holder, .. } => {
-                vote_message(instance, self.trust, token, holder)
+                vote_message(instance, self.trust, token, holder, self.incarnation)
             }
             _ => match answer_message(instance, self.trust, to, &self.reply) {
                 Some(m) => m,
@@ -472,6 +517,7 @@ impl SignedReply {
                 seal: VoteSeal {
                     key: self.key,
                     trust: self.trust,
+                    incarnation: self.incarnation,
                     signature: self.signature,
                 },
             }),
@@ -515,6 +561,10 @@ pub struct Certificate {
     pub holder: Holder,
     /// The voters' signatures, by key.
     pub votes: Vec<VoteSeal>,
+    /// The moves of the hold's voter set, oldest first, that bring a fence
+    /// pinned to an earlier set to the one whose voters signed `votes`
+    /// ([`MoveCertificate`]); empty if the hold never moved.
+    pub moves: Vec<MoveCertificate>,
 }
 
 impl fmt::Debug for Certificate {
@@ -550,6 +600,7 @@ impl Certificate {
             token,
             holder,
             votes: by_key.into_values().collect(),
+            moves: Vec::new(),
         }
     }
 
@@ -617,6 +668,90 @@ impl Certificate {
             voters.contains(&owner) && owners.insert(owner)
         })
     }
+
+    /// As [`verify_by_worker`](Self::verify_by_worker), for a hold that
+    /// `moves` brought to `voters`: the votes are of a quorum of `voters`,
+    /// or of a set it moved on from, for an epoch up to that move's floor. A
+    /// quorum of that set sealed the move, so none of it granted a newer one.
+    pub fn verify_along(
+        &self,
+        instance: &Instance,
+        voters: &[WorkerId],
+        moves: &[MoveCertificate],
+        faults: Faults,
+        scheme: Scheme,
+    ) -> Result<(), CertificateError> {
+        let earlier = moves.iter().filter(|m| self.token <= m.floor());
+        self.verify_one_of(
+            instance,
+            earlier.map(|m| m.from.as_slice()).chain([voters]),
+            faults,
+            scheme,
+        )
+    }
+
+    /// Checks the certificate against the first of `sets` that a quorum of
+    /// signed, and otherwise against the last.
+    fn verify_one_of<'a>(
+        &self,
+        instance: &Instance,
+        sets: impl Iterator<Item = &'a [WorkerId]>,
+        faults: Faults,
+        scheme: Scheme,
+    ) -> Result<(), CertificateError> {
+        let owners: Vec<WorkerId> = self.votes.iter().map(|v| scheme.owner(&v.key)).collect();
+        let mut last = &[][..];
+        for set in sets {
+            last = set;
+            if owners.len() >= faults.quorum(set.len()) && owners.iter().all(|w| set.contains(w)) {
+                break;
+            }
+        }
+        self.verify_by_worker(instance, last, faults, scheme)
+    }
+}
+
+impl HoldRequest {
+    /// Whether the request carries a certificate, valid or not.
+    pub fn shows_certificate(&self) -> bool {
+        matches!(
+            self,
+            Self::Confirm {
+                certificate: Some(_),
+                ..
+            }
+        )
+    }
+
+    /// Whether this is a confirm from `from` with a valid certificate of its
+    /// token, for a voter on the set `voters` that `moves` led to: what
+    /// [`HoldVoter::vote`](super::HoldVoter::vote) takes as proven.
+    pub fn proves(
+        &self,
+        from: WorkerId,
+        instance: &Instance,
+        voters: &[WorkerId],
+        moves: &[MoveCertificate],
+        faults: Faults,
+        scheme: Scheme,
+    ) -> bool {
+        let Self::Confirm {
+            round,
+            token,
+            certificate: Some(c),
+            ..
+        } = self
+        else {
+            return false;
+        };
+        let holder = Holder {
+            worker: from,
+            incarnation: round.incarnation,
+        };
+        (c.token, c.holder) == (*token, holder)
+            && c.verify_along(instance, voters, moves, faults, scheme)
+                .is_ok()
+    }
 }
 
 /// The voters of one hold instance by key, as a sink pins them.
@@ -662,8 +797,18 @@ impl VoterSet {
 }
 
 /// Two votes signed by one key for one epoch of one instance, for two
-/// holders: no voter that keeps its rules signs both, so the key's owner
-/// lied. Anyone checks it from the key alone.
+/// holders, of which no voter that keeps its rules signs both: so the
+/// key's owner lied (protocol.md, section 7.5, equivocation). Either both
+/// are of one incarnation, and anyone checks the proof from the key alone,
+/// or the first is of the earlier incarnation and counted in a valid
+/// certificate, which the proof carries. A voter that lost its state may
+/// sign again in an epoch whose vote it forgot, in its next incarnation,
+/// but only one that no quorum took: it recovers from enough voters that
+/// every quorum holds one of them, and a move carries every epoch a quorum
+/// granted to the next set in its floor. So a vote in a certificate is one
+/// it never signs against later. The vote it signs again may itself be
+/// counted, as a quorum may take it: a certificate that counts the later
+/// vote proves nothing against the earlier one, which decided nothing.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Proof {
     /// The instance both votes are about.
@@ -672,12 +817,18 @@ pub struct Proof {
     pub first: SignedVote,
     /// The other, for another holder.
     pub second: SignedVote,
+    /// A certificate that counts `first`, where the two votes are of two
+    /// incarnations and `first` is of the earlier; `None` where they are of
+    /// one.
+    pub certificate: Option<Certificate>,
 }
 
 impl Proof {
     /// The proofs that two certificates for one epoch of `instance`, with
-    /// different holders, hold: one for every key that signed both. Empty
-    /// if they are for different epochs or the same holder.
+    /// different holders, hold: one for every key that signed both. Where
+    /// the two votes are of two incarnations, the vote of the earlier is
+    /// first, with the certificate that counts it. Empty if they are for
+    /// different epochs or the same holder.
     pub fn between(instance: &Instance, a: &Certificate, b: &Certificate) -> Vec<Proof> {
         if a.token != b.token || a.holder == b.holder {
             return Vec::new();
@@ -685,12 +836,19 @@ impl Proof {
         let theirs: BTreeMap<VoterKey, SignedVote> =
             b.signed_votes().map(|v| (v.seal.key, v)).collect();
         a.signed_votes()
-            .filter_map(|first| {
-                let second = *theirs.get(&first.seal.key)?;
+            .filter_map(|ours| {
+                let other = *theirs.get(&ours.seal.key)?;
+                let (first, second, certificate) =
+                    match ours.seal.incarnation.cmp(&other.seal.incarnation) {
+                        std::cmp::Ordering::Equal => (ours, other, None),
+                        std::cmp::Ordering::Less => (ours, other, Some(a.clone())),
+                        std::cmp::Ordering::Greater => (other, ours, Some(b.clone())),
+                    };
                 Some(Proof {
                     instance: instance.clone(),
                     first,
                     second,
+                    certificate,
                 })
             })
             .collect()
@@ -702,13 +860,23 @@ impl Proof {
     }
 
     /// Whether the proof holds: one key, one epoch, two holders, both
-    /// signatures valid.
-    pub fn verify(&self, scheme: Scheme) -> bool {
+    /// signatures valid, and the votes of one incarnation, or the first of
+    /// the earlier incarnation and counted in the certificate the proof
+    /// carries, which `certified` says is valid where the verifier checks
+    /// it, as against the voter set it knows.
+    pub fn verify(&self, scheme: Scheme, certified: impl FnOnce(&Certificate) -> bool) -> bool {
+        let earlier = self.first.seal.incarnation < self.second.seal.incarnation;
+        let counted = || {
+            (self.certificate.as_ref())
+                .is_some_and(|c| c.signed_votes().any(|v| v == self.first) && certified(c))
+        };
         self.first.seal.key == self.second.seal.key
             && self.first.token == self.second.token
             && self.first.holder != self.second.holder
             && self.first.verify(&self.instance, scheme)
             && self.second.verify(&self.instance, scheme)
+            && (self.first.seal.incarnation == self.second.seal.incarnation
+                || (earlier && counted()))
     }
 }
 
@@ -732,7 +900,8 @@ pub enum FenceRefusal {
 
 /// The receiving side of a holder's effects, for a sink that can check
 /// certificates: a [`SinkFence`] that takes an epoch only with a valid
-/// certificate from a quorum of the voters it pinned.
+/// certificate from a quorum of the voters it pinned, or of the set the
+/// hold moved to from them ([`Fence::moved`]).
 ///
 /// A [`SinkFence`] trusts any epoch it is shown, so whoever can send to it
 /// can fence out the holder with an epoch nobody granted. A `Fence`
@@ -743,6 +912,9 @@ pub enum FenceRefusal {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Fence<K> {
     voters: VoterSet,
+    /// The moves it took, from the set of `voters` on: the sets, by worker,
+    /// that it takes certificates of.
+    moves: Vec<MoveCertificate>,
     scheme: Scheme,
     sink: SinkFence<K>,
     /// The certificate of the newest epoch taken.
@@ -761,6 +933,7 @@ impl<K: Ord> Fence<K> {
     pub fn with_scheme(voters: VoterSet, scheme: Scheme) -> Self {
         Self {
             voters,
+            moves: Vec::new(),
             scheme,
             sink: SinkFence::new(),
             certificate: None,
@@ -798,9 +971,58 @@ impl<K: Ord> Fence<K> {
         self.sink.is_empty()
     }
 
+    /// The workers of the set whose certificates the fence takes: the
+    /// owners of the pinned keys, or the set the hold moved to.
+    pub fn set(&self) -> Vec<WorkerId> {
+        match self.moves.last() {
+            Some(m) => m.to.clone(),
+            None => {
+                let mut ids: Vec<WorkerId> = self
+                    .voters
+                    .keys
+                    .iter()
+                    .map(|k| self.scheme.owner(k))
+                    .collect();
+                ids.sort_unstable();
+                ids.dedup();
+                ids
+            }
+        }
+    }
+
+    /// Takes the moves of `chain` that start at the fence's set: each
+    /// certificate valid, signed by a quorum of the set before it. From
+    /// then on the fence takes certificates of the set the last one ends
+    /// at, and of one before it only for epochs up to the floor of the move
+    /// from there: a holder keeps its epoch across a move, and may have no
+    /// other certificate yet, while nobody granted a newer epoch there. The
+    /// moves raise no epoch: the floor may be one that nobody holds. A chain
+    /// that ends at the fence's set changes nothing; one that does not pass
+    /// through it is refused.
+    pub fn moved(&mut self, chain: &[MoveCertificate]) -> Result<(), FenceRefusal> {
+        let set = self.set();
+        if chain.is_empty() || chain.last().is_some_and(|c| c.to == set) {
+            return Ok(());
+        }
+        let Some(i) = chain.iter().position(|c| c.from == set) else {
+            return Err(FenceRefusal::Uncertified(CertificateError::NotAVoter));
+        };
+        follow(
+            &chain[i..],
+            &set,
+            &self.voters.instance,
+            self.voters.faults,
+            self.scheme,
+        )
+        .map_err(FenceRefusal::Uncertified)?;
+        self.moves.extend_from_slice(&chain[i..]);
+        Ok(())
+    }
+
     /// Checks `certificate` for `epoch`, without changing the fence but for
-    /// the proofs it finds.
+    /// the moves it takes and the proofs it finds.
     fn check(&mut self, epoch: Stamp, certificate: &Certificate) -> Result<(), FenceRefusal> {
+        self.moved(&certificate.moves)?;
         if certificate.token != epoch {
             return Err(FenceRefusal::Uncertified(CertificateError::OtherEpoch));
         }
@@ -814,9 +1036,17 @@ impl<K: Ord> Fence<K> {
             Some(c) if c.token == epoch && c.holder == certificate.holder => return Ok(()),
             _ => {}
         }
-        certificate
-            .verify(&self.voters, self.scheme)
-            .map_err(FenceRefusal::Uncertified)?;
+        match self.moves.last() {
+            Some(m) => certificate.verify_along(
+                &self.voters.instance,
+                &m.to,
+                &self.moves,
+                self.voters.faults,
+                self.scheme,
+            ),
+            None => certificate.verify(&self.voters, self.scheme),
+        }
+        .map_err(FenceRefusal::Uncertified)?;
         if let Some(c) = &self.certificate
             && c.token == epoch
         {
@@ -901,7 +1131,7 @@ mod tests {
             holder(to),
             voters
                 .iter()
-                .map(|&i| SignedVote::sign(&instance(), 0, token(epoch), holder(to), &key(i))),
+                .map(|&i| SignedVote::sign(&instance(), 0, token(epoch), holder(to), 1, &key(i))),
         )
     }
 
@@ -928,7 +1158,7 @@ mod tests {
     #[test]
     fn votes_and_answers_verify_under_their_key_alone() {
         let k = key(1);
-        let vote = SignedVote::sign(&instance(), 0, token(4), holder(10), &k);
+        let vote = SignedVote::sign(&instance(), 0, token(4), holder(10), 1, &k);
         assert!(vote.verify(&instance(), Scheme::ED25519));
         // Another instance, trust epoch, epoch or holder: not this vote.
         assert!(!vote.verify(
@@ -958,6 +1188,13 @@ mod tests {
                 },
                 ..vote
             },
+            SignedVote {
+                seal: VoteSeal {
+                    incarnation: 2,
+                    ..vote.seal
+                },
+                ..vote
+            },
         ] {
             assert!(!other.verify(&instance(), Scheme::ED25519));
         }
@@ -974,6 +1211,7 @@ mod tests {
             10,
             &instance(),
             0,
+            1,
             &k,
         );
         assert!(answer.verify(10, &instance(), Scheme::ED25519));
@@ -998,6 +1236,7 @@ mod tests {
             10,
             &instance(),
             0,
+            1,
             &k,
         );
         assert!(granted.verify(10, &instance(), Scheme::ED25519));
@@ -1078,14 +1317,100 @@ mod tests {
         let proofs = Proof::between(&instance(), &a, &b);
         assert_eq!(proofs.len(), 1);
         assert_eq!(proofs[0].liar(), key(2).key());
-        assert!(proofs[0].verify(Scheme::ED25519));
+        assert_eq!(proofs[0].certificate, None, "one incarnation");
+        assert!(proofs[0].verify(Scheme::ED25519, |_| false));
         // No proof between epochs, or for one holder.
         assert!(Proof::between(&instance(), &a, &certificate(5, 20, &[2, 3])).is_empty());
         assert!(Proof::between(&instance(), &a, &certificate(4, 10, &[2, 3])).is_empty());
         // A proof with a forged half does not hold.
         let mut bad = proofs[0].clone();
         bad.second.holder = holder(30);
-        assert!(!bad.verify(Scheme::ED25519));
+        assert!(!bad.verify(Scheme::ED25519, |_| true));
+    }
+
+    /// Voter 2's vote for 10 is counted in a certificate, and it votes for
+    /// 20 in epoch 4 in its next incarnation: a lie, which a voter that
+    /// lost its state never tells, as its recovery reads a voter of every
+    /// quorum. The proof carries the certificate; without it, or with one
+    /// the verifier does not take, the two votes prove nothing.
+    #[test]
+    fn a_vote_counted_in_a_certificate_and_another_of_a_later_incarnation_prove_a_lie() {
+        let s = Scheme::ED25519;
+        let a = certificate(4, 10, &[1, 2]);
+        let again = SignedVote::sign(&instance(), 0, token(4), holder(20), 2, &key(2));
+        let three = SignedVote::sign(&instance(), 0, token(4), holder(20), 1, &key(3));
+        let b = Certificate::from_votes(token(4), holder(20), [again, three]);
+        let proofs = Proof::between(&instance(), &a, &b);
+        assert_eq!(proofs.len(), 1);
+        let proof = &proofs[0];
+        assert_eq!(proof.certificate.as_ref(), Some(&a));
+        let valid = |c: &Certificate| c.verify(&voters(), s).is_ok();
+        assert!(proof.verify(s, valid));
+        assert!(!proof.verify(s, |_| false));
+        let bare = Proof {
+            certificate: None,
+            ..proof.clone()
+        };
+        assert!(!bare.verify(s, valid));
+        // A certificate that does not count the first vote shows nothing.
+        let other = Proof {
+            certificate: Some(certificate(4, 10, &[1, 3])),
+            ..proof.clone()
+        };
+        assert!(!other.verify(s, valid));
+    }
+
+    /// Voter 2 votes for 20 in epoch 4 in its first incarnation, and no
+    /// quorum takes it. It loses its state, recovers below epoch 4, and
+    /// votes for 10 in epoch 4 in its next incarnation, which a certificate
+    /// counts. It kept its rules: the vote counted is the later one, and the
+    /// two prove nothing, in either order. Planted, the rule that takes a
+    /// counted vote of any incarnation convicts it.
+    #[test]
+    fn a_vote_signed_again_after_a_recovery_and_counted_proves_nothing() {
+        let s = Scheme::ED25519;
+        let valid = |c: &Certificate| c.verify(&voters(), s).is_ok();
+        let forgotten = SignedVote::sign(&instance(), 0, token(4), holder(20), 1, &key(2));
+        let again = SignedVote::sign(&instance(), 0, token(4), holder(10), 2, &key(2));
+        let one = SignedVote::sign(&instance(), 0, token(4), holder(10), 1, &key(1));
+        let counted = Certificate::from_votes(token(4), holder(10), [one, again]);
+        assert!(counted.verify(&voters(), s).is_ok());
+        let proof = Proof {
+            instance: instance(),
+            first: again,
+            second: forgotten,
+            certificate: Some(counted),
+        };
+        assert!(!proof.verify(s, valid), "the later vote counted");
+        let other_way = Proof {
+            first: forgotten,
+            second: again,
+            ..proof.clone()
+        };
+        assert!(!other_way.verify(s, valid), "the earlier vote not counted");
+    }
+
+    /// Voter 2 votes for 10 in epoch 4 in its first incarnation and for 20
+    /// in its next, and a certificate counts each: two quorums share it.
+    /// Whichever certificate comes first, the proof puts the earlier vote
+    /// first, with the certificate that counts it, and holds.
+    #[test]
+    fn two_certificates_prove_a_voter_in_both_with_its_earlier_vote_first() {
+        let s = Scheme::ED25519;
+        let valid = |c: &Certificate| c.verify(&voters(), s).is_ok();
+        let a = certificate(4, 10, &[1, 2]);
+        let again = SignedVote::sign(&instance(), 0, token(4), holder(20), 2, &key(2));
+        let three = SignedVote::sign(&instance(), 0, token(4), holder(20), 1, &key(3));
+        let b = Certificate::from_votes(token(4), holder(20), [again, three]);
+        for (x, y) in [(&a, &b), (&b, &a)] {
+            let proofs = Proof::between(&instance(), x, y);
+            assert_eq!(proofs.len(), 1);
+            let proof = &proofs[0];
+            assert_eq!(proof.first.seal.incarnation, 1);
+            assert_eq!(proof.second, again);
+            assert_eq!(proof.certificate.as_ref(), Some(&a));
+            assert!(proof.verify(s, valid));
+        }
     }
 
     #[test]

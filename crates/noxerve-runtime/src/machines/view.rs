@@ -43,8 +43,8 @@ pub(crate) const SWEEP_ROUNDS: u64 = 10;
 /// One input to the `view` state machine.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Input {
-    /// Join through the members at these addresses, or start a group with
-    /// none. The first input.
+    /// Join through the members at these addresses, in their order, or start
+    /// a group with none. The first input.
     Join(Vec<String>),
     /// A tick of the pacer.
     Tick,
@@ -125,6 +125,17 @@ pub(crate) struct ViewMachine {
 }
 
 impl ViewMachine {
+    /// The members the join answer listed that the joined membership has
+    /// no record of, while they hold the first view back: buried by the
+    /// group before this worker joined.
+    #[cfg(test)]
+    pub(crate) fn unrecorded(&self) -> Vec<WorkerId> {
+        let m = &self.membership;
+        let listed = self.listed.iter().flatten().copied();
+        let held = m.is_joined() && !self.complete;
+        listed.filter(|&w| held && m.status(w).is_none()).collect()
+    }
+
     /// The machine of a worker whose membership is `membership`, which
     /// joined a group whose join answer named `listed` (`None` if it
     /// starts the group).
@@ -277,7 +288,8 @@ impl Machine for ViewMachine {
         let mut round = false;
         match input {
             Input::Join(seeds) => {
-                self.membership.step(MemberInput::Join(seeds), &mut o);
+                self.membership
+                    .step(MemberInput::JoinInOrder(seeds), &mut o);
                 out.push(Output::ViewChanged(self.membership.view()));
             }
             Input::Tick => {
@@ -347,6 +359,18 @@ mod tests {
     /// together: the inputs that worker `who` took, and every output of
     /// it, in order.
     fn run(seed: u64, n: u64, ticks: usize, who: WorkerId) -> (Vec<Input>, Vec<Output>) {
+        run_listed(seed, n, ticks, who, None)
+    }
+
+    /// [`run`], with worker `who` joined by an answer that lists `listed`,
+    /// if that is given.
+    fn run_listed(
+        seed: u64,
+        n: u64,
+        ticks: usize,
+        who: WorkerId,
+        listed: Option<Vec<WorkerId>>,
+    ) -> (Vec<Input>, Vec<Output>) {
         let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let mut next = move || {
             x ^= x << 13;
@@ -355,6 +379,9 @@ mod tests {
             x
         };
         let mut machines: Vec<ViewMachine> = (1..=n).map(machine).collect();
+        if listed.is_some() {
+            machines[(who - 1) as usize].relist(listed);
+        }
         let (mut taken, mut gave) = (Vec::new(), Vec::new());
         let mut queue: Vec<(WorkerId, Input)> = (1..=n)
             .map(|id| {
@@ -447,6 +474,29 @@ mod tests {
                 .filter(|o| matches!(o, Output::Round))
                 .count();
             assert!(rounds >= 2, "seed {seed}: complete after {rounds} rounds");
+        }
+    }
+
+    /// A member that the join answer lists, and that the group buried
+    /// before the joiner's membership joined, holds the first view back:
+    /// the joined membership has no record of it, so it is neither in the
+    /// view nor learned dead or gone, and nothing ends the wait. Worker 9
+    /// here was never in the group, as a buried one is to a membership that
+    /// joins after the burial. This is the open shape of a first view that
+    /// waits untold, which the growth sweep counts apart as held back by a
+    /// buried member (docs/protocol.md, open question 40); once an event
+    /// ends the wait, this test changes.
+    #[test]
+    fn a_member_buried_before_a_join_holds_the_first_view_back() {
+        for seed in 0..8 {
+            let ticks = 12 * ROUND_TICKS as usize;
+            let (_, gave) = run_listed(seed, 3, ticks, 3, Some(vec![1, 9]));
+            let rounds = gave.iter().filter(|o| matches!(o, Output::Round)).count();
+            assert!(rounds >= 10, "seed {seed}: {rounds} rounds");
+            let in_group = gave.iter().any(|o| matches!(o, Output::InGroup));
+            assert!(in_group, "seed {seed}: the joiner joined");
+            let complete = gave.iter().any(|o| matches!(o, Output::Complete(_)));
+            assert!(!complete, "seed {seed}: the first view completed");
         }
     }
 

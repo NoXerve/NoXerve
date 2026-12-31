@@ -44,6 +44,9 @@ impl Storage for Home {
 
     fn write(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let mut s = self.world.lock();
+        if (s.fails)(self.machine, path) {
+            return Err(std::io::Error::other("the disk is full"));
+        }
         s.heard(self.id, &format!("wrote {}", path.display()));
         s.meter.wrote(self.id, self.machine, path, bytes.len());
         let files = s.files.entry(self.machine).or_default();

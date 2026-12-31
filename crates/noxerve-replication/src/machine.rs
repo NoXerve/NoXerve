@@ -33,6 +33,8 @@ pub enum VoterInput {
         link: u64,
         /// The request.
         request: HoldRequest,
+        /// It carries a valid certificate ([`HoldRequest::proves`]).
+        proven: bool,
     },
     /// A state the voter asked to store is on stable storage:
     /// [`HoldVoter::stored`].
@@ -79,8 +81,9 @@ impl Machine for HoldVoter {
                 from,
                 link,
                 request,
+                proven,
             } => {
-                let vote = self.vote(from, &request);
+                let vote = self.vote(from, &request, proven);
                 self.take_pre_vote(from, link, &request, &vote.reply);
                 out.push(VoterOutput {
                     to: from,

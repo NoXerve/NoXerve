@@ -52,6 +52,7 @@ pub fn add(counts: &mut Counts, counted: &Instructions) {
             bound: Bound::Grows(growth),
             why: why.into(),
             known: None,
+            item: None,
         });
     }
     promises.append(&mut counts.declared);

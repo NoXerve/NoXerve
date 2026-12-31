@@ -272,6 +272,36 @@ fn a_held_answer_older_than_one_heard_already_counts_for_nothing() {
     );
 }
 
+/// Voter 1 names 30 at epoch 3, then loses its state, and recovers
+/// without epoch 3, which no quorum kept. Its next answer, from its new
+/// incarnation, names 20 at epoch 2: older by its epoch, newer by its
+/// incarnation. What a voter keeps grows only within one incarnation, so
+/// the answer counts, and 20 hears that 10 is back.
+#[test]
+fn an_answer_from_a_voter_that_lost_its_state_is_not_stale() {
+    let mut c = HoldCandidate::new(10, 2, config(), 0);
+    let round = ask_on_a_claim(&mut c, 40);
+    let answer = |refusal, epoch| HoldReply::PreVote {
+        round,
+        refusal,
+        highest: token(epoch),
+    };
+    c.lifetime_of(1, 1, &[]);
+    c.handle(
+        1,
+        sign(1, 10, answer(Some(Refusal::Held { holder: 30 }), 3)),
+    );
+    c.lifetime_of(1, 2, &[]);
+    let out = c.handle(
+        1,
+        sign(1, 10, answer(Some(Refusal::Held { holder: 20 }), 2)),
+    );
+    assert!(
+        (out.iter()).any(|o| matches!(o, Output::Peer(20, _))),
+        "20 hears that 10 is back in {out:?}"
+    );
+}
+
 /// Starts an attempt of `c` on the claim of `claimer`, with an older epoch,
 /// and returns the round of its pre-vote.
 fn ask_on_a_claim(c: &mut HoldCandidate, claimer: WorkerId) -> RoundId {

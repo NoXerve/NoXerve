@@ -2,9 +2,12 @@ use std::collections::BTreeMap;
 
 use super::*;
 
+mod again;
 mod dead;
 mod handover;
 mod let_go;
+mod losses;
+mod moves;
 mod place;
 mod stall;
 mod taken_back;
@@ -70,7 +73,7 @@ impl Signer for Key {
 
 /// `reply`, signed by voter `voter`, to candidate `to`.
 fn sign(voter: WorkerId, to: WorkerId, reply: HoldReply) -> SignedReply {
-    SignedReply::sign(reply, to, &Instance::default(), 0, &Key(voter))
+    SignedReply::sign(reply, to, &Instance::default(), 0, 0, &Key(voter))
 }
 
 fn lifetime(worker: WorkerId) -> Holder {
@@ -277,6 +280,36 @@ fn pre_vote(seq: u64) -> HoldRequest {
     }
 }
 
+/// A voter that cannot vote yet keeps a candidate's release; the
+/// candidate's probe of a later round does not take its place, and a
+/// pre-vote of a later attempt does.
+#[test]
+fn a_probe_takes_the_place_of_no_kept_release() {
+    let pre_vote = |seq, probe| HoldRequest::PreVote {
+        round: RoundId {
+            incarnation: 7,
+            seq,
+        },
+        version: 0,
+        probe,
+    };
+    let release = HoldRequest::Release {
+        round: RoundId {
+            incarnation: 7,
+            seq: 4,
+        },
+        token: token(1),
+        successor: None,
+        version: 0,
+        waits: false,
+    };
+    assert!(!takes_the_place(&release, &pre_vote(6, true)));
+    assert!(takes_the_place(&release, &pre_vote(6, false)));
+    assert!(takes_the_place(&pre_vote(3, true), &pre_vote(6, true)));
+    assert!(takes_the_place(&pre_vote(3, true), &release));
+    assert!(!takes_the_place(&pre_vote(6, true), &release));
+}
+
 fn refusal(reply: &HoldReply) -> Option<Refusal> {
     match reply {
         HoldReply::PreVote { refusal, .. } => *refusal,
@@ -346,6 +379,20 @@ fn the_preferred_candidate_wins_without_a_race() {
         .filter(|(_, e)| matches!(e, HoldEvent::Acquired { .. }))
         .count();
     assert_eq!(acquired, 1);
+}
+
+/// Two candidates that both rank first, as two workers whose views differ
+/// can, wait alike after a failed attempt and may refuse each other's
+/// epochs in turn. Once a view ranks them apart, the one ranked first asks
+/// alone for a step's rounds, and exactly one holds.
+#[test]
+fn two_candidates_of_one_rank_duel_until_a_view_ranks_them() {
+    let mut w = World::new(&[(10, 0), (20, 0)]);
+    w.rounds(40);
+    assert!(w.holders().len() <= 1, "{:?}", w.holders());
+    w.cands.get_mut(&20).unwrap().set_rank(1);
+    w.rounds(20);
+    assert_eq!(w.holders().len(), 1, "{:?}", w.holders());
 }
 
 #[test]
@@ -642,6 +689,7 @@ fn a_voter_grants_another_only_after_release_death_or_a_new_lifetime() {
         round: r(3),
         token: token(1),
         version: 0,
+        certificate: None,
     };
     assert_eq!(refusal(&v.handle(10, &confirm)), Some(Refusal::Dead));
     // Back from the dead, it is refused while 20 holds.
@@ -723,23 +771,23 @@ fn a_verdict_on_one_lifetime_never_reaches_the_next() {
 fn a_vote_changes_nothing_until_it_is_stored() {
     let mut v = HoldVoter::new();
     let before = v.clone();
-    let vote = v.vote(10, &grant(1, 1));
+    let vote = v.vote(10, &grant(1, 1), false);
     assert_eq!(v, before, "deciding changed the voter");
     assert!(matches!(vote.reply, HoldReply::Granted { .. }));
     let stored = vote.store.expect("a grant is stored");
     // The write failed: the voter keeps its old state, and a copy of the
     // request is decided from it, needing the same write again.
-    assert_eq!(v.vote(10, &grant(1, 1)).store, Some(stored));
+    assert_eq!(v.vote(10, &grant(1, 1), false).store, Some(stored.clone()));
     // A rival's request meanwhile is decided from the old state too, but
     // it is never answered from a state that was not stored.
-    assert!(v.vote(20, &grant(1, 2)).store.is_some());
+    assert!(v.vote(20, &grant(1, 2), false).store.is_some());
     v.stored(stored);
     assert_eq!(
-        refusal(&v.vote(20, &grant(1, 2)).reply),
+        refusal(&v.vote(20, &grant(1, 2), false).reply),
         Some(Refusal::Held { holder: 10 })
     );
     // A copy of the grant now changes nothing: it needs no write.
-    let again = v.vote(10, &grant(1, 1));
+    let again = v.vote(10, &grant(1, 1), false);
     assert!(matches!(again.reply, HoldReply::Granted { .. }));
     assert_eq!(again.store, None);
 }
@@ -763,6 +811,7 @@ fn a_pre_vote_records_nothing() {
                 version,
                 probe: false,
             },
+            false,
         );
         assert_eq!(vote.store, None);
         assert!(matches!(vote.reply, HoldReply::PreVote { highest, .. } if highest == token(4)));
@@ -777,6 +826,7 @@ fn a_pre_vote_records_nothing() {
                     version: 3,
                     probe: false,
                 },
+                false,
             )
             .reply,
         )
@@ -1176,6 +1226,7 @@ fn a_voter_that_missed_the_grant_takes_the_confirm_as_the_grant() {
         round: r(2),
         token: token(2),
         version: 0,
+        certificate: None,
     };
     assert_eq!(
         refusal(&v.handle(10, &confirm)),
@@ -1227,6 +1278,7 @@ fn handovers_that_reached_different_voters_settle() {
             }),
             released: false,
             version: 0,
+            open: Vec::new(),
         }),
     );
     w.voters.get_mut(&1).unwrap().verdict(102, Verdict::Dead);
@@ -1240,6 +1292,7 @@ fn handovers_that_reached_different_voters_settle() {
             }),
             released: true,
             version: 0,
+            open: Vec::new(),
         }),
     );
     w.down.insert(2);
@@ -1791,6 +1844,7 @@ mod voter_properties {
                         round: RoundId { incarnation: inc, seq: 1 },
                         token: token(epoch),
                         version,
+                        certificate: None,
                     },
                     Step::Release { inc, epoch, successor, version, .. } => HoldRequest::Release {
                         round: RoundId { incarnation: inc, seq: 1 },
@@ -1807,10 +1861,10 @@ mod voter_properties {
                     | Step::Release { from, .. } => from,
                     _ => unreachable!(),
                 };
-                let vote = v.vote(from, &request);
+                let vote = v.vote(from, &request, false);
                 prop_assert_eq!(&v, &before, "deciding changed the voter");
                 if matches!(request, HoldRequest::PreVote { .. }) {
-                    prop_assert_eq!(vote.store, None);
+                    prop_assert_eq!(&vote.store, &None);
                 }
                 let d = before.durable();
                 if let Some(stored) = vote.store {
@@ -1915,11 +1969,11 @@ fn a_voter_refuses_a_handover_to_a_successor_it_sees_no_path_from() {
         version: 0,
         waits: false,
     };
-    let reply = v.handle_on(10, 0, &handover, |m| m != 30);
+    let reply = v.handle_on(10, 0, &handover, false, |m| m != 30);
     assert_eq!(refusal(&reply), Some(Refusal::NoPath));
     assert_eq!(v.holding(), None, "it keeps no epoch for 30");
     assert!(v.durable().released);
-    let reply = v.handle_on(10, 0, &handover, |_| true);
+    let reply = v.handle_on(10, 0, &handover, false, |_| true);
     assert!(
         matches!(reply, HoldReply::Granted { holder, .. } if holder == lifetime(30)),
         "{reply:?}"
@@ -1971,7 +2025,7 @@ fn a_successor_refuses_a_handover_it_cannot_act_on() {
             holder,
             [1, 2, 3]
                 .iter()
-                .map(|&v| SignedVote::sign(&Instance::default(), 0, token, holder, &Key(v))),
+                .map(|&v| SignedVote::sign(&Instance::default(), 0, token, holder, 0, &Key(v))),
         )
     };
     let take = |c: &mut HoldCandidate, version| {
@@ -2323,6 +2377,7 @@ mod composite {
                                     from,
                                     link: 0,
                                     request,
+                                    proven: false,
                                 },
                             );
                         }

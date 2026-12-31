@@ -280,6 +280,7 @@ fn frames_round_trip() {
                     worker: 2,
                     incarnation: 9,
                 }],
+                from: vec![1],
                 answer: RegisterAnswer::Pinned { set: vec![1, 2, 3] },
             },
         },
@@ -322,6 +323,7 @@ fn frames_round_trip() {
                     sequence: 0,
                 },
                 version: 3,
+                certificate: Some(certificate()),
             },
         },
     }));
@@ -345,6 +347,7 @@ fn frames_round_trip() {
             },
             holding: true,
             certificate: Some(certificate()),
+            voters: Some(vec![1, 2, 3]),
         },
     }));
     round_trip(Frame::Hold(HoldFrame {
@@ -360,6 +363,7 @@ fn frames_round_trip() {
                 highest: HoldToken::default(),
             },
             seal: seal(1),
+            recovered: Vec::new(),
         },
     }));
     round_trip(Frame::Hold(HoldFrame {
@@ -381,6 +385,10 @@ fn frames_round_trip() {
                 },
             },
             seal: seal(2),
+            recovered: vec![HoldRecovery {
+                worker: 4,
+                incarnation: 2,
+            }],
         },
     }));
     round_trip(Frame::Hold(HoldFrame {
@@ -409,6 +417,7 @@ fn frames_round_trip() {
                 },
                 seal: seal(3),
             },
+            certificate: None,
         }),
     }));
     round_trip(Frame::Hold(HoldFrame {
@@ -416,6 +425,7 @@ fn frames_round_trip() {
         key: None,
         message: HoldMessage::Peer {
             voters: vec![1, 2, 3],
+            from: vec![1],
             message: HoldPeer::TakeOver {
                 token: HoldToken {
                     epoch: 5,
@@ -433,6 +443,7 @@ fn frames_round_trip() {
         key: None,
         message: HoldMessage::Peer {
             voters: vec![1, 2, 3],
+            from: vec![1],
             message: HoldPeer::Back {
                 rank: 0,
                 version: 0,
@@ -516,6 +527,7 @@ fn seal(i: u8) -> HoldSeal {
     HoldSeal {
         key: vec![i; 32],
         trust: 0,
+        incarnation: u64::from(i),
         signature: vec![i; 64],
     }
 }
@@ -531,6 +543,7 @@ fn certificate() -> HoldCertificate {
             incarnation: 9,
         },
         votes: vec![seal(1), seal(2)],
+        moves: Vec::new(),
     }
 }
 
@@ -573,7 +586,7 @@ fn local_hold_frames_have_the_documented_form() {
         "certificate" => {
             "token" => {"epoch" => 5, "sequence" => 0},
             "holder" => {"worker" => 2, "incarnation" => 9},
-            "votes" => [{"key" => k, "trust" => 0, "signature" => sig}]
+            "votes" => [{"key" => k, "trust" => 0, "incarnation" => 1, "signature" => sig}]
         }}}}}})
         .unwrap(),
         &mut expected,
@@ -688,6 +701,10 @@ fn relay_frames_have_the_documented_form() {
                 "relay-close",
                 vec![("stream", 1.into()), ("opener", true.into())],
             ),
+        ),
+        (
+            Frame::RelayHeld(RelayHeld { stream: 3 }),
+            map("relay-held", vec![("stream", 3.into())]),
         ),
     ];
     for (frame, expected) in cases {

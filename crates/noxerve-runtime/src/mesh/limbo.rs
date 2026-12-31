@@ -386,14 +386,15 @@ impl Task {
         self.admitter = (addr.clone(), by);
         let known = admitted.earlier.is_some() || admitted.members.contains(&mesh.me);
         if self.fresh && known && !mesh.state.is_amnesic() {
-            if let Err(e) = mesh.state.lost_state() {
+            if let Err(e) = mesh.state.mark_lost() {
                 self.fail(mesh, format!("its lost state could not be recorded: {e}"));
                 return;
             }
+            // Its voters recover before they vote, as at a start that knew.
+            for hold in mesh.holds.values() {
+                hold.lost_state();
+            }
             crate::replicas::Replicas::catch_up(mesh, &admitted.members);
-        }
-        for hold in mesh.holds.values() {
-            hold.relist(admitted.members.clone());
         }
         mesh.relist(Some(admitted.members));
         mesh.step_view(view::Input::Join(vec![addr]));

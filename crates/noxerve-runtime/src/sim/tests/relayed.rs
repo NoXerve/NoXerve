@@ -3,7 +3,10 @@
 //! membership, a relay that stands still is given up once membership
 //! suspects it, a stale suspicion of the worker that opened a stream ends
 //! nothing, an open that ended asks no candidate any more, callers to one
-//! member share one open, and an open whose process has ended ends too.
+//! member share one open, an open whose process has ended ends too, an
+//! end whose view lags the opener's holds the open until it hears of it,
+//! and a question that every relay refused as busy goes again once a
+//! stream through one of them ends.
 
 use noxerve_membership::{Message, Status, Update};
 
@@ -118,8 +121,12 @@ fn a_member_that_could_not_be_dialled_is_dialled_again_from_the_next_round() {
             let relayed = one.mesh().pooled_link(five).unwrap();
             assert!(relayed.via.is_some(), "seed {seed}");
             // The direct dial failed: the event, not the mark, which the
-            // next round may have cleared already.
-            assert!(one.mesh().was_unlinked(five), "seed {seed}");
+            // next round may have cleared already. A relayed link may carry
+            // the call before the dial ends, which then runs to its end.
+            let mesh = one.mesh().clone();
+            group
+                .until("the dial fails", || mesh.was_unlinked(five))
+                .await;
 
             group.world.heal(1, 5);
             group.rounds_of(1, 1).await;
@@ -306,6 +313,109 @@ fn an_open_whose_process_ended_ends() {
             let (second, got) = one.mesh().relay_to_counted(five).await;
             assert!(got.is_err(), "seed {seed}: {:?}", got.map(|l| l.via));
             assert_ne!(first, second, "seed {seed}: the ended open stayed");
+        });
+    }
+}
+
+/// Machine 5 joins, and cannot dial machine 4, whose membership hears no
+/// news of 5 meanwhile, as when gossip comes late. 5 calls 4 through a
+/// relay: 4 holds the open until its view holds 5, and says so, and 5 tries
+/// its next relay meanwhile, which 4 holds too. Once 4 hears of 5 the
+/// opens it holds go on, and the call is answered. A hop that refused the
+/// open would have left 5 nothing that asks again, and one that held it
+/// without a word would have held up 5's other relays.
+#[test]
+fn an_end_whose_view_lags_the_opener_holds_the_open_until_it_hears_of_it() {
+    for seed in seeds().0 {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            for machine in 1..=4 {
+                group.start(machine).await;
+            }
+            group.whole().await;
+            let four = group.worker(4).unwrap();
+            let (t, s) = (four.id(), crate::serve::worker_id(&World::key(5).peer_id()));
+            four.mesh().deafen_to(s);
+            group.world.refuse_across_cuts();
+            group.world.cut(4, 5);
+            group.start(5).await;
+            let five = group.worker(5).unwrap();
+            group.until("5 sees 4", || five.view().contains(t)).await;
+            let (answer, call) = tokio::sync::oneshot::channel();
+            let caller = five.clone();
+            group.world.spawn(async move {
+                let _ = answer.send(caller.call(t, "w.where", vec![], vec![]).await);
+            });
+            let mesh = four.mesh();
+            group
+                .until("4 holds two opens from 5", || mesh.held_opens() >= 2)
+                .await;
+            mesh.hears_of_again(s);
+            let got = call.await.unwrap();
+            let who = got.map(|r| r.value);
+            let answered = matches!(&who, Ok(Value::Text(id)) if *id == t.to_string());
+            assert!(answered, "seed {seed}: {who:?}");
+            let link = five.mesh().pooled_link(t).unwrap();
+            assert!(link.via.is_some(), "seed {seed}");
+        });
+    }
+}
+
+/// Worker 4 reaches workers 2 and 3 only through worker 1, which passes on
+/// one stream of 4's connection, and none of 2's or 3's, so neither opens
+/// a relayed link to 4. 4's catch-up asks both: one question takes the
+/// place, and every candidate refuses the other as busy. That one waits.
+/// Then 4's stream through 1 ends, and 4 asks it again at once, before any
+/// change of its view or a link to that worker could have asked it.
+#[test]
+fn a_question_every_relay_refused_busy_goes_again_once_a_place_frees() {
+    for seed in seeds().0 {
+        let world = World::new(seed);
+        let group = Group::new(seed, &world);
+        world.run(async move {
+            for machine in 1..=3 {
+                group.start(machine).await;
+            }
+            group.whole().await;
+            let relay = group.worker(1).unwrap().mesh().clone();
+            let (two, three) = (group.worker(2).unwrap().id(), group.worker(3).unwrap().id());
+            relay.set_link_places(1);
+            relay.set_places_from(two, 0);
+            relay.set_places_from(three, 0);
+            group.world.refuse_across_cuts();
+            group.world.cut(4, 2);
+            group.world.cut(4, 3);
+            group.start(4).await;
+            let four = group.worker(4).unwrap();
+            let mesh = four.mesh().clone();
+            let other = |awaited: WorkerId| if awaited == two { three } else { two };
+            let waits = || {
+                let awaited = mesh.pins(|p| p.awaited());
+                awaited.len() == 1
+                    && mesh.waits_for_a_place()
+                    && mesh.pooled_link(other(awaited[0])).is_some()
+            };
+            group
+                .until("4's other question waits for a place at 1", waits)
+                .await;
+            let awaited = mesh.pins(|p| p.awaited())[0];
+            let cut = crate::sim::order();
+            mesh.abort_pooled(other(awaited));
+            // The question itself, not any frame to that worker: one for
+            // lists, or a stream another layer opens, goes there too.
+            let again = || (mesh.pins_asked_of(awaited).into_iter()).find(|&a| a > cut);
+            group
+                .until("4 asks the waiting question again", || again().is_some())
+                .await;
+            let again = again().unwrap();
+            let views = mesh.views_changed();
+            let between: Vec<&u64> = views.iter().filter(|&&v| v > cut && v < again).collect();
+            assert!(between.is_empty(), "seed {seed}: asked after a view change");
+            // What one open that waits for a place takes, as section 9.8
+            // states: its task, the record of its turn and what tells it.
+            let bytes = relay.open_task_bytes();
+            assert!(bytes + 256 <= 4096, "seed {seed}: {bytes} bytes");
         });
     }
 }

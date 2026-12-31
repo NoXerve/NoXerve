@@ -171,6 +171,11 @@ pub enum HoldEvent {
         /// different holders, the one with the newer token knows more.
         highest: Stamp,
     },
+    /// A voter promised a move of the voter set ([`Refusal::Moving`]): the
+    /// set grants and confirms nothing until the move is installed. Run a
+    /// move of the set, which completes the one under way
+    /// ([`Mover`]), then hand its moves to [`HoldCandidate::moved`].
+    Moving,
 }
 
 /// What a candidate asks the caller to do.

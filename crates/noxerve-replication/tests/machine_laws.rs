@@ -121,6 +121,7 @@ fn voter_input() -> impl Strategy<Value = VoterInput> {
                 round,
                 token,
                 version,
+                certificate: None,
             }
         }),
         (
@@ -146,7 +147,7 @@ fn voter_input() -> impl Strategy<Value = VoterInput> {
         Just(Verdict::Dead)
     ];
     prop_oneof![
-        4 => (1u64..4, request).prop_map(|(from, request)| VoterInput::Request { from, link: 0, request }),
+        4 => (1u64..4, request).prop_map(|(from, request)| VoterInput::Request { from, link: 0, request, proven: false }),
         1 => (1u64..4, 0u64..3, verdict).prop_map(|(m, i, v)| VoterInput::Verdict(m, i, v)),
         1 => (1u64..4, 0u64..3).prop_map(|(m, i)| VoterInput::Lifetime(m, i)),
     ]
@@ -163,7 +164,7 @@ fn with_stores(inputs: Vec<VoterInput>) -> Vec<VoterInput> {
         fed.push(input);
         for o in out {
             if let Some(durable) = o.store {
-                voter.step(VoterInput::Stored(durable), &mut Vec::new());
+                voter.step(VoterInput::Stored(durable.clone()), &mut Vec::new());
                 fed.push(VoterInput::Stored(durable));
             }
         }

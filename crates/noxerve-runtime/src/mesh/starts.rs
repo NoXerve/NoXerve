@@ -63,7 +63,22 @@ impl Mesh {
     pub(super) fn known_before(&self, link: &Link) -> Option<Incarnation> {
         let start = link.incarnation().unwrap_or_default();
         let before = self.starts.before(link.worker, start);
-        before.or_else(|| self.state.has_seen(link.worker).then_some(0))
+        before.or_else(|| {
+            let seen = self.pins(|p| p.has_seen(link.worker));
+            seen.then_some(0)
+        })
+    }
+
+    /// The starts known of `worker` other than `start`: the newest one
+    /// before it, and a newer one.
+    #[cfg(test)]
+    pub(crate) fn other_starts(
+        &self,
+        worker: WorkerId,
+        start: Incarnation,
+    ) -> (Option<Incarnation>, Option<Incarnation>) {
+        let before = self.starts.before(worker, start);
+        (before, self.starts.passing(worker, start))
     }
 
     /// The newest start known of the worker at the other end of `link`, if
@@ -407,8 +422,9 @@ mod tests {
         mesh.listen.set("quic://127.0.0.1:1".into()).unwrap();
         // Lost its state: whatever its catch-up waits for, the start ending
         // ends it.
-        mesh.state.lost_state().unwrap();
-        assert!(mesh.state.is_catching_up());
+        mesh.state.lost_state();
+        mesh.state.started_empty().unwrap();
+        assert!(!mesh.state.catch_up_ended());
 
         let refused = Refused {
             id: 0,
@@ -420,7 +436,7 @@ mod tests {
         tx.send(wire::encode(&Frame::Refused(refused)).unwrap())
             .unwrap();
         until("the start ends", || mesh.driver.stopped()).await;
-        assert!(!mesh.state.is_catching_up());
+        assert!(mesh.state.catch_up_ended());
         assert!(!mesh.state.caught_up().await);
     }
 

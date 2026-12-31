@@ -90,18 +90,29 @@ pub(crate) fn replaced_at_most(counts: &Counts) -> String {
         "At 1,000 workers, the median of the seeds (the least to the most)",
         &names,
     );
+    // A value that the last runs did not count is marked stale.
+    let mark = |way: &str, cell: String| match cell != "–" && counts.is_stale(way, LARGEST) {
+        true => format!("{cell} (stale)"),
+        false => cell,
+    };
     for (name, metric) in ROWS {
         let row: Vec<String> = (ways.iter())
-            .map(|(_, metrics)| spread(metrics, &shown(|m| metrics.contains_key(m), metric)))
+            .map(|(way, metrics)| {
+                mark(
+                    way,
+                    spread(metrics, &shown(|m| metrics.contains_key(m), metric)),
+                )
+            })
             .collect();
         if row.iter().any(|c| c != "–") {
             let _ = writeln!(s, "| {name} | {} |", row.join(" | "));
         }
     }
     let _ = write!(s, "| {IN_ORDER} |");
-    for (_, metrics) in &ways {
+    for (way, metrics) in &ways {
         let cell = (metrics.get("share/out of order"))
             .map_or("–".into(), |out| short(100.0 * (1.0 - out)));
+        let cell = mark(way, cell);
         let _ = write!(s, " {cell} |");
     }
     s.push('\n');

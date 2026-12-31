@@ -25,6 +25,7 @@ use noxerve_runtime::{
     Assign, Certificate, Fence, FenceRefusal, Hold, HoldError, HoldEvent, HoldOptions, LostReason,
     PeerKey, Refusal, Scope, SinkFence, SinkRefusal, Token, VoterSet, Worker, WorkerId,
 };
+use tokio::sync::broadcast::error::TryRecvError;
 
 const SERVICE: &str = "org.example.hold";
 
@@ -63,8 +64,11 @@ async fn group(dir: &Path, n: usize, opts: &HoldOptions, durable: bool) -> Vec<W
     for i in 1..n {
         workers.push(worker(dir, i, Some(&at), opts, durable).await);
     }
-    until("every worker sees every other", || {
-        workers.iter().all(|w| w.peers().len() == n)
+    // A worker with a data directory that has not caught up cannot vote
+    // yet: it answers nothing until it has, and stores no vote.
+    until("every worker sees every other and caught up", || {
+        let ready = |w: &Worker| w.peers().len() == n && !(durable && w.is_catching_up());
+        workers.iter().all(ready)
     })
     .await;
     workers
@@ -82,22 +86,27 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
     panic!("never: {what}");
 }
 
-/// The next event of `news` that `pick` takes, within 20 s in all.
+/// Waits [`until`] `pick` takes one of the events of `news`, and gives what
+/// it took; events it leaves do not extend the wait.
 async fn next<T>(
     news: &mut tokio::sync::broadcast::Receiver<HoldEvent>,
     mut pick: impl FnMut(HoldEvent) -> Option<T>,
 ) -> T {
-    let limit = tokio::time::Instant::now() + Duration::from_secs(20);
-    loop {
-        match tokio::time::timeout_at(limit, news.recv()).await {
-            Ok(Ok(e)) => {
-                if let Some(t) = pick(e) {
-                    return t;
-                }
+    let mut taken = None;
+    until("such an event", || {
+        loop {
+            match news.try_recv() {
+                Ok(e) => taken = pick(e),
+                Err(TryRecvError::Empty) => return false,
+                Err(e) => panic!("the events ended: {e:?}"),
             }
-            other => panic!("no such event: {other:?}"),
+            if taken.is_some() {
+                return true;
+            }
         }
-    }
+    })
+    .await;
+    taken.expect("the event taken")
 }
 
 /// The voters' keys a sink pins, once the worker knows them all.
@@ -437,11 +446,17 @@ async fn voters_that_sign_two_grants_of_one_epoch_are_evicted() {
         incarnation: 1,
     };
     let instance = Instance::new(SERVICE, HOLD, "group", None);
+    // Each lie signs the incarnation of its voter's honest vote: in one
+    // incarnation, the two votes are a proof.
+    let life = |k: &PeerKey| {
+        let honest = honest.votes.iter().find(|v| v.key == k.public_key());
+        honest.map_or(0, |v| v.incarnation)
+    };
     let lie = Certificate::from_votes(
         token,
         rival,
         keys.iter()
-            .map(|k| SignedVote::sign(&instance, 0, token, rival, &Lie(k))),
+            .map(|k| SignedVote::sign(&instance, 0, token, rival, life(k), &Lie(k))),
     );
     holds[0].observe_certified(&lie);
     let liars: Vec<WorkerId> = honest
@@ -503,10 +518,9 @@ async fn voters_that_sign_two_grants_of_one_epoch_are_evicted() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_assigned_hold_stays_on_the_first_candidate_and_moves_on() {
     let dir = tempfile::tempdir().unwrap();
-    // Three voters, declared: a hold that a lone first worker declares
-    // without a number has that worker as its one voter, and cannot outlive
-    // it until the group takes every first set from one stem set
-    // (docs/foundations.md, "Replica sets and quorum systems").
+    // Three voters, declared: the hold outlives its first candidate only
+    // with more than one, and a set chosen while the first worker is
+    // alone has one.
     let opts = options().assign(Assign::Runtime).voters(3);
     let mut workers = group(dir.path(), 3, &opts, true).await;
     let holds: Vec<Hold> = workers.iter().map(|w| w.hold(HOLD).unwrap()).collect();
@@ -535,6 +549,113 @@ async fn an_assigned_hold_stays_on_the_first_candidate_and_moves_on() {
     assert!(next_token > first, "{next_token:?} after {first:?}");
     for w in workers {
         w.shutdown().await;
+    }
+}
+
+/// A worker that starts alone with an assigned hold holds it with a voter
+/// set of itself. Workers that join it afterwards, two at once, with rounds
+/// of 1 ms, so that a count of rounds would long have run out before their
+/// view settled, learn that set as they catch up and never choose one of
+/// their own: every worker uses the first worker's set.
+#[tokio::test(flavor = "multi_thread")]
+async fn joiners_use_the_voter_set_pinned_before_they_joined() {
+    let opts = options().assign(Assign::Runtime);
+    let fast = opts.clone().pace(Duration::from_millis(1));
+    for _ in 0..5 {
+        let dir = tempfile::tempdir().unwrap();
+        let first = worker(dir.path(), 0, None, &opts, true).await;
+        let hold = first.hold(HOLD).unwrap();
+        // Holding it, its voter has pinned the set of itself alone.
+        until("the first worker holds the hold", || hold.held().is_some()).await;
+        assert_eq!(hold.voters(), Some(vec![first.id()]));
+        let at = first.addrs()[0].clone();
+        let (b, c) = tokio::join!(
+            worker(dir.path(), 1, Some(&at), &fast, true),
+            worker(dir.path(), 2, Some(&at), &fast, true),
+        );
+        let joined = [b, c];
+        // A joiner uses the pinned set, or the one the holder moved it to,
+        // which keeps the first worker: never one of its own choice.
+        for w in &joined {
+            let h = w.hold(HOLD).unwrap();
+            until("a joiner knows the voters", || h.voters().is_some()).await;
+            let voters = h.voters().unwrap();
+            assert!(
+                voters == [first.id()] || (voters.len() == 3 && voters.contains(&first.id())),
+                "a joiner chose its own voters: {voters:?}"
+            );
+        }
+        for w in joined {
+            w.shutdown().await;
+        }
+        first.shutdown().await;
+    }
+}
+
+/// A hold first used by one worker moves to three voters as two more join,
+/// while its holder holds it: the holder keeps its epoch across the move
+/// and confirms it on the new voters; a sink that pinned the first voter's
+/// key takes the holder's certificate after the move, by the moves it
+/// carries; and the next epoch, granted by the new voters, is newer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hold_used_alone_moves_to_three_voters_with_its_holder() {
+    // Only the first worker asks for the hold: the others vote.
+    let opts = options();
+    for _ in 0..3 {
+        let dir = tempfile::tempdir().unwrap();
+        let first = worker(dir.path(), 0, None, &opts, true).await;
+        let hold = first.hold(HOLD).unwrap();
+        let token = hold.acquire().await.unwrap();
+        let mut sink: Fence<&str> = Fence::new(voter_set(&hold).await);
+        sink.accept(token, &hold.certificate().unwrap(), "before")
+            .unwrap();
+        let at = first.addrs()[0].clone();
+        let (b, c) = tokio::join!(
+            worker(dir.path(), 1, Some(&at), &opts, true),
+            worker(dir.path(), 2, Some(&at), &opts, true),
+        );
+        let ids = {
+            let mut ids = vec![first.id(), b.id(), c.id()];
+            ids.sort_unstable();
+            ids
+        };
+        let holds = [hold.clone(), b.hold(HOLD).unwrap(), c.hold(HOLD).unwrap()];
+        until("every worker uses the three voters", || {
+            holds.iter().all(|h| h.voters().as_ref() == Some(&ids))
+        })
+        .await;
+        // The holder confirms its epoch on the new voters, and holds on.
+        until("the holder's certificate is the new voters'", || {
+            hold.certificate()
+                .is_some_and(|c| c.token == token && c.votes.len() >= 2 && !c.moves.is_empty())
+        })
+        .await;
+        assert_eq!(hold.confirm().await, Ok(token), "the holder kept its epoch");
+        assert_eq!(hold.held(), Some(token), "the holder kept its epoch");
+        let certificate = hold.certificate().unwrap();
+        sink.accept(token, &certificate, "after").unwrap();
+        // The next epoch is the new voters' to grant, and newer.
+        // A voter that the release has not reached yet keeps the epoch for
+        // the former holder, and may refuse an attempt: the next one goes.
+        hold.release().await.unwrap();
+        let mut later = None;
+        for _ in 0..20 {
+            match try_once(&holds[1]).await {
+                Ok(t) => {
+                    later = Some(t);
+                    break;
+                }
+                Err(HoldError::Refused(_)) => {}
+                Err(e) => panic!("the next attempt failed: {e:?}"),
+            }
+        }
+        let later = later.expect("the next epoch is granted");
+        assert!(later > token, "{later:?} after {token:?}");
+        sink.accept(later, &holds[1].certificate().unwrap(), "next")
+            .unwrap();
+        for w in [b, c, first] {
+            w.shutdown().await;
+        }
     }
 }
 
@@ -714,31 +835,14 @@ impl Journal {
             .collect::<Vec<_>>()
             .join("\n")
     }
-
-    /// The next event of `news` that `pick` takes; with none in time, the
-    /// test fails and shows every event so far.
-    async fn next<T>(
-        &self,
-        news: &mut tokio::sync::broadcast::Receiver<HoldEvent>,
-        what: &str,
-        mut pick: impl FnMut(HoldEvent) -> Option<T>,
-    ) -> T {
-        let limit = tokio::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            match tokio::time::timeout_at(limit, news.recv()).await {
-                Ok(Ok(e)) => {
-                    if let Some(t) = pick(e) {
-                        return t;
-                    }
-                }
-                other => panic!("{what}: {other:?}\n{}", self.text()),
-            }
-        }
-    }
 }
 
 impl Drop for Journal {
+    /// Shows every event of a test that fails.
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("{}", self.text());
+        }
         for t in &self.tasks {
             t.abort();
         }
@@ -798,13 +902,11 @@ async fn a_successor_keeps_the_hold_it_was_handed() {
             "handover {round}: {handed:?}\n{}",
             journal.text()
         );
-        let what = format!("handover {round}: the successor holds");
-        let token = journal
-            .next(&mut news, &what, |e| match e {
-                HoldEvent::Held(t) => Some(t),
-                _ => None,
-            })
-            .await;
+        let token = next(&mut news, |e| match e {
+            HoldEvent::Held(t) => Some(t),
+            _ => None,
+        })
+        .await;
         assert!(token > held, "handover {round}: {token:?} after {held:?}");
         held = token;
         // The voters confirm it to the successor from the first question on,

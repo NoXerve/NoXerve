@@ -63,6 +63,7 @@ pub fn read(text: &str) -> Result<Counts, String> {
         bound: Bound::Grows(Growth::Log),
         why: "a probe, the wait for others' progress, then gossip".into(),
         known: known.map(str::to_string),
+        item: None,
     });
     counts.declared = promises.collect();
     Ok(counts)

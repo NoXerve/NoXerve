@@ -11,24 +11,32 @@ use crate::{BlobId, FailureKind, Handover, Law, Reply, Value, Worker, WorkerId};
 
 mod costs;
 mod depth;
+mod entries;
 mod leaves;
 mod roots;
 
 mod catch_up;
 mod deadlines;
 mod failover;
+mod fences;
+mod first_sets;
 mod gone;
+mod grown;
 mod holds;
 mod isolated;
+mod joins;
 mod keeps;
 mod lifetimes;
 mod links;
 mod moves;
+mod nearby;
 mod passed;
 mod placing;
+mod regrowth;
 mod relayed;
 mod sizes;
 mod starts;
+mod strays;
 mod twice;
 mod voters;
 
@@ -37,7 +45,7 @@ const SERVICE: &str = "org.example.world";
 /// The machines of a group.
 const MACHINES: u64 = 4;
 
-fn millis(n: u64) -> Duration {
+pub(super) fn millis(n: u64) -> Duration {
     Duration::from_millis(n)
 }
 
@@ -73,6 +81,20 @@ struct Ledger {
 struct Plan {
     /// Workers are shut down too, while programs keep their handles.
     stops: bool,
+    /// How the group grows to its size.
+    growth: Growth,
+}
+
+/// How a group grows.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Growth {
+    /// Every program starts once every worker has started.
+    #[default]
+    First,
+    /// Each program starts with its worker, and workers crash and come back
+    /// between additions and during them. A worker is added only while every
+    /// other is up, has caught up and is in the view of all the others.
+    Patient,
 }
 
 /// A group of workers, one per machine.
@@ -102,6 +124,7 @@ impl Group {
         let key = World::key(machine);
         let home = self.world.home(machine, &key);
         let ledger = self.ledger.clone();
+        let group = self.clone();
         let (asked, world) = (self.ledger.clone(), self.world.clone());
         let tallied = self.ledger.clone();
         let functions = Functions::new()
@@ -138,8 +161,12 @@ impl Group {
             })
             .add_keyed("w.once", 0, move |req| {
                 let ledger = ledger.clone();
+                let group = group.clone();
                 async move {
                     let key = req.text(0)?.to_string();
+                    if group.traces(key.as_bytes()) {
+                        group.befell(&format!("machine {machine} runs {key}"));
+                    }
                     *ledger.lock().unwrap().runs.entry(key).or_default() += 1;
                     Ok(Reply::new(Value::Int(1)))
                 }
@@ -174,6 +201,33 @@ impl Group {
                 self.up.lock().unwrap().insert(machine, (home, worker));
             }
             Err(e) => panic!("worker {machine} did not start: {e}"),
+        }
+    }
+
+    /// Whether a run is to follow this key: `NOXERVE_SIM_TRACE` is in it.
+    fn traces(&self, key: &[u8]) -> bool {
+        let wanted = std::env::var("NOXERVE_SIM_TRACE");
+        wanted.is_ok_and(|w| String::from_utf8_lossy(key).contains(&w))
+    }
+
+    /// Notes each new set that a worker's replica of the effect record of a
+    /// followed key is pinned to.
+    fn follow(&self, seen: &mut BTreeSet<(u64, Vec<u8>, Vec<WorkerId>)>) {
+        let up: Vec<(u64, Worker)> = {
+            let up = self.up.lock().unwrap();
+            up.iter().map(|(&m, (_, w))| (m, w.clone())).collect()
+        };
+        for (m, w) in up {
+            let pins = w.mesh().state.pinned_keys(crate::effects::EFFECTS);
+            for (key, set) in pins.into_iter().filter(|(k, _)| self.traces(k)) {
+                if seen.insert((m, key.clone(), set.clone())) {
+                    let key = String::from_utf8_lossy(&key).into_owned();
+                    self.befell(&format!(
+                        "machine {m} ({}) holds {key:?} of {set:?}",
+                        w.id()
+                    ));
+                }
+            }
         }
     }
 
@@ -316,7 +370,18 @@ impl Group {
 
     /// Adds one to the register.
     async fn add(&self, worker: &Worker) {
+        if self.ledger.lock().unwrap().begun == 0 {
+            let up = self.up.lock().unwrap().len();
+            self.befell(&format!(
+                "first addition, on {}, which sees {} of {up} workers up",
+                worker.id(),
+                worker.peers().len(),
+            ));
+        }
+        let began = self.world.now();
         let Some(found) = self.sum(worker).await else {
+            let took = self.world.now() - began;
+            self.befell(&format!("{} could not read in {took:?}", worker.id()));
             return;
         };
         let next = found + 1;
@@ -328,7 +393,7 @@ impl Group {
         match swap.await {
             Ok(Swap::Done) => self.ledger.lock().unwrap().done += 1,
             Ok(Swap::Found(_)) => self.ledger.lock().unwrap().begun -= 1,
-            Err(_) => {}
+            Err(f) => self.befell(&format!("{} adds: {f:?}", worker.id())),
         }
     }
 
@@ -429,17 +494,21 @@ fn run(seed: u64, plan: Plan) -> Ended {
         let group = group.clone();
         async move {
             let world = group.world.clone();
-            for machine in 1..=MACHINES {
-                group.start(machine).await;
-            }
-            // Until workers agree on the first replica set of a key (roadmap,
-            // "Logical time, replica sets"): while a group grows, two of them
-            // may compute sets for a key nobody has used yet whose majorities
-            // do not meet. This wait goes once they do.
-            group.whole().await;
             let end = world.now() + millis(30_000);
-            for machine in 1..=MACHINES {
-                group.program(machine, end);
+            if std::env::var("NOXERVE_SIM_TRACE").is_ok() {
+                let group = group.clone();
+                let mut seen = BTreeSet::new();
+                world.look(move || group.follow(&mut seen));
+            }
+            if plan.growth == Growth::First {
+                for machine in 1..=MACHINES {
+                    group.start(machine).await;
+                }
+                for machine in 1..=MACHINES {
+                    group.program(machine, end);
+                }
+            } else {
+                group.grow(end).await;
             }
             while world.now() < end {
                 world.sleep(millis(500 + faults.below(4_000))).await;
@@ -487,6 +556,44 @@ impl Group {
             self.world.sleep(millis(100)).await;
         }
         panic!("after a minute without faults, not yet: {what}");
+    }
+
+    /// Grows the group by one worker at a time, while programs run.
+    /// A worker is added only while every other is up, has caught up and
+    /// is in the view of all the others.
+    async fn grow(&self, end: Duration) {
+        for machine in 1..=MACHINES {
+            if machine > 1 && self.world.draw(2) == 0 {
+                let a = 1 + self.world.draw(machine - 1);
+                self.crash(a);
+                self.world.sleep(millis(self.world.draw(3_000))).await;
+                self.start(a).await;
+                self.program(a, end);
+            }
+            if machine > 1 {
+                self.whole().await;
+                self.caught_up().await;
+            }
+            self.start(machine).await;
+            self.program(machine, end);
+            if machine > 1 && self.world.draw(2) == 0 {
+                // A crash is no step of an operator: it comes at any time.
+                let a = 1 + self.world.draw(machine - 1);
+                self.world.sleep(millis(self.world.draw(400))).await;
+                self.crash(a);
+                self.world.sleep(millis(self.world.draw(3_000))).await;
+                self.start(a).await;
+                self.program(a, end);
+            }
+            self.caught_up().await;
+            self.world.sleep(millis(self.world.draw(1_500))).await;
+        }
+    }
+
+    async fn caught_up(&self) {
+        let workers: Vec<Worker> = (1..=MACHINES).filter_map(|m| self.worker(m)).collect();
+        let caught_up = || workers.iter().all(|w| !w.is_catching_up());
+        self.until("every worker has caught up", caught_up).await;
     }
 
     /// Waits until every worker sees every other.
@@ -553,6 +660,14 @@ impl Group {
             }
         }
 
+        for w in &workers {
+            let began = self.world.now();
+            let got = w.register("sum").unwrap().get(b"n").await;
+            let took = self.world.now() - began;
+            let got = got.map(|r| r.map(|r| r.value));
+            let sets = w.mesh().state.sets_of("sum", b"n");
+            self.befell(&format!("{} reads {got:?} in {took:?}; {sets}", w.id()));
+        }
         let mut sums = BTreeSet::new();
         for w in &workers {
             sums.insert(self.sum(w).await.expect("a read without faults"));
@@ -579,7 +694,7 @@ fn assert_same(a: &[Step], b: &[Step]) {
 /// The seeds a test runs, and whether they are its own: from
 /// `NOXERVE_SIM_FIRST` (0 by default), as many as `NOXERVE_SIM_SEEDS` says,
 /// or 6.
-fn seeds() -> (std::ops::Range<u64>, bool) {
+pub(super) fn seeds() -> (std::ops::Range<u64>, bool) {
     let number = |name| std::env::var(name).ok().and_then(|n| n.parse().ok());
     let (first, count) = (number("NOXERVE_SIM_FIRST"), number("NOXERVE_SIM_SEEDS"));
     let start = first.unwrap_or(0);
@@ -637,6 +752,19 @@ fn a_group_keeps_its_promises_through_cuts_and_crashes() {
     assert!(read > 50, "{read} marks read");
 }
 
+#[test]
+fn a_group_keeps_its_promises_while_it_grows() {
+    for seed in seeds().0 {
+        let growth = Growth::Patient;
+        let plan = Plan {
+            growth,
+            ..Plan::default()
+        };
+        let Ended { ledger, sum, .. } = run(seed, plan);
+        check(seed, &ledger, sum);
+    }
+}
+
 /// A call over a link that has just opened carries its root. The worker
 /// that ran it crashes and comes back, and the same key is called again:
 /// its record is still there, for the caller's root is still kept, though
@@ -681,7 +809,8 @@ fn a_call_on_a_new_link_is_recorded_under_its_callers_root() {
 
 /// A peer that takes connections and never says hello is one that does not
 /// answer: the dial ends after its counted ticks, the connection closes,
-/// and the next dials fail at once, while calls and joins go on.
+/// and the callers that shared the dial fail with it, while calls and
+/// joins go on.
 #[test]
 fn a_peer_that_never_says_hello_holds_nothing_up() {
     let world = World::new(1);
@@ -741,9 +870,40 @@ fn a_peer_that_never_says_hello_holds_nothing_up() {
         world.sleep(began + tick * (ticks + 20) - world.now()).await;
         let ended = ended.lock().unwrap().clone();
         let kinds: Vec<FailureKind> = ended.iter().map(|e| e.1).collect();
-        let (timeout, refused) = (FailureKind::Timeout, FailureKind::Unavailable);
-        assert_eq!(kinds, [timeout, refused, refused], "{ended:?}");
+        assert_eq!(kinds, [FailureKind::Timeout; 3], "{ended:?}");
         assert!(ended[2].0 - ended[0].0 < tick, "{ended:?}");
         assert_eq!(*closed.lock().unwrap(), 1);
+    });
+}
+
+/// A hold is asked of a frame with the world free: one that wakes a task
+/// that waits, as a test's hook that lets an answer go does, freezes
+/// nothing. A task's waker takes the world, which the sender held while it
+/// asked.
+#[test]
+fn a_hold_that_wakes_a_task_freezes_nothing() {
+    let world = World::new(1);
+    let group = Group::new(1, &world);
+    world.run(async move {
+        let (go, mut gone) = tokio::sync::watch::channel(false);
+        let woke = Arc::new(Mutex::new((false, false)));
+        let waits = woke.clone();
+        group.world.spawn(async move {
+            waits.lock().unwrap().0 = true;
+            let _ = gone.wait_for(|&go| go).await;
+            waits.lock().unwrap().1 = true;
+        });
+        group
+            .until("the task waits", || woke.lock().unwrap().0)
+            .await;
+        group.world.hold(move |_, _, _| {
+            go.send_replace(true);
+            false
+        });
+        group.start(1).await;
+        group.start(2).await;
+        group
+            .until("the task the hold woke goes on", || woke.lock().unwrap().1)
+            .await;
     });
 }

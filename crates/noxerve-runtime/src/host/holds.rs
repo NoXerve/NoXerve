@@ -70,10 +70,29 @@ fn tokened(hold: &Hold, stamp: Token) -> Option<TokenRef> {
     Some(TokenRef { stamp, certificate })
 }
 
-fn error(e: HoldError) -> WitError {
+/// What a program is told of `e`, [`HoldError::FirstSets`], with the
+/// dead first set and the other one named, empty if none.
+pub(crate) fn first_sets_text(e: HoldError, sets: &(Vec<WorkerId>, Vec<WorkerId>)) -> String {
+    let other = match sets.1.is_empty() {
+        true => "none other named".to_string(),
+        false => format!("{:?}", sets.1),
+    };
+    format!("{e}: first set {:?}, other {other}", sets.0)
+}
+
+/// What a program is told of `e`, which `hold` gave.
+fn error(e: HoldError, hold: Option<&Hold>) -> WitError {
     match e {
-        HoldError::Refused(r) => WitError::Unavailable(format!("the voters refused: {r:?}")),
+        HoldError::Refused(_) => WitError::Unavailable(e.to_string()),
         HoldError::NoMajority => WitError::Unavailable(e.to_string()),
+        HoldError::FirstSets => {
+            let sets = hold.and_then(Hold::first_sets).unwrap_or_default();
+            WitError::Unavailable(first_sets_text(e, &sets))
+        }
+        HoldError::CatchingUp => {
+            let waits = hold.map(Hold::waits_for).unwrap_or_default();
+            WitError::Unavailable(format!("{e}: workers {waits:?}"))
+        }
         HoldError::Stopped => WitError::Unavailable(e.to_string()),
         HoldError::NotHeld | HoldError::Ended(..) | HoldError::Assigned => {
             WitError::Denied(e.to_string())
@@ -148,7 +167,7 @@ impl hold::HostHolding for WorkerState {
         let r = hold.acquire().await;
         match granted(&hold, r) {
             Ok(t) => Ok(Ok(self.give_token(t)?)),
-            Err(e) => Ok(Err(error(e))),
+            Err(e) => Ok(Err(error(e, Some(&hold)))),
         }
     }
 
@@ -194,7 +213,7 @@ impl hold::HostHolding for WorkerState {
         let r = hold.confirm().await;
         match granted(&hold, r) {
             Ok(t) => Ok(Ok(self.give_token(t)?)),
-            Err(e) => Ok(Err(error(e))),
+            Err(e) => Ok(Err(error(e, Some(&hold)))),
         }
     }
 
@@ -209,9 +228,9 @@ impl hold::HostHolding for WorkerState {
         let hold = self.holding(&h)?;
         let stamp = self.table.get(&token)?.stamp;
         if hold.held() != Some(stamp) {
-            return Ok(Err(error(HoldError::NotHeld)));
+            return Ok(Err(error(HoldError::NotHeld, None)));
         }
-        Ok(hold.release().await.map_err(error))
+        Ok(hold.release().await.map_err(|e| error(e, None)))
     }
 
     async fn handover(
@@ -225,9 +244,9 @@ impl hold::HostHolding for WorkerState {
         let hold = self.holding(&h)?;
         let stamp = self.table.get(&token)?.stamp;
         if hold.held() != Some(stamp) {
-            return Ok(Err(error(HoldError::NotHeld)));
+            return Ok(Err(error(HoldError::NotHeld, None)));
         }
-        Ok(hold.handover_next().await.map_err(error))
+        Ok(hold.handover_next().await.map_err(|e| error(e, None)))
     }
 
     async fn voters(
@@ -373,6 +392,9 @@ fn wit_refusal(r: Refusal) -> hold::Refusal {
         Refusal::Superseded => hold::Refusal::Superseded,
         // Only a handover is refused so, never an attempt.
         Refusal::NoPath => hold::Refusal::NoMajority,
+        // The voter set is moving: nobody granted it this time. No attempt
+        // is refused for a certificate.
+        Refusal::Moving | Refusal::Unproven => hold::Refusal::NoMajority,
         // The voters name a worker ranked before this one, which wants the
         // hold: this one gives way. The worker named stays unnamed, as a
         // service chooses no worker.

@@ -39,7 +39,7 @@ fn runs() -> &'static [Bus] {
             bus.run(CALM);
             if let Some(n) = held {
                 assert!(!bus.blobs.written.contains(&n), "{n} written");
-                assert!(bus.pins(1, n), "{n} not pinned");
+                assert!(bus.pins_blob(1, n), "{n} not pinned");
             }
             bus.write_the_unwritten();
             bus.run(CALM + 3_000);
@@ -69,7 +69,7 @@ fn a_pin_told_stored_keeps_its_blob_whole_on_its_replica_set() {
     for (seed, bus) in runs().iter().enumerate() {
         for (&(id, n), &told) in &bus.blobs.told {
             let machine = bus.files(id);
-            let pinned = bus.pins(id, n);
+            let pinned = bus.pins_blob(id, n);
             if told == Told::Pinned {
                 pins += 1;
                 assert!(pinned, "seed {seed}: worker {id} lost its pin of {n}");
@@ -98,7 +98,7 @@ fn a_pin_told_stored_keeps_its_blob_whole_on_its_replica_set() {
     for (seed, bus) in runs().iter().enumerate() {
         for &id in bus.workers.keys() {
             for n in 0..BLOBS {
-                let pinned = bus.pins(id, n) && !bus.blobs.told.contains_key(&(id, n));
+                let pinned = bus.pins_blob(id, n) && !bus.blobs.told.contains_key(&(id, n));
                 assert!(!pinned, "seed {seed}: worker {id} pins {n}, untold");
             }
         }
@@ -111,7 +111,7 @@ fn a_blob_nobody_pins_leaves_no_item_and_no_pin_behind() {
     for (seed, bus) in runs().iter().enumerate() {
         for n in 0..BLOBS {
             let ids = bus.workers.keys().copied();
-            let pinners: Vec<WorkerId> = ids.filter(|id| bus.pins(*id, n)).collect();
+            let pinners: Vec<WorkerId> = ids.filter(|id| bus.pins_blob(*id, n)).collect();
             for (id, disk) in &bus.blobs.disks {
                 if pinners.is_empty() {
                     gone += 1;

@@ -7,8 +7,13 @@
 //! of numbers; here it is flat, with the path as the metric's name, such as
 //! `busiest bytes` or `kinds/hold.holder/frames`. What each cost promises is
 //! declared next to its scenario, and comes with the runs.
+//!
+//! A committed value that the last runs taken in did not measure is
+//! **stale**: it is kept and shown as such, and no promise is judged on it,
+//! so that a size that is not counted for a while neither breaks a promise
+//! nor keeps one.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
 
@@ -47,6 +52,27 @@ pub struct Declared {
     pub why: String,
     /// What has to change before the promise holds, if it is known not to.
     pub known: Option<String>,
+    /// Of bytes that may grow, the count whose one item they measure.
+    pub item: Option<Item>,
+}
+
+/// The count that bytes measure one item of. One item of the bytes is their
+/// number over `scale` × `metric`, as one item of `list bytes` is the bytes
+/// over the `lists`, or of bytes per pair the bytes over the `lists per 100
+/// pairs` ÷ 100.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Item {
+    /// The count, such as `frames` or `lists`, of the same cost.
+    pub metric: String,
+    /// How many items one of the count is.
+    pub scale: f64,
+}
+
+/// Whether a metric counts bytes, such as `bytes`, `list bytes` or
+/// `catch-up/list bytes per worker`.
+pub fn is_bytes(metric: &str) -> bool {
+    let last = metric.rsplit('/').next().unwrap_or(metric);
+    last.split(' ').any(|word| word == "bytes")
 }
 
 /// Costs by name and size.
@@ -56,9 +82,29 @@ pub struct Counts {
     pub costs: BTreeMap<String, BTreeMap<u64, Metrics>>,
     /// What they promise, in the order it is declared.
     pub declared: Vec<Declared>,
+    /// The sizes of each cost that the last runs taken in did not measure.
+    pub stale: BTreeMap<String, BTreeSet<u64>>,
 }
 
 impl Counts {
+    /// Whether the value of `cost` at size `n` is stale.
+    pub fn is_stale(&self, cost: &str, n: u64) -> bool {
+        self.stale.get(cost).is_some_and(|sizes| sizes.contains(&n))
+    }
+
+    /// The metric `metric` of `cost` by size, of the sizes that the last
+    /// runs measured: what a promise is judged on.
+    pub fn fresh(&self, cost: &str, metric: &str) -> Series {
+        let series = self.series(cost, metric).into_iter();
+        series.filter(|&(n, _)| !self.is_stale(cost, n)).collect()
+    }
+
+    /// The metric `metric` of `cost` by size, of the stale sizes.
+    pub fn stale_series(&self, cost: &str, metric: &str) -> Series {
+        let series = self.series(cost, metric).into_iter();
+        series.filter(|&(n, _)| self.is_stale(cost, n)).collect()
+    }
+
     /// The metric `metric` of `cost` by size.
     pub fn series(&self, cost: &str, metric: &str) -> Series {
         let sizes = self.costs.get(cost).into_iter().flatten();
@@ -114,7 +160,11 @@ impl Counts {
             medians.insert(SEEDS.into(), runs as f64);
             costs.entry(cost).or_default().insert(n, medians);
         }
-        Ok(Self { costs, declared })
+        Ok(Self {
+            costs,
+            declared,
+            stale: BTreeMap::new(),
+        })
     }
 
     /// The counts in a file that [`Counts::json`] wrote.
@@ -132,7 +182,26 @@ impl Counts {
             }
         }
         let declared = declarations(&file["declared"])?;
-        Ok(Self { costs, declared })
+        let mut stale: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+        if let Some(of) = file.get("stale").and_then(Value::as_object) {
+            for (cost, sizes) in of {
+                let sizes = sizes
+                    .as_array()
+                    .ok_or_else(|| format!("{cost}: no stale sizes"))?;
+                let sizes = (sizes.iter())
+                    .map(|n| {
+                        n.as_u64()
+                            .ok_or_else(|| format!("{cost}: a stale size {n}"))
+                    })
+                    .collect::<Result<_, _>>()?;
+                stale.insert(cost.clone(), sizes);
+            }
+        }
+        Ok(Self {
+            costs,
+            declared,
+            stale,
+        })
     }
 
     /// The file that keeps these counts.
@@ -163,11 +232,38 @@ impl Counts {
                 if let Some(known) = &d.known {
                     entry["known"] = known.clone().into();
                 }
+                if let Some(item) = &d.item {
+                    entry["item"] = item.metric.clone().into();
+                    if item.scale != 1.0 {
+                        entry["item scale"] = item.scale.into();
+                    }
+                }
                 entry
             })
             .collect();
-        let file = json!({"costs": costs, "declared": declared});
+        let mut file = json!({"costs": costs, "declared": declared});
+        if !self.stale.is_empty() {
+            file["stale"] = json!(self.stale);
+        }
         serde_json::to_string_pretty(&file).expect("JSON") + "\n"
+    }
+
+    /// Takes in the counts of new runs, `other`, as [`Counts::update`]
+    /// does: a size of a cost that `other` measured is fresh, and one that
+    /// only these counts have is stale from now on.
+    pub fn renew(&mut self, other: Self) {
+        for (cost, sizes) in &self.costs {
+            let measured = other.costs.get(cost);
+            let stale = self.stale.entry(cost.clone()).or_default();
+            for &n in sizes.keys() {
+                match measured.is_some_and(|m| m.contains_key(&n)) {
+                    true => stale.remove(&n),
+                    false => stale.insert(n),
+                };
+            }
+        }
+        self.stale.retain(|_, sizes| !sizes.is_empty());
+        self.update(other);
     }
 
     /// Adds the sizes that only `other` has, and takes its values and
@@ -277,7 +373,7 @@ fn declarations(list: &Value) -> Result<Vec<Declared>, String> {
     };
     list.iter()
         .map(|v| {
-            Ok(Declared {
+            let declared = Declared {
                 cost: text(v, "cost")?,
                 metric: text(v, "metric")?,
                 bound: match (v["at most"].as_f64(), v["from"].as_u64(), v["to"].as_u64()) {
@@ -288,9 +384,36 @@ fn declarations(list: &Value) -> Result<Vec<Declared>, String> {
                 },
                 why: text(v, "why")?,
                 known: v["known"].as_str().map(str::to_string),
-            })
+                item: v["item"].as_str().map(|metric| Item {
+                    metric: metric.to_string(),
+                    scale: v["item scale"].as_f64().unwrap_or(1.0),
+                }),
+            };
+            itemized(&declared).map(|()| declared)
         })
         .collect()
+}
+
+/// Whether a declaration names the count of its bytes as it must: bytes
+/// that may grow name a count, so that the judge knows one item of them,
+/// and nothing else names one.
+fn itemized(declared: &Declared) -> Result<(), String> {
+    let Declared { cost, metric, .. } = declared;
+    let grows = matches!(declared.bound, Bound::Grows(_));
+    match &declared.item {
+        None if grows && is_bytes(metric) => Err(format!(
+            "{cost}: {metric} may grow, and names no count that its bytes measure one item of"
+        )),
+        Some(item) if !grows || !is_bytes(metric) => Err(format!(
+            "{cost}: {metric} names a count, {}, and only bytes that may grow name one",
+            item.metric
+        )),
+        Some(item) if is_bytes(&item.metric) || item.scale <= 0.0 => Err(format!(
+            "{cost}: {metric} names {} × {}, which is no count",
+            item.scale, item.metric
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// The numbers in a tree, each named by its path.
@@ -429,6 +552,42 @@ mod tests {
         assert_eq!(seeds_at(&found, "a call", "frames", 30), None);
     }
 
+    /// Bytes that may grow name the count whose one item they measure, in
+    /// the committed counts as in every declaration read; nothing else
+    /// names one.
+    #[test]
+    fn every_byte_promise_that_may_grow_names_its_count() {
+        let committed = Counts::read(include_str!("../counts.json")).unwrap();
+        let bytes = (committed.declared.iter())
+            .filter(|d| matches!(d.bound, Bound::Grows(_)) && is_bytes(&d.metric));
+        for declared in bytes {
+            assert!(declared.item.is_some(), "{declared:?}");
+        }
+        let promise = |metric: &str, bound: Value, item: Option<&str>| {
+            let mut promise = json!({"cost": "a call", "metric": metric, "why": "it does"});
+            let key = if bound.is_string() {
+                "grows"
+            } else {
+                "at most"
+            };
+            promise[key] = bound;
+            if let Some(item) = item {
+                promise["item"] = item.into();
+            }
+            declarations(&json!([promise]))
+        };
+        let grows = || json!("log n");
+        assert!(promise("bytes", grows(), Some("frames")).is_ok());
+        assert!(promise("catch-up/list bytes per worker", grows(), None).is_err());
+        assert!(promise("bytes", grows(), None).is_err());
+        assert!(promise("bytes", json!(2.0), None).is_ok());
+        assert!(promise("bytes", json!(2.0), Some("frames")).is_err());
+        assert!(promise("frames", grows(), Some("rounds")).is_err());
+        assert!(promise("bytes", grows(), Some("list bytes")).is_err());
+        assert!(!is_bytes("busiest/frames"));
+        assert!(is_bytes("balance/bytes") && is_bytes("list bytes per pair"));
+    }
+
     #[test]
     fn the_file_is_read_back() {
         let counts = Counts::of_runs(&[file()]).unwrap();
@@ -450,5 +609,24 @@ mod tests {
         counts.update(newer);
         let frames = counts.series("a call", "frames");
         assert_eq!(frames, [(3, 9.0), (30, 7.0)].into());
+        assert!(counts.stale.is_empty());
+    }
+
+    #[test]
+    fn a_size_the_new_runs_did_not_measure_is_stale() {
+        let mut counts = Counts::of_runs(&[file()]).unwrap();
+        let mut newer = counts.clone();
+        newer.costs.get_mut("a call").unwrap().remove(&30);
+        counts.renew(newer.clone());
+        assert!(counts.is_stale("a call", 30) && !counts.is_stale("a call", 3));
+        assert_eq!(counts.fresh("a call", "frames"), [(3, 2.0)].into());
+        assert_eq!(counts.stale_series("a call", "frames"), [(30, 7.0)].into());
+        // Kept in the file.
+        assert_eq!(Counts::read(&counts.json()).unwrap(), counts);
+        // Fresh again once a run measures it.
+        let all = Counts::of_runs(&[file()]).unwrap();
+        counts.renew(all);
+        assert!(counts.stale.is_empty());
+        assert!(!counts.json().contains("stale"));
     }
 }

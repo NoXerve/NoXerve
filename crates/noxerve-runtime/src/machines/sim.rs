@@ -1,8 +1,9 @@
 //! A seeded simulation bus over the core of many workers.
 //!
 //! One seed decides everything: each worker's pace, the delay, loss and
-//! duplication of every message, which worker crashes when and restarts in
-//! a new incarnation, the calls the workers make and the failures of the
+//! duplication of every message, when each worker starts in the runs of a
+//! group that grows, which worker crashes when and restarts in a new
+//! incarnation, the calls the workers make and the failures of the
 //! register their effect records live in. Nothing reads a clock: the bus
 //! keeps a queue of events in its own time and hands each to a core, which
 //! takes ticks, messages and what came of what it asked for only. The bus
@@ -13,24 +14,34 @@
 //! survives its crashes ([`blobs`]). Every step of every core is recorded,
 //! so two runs of one seed compare line by line.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-use noxerve_machine::{Machine, Recorded};
-use noxerve_membership::{Config, Membership, Message, Meta};
+use noxerve_machine::Machine;
+use noxerve_membership::Message;
 use noxerve_placement::WorkerId;
-use noxerve_placement::draw::{DrawKey, NodeDraws};
 use noxerve_replication::effect::{self, Claim, Knowledge, Root};
 
-use super::blobs::Blobs;
 use super::calls::{self, How};
 use super::effects::{self, Attempt, EffectsInput};
-use super::view::{self, ViewMachine};
-use super::{Core, Input, Output, links};
+
+use super::pins::{self, Object, Pins, Place};
+use super::view;
+use super::{Input, Output, links};
 use crate::pedigree::Known;
 use crate::wire::{Failure, FailureKind, Stored};
 use crate::worker::Health;
 
 mod blobs;
+mod calling;
+mod growth;
+mod lives;
+mod questions;
+mod restart;
+mod worker;
+
+use growth::{HOLD, Plant};
+use lives::Lives;
+use worker::{Worker, view_machine};
 #[cfg(test)]
 mod tests;
 
@@ -47,8 +58,8 @@ fn addr(id: WorkerId) -> String {
     format!("quic://10.0.0.{id}:43100")
 }
 
-/// SplitMix64, for the bus's own choices only.
-struct Rng(u64);
+/// SplitMix64, for the choices of a test only.
+pub(super) struct Rng(pub(super) u64);
 
 impl Rng {
     fn next(&mut self) -> u64 {
@@ -59,7 +70,7 @@ impl Rng {
         z ^ (z >> 31)
     }
 
-    fn below(&mut self, n: u64) -> u64 {
+    pub(super) fn below(&mut self, n: u64) -> u64 {
         self.next() % n
     }
 
@@ -71,13 +82,114 @@ impl Rng {
 #[derive(Debug)]
 enum Event {
     Tick(WorkerId),
+    /// A frame of membership, on life `life` of the link ([`lives`]),
+    /// as each frame between workers below.
     Deliver {
         from: WorkerId,
         to: WorkerId,
+        life: u64,
         message: Message,
     },
     Crash(WorkerId),
     Restart(WorkerId),
+    /// Worker `from` asks `to` which voter set it uses, as listing `id`.
+    PinQuery {
+        from: WorkerId,
+        to: WorkerId,
+        id: u64,
+        after: Option<Place>,
+        all: bool,
+        /// Not a question: `to` answers the one it kept again, as a push.
+        pushed: bool,
+        life: u64,
+    },
+    /// Worker `from` answers listing `id` of `to` with the set it uses,
+    /// unless it named that before or leaves it out, and the digests of
+    /// whom it knows.
+    PinAnswer {
+        from: WorkerId,
+        to: WorkerId,
+        id: u64,
+        after: Option<Place>,
+        set: Option<pins::PinnedSet>,
+        knows: pins::Digests,
+        complete: bool,
+        life: u64,
+    },
+    /// A link between `at` and `of` opened, or, as a frame on it was
+    /// lost, closed: links carry each frame, or close.
+    Link {
+        at: WorkerId,
+        of: WorkerId,
+        opened: bool,
+    },
+    /// Worker `from` asks `to` about whom it knows, for listing `id`.
+    WorkersQuery {
+        from: WorkerId,
+        to: WorkerId,
+        id: u64,
+        universe: Option<pins::Asked>,
+        view: Option<pins::Asked>,
+        life: u64,
+    },
+    /// Worker `from` names whom it knows, for listing `id` of `to`.
+    Workers {
+        from: WorkerId,
+        to: WorkerId,
+        id: u64,
+        universe: Option<pins::Ranges>,
+        view: Option<pins::Ranges>,
+        life: u64,
+    },
+    /// Worker `id` starts: it joins through a worker that is up, or starts
+    /// the group if it is worker 1.
+    Start(WorkerId),
+    /// Worker `id`, in the incarnation `start`, asks to be admitted again.
+    Admit {
+        id: WorkerId,
+        start: u64,
+    },
+    /// A link of worker `at` to a later start of worker `of`, which
+    /// admitted it, opened: if `at` is still in limbo in its start
+    /// `start`, it learns that the start that admitted it is gone, and is
+    /// admitted again (docs/protocol.md, section 9.7).
+    LaterStart {
+        at: WorkerId,
+        of: WorkerId,
+        start: u64,
+    },
+    /// Worker `id`, in the incarnation `start`, joins the membership
+    /// through `by`.
+    EnterGroup {
+        id: WorkerId,
+        by: Option<WorkerId>,
+        start: u64,
+    },
+    /// Every link between `at` and `gone` closed.
+    Gone {
+        at: WorkerId,
+        gone: WorkerId,
+    },
+    /// Worker `.0` tries to use the one object, again until it has.
+    Use(WorkerId),
+    /// Worker `from` asks `to`, a member of `set`, to grant it the object
+    /// on `set`.
+    Propose {
+        from: WorkerId,
+        to: WorkerId,
+        set: Vec<WorkerId>,
+        epoch: u64,
+        life: u64,
+    },
+    /// The answer.
+    Proposed {
+        from: WorkerId,
+        to: WorkerId,
+        set: Vec<WorkerId>,
+        epoch: u64,
+        answer: growth::VoterAnswer,
+        life: u64,
+    },
     /// Worker `.0` calls a function with effect key `.1`.
     Call(WorkerId, u8),
     /// An attempt of call `call` of start `from` reaches `to`.
@@ -89,13 +201,16 @@ enum Event {
         key: u8,
         /// The ticks left of the call.
         left: u64,
+        life: u64,
     },
     /// The answer of attempt `attempt` of call `call` reaches its caller.
     Reply {
+        from: WorkerId,
         to: (WorkerId, u64),
         call: u64,
         attempt: usize,
         answer: Answer,
+        life: u64,
     },
     /// The deadline of attempt `attempt` of call `call` came.
     Deadline {
@@ -133,6 +248,8 @@ struct Running {
     asked: u64,
     /// The outcome of its run, once it ran.
     outcome: Option<Vec<u8>>,
+    /// The life of the link its request came by.
+    life: u64,
 }
 
 /// A call as its caller's bus driver keeps it.
@@ -145,55 +262,6 @@ struct Calling {
     /// The workers its attempts went to, and whether each is under way.
     attempts: Vec<(WorkerId, bool)>,
     last: Option<Answer>,
-}
-
-struct Worker {
-    core: Recorded<Core>,
-    incarnation: u64,
-    /// The ticks between two of its pacer's ticks, in bus time.
-    pace: u64,
-    up: bool,
-    /// Its pacer's ticks in this start.
-    ticks: u64,
-    /// Its runs begun in this start, and those still running.
-    runs: u64,
-    running: BTreeSet<u64>,
-    /// Its effect attempts, by the number its core gave them.
-    attempts: BTreeMap<u64, Running>,
-    /// Its calls, by the number its core gave them.
-    calls: BTreeMap<u64, Calling>,
-}
-
-impl Worker {
-    fn new(id: WorkerId, incarnation: u64, pace: u64, files: Blobs) -> Self {
-        Worker {
-            core: Recorded::new(core(id, incarnation, files)),
-            incarnation,
-            pace,
-            up: true,
-            ticks: 0,
-            runs: 0,
-            running: BTreeSet::new(),
-            attempts: BTreeMap::new(),
-            calls: BTreeMap::new(),
-        }
-    }
-}
-
-fn core(id: WorkerId, incarnation: u64, files: Blobs) -> Core {
-    let membership = Membership::new(
-        id,
-        addr(id),
-        Meta::new(),
-        Config::default(),
-        NodeDraws::new(DrawKey::derive(b"core bus"), id, incarnation),
-    );
-    let mut core = Core::new(
-        super::calls::Calls::new(DrawKey::derive(b"core bus"), Default::default()),
-        BTreeMap::from([(blobs::NAME.to_string(), files)]),
-    );
-    core.view = Some(ViewMachine::new(membership, None));
-    core
 }
 
 /// The bus. See the module documentation.
@@ -227,8 +295,23 @@ pub(crate) struct Bus {
     routing: Option<Calling>,
     /// The effect attempt being begun, until its number comes.
     beginning: Option<Running>,
+    /// The workers make calls: not in the runs of a group that grows.
+    calling: bool,
+    /// The bug planted in a run of growth.
+    plant: Plant,
+    /// What placement ranks by in a run of growth.
+    salt: u64,
+    /// Workers crash, before `calm`.
+    crashes: bool,
+    /// A worker that crashed may stay down long, past `calm`, and one of a
+    /// run may never come back.
+    lasting: bool,
+    /// The worker that never comes back, if one does not.
+    gone: Option<WorkerId>,
     /// The blobs of every worker.
     blobs: blobs::Field,
+    /// The links between workers.
+    lives: Lives,
 }
 
 impl Bus {
@@ -250,7 +333,14 @@ impl Bus {
             calm_calls: 0,
             routing: None,
             beginning: None,
+            calling: true,
+            plant: Plant::None,
+            salt: seed,
+            crashes: true,
+            lasting: false,
+            gone: None,
             blobs: blobs::Field::new(seed, n),
+            lives: Lives::default(),
         };
         for id in 1..=n {
             let pace = 1 + bus.rng.below(3);
@@ -262,6 +352,11 @@ impl Bus {
             bus.at(first, Event::Tick(id));
         }
         bus
+    }
+
+    /// Whether the bus loses the message it sends now.
+    fn lost(&mut self) -> bool {
+        self.now < self.calm && self.rng.chance(50)
     }
 
     fn at(&mut self, after: u64, event: Event) {
@@ -289,6 +384,7 @@ impl Bus {
                 }) => self.send(id, to, a, via, message),
                 Output::Calls(o) => self.calls_output(id, o),
                 Output::Effects(attempt, o) => self.effects_output(id, attempt, o),
+                Output::Pins(o) => self.pins_output(id, o),
                 _ => {}
             }
         }
@@ -336,375 +432,6 @@ impl Bus {
         )
     }
 
-    /// Worker `id` begins a call with effect key `key`, to the members of
-    /// its view in an order of the key's.
-    fn call(&mut self, id: WorkerId, key: u8) {
-        let w = &self.workers[&id];
-        let mut ranked: Vec<WorkerId> = w
-            .core
-            .machine
-            .view
-            .as_ref()
-            .expect("a view")
-            .membership()
-            .view()
-            .members()
-            .to_vec();
-        ranked.sort_by_key(|&m| ((m * 7 + u64::from(key) * 13) % 11, m));
-        let repeat = self.rng.chance(500);
-        let now = w.ticks;
-        let input = calls::Input::Route {
-            how: How {
-                order: Some(ranked),
-                here: false,
-                request: [key; 16],
-                first: 0,
-            },
-            own: Self::own(id),
-            repeat,
-            deadline: now + CALL_TICKS,
-            now,
-        };
-        // The call's number comes with its first output.
-        self.routing = Some(Calling {
-            key,
-            began: self.now,
-            deadline: now + CALL_TICKS,
-            attempts: Vec::new(),
-            last: None,
-        });
-        self.input(id, Input::Calls(input));
-        self.routing = None;
-    }
-
-    /// Worker `id`, which serves as usual.
-    fn own(id: WorkerId) -> calls::Own {
-        calls::Own {
-            me: (id, Health::Serving),
-            clock: std::time::Duration::ZERO,
-        }
-    }
-
-    fn calls_output(&mut self, id: WorkerId, o: calls::Output) {
-        let at = self.start(id);
-        let calling = |bus: &mut Self, call| {
-            let w = bus.workers.get_mut(&id).expect("a worker");
-            if let Some(c) = bus.routing.take() {
-                w.calls.insert(call, c);
-            }
-            w.calls.remove(&call)
-        };
-        match o {
-            calls::Output::Send {
-                id: call, target, ..
-            } => {
-                let Some(mut c) = calling(self, call) else {
-                    return;
-                };
-                c.attempts.push((target, true));
-                let w = &self.workers[&id];
-                let left = c.deadline.saturating_sub(w.ticks);
-                let pace = w.pace;
-                let (key, attempt) = (c.key, c.attempts.len());
-                self.workers
-                    .get_mut(&id)
-                    .expect("a worker")
-                    .calls
-                    .insert(call, c);
-                for _ in 0..self.copies() {
-                    let delay = 1 + self.rng.below(30);
-                    self.at(
-                        delay,
-                        Event::Request {
-                            from: at,
-                            call,
-                            attempt,
-                            to: target,
-                            key,
-                            left,
-                        },
-                    );
-                }
-                self.at(left * pace + 1, Event::Deadline { at, call, attempt });
-            }
-            calls::Output::Return(call) => {
-                if let Some(c) = calling(self, call) {
-                    let answer = c
-                        .last
-                        .unwrap_or_else(|| Err(Failure::new(FailureKind::Timeout, "no answer")));
-                    self.answers
-                        .entry(c.key)
-                        .or_default()
-                        .push((c.began, answer));
-                }
-            }
-            calls::Output::Fail(call, f) => {
-                if let Some(c) = calling(self, call) {
-                    self.answers
-                        .entry(c.key)
-                        .or_default()
-                        .push((c.began, Err(f)));
-                }
-            }
-            // This bus has no membership messages: suspicions come from it.
-            calls::Output::CheckOn(_) | calls::Output::Order(_) => {}
-        }
-    }
-
-    /// An attempt of a call reaches worker `to`: it begins an effect
-    /// attempt, under a new claim.
-    fn request(
-        &mut self,
-        from: (WorkerId, u64),
-        (call, try_no): (u64, usize),
-        to: WorkerId,
-        key: u8,
-        left: u64,
-    ) {
-        let w = self.workers.get_mut(&to).expect("a worker");
-        let claim = Claim {
-            worker: to,
-            incarnation: w.incarnation,
-            run: w.runs,
-        };
-        w.runs += 1;
-        w.running.insert(claim.run);
-        let root = Root {
-            worker: from.0,
-            incarnation: from.1,
-            number: call,
-        };
-        let attempt = Attempt::new(
-            effect::key_hash("f", &[key]),
-            effect::args_hash(&[]),
-            root,
-            claim,
-            w.ticks + left,
-        );
-        let now = w.ticks;
-        self.beginning = Some(Running {
-            key,
-            claim,
-            caller: from,
-            call,
-            try_no,
-            deadline: now + left,
-            asked: 0,
-            outcome: None,
-        });
-        self.input(to, Input::Effects(EffectsInput::Begin(attempt, now)));
-        self.beginning = None;
-    }
-
-    /// Carries out what attempt `attempt` of worker `id` asked for.
-    fn effects_output(&mut self, id: WorkerId, attempt: u64, o: effects::Output) {
-        let at = self.start(id);
-        let pace = self.workers[&id].pace;
-        {
-            let w = self.workers.get_mut(&id).expect("a worker");
-            if let Some(r) = self.beginning.take() {
-                w.attempts.insert(attempt, r);
-            }
-        }
-        let Some(r) = self.workers[&id].attempts.get(&attempt) else {
-            return;
-        };
-        let (key, claim, caller, call, try_no) = (r.key, r.claim, r.caller, r.call, r.try_no);
-        let left = r.deadline.saturating_sub(self.workers[&id].ticks);
-        let act = |bus: &mut Self| {
-            let r = bus
-                .workers
-                .get_mut(&id)
-                .expect("a worker")
-                .attempts
-                .get_mut(&attempt)
-                .expect("an attempt");
-            r.asked += 1;
-            r.asked
-        };
-        match o {
-            effects::Output::Read => {
-                let asked = act(self);
-                let result = if self.register_fails() {
-                    Err(Failure::new(FailureKind::Unavailable, "no quorum"))
-                } else {
-                    let stored = self.register.get(&key).cloned();
-                    crate::effects::slot_in(&stored).map(|slot| (stored, slot))
-                };
-                let known = self.known(id);
-                let delay = 1 + self.rng.below(20);
-                self.at(
-                    delay,
-                    Event::Effect {
-                        at,
-                        attempt,
-                        asked,
-                        event: effects::Event::Read(result, known),
-                    },
-                );
-            }
-            effects::Output::Write { found, next } => {
-                let asked = act(self);
-                let result = if self.register_fails() {
-                    Err(Failure::new(FailureKind::Unavailable, "no quorum"))
-                } else if self.register.get(&key) == found.as_ref() {
-                    self.wrote(key, &found, &next);
-                    match crate::effects::stored_of(&next) {
-                        Some(stored) => self.register.insert(key, stored),
-                        None => self.register.remove(&key),
-                    };
-                    Ok(true)
-                } else {
-                    Ok(false)
-                };
-                let delay = 1 + self.rng.below(20);
-                self.at(
-                    delay,
-                    Event::Effect {
-                        at,
-                        attempt,
-                        asked,
-                        event: effects::Event::Wrote(result),
-                    },
-                );
-            }
-            effects::Output::Run => {
-                let asked = act(self);
-                let root = Root {
-                    worker: caller.0,
-                    incarnation: caller.1,
-                    number: call,
-                };
-                self.ran.entry(key).or_default().push((claim, root));
-                let outcome = format!("{}/{}/{}", claim.worker, claim.incarnation, claim.run);
-                self.workers
-                    .get_mut(&id)
-                    .expect("a worker")
-                    .attempts
-                    .get_mut(&attempt)
-                    .expect("an attempt")
-                    .outcome = Some(outcome.clone().into_bytes());
-                let delay = 1 + self.rng.below(40);
-                self.at(
-                    delay,
-                    Event::Effect {
-                        at,
-                        attempt,
-                        asked,
-                        event: effects::Event::Ran(outcome.into_bytes()),
-                    },
-                );
-            }
-            effects::Output::Wait(other) => {
-                let asked = act(self);
-                // Woken when the run ends, or at the deadline; at once if
-                // it ended already.
-                let after = if self.known(id).stopped(other) {
-                    1
-                } else {
-                    self.waiting
-                        .entry(other)
-                        .or_default()
-                        .push((at, attempt, asked));
-                    left * pace + 1
-                };
-                self.at(
-                    after,
-                    Event::Effect {
-                        at,
-                        attempt,
-                        asked,
-                        event: effects::Event::Woken,
-                    },
-                );
-            }
-            effects::Output::Pause(ticks) => {
-                let asked = act(self);
-                self.at(
-                    ticks * pace,
-                    Event::Effect {
-                        at,
-                        attempt,
-                        asked,
-                        event: effects::Event::Woken,
-                    },
-                );
-            }
-            effects::Output::Answer(answer) => {
-                let outcome = self.workers[&id].attempts[&attempt].outcome.clone();
-                let answer = match answer {
-                    effects::Answer::Replay(o) if o == crate::effects::uncertain_outcome() => {
-                        Err(Failure::new(FailureKind::Failed, "uncertain"))
-                    }
-                    effects::Answer::Replay(o) => Ok(o),
-                    effects::Answer::Ran => Ok(outcome.expect("an outcome")),
-                    effects::Answer::Failed(f) => Err(f),
-                };
-                for _ in 0..self.copies() {
-                    let delay = 1 + self.rng.below(30);
-                    self.at(
-                        delay,
-                        Event::Reply {
-                            to: caller,
-                            call,
-                            attempt: try_no,
-                            answer: answer.clone(),
-                        },
-                    );
-                }
-            }
-            effects::Output::Over { .. } => {
-                let w = self.workers.get_mut(&id).expect("a worker");
-                w.attempts.remove(&attempt);
-                w.running.remove(&claim.run);
-                self.wake(claim);
-            }
-        }
-    }
-
-    /// Checks a write of key `key`'s slot from `found` to `next`: a record
-    /// taken anew may replace one only once every root that used it is
-    /// closed by the floors written with it.
-    fn wrote(&mut self, key: u8, found: &Option<Stored>, next: &effect::Slot) {
-        let hash = effect::key_hash("f", &[key]);
-        let before = crate::effects::slot_in(found).expect("a slot");
-        let Some(record) = next.records.get(&hash) else {
-            return;
-        };
-        if !before.records.contains_key(&hash)
-            && let Some(last) = self.records.get(&key)
-        {
-            for root in &last.users {
-                if !next
-                    .floors
-                    .get(&root.worker)
-                    .is_some_and(|f| f.closes(root))
-                {
-                    self.broken.push(format!(
-                        "key {key}: taken again at {} while root {root:?} is open",
-                        self.now
-                    ));
-                }
-            }
-        }
-        self.records.insert(key, record.clone());
-    }
-
-    /// Wakes the attempts that wait for the run under `claim`.
-    fn wake(&mut self, claim: Claim) {
-        for (at, attempt, asked) in self.waiting.remove(&claim).unwrap_or_default() {
-            self.at(
-                1,
-                Event::Effect {
-                    at,
-                    attempt,
-                    asked,
-                    event: effects::Event::Woken,
-                },
-            );
-        }
-    }
-
     fn send(
         &mut self,
         from: WorkerId,
@@ -750,19 +477,22 @@ impl Bus {
         let copies = if faulty && self.rng.chance(20) { 2 } else { 1 };
         for _ in 0..copies {
             let delay = 1 + self.rng.below(30);
-            self.at(
-                delay,
-                Event::Deliver {
-                    from,
-                    to,
-                    message: message.clone(),
-                },
-            );
+            let (life, message) = (self.life(from, to), message.clone());
+            let frame = Event::Deliver {
+                from,
+                to,
+                life,
+                message,
+            };
+            self.post(from, to, delay, frame);
         }
     }
 
     fn handle(&mut self, event: Event) {
         self.log.push(format!("{} {event:?}", self.now));
+        let Some(event) = self.arrived(event) else {
+            return;
+        };
         match event {
             Event::Tick(id) => {
                 let w = self.workers.get_mut(&id).expect("a worker");
@@ -774,18 +504,22 @@ impl Bus {
                     self.use_blobs(id);
                     // Calls, until a while after the faults end; the keys
                     // change with time, so that some are new.
-                    if self.now < self.calm + 2_000 && self.rng.chance(3) {
+                    if self.calling && self.now < self.calm + 2_000 && self.rng.chance(3) {
                         let key =
                             (self.now / 2_000) as u8 * KEYS + self.rng.below(KEYS.into()) as u8;
                         self.at(0, Event::Call(id, key));
                     }
                 }
                 self.at(pace, Event::Tick(id));
-                if self.now < self.calm && up && id != 1 && self.rng.chance(1) {
+                // In a group that grows, the founder crashes too.
+                let may_crash = up && (id != 1 || !self.calling);
+                if self.crashes && self.now < self.calm && may_crash && self.rng.chance(1) {
                     self.at(0, Event::Crash(id));
                 }
             }
-            Event::Deliver { from, to, message } => {
+            Event::Deliver {
+                from, to, message, ..
+            } => {
                 if self.workers[&to].up {
                     self.input(
                         to,
@@ -797,36 +531,255 @@ impl Bus {
                     );
                 }
             }
+            Event::PinQuery {
+                from,
+                to,
+                id,
+                after,
+                all,
+                pushed,
+                life,
+            } => {
+                if !self.workers[&to].up {
+                    return self.unsent(from, to);
+                }
+                // The asker is in the universe before the answer is read.
+                self.asked(to, from);
+                let w = &self.workers[&to];
+                // One that is not pinned names the set it learned of.
+                let learned = w.used.clone().or_else(|| w.named.clone());
+                let set = pins::PinnedSet {
+                    pinned: w.chosen.is_some(),
+                    from: (w.vote.from.clone())
+                        .filter(|_| w.chosen.is_some())
+                        .unwrap_or_default(),
+                    ..pins::PinnedSet::first(w.chosen.clone().or(learned).unwrap_or_default())
+                };
+                let (p, none) = (w.pins(), pins::loss_tree_of([]).digest());
+                let in_view = |v| v != from && p.sees(v);
+                let out = !all && pins::leaves_out(to, &set.set, &[], in_view);
+                let set = Some(set).filter(|s| !s.set.is_empty() && after.is_none() && !out);
+                let (knows, complete) = match self.plant {
+                    Plant::NameNobody => (Pins::new(to, 1).digests(from, none), true),
+                    _ => (p.digests(from, none), p.answers_in_full(from)),
+                };
+                if self.lost() {
+                    self.break_link(from, to);
+                    return;
+                }
+                // One not complete is completed by a push.
+                let w = self.workers.get_mut(&to).expect("a worker");
+                match complete {
+                    false => {
+                        let at = (Object::Hold(HOLD.into()), Vec::new());
+                        let next = set.as_ref().map(|_| at).or(after.clone());
+                        w.kept.insert((from, life), (id, next, all));
+                        let (asker, start, lost) = (from, id, false);
+                        let input = pins::Input::Incomplete { asker, start, lost };
+                        self.input(to, Input::Pins(input));
+                    }
+                    true => {
+                        w.kept.remove(&(from, life));
+                    }
+                }
+                // Its asker may fetch that view after this worker's changed.
+                let (asker, view, fresh) = (from, knows.view, !pushed && after.is_none());
+                let whole = complete;
+                let answered = pins::Input::Answered {
+                    asker,
+                    view,
+                    fresh,
+                    whole,
+                };
+                self.input(to, Input::Pins(answered));
+                // The answer goes back over the link the question came by.
+                let delay = 1 + self.rng.below(30);
+                let answer = Event::PinAnswer {
+                    from: to,
+                    to: from,
+                    id,
+                    after,
+                    set,
+                    knows,
+                    complete,
+                    life,
+                };
+                self.post(to, from, delay, answer);
+            }
+            Event::WorkersQuery {
+                from,
+                to,
+                id,
+                universe,
+                view,
+                life,
+            } => {
+                if !self.workers[&to].up {
+                    return self.unsent(from, to);
+                }
+                if self.lost() {
+                    return self.break_link(from, to);
+                }
+                let alone = Pins::new(to, 1);
+                let p = match self.plant {
+                    Plant::NameNobody => &alone,
+                    _ => self.workers[&to].pins(),
+                };
+                let names = Event::Workers {
+                    from: to,
+                    to: from,
+                    id,
+                    universe: universe.map(|a| p.ranges(pins::List::Universe, from, &a)),
+                    view: view.map(|a| p.ranges(pins::List::View, from, &a)),
+                    life,
+                };
+                let delay = 1 + self.rng.below(30);
+                self.post(to, from, delay, names);
+            }
+            Event::Workers {
+                from,
+                to,
+                id,
+                universe,
+                view,
+                ..
+            } => {
+                if self.workers[&to].up {
+                    let names = pins::Input::Workers {
+                        id,
+                        from,
+                        universe,
+                        view,
+                        losses: None,
+                    };
+                    self.input(to, Input::Pins(names));
+                }
+            }
+            Event::PinAnswer {
+                from,
+                to,
+                id,
+                after,
+                set,
+                knows,
+                complete,
+                ..
+            } => {
+                if self.workers[&to].up {
+                    let at = (Object::Hold(HOLD.into()), Vec::new());
+                    self.input(
+                        to,
+                        Input::Pins(pins::Input::Listed {
+                            id,
+                            from,
+                            start: 1,
+                            after,
+                            pins: set.map(|s| (at, s)).into_iter().collect(),
+                            more: false,
+                            knows,
+                            complete,
+                            lost: false,
+                        }),
+                    );
+                }
+            }
+            Event::Link { at, of, opened } => {
+                if self.workers[&at].up {
+                    let input = match opened {
+                        true => pins::Input::Linked(of),
+                        false => pins::Input::Closed(of),
+                    };
+                    self.input(at, Input::Pins(input));
+                }
+            }
+            Event::Gone { at, gone } => {
+                // A link closes at both ends; the end that crashed is gone.
+                self.workers
+                    .get_mut(&at)
+                    .expect("a worker")
+                    .kept
+                    .retain(|(asker, _), _| *asker != gone);
+                if self.workers[&at].up {
+                    self.input(at, Input::Pins(pins::Input::Gone(gone)));
+                }
+            }
+            Event::Use(id) => self.try_use(id),
+            Event::Propose {
+                from,
+                to,
+                set,
+                epoch,
+                life,
+            } => self.propose((from, to, life), set, epoch),
+            Event::Proposed {
+                from,
+                to,
+                set,
+                epoch,
+                answer,
+                ..
+            } => self.proposed(from, to, set, epoch, answer),
+            Event::Start(id) => self.start_worker(id),
+            Event::Admit { id, start } => {
+                let w = &self.workers[&id];
+                if w.up && w.incarnation == start {
+                    match w.rejoins {
+                        true => self.ask_again(id),
+                        false => self.join(id),
+                    }
+                }
+            }
+            Event::LaterStart { at, of, start } => {
+                let w = &self.workers[&at];
+                if w.up && w.incarnation == start && w.admitted_by == Some(of) && self.in_limbo(at)
+                {
+                    self.join_again(at);
+                }
+            }
+            Event::EnterGroup { id, by, start } => {
+                let w = &self.workers[&id];
+                if w.up && w.incarnation == start {
+                    let seeds = by.map(addr).into_iter().collect();
+                    self.input(id, Input::View(view::Input::Join(seeds)));
+                }
+            }
             Event::Crash(id) => {
                 let w = self.workers.get_mut(&id).expect("a worker");
                 if w.up {
                     w.up = false;
-                    // Up again when the faults end, at the latest.
-                    let after = (50 + self.rng.below(500)).min(self.calm - self.now);
-                    self.at(after, Event::Restart(id));
+                    let others: Vec<WorkerId> = self
+                        .workers
+                        .keys()
+                        .copied()
+                        .filter(|&w| !self.calling && w != id)
+                        .collect();
+                    for at in others {
+                        let delay = 1 + self.rng.below(30);
+                        self.at(delay, Event::Gone { at, gone: id });
+                    }
+                    // Up again when the faults end, at the latest; or, if
+                    // crashes last, soon, much later, or never.
+                    let soon = |rng: &mut Rng| 50 + rng.below(500);
+                    let after = match self.lasting {
+                        false => Some(soon(&mut self.rng).min(self.calm - self.now)),
+                        true => match self.rng.below(8) {
+                            0 if self.gone.is_none() => None,
+                            1 | 2 => Some(1_000 + self.rng.below(30_000)),
+                            _ => Some(soon(&mut self.rng)),
+                        },
+                    };
+                    match after {
+                        Some(after) => self.at(after, Event::Restart(id)),
+                        None => self.gone = Some(id),
+                    }
+                    let workers: Vec<WorkerId> = self.workers.keys().copied().collect();
+                    self.lives.ended(id, workers);
                     self.blobs_crashed(id);
                 }
             }
-            Event::Restart(id) => {
-                let w = self.workers.get_mut(&id).expect("a worker");
-                // A new start: a fresh core, its lines kept after the
-                // earlier start's.
-                let lines = std::mem::take(&mut w.core.lines);
-                *w = Worker::new(id, w.incarnation + 1, w.pace, self.blobs.open(id));
-                w.core.lines = lines;
-                // The runs of the earlier starts are over: what waits for
-                // them wakes, as a change of the view wakes it.
-                let over: Vec<Claim> = self
-                    .waiting
-                    .keys()
-                    .copied()
-                    .filter(|c| c.worker == id)
-                    .collect();
-                for claim in over {
-                    self.wake(claim);
-                }
-                self.input(id, Input::View(view::Input::Join(vec![addr(1)])));
-            }
+            // A start after a crash is no step of an operator: it comes at
+            // once, also of a worker that had not caught up.
+            Event::Restart(id) => self.restart(id),
             Event::Call(id, key) => {
                 if self.workers[&id].up {
                     if self.now >= self.calm {
@@ -842,9 +795,10 @@ impl Bus {
                 to,
                 key,
                 left,
+                life,
             } => {
                 if self.workers[&to].up {
-                    self.request(from, (call, attempt), to, key, left);
+                    self.request(from, (call, attempt), (to, life), key, left);
                 }
             }
             Event::Blob(event) => self.blob_event(event),
@@ -853,6 +807,7 @@ impl Bus {
                 call,
                 attempt,
                 answer,
+                ..
             } => self.attempted(to, call, attempt, answer),
             Event::Deadline { at, call, attempt } => self.attempted(
                 at,

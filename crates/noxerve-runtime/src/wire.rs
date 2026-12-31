@@ -34,6 +34,7 @@
 //! | [`Frame::RelayData`] | bytes of a relayed stream: the end-to-end session's ciphertext |
 //! | [`Frame::RelayCredit`] | lets the receiver send more bytes of a relayed stream |
 //! | [`Frame::RelayClose`] | ends a relayed stream |
+//! | [`Frame::RelayHeld`] | the next hop holds a [`Frame::RelayOpen`] until its view holds both ends |
 //!
 //! Callables travel as [`Desc`]riptors, in a table next to the value, as in
 //! a NoxDataType payload: inside the value a callable is its index in that
@@ -52,6 +53,8 @@ mod failure;
 mod hello;
 mod invoke;
 mod join;
+mod pins;
+mod record;
 mod relay;
 
 pub use hello::{Asks, Hello};
@@ -59,8 +62,14 @@ pub use invoke::{Invoke, Target};
 pub use join::{
     Admitted, Join, Joining, MAX_JOIN_ADDRESSES, MAX_REPORTS, Report, Start, StartGone, WatchStart,
 };
+pub use pins::{
+    KeyPin, Knows, NodeWorkers, ObjectPins, PinPlace, PinsMessage, RangePart, RangesAsked,
+    RangesNamed, WorkersRange,
+};
+pub use record::{RegisterRecord, RegisterSeal};
 pub use relay::{
-    RelayClose, RelayCredit, RelayData, RelayOpen, RelayOpened, RelayRefusal, RelayRefused,
+    RelayClose, RelayCredit, RelayData, RelayHeld, RelayOpen, RelayOpened, RelayRefusal,
+    RelayRefused,
 };
 
 /// The version this runtime speaks, sent in [`Hello`]. Peers of two
@@ -128,6 +137,9 @@ pub enum Frame {
     State(StateFrame),
     /// A message of one declared hold.
     Hold(HoldFrame),
+    /// A worker that catches up asks which sets its objects are pinned to,
+    /// or the answer.
+    Pins(PinsMessage),
     /// A message of one declared `blob` object.
     Blob(BlobFrame),
     /// A local client's request about a hold the worker lends.
@@ -149,6 +161,8 @@ pub enum Frame {
     RelayCredit(RelayCredit),
     /// Ends a relayed stream.
     RelayClose(RelayClose),
+    /// A hop holds a [`RelayOpen`] until its view holds both ends.
+    RelayHeld(RelayHeld),
     /// An attempt waits for the attempt that runs under a claim of the
     /// receiver's (protocol.md, section 9.11).
     EffectWait(EffectWait),
@@ -515,6 +529,14 @@ pub enum StateMessage {
         /// The reply.
         reply: RegisterReply,
     },
+    /// `register`: requests of a worker that leaves, for many keys at once,
+    /// each as a [`StateMessage::RegisterRequest`] carries it. Answered
+    /// with [`StateMessage::RegisterReplies`].
+    RegisterRequests(Vec<RegisterBatched>),
+    /// `register`: the replies to the requests of one
+    /// [`StateMessage::RegisterRequests`] that the replicas answered, in
+    /// one or more frames.
+    RegisterReplies(Vec<RegisterAnswered>),
     /// The epoch counter of a register key: a request to a replica.
     EpochRequest {
         /// The register's key.
@@ -522,6 +544,11 @@ pub enum StateMessage {
         key: Vec<u8>,
         /// The request.
         request: EpochRequest,
+        /// The set the operation asks, sorted: a replica that does not know
+        /// the key's set names the losses of these workers alone, and
+        /// takes it for nothing else.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        set: Vec<WorkerId>,
     },
     /// The epoch counter of a register key: a replica's reply.
     EpochReply {
@@ -531,28 +558,32 @@ pub enum StateMessage {
         /// The reply.
         reply: EpochReply,
     },
-    /// `register`: from a worker that lost its state, "which keys of this
-    /// object do you keep with me in their replica set?"
-    RegisterKeys {
-        /// Matches the answer.
-        id: u64,
-    },
-    /// `register`: the answer to [`StateMessage::RegisterKeys`].
-    RegisterKeysAnswer {
-        /// The request's id.
-        id: u64,
-        /// The keys whose pinned replica set holds the asker.
-        keys: Vec<ByteKey>,
-        /// Whether the answerer knows every such key: false while it lost
-        /// its state itself and has not caught up.
-        complete: bool,
-    },
 }
 
-/// A key, as a CBOR byte string.
+/// One request of a [`StateMessage::RegisterRequests`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct ByteKey(#[serde(with = "plain_bytes")] pub Vec<u8>);
+#[serde(rename_all = "kebab-case")]
+pub struct RegisterBatched {
+    /// The register's key.
+    #[serde(with = "plain_bytes")]
+    pub key: Vec<u8>,
+    /// The key's replica set as the sender knows it, sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub set: Vec<WorkerId>,
+    /// The request.
+    pub request: RegisterRequest,
+}
+
+/// One reply of a [`StateMessage::RegisterReplies`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct RegisterAnswered {
+    /// The register's key.
+    #[serde(with = "plain_bytes")]
+    pub key: Vec<u8>,
+    /// The reply.
+    pub reply: RegisterReply,
+}
 
 /// An epoch: its number, the worker that made it and that worker's
 /// incarnation (protocol.md, section 7.8).
@@ -752,8 +783,9 @@ pub enum RegisterRequest {
         /// The client's epoch.
         epoch: u64,
     },
-    /// The same, from a replica that lost its state and recovers in the
-    /// incarnation `id.incarnation`: the replica asked records it.
+    /// "What do you hold of the key, and in which set?" From a replica that
+    /// lost its state and recovers in the incarnation `id.incarnation`: the
+    /// replica asked records it, and answers whatever its set is.
     Recover {
         /// The request.
         id: RegisterId,
@@ -784,6 +816,59 @@ pub enum RegisterRequest {
         /// it descends from, newest first.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         lineage: Vec<RegisterTag>,
+    },
+    /// "Promise `ballot` for moving the key to `to`, and tell me what you
+    /// hold": the first phase of a growth, sent for the old set.
+    Freeze {
+        /// The request.
+        id: RegisterId,
+        /// The client's epoch.
+        epoch: u64,
+        /// The growth's ballot.
+        ballot: RegisterTag,
+        /// The set the key moves to, sorted.
+        to: Vec<WorkerId>,
+    },
+    /// "Hold this value and move to `to`": the second phase of a growth,
+    /// sent for the old set.
+    Seal {
+        /// The request.
+        id: RegisterId,
+        /// The client's epoch.
+        epoch: u64,
+        /// The growth's ballot.
+        ballot: RegisterTag,
+        /// The new set, sorted.
+        to: Vec<WorkerId>,
+        /// The value's tag, as it was stored.
+        tag: RegisterTag,
+        /// The value; `None` for a register never written.
+        #[serde(default, with = "opt_bytes")]
+        value: Option<Vec<u8>>,
+        /// The value's lineage.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        lineage: Vec<RegisterTag>,
+    },
+    /// "The key's set is the one this request is sent for: hold this value
+    /// in it." Only this moves a replica to another set.
+    Install {
+        /// The request.
+        id: RegisterId,
+        /// The client's epoch.
+        epoch: u64,
+        /// The value's tag.
+        tag: RegisterTag,
+        /// The value; `None` for a register never written.
+        #[serde(default, with = "opt_bytes")]
+        value: Option<Vec<u8>>,
+        /// The value's lineage.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        lineage: Vec<RegisterTag>,
+        /// The value was read from a replica of the set rather than sealed.
+        #[serde(default, skip_serializing_if = "is_false")]
+        adopted: bool,
+        /// The set the new one grew from, sorted.
+        from: Vec<WorkerId>,
     },
     /// "The round of `ballot` is over": a notice, not answered, that the
     /// replica keeps in memory only.
@@ -818,6 +903,15 @@ pub enum RegisterAnswer {
         /// The largest ballot it was told is over; absent means none.
         #[serde(default, skip_serializing_if = "is_zero_tag")]
         finished: RegisterTag,
+    },
+    /// All that the replica holds of the key: the answer to a recovery.
+    Record {
+        /// It recovers itself: it holds nothing yet, and names the set it
+        /// learned.
+        #[serde(default, skip_serializing_if = "is_false")]
+        unresolved: bool,
+        /// The record.
+        record: Box<RegisterRecord>,
     },
     /// The replica promised the ballot; the tag and value it holds.
     Promise {
@@ -854,6 +948,36 @@ pub enum RegisterAnswer {
     },
     /// It lost its state and has not recovered yet.
     Recovering {},
+    /// It promised a growth of the key to `to`, and refuses prepares and
+    /// stores until the growth completes.
+    Moving {
+        /// The set, sorted.
+        to: Vec<WorkerId>,
+    },
+    /// It sealed a growth of its set, the one the request names: its record.
+    Sealed {
+        /// The ballot the seal was stored under.
+        ballot: RegisterTag,
+        /// The largest ballot of a growth of the old set it promised.
+        promised: RegisterTag,
+        /// The set the growth moves the key to, sorted.
+        to: Vec<WorkerId>,
+        /// The value's tag.
+        tag: RegisterTag,
+        /// The value sealed.
+        #[serde(default, with = "opt_bytes")]
+        value: Option<Vec<u8>>,
+        /// The value's lineage.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        lineage: Vec<RegisterTag>,
+        /// The replica took the record from others when it recovered: it
+        /// counts for nothing in the quorum that decides.
+        #[serde(default, skip_serializing_if = "is_false")]
+        adopted: bool,
+    },
+    /// A growth added it to the key's set while it caught up, and it has
+    /// not had the install: it holds nothing of that set yet.
+    Awaiting {},
 }
 
 /// A register replica's reply to a [`RegisterRequest`].
@@ -867,6 +991,10 @@ pub struct RegisterReply {
     /// The recoveries it recorded.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recovered: Vec<Recovered>,
+    /// The set that the one it is pinned to grew from, sorted; absent for a
+    /// first set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub from: Vec<WorkerId>,
     /// The answer.
     pub answer: RegisterAnswer,
 }
@@ -907,10 +1035,24 @@ pub enum HoldMessage {
         reply: HoldReply,
         /// The voter's signature of it.
         seal: HoldSeal,
+        /// The recoveries of voters this voter recorded.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        recovered: Vec<HoldRecovery>,
     },
     /// From a voter to a candidate: the request named a voter set other
-    /// than the one this voter is pinned to, which is this one.
-    Voters(Vec<WorkerId>),
+    /// than the one this voter is pinned to.
+    Voters {
+        /// The set this voter is pinned to, a first set; empty from a voter
+        /// not pinned yet that does not place the request's set.
+        set: Vec<WorkerId>,
+        /// The set the request named.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        asked: Vec<WorkerId>,
+        /// The set this voter places with the request's set, from a voter
+        /// not pinned yet that does not place the request's set.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        placed: Vec<WorkerId>,
+    },
     /// From a candidate to a voter: its pre-votes of this round and older
     /// ones wait no more, and a yes to one names it no more
     /// (protocol.md, section 7.5).
@@ -922,6 +1064,10 @@ pub enum HoldMessage {
     Peer {
         /// The voter set the sender uses, sorted.
         voters: Vec<WorkerId>,
+        /// The set it grew from, sorted; absent for the hold's first set. A
+        /// receiver that knows no moves to a grown set asks for them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        from: Vec<WorkerId>,
         /// The message.
         message: HoldPeer,
     },
@@ -937,10 +1083,243 @@ pub enum HoldMessage {
         /// The certificate of the token's grant, while holding.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         certificate: Option<HoldCertificate>,
+        /// The voter set that granted it, while holding: a quorum of more
+        /// than one set may have signed it, as a vote names no set.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        voters: Option<Vec<WorkerId>>,
     },
     /// To every member: two votes by one voter for one epoch and two
     /// holders, which prove that the voter lied.
     Proof(HoldProof),
+    /// From a mover to a voter: a step of a move of the voter set.
+    Move(HoldMoveRequest),
+    /// From a voter to a mover: the answer to a step of a move.
+    MoveReply {
+        /// The answer.
+        reply: HoldMoveReply,
+        /// The recoveries of voters this voter recorded.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        recovered: Vec<HoldRecovery>,
+    },
+    /// From a voter to a candidate: the request named a voter set that
+    /// moved; these are the moves, oldest first, the last of which ends at
+    /// the set this voter is pinned to.
+    Moved(Vec<HoldMoveCertificate>),
+    /// From a voter that lost its state to a voter of a set the hold was on:
+    /// "give me your state, and record that I recover in the incarnation of
+    /// this link".
+    Recover {
+        /// The voter set it reads, sorted.
+        voters: Vec<WorkerId>,
+    },
+    /// The answer to [`HoldMessage::Recover`], once the recovery is
+    /// recorded.
+    Recovery(HoldRecoveryAnswer),
+}
+
+/// A voter's recovery, as another voter recorded it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct HoldRecovery {
+    /// The voter that recovered.
+    pub worker: WorkerId,
+    /// The incarnation it recovered in: answers of its earlier
+    /// incarnations count for nothing.
+    pub incarnation: u64,
+}
+
+/// A voter's state, as it answers a recovery read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct HoldRecoveryAnswer {
+    /// The set that the request named.
+    pub asked: Vec<WorkerId>,
+    /// Whether the voter lost its state and recovers itself. The rest then
+    /// says nothing.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lost: bool,
+    /// Its newest epoch.
+    pub highest: HoldToken,
+    /// The holder it granted it to, if it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<HoldHolder>,
+    /// Whether that holder released it.
+    pub released: bool,
+    /// The open tenures it keeps, newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open: Vec<HoldTenure>,
+    /// The newest state version it knows.
+    pub version: u64,
+    /// What it keeps of moves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moving: Option<HoldMoveState>,
+    /// The voter set it is pinned to, or awaits the moves to, sorted;
+    /// empty if none.
+    pub voters: Vec<WorkerId>,
+    /// If it awaits the moves to `voters`: the set that one grew from,
+    /// sorted. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub awaits: Vec<WorkerId>,
+    /// The recoveries it recorded, this one included.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recovered: Vec<HoldRecovery>,
+}
+
+/// The ballot of a move of a hold's voter set.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct HoldBallot {
+    /// The mover's attempt.
+    pub round: u64,
+    /// The mover.
+    pub mover: WorkerId,
+}
+
+/// An epoch and the lifetime it was granted to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct HoldTenure {
+    /// The epoch.
+    pub token: HoldToken,
+    /// The lifetime.
+    pub holder: HoldHolder,
+}
+
+/// One voter's seal of a move: what it says of its epochs, signed with the
+/// move (protocol.md, section 9.5).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct HoldMoveSeal {
+    /// The voter's 32-byte Ed25519 public key.
+    #[serde(with = "plain_bytes")]
+    pub key: Vec<u8>,
+    /// The trust epoch; 0 for now.
+    #[serde(default)]
+    pub trust: u64,
+    /// The voter's newest epoch.
+    pub highest: HoldToken,
+    /// The holder it granted that epoch to, if it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<HoldHolder>,
+    /// Whether that holder released it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub released: bool,
+    /// The open tenures it keeps, newest first: epochs that may be held,
+    /// which it did not grant.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open: Vec<HoldTenure>,
+    /// The 64-byte signature.
+    #[serde(with = "plain_bytes")]
+    pub signature: Vec<u8>,
+}
+
+/// The seals of a quorum of a voter set for one move.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct HoldMoveCertificate {
+    /// The ballot it was sealed under.
+    pub ballot: HoldBallot,
+    /// The old set, sorted.
+    pub from: Vec<WorkerId>,
+    /// The new set, sorted.
+    pub to: Vec<WorkerId>,
+    /// The seals.
+    pub seals: Vec<HoldMoveSeal>,
+}
+
+/// A move a voter sealed: its ballot and new set.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct HoldSealedMove {
+    /// The ballot.
+    pub ballot: HoldBallot,
+    /// The new set, sorted.
+    pub to: Vec<WorkerId>,
+}
+
+/// A step of a move, from a mover to a voter.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
+pub enum HoldMoveRequest {
+    /// "Can you vote?", to a voter of the new set.
+    Look {
+        /// The set that moves, sorted.
+        from: Vec<WorkerId>,
+    },
+    /// "Promise this ballot for a move of `from`."
+    Freeze {
+        /// The ballot.
+        ballot: HoldBallot,
+        /// The set that moves, sorted.
+        from: Vec<WorkerId>,
+    },
+    /// "Seal the move of `from` to `to` under this ballot."
+    Seal {
+        /// The ballot.
+        ballot: HoldBallot,
+        /// The set that moves, sorted.
+        from: Vec<WorkerId>,
+        /// The set it moves to, sorted.
+        to: Vec<WorkerId>,
+    },
+    /// "Take these moves."
+    Install {
+        /// The moves, oldest first.
+        chain: Vec<HoldMoveCertificate>,
+    },
+}
+
+/// A voter's answer to a step of a move.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", rename_all_fields = "kebab-case")]
+pub enum HoldMoveReply {
+    /// The voter can vote.
+    Ready,
+    /// The voter promised the ballot.
+    Promised {
+        /// The ballot.
+        ballot: HoldBallot,
+        /// The move it sealed, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sealed: Option<HoldSealedMove>,
+        /// The moves that brought the hold to its set.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        moves: Vec<HoldMoveCertificate>,
+    },
+    /// The voter sealed the move.
+    Sealed {
+        /// The ballot.
+        ballot: HoldBallot,
+        /// Its seal.
+        seal: HoldMoveSeal,
+    },
+    /// The voter installed the moves, or had.
+    Installed,
+    /// The voter promised a larger ballot.
+    Refused {
+        /// That ballot.
+        promised: HoldBallot,
+    },
+    /// The voter's set moved already: the moves.
+    Moved {
+        /// The moves, oldest first.
+        chain: Vec<HoldMoveCertificate>,
+    },
+}
+
+/// What a voter keeps of moves of its set, as stored.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct HoldMoveState {
+    /// The largest ballot of a move of its set it promised.
+    #[serde(default)]
+    pub promised: HoldBallot,
+    /// The move it sealed, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed: Option<HoldSealedMove>,
+    /// The moves that brought the hold to its set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moves: Vec<HoldMoveCertificate>,
 }
 
 /// A holder's lifetime: its worker and incarnation.
@@ -963,6 +1342,10 @@ pub struct HoldSeal {
     /// The trust epoch the statement was made under; 0 for now.
     #[serde(default)]
     pub trust: u64,
+    /// The voter's incarnation, which a vote signs (protocol.md, section
+    /// 7.5).
+    #[serde(default)]
+    pub incarnation: u64,
     /// The 64-byte signature.
     #[serde(with = "plain_bytes")]
     pub signature: Vec<u8>,
@@ -979,6 +1362,10 @@ pub struct HoldCertificate {
     pub holder: HoldHolder,
     /// The voters' signatures of the vote.
     pub votes: Vec<HoldSeal>,
+    /// The moves of the voter set, oldest first, from a set a fence may
+    /// have pinned to the one whose voters signed the votes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moves: Vec<HoldMoveCertificate>,
 }
 
 /// One signed vote: a voter granted `token` to `holder`.
@@ -1001,6 +1388,10 @@ pub struct HoldProof {
     pub first: HoldVote,
     /// The other.
     pub second: HoldVote,
+    /// A certificate that counts `first`, where the votes are of two
+    /// incarnations of the voter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<HoldCertificate>,
 }
 
 /// The epoch of a hold, as a stamp: a grant's is `(epoch, 0)`; a voter's
@@ -1057,6 +1448,9 @@ pub enum HoldRequest {
         token: HoldToken,
         /// The holder's state version.
         version: u64,
+        /// The certificate of the token, for a voter that asked to see it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        certificate: Option<HoldCertificate>,
     },
     /// "I have stopped; drop my hold", and with a successor, "grant the
     /// next epoch to that lifetime".
@@ -1099,6 +1493,16 @@ pub enum HoldReply {
         /// The token accepted.
         token: HoldToken,
         /// The lifetime it is granted to.
+        holder: HoldHolder,
+    },
+    /// Yes to a confirm, by its certificate, from a voter that gives no
+    /// vote for the token.
+    Confirmed {
+        /// The request's round.
+        round: HoldRound,
+        /// The token.
+        token: HoldToken,
+        /// The lifetime that holds it: the sender's of the request.
         holder: HoldHolder,
     },
     /// The release was applied.
@@ -1149,6 +1553,12 @@ pub enum HoldRefusal {
     /// The voter takes the asker's lifetime for over, by membership's
     /// verdict on it.
     Dead,
+    /// The voter promised a move of its voter set: it grants, confirms
+    /// and releases nothing for this set any more.
+    Moving,
+    /// The voter did not grant the token, and cannot tell whether a quorum
+    /// did: it asks for the certificate.
+    Unproven,
 }
 
 /// A message between candidates.

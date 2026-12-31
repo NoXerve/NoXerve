@@ -122,6 +122,7 @@ impl Ranked {
                     group.start(machine).await;
                 }
                 group.whole().await;
+                group.caught_up().await;
                 let mut workers: Vec<Worker> =
                     (1..=MACHINES).map(|m| group.worker(m).unwrap()).collect();
                 let order = succession(workers[0].mesh().salt(), &workers[0].view(), b"lead");
@@ -217,6 +218,7 @@ fn a_late_word_to_ask_for_the_hold_changes_nothing() {
         };
         let message = HoldMessage::Peer {
             voters: Vec::new(),
+            from: Vec::new(),
             message: peer_to_wire(late),
         };
         r.send(1, 0, message);

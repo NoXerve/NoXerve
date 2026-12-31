@@ -165,7 +165,6 @@ impl Connection for Fed {
     }
 }
 
-/// A mesh of the service `org.example.starts` that runs alone.
 /// A program may dial from its start, before the worker starts: the
 /// driver bounds the dial by its ticks, which count from the first
 /// wait, so an address that never answers fails in time.

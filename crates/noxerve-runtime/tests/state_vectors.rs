@@ -1,10 +1,12 @@
-//! Checks `hello` frames and the proof of a shared secret, `map` entries and digests, `register` and `epoch`
-//! frames, hold frames, between workers and lent to local clients, the
-//! frames of effect records' waits, `invoke` frames and the frames of a
-//! worker in limbo's watch, the hellos of links opened to ask, the echo
-//! that gives a replaced link its place back, and a client's calls, the
-//! replies that refuse one or give an unknown outcome, and the refusal of
-//! a hello, against `spec/vectors/state.json` (see `spec/vectors/README.md`).
+//! Checks `hello` frames and the proof of a shared secret, `map` entries
+//! and digests, `register` and `epoch` frames, hold frames, between workers
+//! and lent to local clients, the frames of a catch-up, the frames of
+//! effect records' waits, `invoke` frames and the frames of a worker in
+//! limbo's watch, the hellos of links opened to ask, the echo that gives a
+//! replaced link its place back, the hold of a relayed open, and a client's
+//! calls, the replies that refuse one or give an unknown outcome, and the
+//! refusal of a hello, against `spec/vectors/state.json` (see
+//! `spec/vectors/README.md`).
 //!
 //! `cargo test -p noxerve-runtime --test state_vectors -- --ignored generate_vectors`
 //! writes the file again from the current code.
@@ -16,23 +18,34 @@ use ed25519_dalek::SigningKey;
 use noxerve_runtime::datatype::CallableIndex;
 use noxerve_runtime::replication::Stamp;
 use noxerve_runtime::replication::hold::{
-    self as machine, Holder, Instance, RoundId, SignedReply, SignedVote, Signer,
+    self as machine, Ballot, Holder, Instance, MoveOf, MoveSeal, RoundId, SealedState, SignedReply,
+    SignedVote, Signer, Tenure,
 };
 use noxerve_runtime::replication::map::{Delta, Entry, Map, Tag};
 use noxerve_runtime::wire::{
     self, Asks, Call, Desc, Drain, Echo, EffectClaim, EffectDone, EffectWait, EpochAnswer,
-    EpochClaim, EpochReply, EpochRequest, EpochValue, Frame, Hello, HoldCertificate, HoldFrame,
-    HoldHolder, HoldKey, HoldMessage, HoldPeer, HoldProof, HoldRefusal, HoldReply, HoldRequest,
-    HoldRound, HoldSeal, HoldToken, HoldVote, Invoke, LocalHold, LocalHoldAnswer, LocalHoldEvent,
-    LocalHoldNews, LocalHoldOp, LocalHoldReply, MapEntry, Recovered, Refused, RegisterAnswer,
-    RegisterId, RegisterReply, RegisterRequest, RegisterTag, Root, Start, StartGone, StateFrame,
-    StateMessage, Target, WatchStart,
+    EpochClaim, EpochReply, EpochRequest, EpochValue, Frame, Hello, HoldBallot, HoldCertificate,
+    HoldFrame, HoldHolder, HoldKey, HoldMessage, HoldMoveCertificate, HoldMoveReply,
+    HoldMoveRequest, HoldMoveSeal, HoldPeer, HoldProof, HoldRecovery, HoldRecoveryAnswer,
+    HoldRefusal, HoldReply, HoldRequest, HoldRound, HoldSeal, HoldTenure, HoldToken, HoldVote,
+    Invoke, LocalHold, LocalHoldAnswer, LocalHoldEvent, LocalHoldNews, LocalHoldOp, LocalHoldReply,
+    MapEntry, Recovered, Refused, RegisterAnswer, RegisterAnswered, RegisterBatched, RegisterId,
+    RegisterRecord, RegisterReply, RegisterRequest, RegisterSeal, RegisterTag, RelayHeld, Root,
+    Start, StartGone, StateFrame, StateMessage, Target, WatchStart,
 };
 use noxerve_runtime::{PROOF_LABEL, PeerId, RefusedReason, SharedSecret, Side, Value};
 use serde_json::{Value as Json, json};
 
 #[path = "state_vectors/hold.rs"]
 mod hold_frames;
+#[path = "state_vectors/pins.rs"]
+mod pins;
+#[path = "state_vectors/registers.rs"]
+mod registers;
+#[path = "state_vectors/signed.rs"]
+mod signed;
+
+use signed::*;
 
 fn vectors_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../spec/vectors/state.json")
@@ -56,6 +69,17 @@ fn state(name: &str, message: StateMessage) -> Frame {
     })
 }
 
+/// A tag of writer `writer` (incarnation 7, op 3).
+fn tag(epoch: u64, sequence: u64, writer: u64) -> RegisterTag {
+    RegisterTag {
+        epoch,
+        sequence,
+        writer,
+        incarnation: 7,
+        op: 3,
+    }
+}
+
 const ID: RegisterId = RegisterId {
     incarnation: 7,
     op: 3,
@@ -70,90 +94,8 @@ fn hold(message: HoldMessage) -> Frame {
     })
 }
 
-/// Voter `i`'s key: the Ed25519 key of 32 bytes of `i`, as in
-/// `spec/vectors/hold.json`.
-fn voter(i: u8) -> SigningKey {
-    SigningKey::from_bytes(&[i; 32])
-}
-
-/// The hold `leader` of the service of `hello` below, at group scope.
-fn instance() -> Instance {
-    Instance::new("org.noxerve.example.hello", "leader", "group", None)
-}
-
-/// The holder of the vectors: worker 10 in its incarnation 7.
-const HOLDER: HoldHolder = HoldHolder {
-    worker: 10,
-    incarnation: 7,
-};
-
-fn holder() -> Holder {
-    Holder {
-        worker: HOLDER.worker,
-        incarnation: HOLDER.incarnation,
-    }
-}
-
-fn seal(key: &SigningKey, signature: [u8; 64]) -> HoldSeal {
-    HoldSeal {
-        key: key.key().to_vec(),
-        trust: 0,
-        signature: signature.to_vec(),
-    }
-}
-
-/// Voter `i`'s signed answer `reply` to worker 10.
-fn signed(i: u8, reply: machine::HoldReply) -> HoldSeal {
-    let s = SignedReply::sign(reply, HOLDER.worker, &instance(), 0, &voter(i));
-    seal(&voter(i), s.signature)
-}
-
-/// Voter `i`'s vote for `to` in epoch `epoch`.
-fn vote(i: u8, epoch: u64, to: Holder) -> HoldVote {
-    let token = Stamp { epoch, sequence: 0 };
-    let v = SignedVote::sign(&instance(), 0, token, to, &voter(i));
-    HoldVote {
-        token: grant(epoch),
-        holder: HoldHolder {
-            worker: to.worker,
-            incarnation: to.incarnation,
-        },
-        seal: seal(&voter(i), v.seal.signature),
-    }
-}
-
-/// The certificate of epoch 5 for worker 10: the votes of voters 1 and 2.
-fn certificate() -> HoldCertificate {
-    HoldCertificate {
-        token: grant(5),
-        holder: HOLDER,
-        votes: [1, 2].map(|i| vote(i, 5, holder()).seal).to_vec(),
-    }
-}
-
-fn machine_round() -> RoundId {
-    RoundId {
-        incarnation: ROUND.incarnation,
-        seq: ROUND.seq,
-    }
-}
-
-/// A hold request from a candidate that uses the voters 10, 20 and 30.
-fn ask(request: HoldRequest) -> Frame {
-    hold(HoldMessage::Request {
-        voters: vec![10, 20, 30],
-        request,
-    })
-}
-
-/// A candidate's round: its incarnation and the round's number in it.
-const ROUND: HoldRound = HoldRound {
-    incarnation: 7,
-    seq: 3,
-};
-
 /// A grant's token: an epoch, and sequence 0.
-fn grant(epoch: u64) -> HoldToken {
+const fn grant(epoch: u64) -> HoldToken {
     HoldToken { epoch, sequence: 0 }
 }
 
@@ -194,7 +136,7 @@ fn entries() -> Vec<MapEntry> {
 }
 
 fn frames() -> Vec<(&'static str, Frame)> {
-    vec![
+    let mut frames = vec![
         (
             "a worker's hello with its incarnation",
             Frame::Hello(Hello {
@@ -245,280 +187,10 @@ fn frames() -> Vec<(&'static str, Frame)> {
             "map-leaving from a worker that leaves too",
             state("visitors", StateMessage::MapLeaving { id: 3 }),
         ),
-        (
-            "register-request store of a compare-and-set, with its replica set and lineage",
-            state(
-                "counter",
-                StateMessage::RegisterRequest {
-                    key: b"k".to_vec(),
-                    set: vec![10, 20, 30],
-                    request: RegisterRequest::Store {
-                        id: ID,
-                        epoch: 4,
-                        tag: RegisterTag {
-                            epoch: 4,
-                            sequence: 2,
-                            writer: 10,
-                            incarnation: 7,
-                            op: 3,
-                        },
-                        value: Some(vec![1, 2]),
-                        lineage: vec![
-                            RegisterTag {
-                                epoch: 4,
-                                sequence: 2,
-                                writer: 10,
-                                incarnation: 7,
-                                op: 3,
-                            },
-                            RegisterTag {
-                                epoch: 4,
-                                sequence: 1,
-                                writer: 20,
-                                incarnation: 1,
-                                op: 1,
-                            },
-                        ],
-                    },
-                },
-            ),
-        ),
-        (
-            "register-request recover",
-            state(
-                "counter",
-                StateMessage::RegisterRequest {
-                    key: b"k".to_vec(),
-                    set: vec![10, 20, 30],
-                    request: RegisterRequest::Recover { id: ID },
-                },
-            ),
-        ),
-        (
-            "register-request finished: a notice that a round is over, not answered",
-            state(
-                "counter",
-                StateMessage::RegisterRequest {
-                    key: b"k".to_vec(),
-                    set: vec![10, 20, 30],
-                    request: RegisterRequest::Finished {
-                        id: ID,
-                        ballot: RegisterTag {
-                            epoch: 4,
-                            sequence: 3,
-                            writer: 20,
-                            incarnation: 1,
-                            op: 2,
-                        },
-                    },
-                },
-            ),
-        ),
-        (
-            "register-reply query naming a round said to be over",
-            state(
-                "counter",
-                StateMessage::RegisterReply {
-                    key: b"k".to_vec(),
-                    reply: RegisterReply {
-                        id: ID,
-                        incarnation: 2,
-                        recovered: Vec::new(),
-                        answer: RegisterAnswer::Query {
-                            tag: RegisterTag {
-                                epoch: 4,
-                                sequence: 1,
-                                writer: 20,
-                                incarnation: 1,
-                                op: 1,
-                            },
-                            value: Some(vec![1]),
-                            lineage: Vec::new(),
-                            adopted: false,
-                            promised: RegisterTag {
-                                epoch: 4,
-                                sequence: 3,
-                                writer: 20,
-                                incarnation: 1,
-                                op: 2,
-                            },
-                            finished: RegisterTag {
-                                epoch: 4,
-                                sequence: 3,
-                                writer: 20,
-                                incarnation: 1,
-                                op: 2,
-                            },
-                        },
-                    },
-                },
-            ),
-        ),
-        (
-            "register-reply fenced",
-            state(
-                "counter",
-                StateMessage::RegisterReply {
-                    key: b"k".to_vec(),
-                    reply: RegisterReply {
-                        id: ID,
-                        incarnation: 2,
-                        recovered: Vec::new(),
-                        answer: RegisterAnswer::Fenced { epoch: 5 },
-                    },
-                },
-            ),
-        ),
-        (
-            "register-reply pinned to another set, naming a recovery",
-            state(
-                "counter",
-                StateMessage::RegisterReply {
-                    key: b"k".to_vec(),
-                    reply: RegisterReply {
-                        id: ID,
-                        incarnation: 2,
-                        recovered: vec![Recovered {
-                            worker: 30,
-                            incarnation: 9,
-                        }],
-                        answer: RegisterAnswer::Pinned {
-                            set: vec![10, 20, 30],
-                        },
-                    },
-                },
-            ),
-        ),
-        (
-            "register-reply recovering",
-            state(
-                "counter",
-                StateMessage::RegisterReply {
-                    key: b"k".to_vec(),
-                    reply: RegisterReply {
-                        id: ID,
-                        incarnation: 3,
-                        recovered: Vec::new(),
-                        answer: RegisterAnswer::Recovering {},
-                    },
-                },
-            ),
-        ),
-        (
-            "epoch-request store under a compare-and-set's ballot",
-            state(
-                "counter",
-                StateMessage::EpochRequest {
-                    key: b"k".to_vec(),
-                    request: EpochRequest::Store {
-                        id: ID,
-                        epoch: epoch(4, 10, 7),
-                        ballot: epoch(5, 20, 1),
-                    },
-                },
-            ),
-        ),
-        (
-            "epoch-request prepare",
-            state(
-                "counter",
-                StateMessage::EpochRequest {
-                    key: b"k".to_vec(),
-                    request: EpochRequest::Prepare {
-                        id: ID,
-                        ballot: epoch(6, 20, 1),
-                        since: 4,
-                        bids: 2,
-                    },
-                },
-            ),
-        ),
-        (
-            "epoch-request recover",
-            state(
-                "counter",
-                StateMessage::EpochRequest {
-                    key: b"k".to_vec(),
-                    request: EpochRequest::Recover { id: ID },
-                },
-            ),
-        ),
-        (
-            "epoch-reply query naming a recovery",
-            state(
-                "counter",
-                StateMessage::EpochReply {
-                    key: b"k".to_vec(),
-                    reply: EpochReply {
-                        id: ID,
-                        incarnation: 12,
-                        recovered: vec![Recovered {
-                            worker: 30,
-                            incarnation: 2,
-                        }],
-                        answer: EpochAnswer::Query {
-                            epoch: epoch(4, 10, 7),
-                            accepted: epoch(4, 20, 3),
-                            adopted: true,
-                            promised: epoch(5, 20, 1),
-                            claim: None,
-                        },
-                    },
-                },
-            ),
-        ),
-        (
-            "epoch-reply rejected, for a round that claims",
-            state(
-                "counter",
-                StateMessage::EpochReply {
-                    key: b"k".to_vec(),
-                    reply: EpochReply {
-                        id: ID,
-                        incarnation: 12,
-                        recovered: Vec::new(),
-                        answer: EpochAnswer::Rejected {
-                            above: epoch(6, 20, 1),
-                            claim: Some(EpochClaim { since: 4, bids: 2 }),
-                        },
-                    },
-                },
-            ),
-        ),
-        (
-            "epoch-reply recovering",
-            state(
-                "counter",
-                StateMessage::EpochReply {
-                    key: b"k".to_vec(),
-                    reply: EpochReply {
-                        id: ID,
-                        incarnation: 13,
-                        recovered: Vec::new(),
-                        answer: EpochAnswer::Recovering {},
-                    },
-                },
-            ),
-        ),
-        (
-            "register-keys",
-            state("counter", StateMessage::RegisterKeys { id: 7 }),
-        ),
-        (
-            "register-keys-answer",
-            state(
-                "counter",
-                StateMessage::RegisterKeysAnswer {
-                    id: 7,
-                    keys: vec![wire::ByteKey(b"k".to_vec()), wire::ByteKey(b"n".to_vec())],
-                    complete: true,
-                },
-            ),
-        ),
-    ]
-    .into_iter()
-    .chain(hold_frames::frames())
-    .chain(vec![
+    ];
+    frames.extend(registers::frames());
+    frames.extend(hold_frames::frames());
+    frames.extend([
         (
             "watch-start of a worker in limbo on the start that admitted it",
             Frame::WatchStart(WatchStart {
@@ -583,6 +255,10 @@ fn frames() -> Vec<(&'static str, Frame)> {
         (
             "drain, on a link that can serve no more, and its answer",
             Frame::Drain(Drain {}),
+        ),
+        (
+            "relay-held, from a hop that holds the open until its view holds both ends",
+            Frame::RelayHeld(RelayHeld { stream: 3 }),
         ),
         (
             "effect-wait for a claim with 64-bit worker and incarnation",
@@ -712,8 +388,9 @@ fn frames() -> Vec<(&'static str, Frame)> {
                 incarnation: None,
             }),
         ),
-    ])
-    .collect()
+    ]);
+    frames.extend(pins::frames());
+    frames
 }
 
 /// The digest buckets of a map holding `entries()` that are not zero.
@@ -784,7 +461,7 @@ fn unknown() -> Vec<Json> {
 
 fn generated() -> Json {
     json!({
-        "about": "Frames between workers, and hold, `invoke`, `call`, `reply` and `refused` frames between a worker and a local client (docs/protocol.md, sections 2.5, 7.5, 9.1, 9.3, 9.4, 9.5, 9.5.1, 9.7 and 9.11). `frames`: frames and their encoding, as sent on a link. `unknown`: frames of a later version, which a worker reads and refuses: a `hello` whose `asks` this version does not know, read as an unknown question. `proof`: the proof of a shared secret in a hello, HMAC-SHA256(secret, exporter || side || prover's peer ID), by the side that opened a link that exports `exporter` under `label`; `side_accepted` is the label of the other side. `map`: the entries of the `map-delta` frame and the digest of a map that holds them, as the non-zero buckets [index, 128-bit value in hex]. Entry tags are (counter, writer, incarnation); worker ids and incarnations use the full 64-bit range.",
+        "about": "Frames between workers, and hold, `invoke`, `call`, `reply` and `refused` frames between a worker and a local client (docs/protocol.md, sections 2.5, 7.5, 9.1, 9.3, 9.4, 9.5, 9.5.1, 9.7, 9.8 and 9.11). `frames`: frames and their encoding, as sent on a link. `unknown`: frames of a later version, which a worker reads and refuses: a `hello` whose `asks` this version does not know, read as an unknown question. `proof`: the proof of a shared secret in a hello, HMAC-SHA256(secret, exporter || side || prover's peer ID), by the side that opened a link that exports `exporter` under `label`; `side_accepted` is the label of the other side. `map`: the entries of the `map-delta` frame and the digest of a map that holds them, as the non-zero buckets [index, 128-bit value in hex]. Entry tags are (counter, writer, incarnation); worker ids and incarnations use the full 64-bit range.",
         "frames": frames()
             .into_iter()
             .map(|(name, f)| json!({ "name": name, "cbor": hex(&wire::encode(&f).unwrap()) }))

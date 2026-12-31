@@ -6,7 +6,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use noxerve_replication::register::{
-    Config, Operation, Outcome, RegisterClient, RegisterReplica, Reply, Request,
+    Answer, Config, Operation, Outcome, Outgoing, Recovery, RegisterClient, RegisterReplica, Reply,
+    Request, Tag,
 };
 
 // ---------------------------------------------------------------------------
@@ -599,3 +600,13 @@ fn no_progress_without_a_majority() {
     // Safety holds all the same.
     assert!(linearizable(&sim.history));
 }
+
+// ---------------------------------------------------------------------------
+// A group that grows: workers join one by one after the key was first used
+// on fewer workers than its replica count.
+// ---------------------------------------------------------------------------
+
+#[path = "register_linearizable/growing.rs"]
+mod growing;
+#[path = "register_linearizable/growths.rs"]
+mod growths;

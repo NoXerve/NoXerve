@@ -18,6 +18,11 @@ pub(super) struct Seen<V> {
     pub(super) adopted: bool,
     pub(super) promised: Tag,
     pub(super) finished: Tag,
+    /// A seal record: its ballot and new set.
+    pub(super) sealed: Option<(Tag, Vec<WorkerId>)>,
+    /// The set that the operation's grew from, if a growth installed the
+    /// replica in it; empty otherwise.
+    pub(super) from: Vec<WorkerId>,
 }
 
 impl<V> Seen<V> {
@@ -30,6 +35,8 @@ impl<V> Seen<V> {
             adopted: false,
             promised: Tag::default(),
             finished: Tag::default(),
+            sealed: None,
+            from: Vec::new(),
         }
     }
 }
@@ -40,6 +47,9 @@ impl<V> Seen<V> {
 pub(super) struct Answers<V> {
     pub(super) recovered: BTreeMap<WorkerId, Incarnation>,
     pub(super) current: BTreeMap<WorkerId, Seen<V>>,
+    /// For a growth, in any phase: the ballot each replica of the old set
+    /// last sealed under, with the incarnation that said so.
+    pub(super) seals: BTreeMap<WorkerId, (Incarnation, Tag)>,
 }
 
 impl<V: Clone> Answers<V> {
@@ -53,6 +63,8 @@ impl<V: Clone> Answers<V> {
         let recovered = &self.recovered;
         self.current
             .retain(|w, s| recovered.get(w).is_none_or(|r| s.incarnation >= *r));
+        self.seals
+            .retain(|w, (inc, _)| recovered.get(w).is_none_or(|r| *inc >= *r));
         recovered.get(&from).is_none_or(|&r| reply.incarnation >= r)
     }
 

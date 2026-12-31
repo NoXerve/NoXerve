@@ -134,7 +134,7 @@ impl Group {
         refused("[state.notes]", at, notes.remove(&key).await);
         refused("[state.notes]", at, notes.watch(&key, None).map(|_| ()));
         // The largest that is taken reaches every worker.
-        let most = Value::Bytes(vec![7; crate::mesh::post::most(3) - 100]);
+        let most = Value::Bytes(vec![7; crate::mesh::post::REGISTER_MOST - 100]);
         notes.put(b"b", &most, vec![]).await.unwrap();
         sum.put(b"b", &most, vec![]).await.unwrap();
         self.world.sleep(millis(10_000)).await;

@@ -83,7 +83,8 @@ PLANTS |= {
 # failed again from its next round; a relayed open gives up a worker that
 # membership doubts, and a relay hears its opener give up; an open that
 # ended asks no candidate any more, and callers to one member share one
-# open (docs/protocol.md, sections 9.2, 9.5 and 9.8).
+# open; a hop holds an open whose end it has not heard of yet, and says so
+# (docs/protocol.md, sections 9.2, 9.5 and 9.8).
 PLANTS |= {
     "unlinked-past-the-round": [
         (
@@ -140,40 +141,79 @@ PLANTS |= {
     "asks-after-the-end": [
         (
             RUNTIME + "mesh/relay/attempt.rs",
-            "            // Once the attempt has ended, no candidate is asked any more.\n            if self.ended(&ends) {",
-            "            // Once the attempt has ended, no candidate is asked any more.\n"
-            f"            if !{on('asks-after-the-end')} && self.ended(&ends) {{",
+            "                // Once the attempt has ended, no candidate is asked any more.\n                if self.ended(&ends) {",
+            "                // Once the attempt has ended, no candidate is asked any more.\n"
+            f"                if !{on('asks-after-the-end')} && self.ended(&ends) {{",
         ),
         (
             RUNTIME + "mesh/relay/attempt.rs",
-            "            // A link held already comes at once, even after the end.\n            if self.ended(&ends) {",
-            "            // A link held already comes at once, even after the end.\n"
-            f"            if !{on('asks-after-the-end')} && self.ended(&ends) {{",
+            "        // A link held already comes at once, even after the end.\n        if self.ended(ends) {",
+            "        // A link held already comes at once, even after the end.\n"
+            f"        if !{on('asks-after-the-end')} && self.ended(ends) {{",
         ),
         (
             RUNTIME + "mesh/relay/onward.rs",
-            "            // Once the open has ended, no candidate is asked any more.\n            if self.ended(&ends) {",
-            "            // Once the open has ended, no candidate is asked any more.\n"
-            f"            if !{on('asks-after-the-end')} && self.ended(&ends) {{",
+            "                    // Once the open has ended, no candidate is asked any more.\n                    if self.ended(&ends) {",
+            "                    // Once the open has ended, no candidate is asked any more.\n"
+            f"                    if !{on('asks-after-the-end')} && self.ended(&ends) {{",
         ),
         (
             RUNTIME + "mesh/relay/onward.rs",
-            "            // A link held already comes at once, even after the end.\n            if self.ended(&ends) {",
-            "            // A link held already comes at once, even after the end.\n"
-            f"            if !{on('asks-after-the-end')} && self.ended(&ends) {{",
+            "        // A link held already comes at once, even after the end.\n        if self.ended(ends) {",
+            "        // A link held already comes at once, even after the end.\n"
+            f"        if !{on('asks-after-the-end')} && self.ended(ends) {{",
         ),
         (
             RUNTIME + "mesh/relay/attempt.rs",
-            "            // Nor is a relay asked that is given up already.\n            if self.ended(&through) {",
-            "            // Nor is a relay asked that is given up already.\n"
-            f"            if !{on('asks-after-the-end')} && self.ended(&through) {{",
+            "        // Nor is a relay asked that is given up already.\n        if self.ended(&through) {",
+            "        // Nor is a relay asked that is given up already.\n"
+            f"        if !{on('asks-after-the-end')} && self.ended(&through) {{",
         ),
         (
             RUNTIME + "mesh/relay/onward.rs",
-            "            // Nor is a candidate asked that is given up already.\n            if self.ended(&through) {",
-            "            // Nor is a candidate asked that is given up already.\n"
-            f"            if !{on('asks-after-the-end')} && self.ended(&through) {{",
+            "        // Nor is a candidate asked that is given up already.\n        if self.ended(&through) {",
+            "        // Nor is a candidate asked that is given up already.\n"
+            f"        if !{on('asks-after-the-end')} && self.ended(&through) {{",
         ),
+    ],
+    "refuses-an-unheard-end": [
+        (
+            RUNTIME + "mesh/relay/onward.rs",
+            "        if !self.heard_all(&named) {\n",
+            f"        if !self.heard_all(&named) && !{on('refuses-an-unheard-end')} {{\n",
+        )
+    ],
+    "holds-in-silence": [
+        (
+            RUNTIME + "mesh/relay/onward.rs",
+            "        let _ = link.post(&Frame::RelayHeld(RelayHeld { stream }));\n        #[cfg(test)]\n",
+            f"        if !{on('holds-in-silence')} {{ let _ = link.post(&Frame::RelayHeld(RelayHeld {{ stream }})); }}\n"
+            "        #[cfg(test)]\n",
+        )
+    ],
+    "busy-without-event": [
+        (
+            RUNTIME + "mesh/relay.rs",
+            "            mesh.step_pins(crate::machines::pins::Input::Freed);\n",
+            f"            if !{on('busy-without-event')} {{ mesh.step_pins(crate::machines::pins::Input::Freed); }}\n",
+        )
+    ],
+    # A busy refusal of an open that went before a stream of the opener on
+    # that connection ended waits for a place that came free already.
+    "busy-overtaken": [
+        (
+            RUNTIME + "mesh/relay/places.rs",
+            "        if went.is_some_and(|went| went < ended) {\n",
+            f"        if !{on('busy-overtaken')} && went.is_some_and(|went| went < ended) {{\n",
+        )
+    ],
+    "leave-without-register-handover": [
+        (
+            RUNTIME + "mesh/leave.rs",
+            "                false => self.state.hand_over_registers(self).await,\n",
+            f"                false if {on('leave-without-register-handover')} => BTreeMap::new(),\n"
+            "                false => self.state.hand_over_registers(self).await,\n",
+        )
     ],
     "a-turn-each": [
         (
@@ -181,9 +221,36 @@ PLANTS |= {
             "        let Shared {\n",
             f"        if {on('a-turn-each')} {{\n"
             "            let n = self.relays.next_attempt.fetch_add(1, Ordering::Relaxed) + 1;\n"
-            "            return (n, self.relay_attempt(to, peer, direct, n).await);\n"
+            "            let mut refused = Refused::new();\n"
+            "            let got = self.relay_attempt(to, peer, direct, (n, skip), &mut refused).await;\n"
+            "            return (n, (got, refused));\n"
             "        }\n"
             "        let Shared {\n",
+        )
+    ],
+    "relayed-displaces-direct": [
+        (
+            RUNTIME + "mesh/relay.rs",
+            "open.filter(|d| !d.relayed && !d.drain.closing())",
+            f"open.filter(|d| !{on('relayed-displaces-direct')} && !d.relayed && !d.drain.closing())",
+        )
+    ],
+    # A dial that hangs to a member in reach never gives way to a relay
+    # (docs/protocol.md, section 9.8, beside a dial).
+    "never-relays-beside-a-dial-in-reach": [
+        (
+            RUNTIME + "mesh/relay.rs",
+            "let round_over = now > called;",
+            f"let round_over = now > called && !{on('never-relays-beside-a-dial-in-reach')};",
+        )
+    ],
+    # A dial to a member in reach races a relay at once, also one that
+    # opens within the round.
+    "relays-at-once-beside-a-dial-in-reach": [
+        (
+            RUNTIME + "mesh/relay.rs",
+            "let due = out.unwrap_or(true) || round_over;",
+            f"let due = out.unwrap_or(true) || round_over || {on('relays-at-once-beside-a-dial-in-reach')};",
         )
     ],
     "open-outlives-panic": [

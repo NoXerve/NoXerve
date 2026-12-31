@@ -11,8 +11,15 @@ pub(crate) mod join;
 pub(crate) mod leave;
 pub(crate) mod links;
 pub(crate) mod pacer;
+pub(crate) mod pins;
 pub(crate) mod view;
 
+#[cfg(test)]
+mod catch_up;
+#[cfg(test)]
+mod first_set;
+#[cfg(test)]
+mod lost_set;
 #[cfg(test)]
 mod sim;
 #[cfg(test)]
@@ -26,14 +33,17 @@ use noxerve_placement::{View, WorkerId};
 
 use crate::worker::Event;
 
-/// The core so far: the composite of the state machines built, wired as
-/// the driver drives them. A tick of the pacer reaches every machine, in
-/// one order: `links`, then `view`, then `leave`, then the `blobs` machine
-/// of each declared object, whose rounds end once the worker leaves; the
-/// attempts
-/// of `effects` count no ticks, since each input they take carries the
-/// tick it came at. The `view` machine runs once the worker starts; an
-/// input for it before then is dropped.
+/// The core so far, the composite of the state machines built, wired as
+/// the driver drives them. A tick of the pacer reaches `view`, then the
+/// `blobs` machine of each declared object, whose rounds end once the
+/// worker leaves. The other machines take no tick. `links`, `leave` and
+/// `pins` act on the inputs that events give them, and the attempts of
+/// `effects` count no ticks, since each input they take carries the tick
+/// it came at. The `view` machine runs once the
+/// worker starts; an input for it before then is dropped, and so is one for
+/// `pins`. The view changes and the first view's completion that `view`
+/// gives reach the other machines in the same step, after `view`'s own
+/// outputs.
 #[derive(Clone)]
 pub(crate) struct Core {
     pub(crate) links: links::LinksMachine,
@@ -45,6 +55,7 @@ pub(crate) struct Core {
     now: u64,
     pub(crate) effects: effects::Effects,
     pub(crate) leave: leave::Leave,
+    pub(crate) pins: Option<pins::Pins>,
     /// The declared `blob` objects, by name.
     pub(crate) blobs: BTreeMap<String, blobs::Blobs>,
     /// When their rounds come.
@@ -55,6 +66,10 @@ pub(crate) struct Core {
     /// those newly suspected.
     #[cfg(test)]
     every_round: bool,
+    /// For a test, the first view's completion does not reach `pins`, as
+    /// when a member buried before the join holds it back for ever.
+    #[cfg(test)]
+    pub(crate) holds_first_view: bool,
 }
 
 /// One input to the core.
@@ -70,6 +85,8 @@ pub(crate) enum Input {
     Calls(calls::Input),
     /// An input for `effects`.
     Effects(effects::EffectsInput),
+    /// An input for `pins`.
+    Pins(pins::Input),
     /// An input for `leave`.
     Leave(leave::Input),
     /// An input for the `blobs` machine of the object with this name.
@@ -87,6 +104,8 @@ pub(crate) enum Output {
     Calls(calls::Output),
     /// From `effects`: an output of the attempt with this number.
     Effects(u64, effects::Output),
+    /// From `pins`.
+    Pins(pins::Output),
     /// From `leave`.
     Leave(leave::Output),
     /// From `blobs`: an output of the object with this name.
@@ -95,7 +114,11 @@ pub(crate) enum Output {
 
 impl Core {
     /// The core of a worker before it starts: no view yet.
-    pub(crate) fn new(calls: calls::Calls, blobs: BTreeMap<String, blobs::Blobs>) -> Self {
+    pub(crate) fn new(
+        calls: calls::Calls,
+        blobs: BTreeMap<String, blobs::Blobs>,
+        pins: Option<pins::Pins>,
+    ) -> Self {
         Self {
             links: links::LinksMachine::default(),
             view: None,
@@ -104,11 +127,14 @@ impl Core {
             now: 0,
             effects: effects::Effects::default(),
             leave: leave::Leave::default(),
+            pins,
             blobs,
             blob_round: pacer::Every::pace(blobs::ROUND),
             suspected: BTreeSet::new(),
             #[cfg(test)]
             every_round: false,
+            #[cfg(test)]
+            holds_first_view: false,
         }
     }
 
@@ -140,9 +166,9 @@ impl Core {
                 .step(leave::Input::Joining(asks), &mut Vec::new());
         }
         // The wiring: `calls` forgets the load of workers that left and
-        // moves calls on that wait for one in doubt,
-        // `blobs` repairs the replica sets, and `leave` learns who is there
-        // to take the maps over.
+        // moves calls on that wait for one in doubt, `blobs` repairs the
+        // replica sets, `leave` learns who is there to take the maps over,
+        // and `pins` takes in every view and the first view's completion.
         let mut others: Vec<leave::Input> = o
             .iter()
             .filter_map(|o| match o {
@@ -163,6 +189,19 @@ impl Core {
             .iter()
             .filter_map(|o| match o {
                 view::Output::ViewChanged(v) => Some(v.clone()),
+                _ => None,
+            })
+            .collect();
+        let fed: Vec<pins::Input> = o
+            .iter()
+            .filter_map(|o| match o {
+                view::Output::ViewChanged(v) => Some(pins::Input::View(v.members().to_vec())),
+                #[cfg(test)]
+                view::Output::Complete(_) if self.holds_first_view => None,
+                view::Output::Complete(_) => Some(pins::Input::Complete),
+                view::Output::Member(noxerve_membership::Event::Left(id, _)) => {
+                    Some(pins::Input::Left(*id))
+                }
                 _ => None,
             })
             .collect();
@@ -213,6 +252,18 @@ impl Core {
                 }
             }
         }
+        for input in fed {
+            self.pins(input, out);
+        }
+    }
+
+    fn pins(&mut self, input: pins::Input, out: &mut Vec<Output>) {
+        let Some(pins) = self.pins.as_mut() else {
+            return;
+        };
+        let mut o = Vec::new();
+        pins.step(input, &mut o);
+        out.extend(o.into_iter().map(Output::Pins));
     }
 
     /// Starts this worker's leave with the other members of its view as of
@@ -324,6 +375,7 @@ impl Machine for Core {
             Input::Links(i) => self.links(i, out),
             Input::View(i) => self.view(i, out),
             Input::Calls(i) => self.calls(i, out),
+            Input::Pins(i) => self.pins(i, out),
             Input::Leave(i) => self.leave(i, out),
             Input::Blobs(name, i) => self.blobs(&name, i, out),
             Input::Effects(i) => {

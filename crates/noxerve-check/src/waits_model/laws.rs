@@ -192,7 +192,7 @@ impl World {
                     return true;
                 };
                 let word = self.links.get(&(v, c)).is_some_and(|queue| {
-                    queue.iter().any(|m| matches!(m, Msg::Reply(r) if matches!(r.reply, HoldReply::PreVote { .. })))
+                    queue.iter().any(|m| matches!(m, Msg::Reply(r, ..) if matches!(r.reply, HoldReply::PreVote { .. })))
                 });
                 self.voters[i].kept_round(c).is_some()
                     || word

@@ -2,6 +2,11 @@ use std::collections::VecDeque;
 
 use super::*;
 
+mod growths;
+mod losses;
+mod moves;
+mod recoveries;
+
 /// Replicas 1, 2, 3 at incarnation 1, and whether each is up.
 type Replicas = Vec<(WorkerId, RegisterReplica<u32>, bool)>;
 
@@ -24,9 +29,9 @@ fn tag(sequence: u64, writer: WorkerId) -> Tag {
     }
 }
 
-/// The answer of `r` to `request`, sent with no replica set.
+/// The answer of `r` to `request`, sent for the set of [`config`].
 fn ask(r: &mut RegisterReplica<u32>, request: Request<u32>) -> Answer<u32> {
-    r.handle(99, &[], request).expect("an answer").answer
+    r.handle(99, &[1, 2, 3], request).expect("an answer").answer
 }
 
 fn store(r: &mut RegisterReplica<u32>, tag: Tag, value: u32) {
@@ -49,7 +54,7 @@ fn run(op: &mut Operation<u32>, mut out: Outgoing<u32>, rs: &mut Replicas) {
         let mut next = Vec::new();
         for (to, req) in out {
             if let Some((_, r, true)) = rs.iter_mut().find(|(id, _, _)| *id == to)
-                && let Some(reply) = r.handle(99, &[], req)
+                && let Some(reply) = r.handle(99, &[1, 2, 3], req)
             {
                 next.extend(op.handle(to, reply));
             }
@@ -68,7 +73,7 @@ fn send(
 ) -> Outgoing<u32> {
     let mut next = Vec::new();
     for (r, req) in out.iter().filter(|(r, _)| to.contains(r)) {
-        if let Some(reply) = rs[*r as usize - 1].1.handle(99, &[], req.clone()) {
+        if let Some(reply) = rs[*r as usize - 1].1.handle(99, &[1, 2, 3], req.clone()) {
             next.extend(op.handle(*r, reply));
         }
     }
@@ -324,7 +329,7 @@ fn a_reply_to_an_earlier_incarnation_is_ignored() {
     // before the reply arrives.
     let (mut w, out) = RegisterClient::new(10, 0xa, config.clone(), 1).write(5);
     let stores = send(&mut w, &mut rs, &out, &[1, 2, 3]);
-    let late = rs[0].1.handle(99, &[], stores[0].1.clone()).unwrap();
+    let late = rs[0].1.handle(99, &[1, 2, 3], stores[0].1.clone()).unwrap();
     assert_eq!(late.answer, Answer::Stored);
     // Its first operation after the restart reaches its store phase and
     // takes the late reply as nothing; it needs a majority of its own.
@@ -615,7 +620,7 @@ impl Schedule {
                 .position(|(_, _, r)| matches!(r, Request::Prepare { .. }))
                 .unwrap_or(0);
             let (i, to, request) = self.pending.remove(at).unwrap();
-            let Some(reply) = rs[to as usize - 1].1.handle(99, &[], request) else {
+            let Some(reply) = rs[to as usize - 1].1.handle(99, &[1, 2, 3], request) else {
                 continue;
             };
             let out = self.ops[i].handle(to, reply);
@@ -829,162 +834,89 @@ fn a_minority_view_cannot_swap() {
 // Replicas that lose their state.
 // ---------------------------------------------------------------------------
 
-/// Recovers replica `i` (1-based) from the replicas in `from`.
-fn recover(rs: &mut Replicas, i: WorkerId, incarnation: Incarnation, from: &[WorkerId]) {
-    rs[i as usize - 1].1 = RegisterReplica::recovering(incarnation);
-    let (mut rec, out) = Recovery::<u32>::start(i, incarnation, config(), 1);
-    for (to, req) in out.into_iter().filter(|(to, _)| from.contains(to)) {
-        let reply = rs[to as usize - 1].1.handle(i, &[], req).unwrap();
-        rec.handle(to, reply);
+/// Replicas by worker, each served with the replica set its request names.
+type Workers = BTreeMap<WorkerId, RegisterReplica<u32>>;
+
+/// Delivers `out`, for `op`'s set, to the workers in `to` and every reply
+/// back, until the operation sends nothing more.
+fn deliver(op: &mut Operation<u32>, ws: &mut Workers, out: Outgoing<u32>, to: &[WorkerId]) {
+    deliver_if(op, ws, out, |r, _| to.contains(&r));
+}
+
+/// Delivers `out` and what follows from it, but for the installs: a growth
+/// seals on `to` and dies.
+fn deliver_seals(op: &mut Operation<u32>, ws: &mut Workers, out: Outgoing<u32>, to: &[WorkerId]) {
+    deliver_if(op, ws, out, |r, req| {
+        to.contains(&r) && !matches!(req, Request::Install { .. })
+    });
+}
+
+/// Whether `request` is a growth's look at a worker it adds. The helpers
+/// deliver those always: the tests choose who takes part in what follows.
+fn asks_a_joiner(op: &Operation<u32>, to: WorkerId, request: &Request<u32>) -> bool {
+    let look = matches!(request, Request::Freeze { ballot, .. } if *ballot == Tag::default());
+    look && !op.config().replicas().contains(&to)
+}
+
+fn deliver_if(
+    op: &mut Operation<u32>,
+    ws: &mut Workers,
+    mut out: Outgoing<u32>,
+    reaches: impl Fn(WorkerId, &Request<u32>) -> bool,
+) {
+    while !out.is_empty() {
+        let set = op.config().replicas().to_vec();
+        let mut next = Vec::new();
+        for (r, req) in out {
+            if !reaches(r, &req) && !asks_a_joiner(op, r, &req) {
+                continue;
+            }
+            if let Some(replica) = ws.get_mut(&r)
+                && let Some(reply) = replica.handle(99, &set, req)
+            {
+                next.extend(op.handle(r, reply));
+            }
+        }
+        out = next;
     }
-    let found = rec.done().expect("recovered").clone();
-    rs[i as usize - 1].1.recover(&found);
 }
 
-/// A replica restarted without its state answers nothing until it has read
-/// the others; a replica that missed a write and one that lost it cannot
-/// bring an old value back.
-#[test]
-fn a_replica_that_lost_its_state_recovers_before_answering() {
-    let mut rs = replicas(&[true, true, true]);
-    let mut a = RegisterClient::new(10, 1, config(), 1);
-    let (mut w, out) = a.write(1);
-    run(&mut w, out, &mut rs);
-    // Replica 1 misses the write of 2.
-    rs[0].2 = false;
-    let (mut w, out) = a.write(2);
-    run(&mut w, out, &mut rs);
-    rs[0].2 = true;
-    // Replica 3 loses its state.
-    rs[2].1 = RegisterReplica::recovering(2);
-    let id = RequestId::default();
-    assert_eq!(
-        ask(&mut rs[2].1, Request::Query { id, epoch: 1 }),
-        Answer::Recovering
-    );
-    // A read from replicas 1 and 3 alone cannot complete.
-    rs[1].2 = false;
-    let (mut r, out) = a.read::<u32>();
-    run(&mut r, out, &mut rs);
-    assert_eq!(r.outcome(), None);
-    // Replica 3 needs both others; with replica 2 back it recovers, and
-    // the read from replicas 1 and 3 returns 2.
-    rs[1].2 = true;
-    recover(&mut rs, 3, 2, &[1, 2]);
-    assert_eq!(rs[2].1.value(), Some(&2));
-    rs[1].2 = false;
-    let (mut r, out) = a.read::<u32>();
-    run(&mut r, out, &mut rs);
-    assert!(matches!(
-        r.outcome(),
-        Some(Outcome::Read { value: Some(2), .. })
-    ));
-}
-
-/// A value a replica adopted when it recovered does not count as held by
-/// that replica: a read that sees it twice, once adopted, writes it back.
-#[test]
-fn an_adopted_value_does_not_count_as_held() {
-    let mut rs = replicas(&[true, true, true]);
-    store(&mut rs[1].1, tag(1, 10), 7);
-    recover(&mut rs, 3, 2, &[1, 2]);
-    assert_eq!(rs[2].1.value(), Some(&7));
-    let (mut read, out) = RegisterClient::new(20, 1, config(), 1).read::<u32>();
-    let next = send(&mut read, &mut rs, &out, &[2, 3]);
-    assert_eq!(read.outcome(), None, "the read writes the value back");
-    assert!(next.iter().all(|(_, r)| matches!(r, Request::Store { .. })));
-    drive(&mut read, &mut rs, next, &[2, 3]);
-    assert!(matches!(
-        read.outcome(),
-        Some(Outcome::Read { value: Some(7), .. })
-    ));
-}
-
-/// Found by the register model: replica 1 promises a compare-and-set's
-/// ballot, loses its state, and recovers a write's tag from replica 2 and
-/// the promise from replica 3. The write's store must not be acknowledged
-/// by replica 1's adopted copy: the promised round did not see the write,
-/// and a write that completed on that answer would come before a
-/// compare-and-set that found the register empty.
-#[test]
-fn an_adopted_tag_below_the_promise_is_not_stored_again() {
-    let mut rs = replicas(&[true, true, true]);
-    let ballot = tag(1, 20);
-    for i in [0, 2] {
-        let promise = ask(
-            &mut rs[i].1,
-            Request::Prepare {
-                id: RequestId::default(),
-                epoch: 1,
-                ballot,
-            },
-        );
-        assert!(matches!(promise, Answer::Promise { .. }));
+/// Runs `op` on its set, and while it ends naming another set: grows that
+/// set to every worker if it is smaller, as placement would with that many
+/// replicas declared, then runs the operation on the set reached.
+fn settle(op: &mut Operation<u32>, out: Outgoing<u32>, ws: &mut Workers, to: &[WorkerId]) {
+    deliver(op, ws, out, to);
+    for hop in 0..8 {
+        let set = match op.outcome() {
+            Some(Outcome::Pinned { set } | Outcome::Moving { to: set }) => set.clone(),
+            _ => return,
+        };
+        let config = Config::majority(set.iter().copied()).unwrap();
+        let goal: Vec<WorkerId> = ws.keys().copied().collect();
+        if set.len() < goal.len() {
+            let (mut grow, out) = Operation::grow((99, 1), config, 1, 100 + hop, goal);
+            deliver(&mut grow, ws, out, to);
+            match grow.outcome() {
+                Some(Outcome::Grown { set }) => {
+                    let config = Config::majority(set.iter().copied()).unwrap();
+                    let out = op.retarget(config, 1);
+                    deliver(op, ws, out, to);
+                }
+                other => panic!("the growth ended {other:?}"),
+            }
+        } else {
+            let out = op.retarget(config, 1);
+            deliver(op, ws, out, to);
+        }
     }
-    store(&mut rs[1].1, tag(1, 10), 11);
-    recover(&mut rs, 1, 2, &[2, 3]);
-    assert_eq!(rs[0].1.value(), Some(&11));
-    assert_eq!(rs[0].1.promised(), ballot);
-    let again = ask(
-        &mut rs[0].1,
-        Request::Store {
-            id: RequestId::default(),
-            epoch: 1,
-            tag: tag(1, 10),
-            value: Some(11),
-            lineage: vec![tag(1, 10)],
-        },
-    );
-    assert_eq!(again, Answer::Rejected { above: ballot });
-    // A copy stored here before the promise is acknowledged again.
-    let mut r = RegisterReplica::new(1);
-    store(&mut r, tag(1, 10), 11);
-    ask(
-        &mut r,
-        Request::Prepare {
-            id: RequestId::default(),
-            epoch: 1,
-            ballot,
-        },
-    );
-    let again = ask(
-        &mut r,
-        Request::Store {
-            id: RequestId::default(),
-            epoch: 1,
-            tag: tag(1, 10),
-            value: Some(11),
-            lineage: vec![tag(1, 10)],
-        },
-    );
-    assert_eq!(again, Answer::Stored);
 }
 
-/// A store acknowledged by replica 1, which then loses its state and
-/// recovers before replica 2 holds the store: the operation must not count
-/// replica 1's lost answer.
-#[test]
-fn an_answer_lost_in_a_recovery_does_not_count() {
-    let mut rs = replicas(&[true, true, true]);
-    let (mut w, out) = RegisterClient::new(10, 1, config(), 1).write(5);
-    let stores = send(&mut w, &mut rs, &out, &[1, 2]);
-    assert!(send(&mut w, &mut rs, &stores, &[1]).is_empty());
-    recover(&mut rs, 1, 2, &[2, 3]);
-    assert_eq!(rs[0].1.value(), None);
-    let (_, s2) = stores.iter().find(|(to, _)| *to == 2).unwrap();
-    let ack2 = rs[1].1.handle(99, &[], s2.clone()).unwrap();
-    assert_eq!(ack2.recovered, vec![(1, 2)]);
-    assert!(w.handle(2, ack2).is_empty());
-    assert_eq!(w.outcome(), None, "replica 1's lost answer must not count");
-    let resend = w.resend();
-    assert!(resend.iter().any(|(to, _)| *to == 1));
-    run(&mut w, resend, &mut rs);
-    assert!(matches!(w.outcome(), Some(Outcome::Written { .. })));
-    rs[1].2 = false;
-    let (mut r, out) = RegisterClient::new(20, 1, config(), 1).read::<u32>();
-    run(&mut r, out, &mut rs);
-    assert!(matches!(
-        r.outcome(),
-        Some(Outcome::Read { value: Some(5), .. })
-    ));
+fn pinned(set: &[WorkerId]) -> RegisterReplica<u32> {
+    RegisterReplica::from_durable(
+        RegisterDurable {
+            set: set.to_vec(),
+            ..RegisterDurable::default()
+        },
+        1,
+    )
 }

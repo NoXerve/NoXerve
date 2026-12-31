@@ -38,8 +38,11 @@ pub enum Verdict {
 pub struct Judged<'a> {
     /// The promise.
     pub declared: &'a Declared,
-    /// What was measured, by size.
+    /// What was measured, by size, of the sizes that it is judged on.
     pub series: Series,
+    /// What was measured at sizes that the last runs did not count, shown
+    /// as stale and not judged.
+    pub stale: Series,
     /// Whether it holds.
     pub verdict: Verdict,
 }
@@ -71,11 +74,17 @@ impl Judged<'_> {
     }
 }
 
-/// Judges every promise of `counts`.
-pub fn judge(counts: &Counts, tolerance: impl Fn(&Declared) -> Tolerance) -> Vec<Judged<'_>> {
+/// Judges every promise of `counts`, on the sizes that are not stale, each
+/// with its tolerance at a size.
+pub fn judge(
+    counts: &Counts,
+    tolerance: impl Fn(&Counts, &Declared, u64) -> Tolerance,
+) -> Vec<Judged<'_>> {
     let judged = counts.declared.iter().map(|declared| {
-        let series = counts.series(&declared.cost, &declared.metric);
-        let verdict = match excesses(&series, declared.bound, tolerance(declared)) {
+        let series = counts.fresh(&declared.cost, &declared.metric);
+        let stale = counts.stale_series(&declared.cost, &declared.metric);
+        let at = |n| tolerance(counts, declared, n);
+        let verdict = match excesses(&series, declared.bound, at) {
             None => Verdict::Unknown,
             Some(found) if found.is_empty() => Verdict::Holds,
             Some(found) => Verdict::Broken(found),
@@ -83,6 +92,7 @@ pub fn judge(counts: &Counts, tolerance: impl Fn(&Declared) -> Tolerance) -> Vec
         Judged {
             declared,
             series,
+            stale,
             verdict,
         }
     });
@@ -134,6 +144,7 @@ fn graph<'a>(judged: &'a Judged<'_>, title: &'a str) -> Option<Graph<'a>> {
     Some(Graph {
         title,
         series: &judged.series,
+        stale: &judged.stale,
         growth,
         excesses,
     })
@@ -369,6 +380,19 @@ fn forms(counts: &Counts) -> String {
             "rounds from then until the group is quiet",
             "rounds after whole",
         ),
+        (
+            "catch-up questions a worker sends as it joins",
+            "kinds/pins.query/frames",
+        ),
+        ("catch-up questions of all joins", "catch-up/questions"),
+        (
+            "bytes of the catch-up questions of all joins",
+            "catch-up/bytes",
+        ),
+        (
+            "catch-up questions of all joins that no link took",
+            "catch-up/not sent",
+        ),
     ];
     for (name, metric) in rows {
         let _ = writeln!(s, "| {name} | {} |", cells(&counts.series(FORMS, metric)));
@@ -376,9 +400,13 @@ fn forms(counts: &Counts) -> String {
     s
 }
 
-fn list(series: &Series) -> String {
-    let costs: Vec<String> = series.values().map(|&c| short(c)).collect();
-    let sizes: Vec<String> = series.keys().map(|&n| short(n as f64)).collect();
+/// What a promise measured at every size, a stale value marked so.
+fn list(j: &Judged<'_>) -> String {
+    let fresh = j.series.iter().map(|(&n, &c)| (n, short(c)));
+    let stale = (j.stale.iter()).map(|(&n, &c)| (n, format!("{} (stale)", short(c))));
+    let all: BTreeMap<u64, String> = fresh.chain(stale).collect();
+    let costs: Vec<&str> = all.values().map(String::as_str).collect();
+    let sizes: Vec<String> = all.keys().map(|&n| short(n as f64)).collect();
     format!("{} at {}", costs.join("; "), sizes.join("; "))
 }
 
@@ -402,7 +430,7 @@ fn growths(judged: &[Judged<'_>]) -> String {
             "| {} | {growth} | {} | {} | {slope} | {holds} |",
             title(j.declared),
             j.declared.why,
-            list(&j.series),
+            list(j),
         );
     }
     s
@@ -424,9 +452,9 @@ fn limits(judged: &[Judged<'_>]) -> String {
                 format!("**not at {}**", sizes.join(", "))
             }
         };
-        let measured = match j.series.is_empty() {
+        let measured = match j.series.is_empty() && j.stale.is_empty() {
             true => "–".into(),
-            false => list(&j.series),
+            false => list(j),
         };
         let _ = writeln!(
             s,
@@ -444,7 +472,7 @@ fn known(counts: &Counts, judged: &[Judged<'_>]) -> String {
     for j in judged {
         if let (Some(task), Verdict::Broken(_)) = (&j.declared.known, &j.verdict) {
             let name = title(j.declared);
-            let measured = list(&j.series);
+            let measured = list(j);
             let of = j.declared.metric.split(" for ").next().unwrap_or_default();
             let kinds = match largest(counts, &j.declared.cost) {
                 // Only what all send together has the kinds that are counted.
@@ -515,6 +543,7 @@ mod tests {
             bound,
             why: "it does".into(),
             known: known.then(|| "a task".into()),
+            item: None,
         };
         let metrics = |n: u64| {
             let n = n as f64;
@@ -522,6 +551,7 @@ mod tests {
         };
         let sizes = SIZES.iter().map(|&n| (n, metrics(n))).collect();
         Counts {
+            stale: BTreeMap::new(),
             costs: BTreeMap::from([("a call".into(), sizes)]),
             declared: vec![
                 declared("frames", Bound::Grows(Growth::Constant), false),
@@ -532,7 +562,7 @@ mod tests {
     }
 
     fn faults(counts: &Counts) -> usize {
-        let judged = judge(counts, |_| Tolerance::share(0.1));
+        let judged = judge(counts, |_, _, _| Tolerance::share(0.1));
         judged.iter().filter_map(Judged::fault).count()
     }
 
@@ -549,10 +579,35 @@ mod tests {
         assert_eq!(faults(&listed), 2);
     }
 
+    /// A size that the last runs did not count breaks no promise, and the
+    /// tables and graphs show its value as stale.
+    #[test]
+    fn a_stale_size_is_shown_and_not_judged() {
+        let mut counts = counts(false);
+        let sizes = counts.costs.get_mut("a call").unwrap();
+        sizes.insert(1000, sizes[&300].clone());
+        for (&n, metrics) in sizes {
+            let links = if n == 1000 { 1e6 } else { 2.0 };
+            metrics.insert("busiest/links".into(), links);
+        }
+        assert_eq!(faults(&counts), 2);
+        counts.stale.insert("a call".into(), [1000].into());
+        assert_eq!(faults(&counts), 0);
+        let judged = judge(&counts, |_, _, _| Tolerance::share(0.1));
+        let tables = tables(&counts, &judged, &BTreeMap::new());
+        let measured = "2; 2; 2; 1 M (stale) at 3; 30; 300; 1,000";
+        assert!(
+            tables["growths"].contains(measured),
+            "{}",
+            tables["growths"]
+        );
+        assert!(tables["graphs"].contains("1 M at 1,000 (stale)"));
+    }
+
     #[test]
     fn fills_a_table_twice_the_same() {
         let counts = counts(true);
-        let judged = judge(&counts, |_| Tolerance::share(0.1));
+        let judged = judge(&counts, |_, _, _| Tolerance::share(0.1));
         let workloads = [("a.n_30".into(), 1_234_567), ("a.n_3".into(), 12)];
         let tables = tables(&counts, &judged, &workloads.into());
         let sizes = "12 (n = 3); 1,234,567 (n = 30)";

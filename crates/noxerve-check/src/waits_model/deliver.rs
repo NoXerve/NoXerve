@@ -64,8 +64,8 @@ impl WaitsModel {
                 w.second[c] = w.second[c].saturating_add(1);
             }
             say(w, id, to, &reply);
-            let signed = SignedReply::sign(reply, to, &Instance::default(), 0, &ModelKey(id));
-            send(w, id, to, Msg::Reply(signed));
+            let signed = SignedReply::sign(reply, to, &Instance::default(), 0, 0, &ModelKey(id));
+            send(w, id, to, Msg::Reply(signed, 0, Vec::new()));
         }
     }
 
@@ -105,10 +105,11 @@ impl WaitsModel {
                 voter.lifetime(from, 1);
                 // The voter sees a path from a member exactly where one
                 // reaches it: the model's links never change.
-                let reply = voter.handle_on(from, link, &request, |m| self.reaches(m, to));
+                let reply = voter.handle_on(from, link, &request, false, |m| self.reaches(m, to));
                 say(w, to, from, &reply);
-                let signed = SignedReply::sign(reply, from, &Instance::default(), 0, &ModelKey(to));
-                send(w, to, from, Msg::Reply(signed));
+                let signed =
+                    SignedReply::sign(reply, from, &Instance::default(), 0, 0, &ModelKey(to));
+                send(w, to, from, Msg::Reply(signed, 0, Vec::new()));
                 self.due(w, v);
             }
             Msg::Withdraw(round) => {
@@ -120,7 +121,7 @@ impl WaitsModel {
                     self.due(w, v);
                 }
             }
-            Msg::Reply(reply) => {
+            Msg::Reply(reply, ..) => {
                 let Some(c) = Self::index(to) else { return };
                 if let Some(heard) = w.heard.get_mut(&(to, from)) {
                     *heard = Some(match reply.reply {
@@ -165,7 +166,7 @@ impl WaitsModel {
                 }
                 self.outputs(w, c, out);
             }
-            Msg::Effect(_) => {}
+            Msg::Effect(_) | Msg::Recover | Msg::Recovery(_) => {}
         }
     }
 }

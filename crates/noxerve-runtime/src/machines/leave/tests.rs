@@ -203,7 +203,7 @@ fn a_join_through_the_workers_own_address_holds_no_leave_up() {
     for (join, waits) in [(own.clone(), false), ("quic://10.0.0.2:1".into(), true)] {
         let draws = NodeDraws::new(key(), 1, 1);
         let membership = Membership::new(1, own.clone(), Meta::new(), Config::default(), draws);
-        let mut core = Core::new(Calls::new(key(), Default::default()), BTreeMap::new());
+        let mut core = Core::new(Calls::new(key(), Default::default()), BTreeMap::new(), None);
         core.view = Some(view::ViewMachine::new(membership, None));
         core.view(view::Input::Join(vec![join]), &mut Vec::new());
         let mut out = Vec::new();
@@ -285,7 +285,7 @@ mod joined {
         let key = || DrawKey::derive(b"leave");
         let draws = NodeDraws::new(key(), id, 1);
         let membership = Membership::new(id, addr(id), Meta::new(), Config::default(), draws);
-        let mut core = Core::new(Calls::new(key(), Default::default()), BTreeMap::new());
+        let mut core = Core::new(Calls::new(key(), Default::default()), BTreeMap::new(), None);
         core.view = Some(view::ViewMachine::new(membership, None));
         core
     }

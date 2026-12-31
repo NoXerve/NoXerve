@@ -76,6 +76,7 @@ fn a_grant_or_confirm_of_a_lifetime_taken_for_dead_is_refused() {
         round: r(seq),
         token: token(epoch),
         version: 0,
+        certificate: None,
     };
     let mut v = held(None);
     v.verdict_on(9, 1, Verdict::Dead);

@@ -149,9 +149,15 @@ fn certificate(c: &HoldCertificate) -> Certificate {
             .map(|s| VoteSeal {
                 key: s.key.clone().try_into().unwrap(),
                 trust: s.trust,
+                incarnation: s.incarnation,
                 signature: s.signature.clone().try_into().unwrap(),
             })
             .collect(),
+        // The voter set does not move in these tests.
+        moves: {
+            assert!(c.moves.is_empty());
+            Vec::new()
+        },
     }
 }
 

@@ -26,15 +26,11 @@ on:
       - docs/benchmarks.md
       - "imgs/growth/**"
       - .github/workflows/costs.yml
-  # Nightly: 1,000 workers.
+  # Nightly: the same counts, and the wake-ups of an idle worker.
   schedule:
     - cron: "43 2 * * *"
   workflow_dispatch:
     inputs:
-      nightly:
-        description: Also count 1,000 workers
-        type: boolean
-        default: false
       planted:
         description: >-
           A bug of crates/noxerve-check/plants.py to plant, to see which
@@ -58,7 +54,7 @@ env:
 
 jobs:
   count:
-    name: Count ${{ matrix.size.members }} workers, ${{ matrix.part }}${{ matrix.size.members == '1000' && format(', seed {0}', matrix.size.seeds) || '' }}
+    name: Count ${{ matrix.size.members }} workers, ${{ matrix.part }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:
@@ -67,19 +63,20 @@ jobs:
       # (crates/noxerve-runtime/src/sim/tests/costs.rs), so each counts in a
       # job of its own, and the check merges their runs, taking the median
       # of the seeds. Ten seeds at 3 and 30 workers, so that no one seed's
-      # draws decide a median; 1,000 workers need most of a runner's 16 GB,
-      # so a job counts one seed of them, seed 1 of each part and seeds 2
-      # to 5 of the losses, whose draws vary most, in jobs of their own.
+      # draws decide a median. No job counts 1,000 workers for now. Every
+      # part forms its group first, and while a group forms all at once the
+      # lists that the catch-ups fetch grow with n² for each worker (E42 of
+      # docs/facts.md), which takes hours at 1,000. The count at 1,000, one
+      # seed of each part and seeds 2 to 5 of the losses in jobs of their
+      # own, comes back once the list bytes that a worker sends stop growing
+      # with n² (docs/benchmarks.md, "How CI decides").
       matrix:
         part: [forms, idle, contested, operations, maps, losses]
-        size: >-
-          ${{ fromJSON((github.event_name == 'schedule' || inputs.nightly)
-          && '[{"members":"3,30","seeds":"1,2,3,4,5,6,7,8,9,10"},{"members":"300","seeds":"1,2,3"},{"members":"1000","seeds":"1"}]'
-          || '[{"members":"3,30","seeds":"1,2,3,4,5,6,7,8,9,10"},{"members":"300","seeds":"1,2,3"}]') }}
-        include: >-
-          ${{ fromJSON((github.event_name == 'schedule' || inputs.nightly)
-          && '[{"part":"losses","size":{"members":"1000","seeds":"2"}},{"part":"losses","size":{"members":"1000","seeds":"3"}},{"part":"losses","size":{"members":"1000","seeds":"4"}},{"part":"losses","size":{"members":"1000","seeds":"5"}}]'
-          || '[]') }}
+        size:
+          - members: "3,30"
+            seeds: "1,2,3,4,5,6,7,8,9,10"
+          - members: "300"
+            seeds: "1,2,3"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

@@ -27,10 +27,10 @@ PLANTS = {
     "reply-to-earlier-start": [
         (
             REGISTER,
-            "if reply.id != self.id\n            || self.phase == Phase::Done\n            || self.config.replicas",
-            f"if !(reply.id == self.id || ({on('reply-to-earlier-start')}"
-            " && (reply.id.op, reply.id.attempt) == (self.id.op, self.id.attempt)))\n"
-            "            || self.phase == Phase::Done\n            || self.config.replicas",
+            "if (reply.id != self.id && reply.id != repair)\n            || self.phase == Phase::Done",
+            f"if (!(reply.id == self.id || ({on('reply-to-earlier-start')}"
+            " && (reply.id.op, reply.id.attempt) == (self.id.op, self.id.attempt)))"
+            " && reply.id != repair)\n            || self.phase == Phase::Done",
         )
     ],
     "finishes-without-notice": [

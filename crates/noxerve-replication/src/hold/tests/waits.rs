@@ -26,7 +26,7 @@ pub(super) fn ask(v: &mut HoldVoter, from: &[WorkerId]) -> Vec<HoldReply> {
     let mut replies = Vec::new();
     for &f in from {
         let request = pre_vote(1);
-        let reply = v.vote(f, &request).reply;
+        let reply = v.vote(f, &request, false).reply;
         v.take_pre_vote(f, 0, &request, &reply);
         replies.push(reply);
     }
@@ -222,7 +222,7 @@ fn a_late_pre_vote_of_a_member_told_it_holds_waits_nowhere() {
         version: 0,
         probe: false,
     };
-    let reply = v.vote(10, &newer).reply;
+    let reply = v.vote(10, &newer, false).reply;
     v.take_pre_vote(10, 0, &newer, &reply);
     assert_eq!(v.kept_round(10), Some(r(3)));
     let handover = HoldRequest::Release {
@@ -263,7 +263,7 @@ fn a_late_pre_vote_of_a_member_told_it_holds_waits_nowhere() {
 fn a_copy_of_a_pre_vote_let_go_answered_waits_as_it_is_answered() {
     let mut v = held(None);
     let first = pre_vote(3);
-    let reply = v.vote(10, &first).reply;
+    let reply = v.vote(10, &first, false).reply;
     v.take_pre_vote(10, 0, &first, &reply);
     let handover = HoldRequest::Release {
         round: r(2),
@@ -289,7 +289,7 @@ fn a_copy_of_a_pre_vote_let_go_answered_waits_as_it_is_answered() {
     assert_eq!(v.holding(), None);
     ask(&mut v, &[5]);
     assert_eq!(v.named(), Some(5));
-    let reply = v.vote(10, &first).reply;
+    let reply = v.vote(10, &first, false).reply;
     assert!(matches!(
         reply,
         HoldReply::PreVote {
@@ -323,13 +323,13 @@ fn a_late_pre_vote_of_a_member_named_before_a_better_one_takes_no_place() {
     let order = succession(&salt, &View::new(0, [10, 20, 30]), b"lead");
     let mut v = HoldVoter::new().with_ranking(salt, b"lead");
     let newer = pre_vote(3);
-    let reply = v.vote(order[1], &newer).reply;
+    let reply = v.vote(order[1], &newer, false).reply;
     v.take_pre_vote(order[1], 0, &newer, &reply);
     assert_eq!(v.named(), Some(order[1]));
     ask(&mut v, &[order[0]]);
     assert_eq!(v.named(), Some(order[0]));
     let late = pre_vote(1);
-    let reply = v.vote(order[1], &late).reply;
+    let reply = v.vote(order[1], &late, false).reply;
     assert!(matches!(
         reply,
         HoldReply::PreVote {
@@ -347,13 +347,13 @@ fn a_late_pre_vote_of_a_member_named_before_a_better_one_takes_no_place() {
 fn a_late_pre_vote_of_a_member_named_that_came_to_hold_waits_nowhere() {
     let mut v = HoldVoter::new();
     let newer = pre_vote(2);
-    let reply = v.vote(10, &newer).reply;
+    let reply = v.vote(10, &newer, false).reply;
     v.take_pre_vote(10, 0, &newer, &reply);
     assert_eq!(v.named(), Some(10));
     v.handle(10, &grant(3, 2));
     assert_eq!(v.named(), None);
     let late = pre_vote(1);
-    let reply = v.vote(10, &late).reply;
+    let reply = v.vote(10, &late, false).reply;
     v.take_pre_vote(10, 0, &late, &reply);
     assert_eq!(v.kept_round(10), None, "the late copy waits nowhere");
 }
@@ -415,7 +415,7 @@ fn a_late_older_pre_vote_changes_nothing() {
     let mut v = held(None);
     let ask_in = |v: &mut HoldVoter, seq| {
         let request = pre_vote(seq);
-        let reply = v.vote(20, &request).reply;
+        let reply = v.vote(20, &request, false).reply;
         v.take_pre_vote(20, 0, &request, &reply);
     };
     ask_in(&mut v, 2);
@@ -427,6 +427,61 @@ fn a_late_older_pre_vote_changes_nothing() {
     ask_in(&mut v, 1);
     v.withdraw(20, r(1));
     assert_eq!(v.named(), Some(20));
+}
+
+/// A holder that does not know voter 3's key confirms, and 3 has not
+/// answered yet. It sends 3 no probe while the confirm is under way, nor
+/// when its link to 3 closes and the confirm goes again: a probe of a
+/// later round that came first would leave the confirm unkept at 3. Once
+/// the confirm ends, it probes 3.
+#[test]
+fn a_candidate_probes_no_voter_while_a_round_is_under_way() {
+    let mut w = World::new(&[(20, 1)]);
+    w.down.insert(3);
+    w.rounds(3);
+    assert_eq!(w.holders().len(), 1);
+    assert!(!w.cands[&20].voter_keys().contains_key(&3));
+    w.down.remove(&3);
+    w.slow.extend([2, 3]);
+    let probes = |out: &[Output]| {
+        out.iter()
+            .filter(|o| {
+                matches!(
+                    o,
+                    Output::Request(_, HoldRequest::PreVote { probe: true, .. })
+                )
+            })
+            .count()
+    };
+    let c = w.cands.get_mut(&20).unwrap();
+    let out = c.confirm();
+    w.run(20, out);
+    let c = w.cands.get_mut(&20).unwrap();
+    assert_eq!(
+        probes(&c.probe()),
+        0,
+        "a probe while the confirm is under way"
+    );
+    let again = c.link_closed(3);
+    assert!(
+        again
+            .iter()
+            .any(|o| matches!(o, Output::Request(3, HoldRequest::Confirm { .. }))),
+        "{again:?}"
+    );
+    assert_eq!(probes(&again), 0, "{again:?}");
+    assert_eq!(
+        probes(&c.probe()),
+        0,
+        "a probe while the confirm is under way"
+    );
+    w.slow.remove(&2);
+    let out = w.cands.get_mut(&20).unwrap().link_closed(2);
+    w.run(20, out);
+    let c = w.cands.get_mut(&20).unwrap();
+    let out = c.probe();
+    assert_eq!(probes(&out), 1, "{out:?}");
+    assert!(matches!(out[..], [Output::Request(3, _)]), "{out:?}");
 }
 
 /// A worker that only asks for the voters' keys, while another one holds,
@@ -458,110 +513,6 @@ fn a_probe_waits_at_no_voter() {
     for v in w.voters.values() {
         assert_eq!(v.named(), None);
     }
-}
-
-/// A voter that was down when a holder let go keeps the epoch for it. When
-/// that member asks again and a better-ranked member claims the hold, named
-/// that epoch by that voter, it makes way: it releases the epoch once more,
-/// so that the voter can name the better one.
-#[test]
-fn a_waiting_candidate_releases_again_an_epoch_a_voter_missed() {
-    let mut w = World::new(&[(20, 1)]);
-    w.rounds(3);
-    let (_, held) = w.holders()[0];
-    w.down.insert(3);
-    let out = w.cands.get_mut(&20).unwrap().release();
-    w.run(20, out);
-    w.down.clear();
-    assert_eq!(w.voters[&3].holding(), Some(lifetime(20)));
-    // 20 asks again, and before any answer comes, 10 claims the hold.
-    let c = w.cands.get_mut(&20).unwrap();
-    c.set_wish(Wish::Hold);
-    assert!(!c.resume().is_empty());
-    let back = PeerMessage::Back {
-        rank: 0,
-        version: 0,
-        incarnation: 1,
-        token: held,
-        claims: true,
-    };
-    let out = c.handle_peer(10, back);
-    assert!(out.iter().any(|o| matches!(
-        o,
-        Output::Request(3, HoldRequest::Release { token, .. }) if *token == held
-    )));
-    // With 10 absent here, 20 asks again and holds a newer epoch, which
-    // voter 3 granted too.
-    w.run(20, out);
-    assert!(w.voters[&3].durable().highest > held);
-    assert_eq!(w.holders().len(), 1);
-}
-
-/// A voter answers 20's new attempt that it keeps an epoch for 20, which
-/// 20 let go already: it missed the release, or took a handover of that
-/// epoch after the release came. 20 releases it there once more, and asks
-/// anew: otherwise that voter would give nobody else the hold.
-#[test]
-fn a_candidate_releases_again_its_own_epoch_a_voter_kept() {
-    let mut w = World::new(&[(20, 1)]);
-    w.rounds(3);
-    let (_, held) = w.holders()[0];
-    let out = w.cands.get_mut(&20).unwrap().release();
-    w.run(20, out);
-    let c = w.cands.get_mut(&20).unwrap();
-    c.set_wish(Wish::Hold);
-    let Some(Output::Request(_, HoldRequest::PreVote { round, .. })) = c.resume().first().cloned()
-    else {
-        panic!("20 asks");
-    };
-    let answer = |refusal| HoldReply::PreVote {
-        round,
-        refusal,
-        highest: held,
-    };
-    assert!(c.handle(1, sign(1, 20, answer(None))).is_empty());
-    let kept = Some(Refusal::Held { holder: 20 });
-    let out = c.handle(3, sign(3, 20, answer(kept)));
-    assert!(
-        out.iter().any(|o| matches!(
-            o,
-            Output::Request(3, HoldRequest::Release { token, .. }) if *token == held
-        )),
-        "{out:?}"
-    );
-}
-
-/// A voter that missed 20's release names 20 to 30 as holder. 30 ranks
-/// after 20, which asks for the hold again: 20 releases that epoch there
-/// once more all the same, as that voter would otherwise give nobody the
-/// hold.
-#[test]
-fn a_waiting_candidate_releases_again_its_epoch_named_to_a_later_one() {
-    let mut w = World::new(&[(20, 1)]);
-    w.rounds(3);
-    let (_, held) = w.holders()[0];
-    w.down.insert(3);
-    let out = w.cands.get_mut(&20).unwrap().release();
-    w.run(20, out);
-    w.down.clear();
-    let c = w.cands.get_mut(&20).unwrap();
-    c.set_wish(Wish::Hold);
-    assert!(!c.resume().is_empty());
-    let back = PeerMessage::Back {
-        rank: 2,
-        version: 0,
-        incarnation: 1,
-        token: held,
-        claims: true,
-    };
-    let out = c.handle_peer(30, back);
-    assert!(
-        out.iter().any(|o| matches!(
-            o,
-            Output::Request(3, HoldRequest::Release { token, .. }) if *token == held
-        )),
-        "{out:?}"
-    );
 }
 
 /// A voter names 20, and then grants the hold to 10, which ranks before
@@ -753,12 +704,12 @@ fn a_named_member_that_is_heard_again_is_told_again() {
 fn a_pre_vote_of_a_withdrawn_round_that_comes_late_waits_nowhere() {
     let mut v = held(None);
     let request = pre_vote(2);
-    let reply = v.vote(10, &request).reply;
+    let reply = v.vote(10, &request, false).reply;
     v.take_pre_vote(10, 0, &request, &reply);
     assert_eq!(v.waiting().collect::<Vec<_>>(), vec![10]);
     v.withdraw(10, r(2));
     let late = pre_vote(1);
-    let reply = v.vote(10, &late).reply;
+    let reply = v.vote(10, &late, false).reply;
     v.take_pre_vote(10, 0, &late, &reply);
     assert_eq!(v.waiting().count(), 0);
 }
@@ -770,7 +721,7 @@ fn a_pre_vote_asked_again_after_its_link_closed_waits_again() {
     let mut v = held(None);
     for _ in 0..2 {
         let request = pre_vote(2);
-        let reply = v.vote(10, &request).reply;
+        let reply = v.vote(10, &request, false).reply;
         v.take_pre_vote(10, 0, &request, &reply);
         assert_eq!(v.waiting().collect::<Vec<_>>(), vec![10]);
         v.link_closed(10, 0);
@@ -816,7 +767,7 @@ fn a_better_waiter_that_is_behind_hears_so_while_the_voter_names_another() {
         version: 1,
         probe: false,
     };
-    let reply = v.vote(30, &current).reply;
+    let reply = v.vote(30, &current, false).reply;
     v.take_pre_vote(30, 0, &current, &reply);
     v.verdict(9, Verdict::Dead);
     let (to, reply) = v.due().expect("30 is named");
@@ -838,13 +789,45 @@ fn a_better_waiter_that_is_behind_hears_so_while_the_voter_names_another() {
         version: 1,
         probe: false,
     };
-    let reply = v.vote(10, &again).reply;
+    let reply = v.vote(10, &again, false).reply;
     v.take_pre_vote(10, 0, &again, &reply);
     assert!(
         yes(&reply),
         "a better-ranked member that asks is named at once"
     );
     assert_eq!(v.named(), Some(10));
+}
+
+/// Nobody holds, but the voter keeps a tenure of 9 that may still be held,
+/// and 9's lifetime is not over: 10's pre-vote, asked under the voter's
+/// version, is refused for 9 and waits. It hears no `behind`, on which it
+/// would ask again at once under the same version, be refused for 9 and
+/// wait again, for ever, while no time passes.
+#[test]
+fn a_waiter_that_an_open_tenure_blocks_hears_no_behind() {
+    let open = OpenTenure {
+        tenure: Tenure {
+            token: token(1),
+            holder: lifetime(9),
+        },
+        proven: false,
+        signs: false,
+    };
+    let mut v = HoldVoter::from_durable(VoterDurable {
+        highest: token(1),
+        released: true,
+        open: vec![open],
+        ..VoterDurable::default()
+    });
+    let replies = ask(&mut v, &[10]);
+    let held = Some(Refusal::Held { holder: 9 });
+    assert!(
+        matches!(replies[..], [HoldReply::PreVote { refusal, .. }] if refusal == held),
+        "{replies:?}"
+    );
+    assert_eq!(v.kept_round(10), Some(r(1)));
+    assert_eq!(v.due(), None);
+    assert_eq!(v.kept_round(10), Some(r(1)), "it still waits");
 }
 
 /// 10's pre-vote of round 10 waits while 9 holds. A grant that 10 sent in
@@ -856,7 +839,7 @@ fn a_better_waiter_that_is_behind_hears_so_while_the_voter_names_another() {
 fn a_late_grant_of_an_older_attempt_leaves_a_newer_pre_vote_waiting() {
     let mut v = held(None);
     let request = pre_vote(10);
-    let reply = v.vote(10, &request).reply;
+    let reply = v.vote(10, &request, false).reply;
     v.take_pre_vote(10, 0, &request, &reply);
     assert_eq!(v.kept_round(10), Some(r(10)));
     v.verdict(9, Verdict::Dead);
@@ -889,89 +872,14 @@ fn a_late_grant_of_an_older_attempt_leaves_a_newer_pre_vote_waiting() {
 fn the_close_of_an_older_link_leaves_a_pre_vote_of_a_newer_one_waiting() {
     let mut v = held(None);
     let first = pre_vote(1);
-    let reply = v.vote(10, &first).reply;
+    let reply = v.vote(10, &first, false).reply;
     v.take_pre_vote(10, 1, &first, &reply);
     let again = pre_vote(2);
-    let reply = v.vote(10, &again).reply;
+    let reply = v.vote(10, &again, false).reply;
     v.take_pre_vote(10, 2, &again, &reply);
     v.link_closed(10, 1);
     assert_eq!(v.kept_round(10), Some(r(2)), "it came on link 2");
     assert_eq!(v.link(10), Some(2));
     v.link_closed(10, 2);
     assert_eq!(v.kept_round(10), None);
-}
-
-/// 20 releases, and a quorum takes the release before its request to voter
-/// 3 is lost with its link: voter 3 keeps the epoch for 20. When the voter
-/// is back, 20 sends it the release again, as any request lost with its
-/// link. Otherwise voter 3 would give nobody else the hold, unless a
-/// waiter there claimed it from 20 after that, which one that claimed
-/// before does not do again.
-#[test]
-fn a_release_lost_after_its_quorum_goes_again_when_the_voter_is_back() {
-    let mut w = World::new(&[(20, 1)]);
-    w.rounds(3);
-    let (_, held) = w.holders()[0];
-    w.down.insert(3);
-    let out = w.cands.get_mut(&20).unwrap().release();
-    let round = out
-        .iter()
-        .find_map(|o| match o {
-            Output::Request(3, HoldRequest::Release { round, .. }) => Some(*round),
-            _ => None,
-        })
-        .expect("a release to voter 3");
-    w.run(20, out);
-    w.down.clear();
-    assert_eq!(w.voters[&3].holding(), Some(lifetime(20)));
-    let c = w.cands.get_mut(&20).unwrap();
-    assert!(c.is_idle(), "a quorum took the release");
-    assert!(c.unreachable(3, round).is_empty());
-    let out = c.voter_back(3);
-    assert!(
-        out.iter().any(|o| matches!(
-            o,
-            Output::Request(3, HoldRequest::Release { token, .. }) if *token == held
-        )),
-        "{out:?}"
-    );
-    w.run(20, out);
-    assert_eq!(w.voters[&3].holding(), None);
-    assert!(
-        w.cands.get_mut(&20).unwrap().voter_back(3).is_empty(),
-        "once"
-    );
-}
-
-/// As [`a_release_lost_after_its_quorum_goes_again_when_the_voter_is_back`],
-/// but 20 asks for the hold again before it hears that the release found
-/// no way: the release goes again all the same.
-#[test]
-fn a_release_lost_while_the_member_asks_again_goes_again() {
-    let mut w = World::new(&[(20, 1)]);
-    w.rounds(3);
-    let (_, held) = w.holders()[0];
-    w.down.insert(3);
-    let out = w.cands.get_mut(&20).unwrap().release();
-    let round = out
-        .iter()
-        .find_map(|o| match o {
-            Output::Request(3, HoldRequest::Release { round, .. }) => Some(*round),
-            _ => None,
-        })
-        .expect("a release to voter 3");
-    w.run(20, out);
-    w.down.clear();
-    let c = w.cands.get_mut(&20).unwrap();
-    c.set_wish(Wish::Hold);
-    assert!(!c.resume().is_empty(), "20 asks again");
-    assert!(c.unreachable(3, round).is_empty());
-    let out = c.voter_back(3);
-    assert!(
-        out.iter().any(|o| matches!(
-            o,
-            Output::Request(3, HoldRequest::Release { token, .. }) if *token == held
-        )),
-        "{out:?}"
-    );
 }

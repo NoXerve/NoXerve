@@ -178,7 +178,7 @@ impl VotesModel {
     /// voters that may still take them: the candidate counts none of it.
     fn forget(w: &mut World) {
         let stale = |e: &&Envelope| match &e.msg {
-            Msg::Reply(reply) => reply.reply.round() != w.asks,
+            Msg::Reply(reply, ..) => reply.reply.round() != w.asks,
             Msg::Request(request) => request.round() != w.asks && (w.cut || w.dead.contains(&e.to)),
             _ => false,
         };
@@ -246,7 +246,7 @@ impl Model for VotesModel {
         }
         for e in w.net.all() {
             actions.push(Action::Deliver(e.clone()));
-            if w.losses > 0 && matches!(e.msg, Msg::Reply(_)) {
+            if w.losses > 0 && matches!(e.msg, Msg::Reply(..)) {
                 actions.push(Action::Lose(e.clone()));
             }
         }
@@ -277,17 +277,17 @@ impl Model for VotesModel {
                     Msg::Request(request) => {
                         let voter = &mut w.voters[e.to as usize - 1];
                         voter.lifetime(ASKS, 1);
-                        let reply = answer(self.mutant, voter, ASKS, 0, &request);
+                        let reply = answer(self.mutant, voter, ASKS, 0, &request, false);
                         let (instance, key) = (Instance::default(), ModelKey(e.to));
-                        let signed = SignedReply::sign(reply, ASKS, &instance, 0, &key);
+                        let signed = SignedReply::sign(reply, ASKS, &instance, 0, 0, &key);
                         w.net.insert(Envelope {
                             from: e.to,
                             to: ASKS,
-                            msg: Msg::Reply(signed),
+                            msg: Msg::Reply(signed, 0, Vec::new()),
                         });
                         Self::forget(&mut w);
                     }
-                    Msg::Reply(reply) => {
+                    Msg::Reply(reply, ..) => {
                         let was = w.candidate.is_attempting();
                         if reply.reply.round() == w.asks {
                             // Without a rival, no voter refuses.
@@ -296,7 +296,11 @@ impl Model for VotesModel {
                         let out = w.candidate.handle(e.from, reply);
                         Self::outputs(&mut w, was, out);
                     }
-                    Msg::Peer(_) | Msg::Effect(_) | Msg::Withdraw(_) => {}
+                    Msg::Peer(_)
+                    | Msg::Effect(_)
+                    | Msg::Withdraw(_)
+                    | Msg::Recover
+                    | Msg::Recovery(_) => {}
                 }
             }
             Action::Lose(e) => {
@@ -328,7 +332,7 @@ impl Model for VotesModel {
                 w.cut = true;
                 w.cuts -= 1;
                 let lost: Vec<Envelope> = (w.net.all())
-                    .filter(|e| matches!(e.msg, Msg::Reply(_)))
+                    .filter(|e| matches!(e.msg, Msg::Reply(..)))
                     .cloned()
                     .collect();
                 for e in &lost {

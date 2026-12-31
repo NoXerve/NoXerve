@@ -12,16 +12,24 @@
 //! compare-and-set, in that order, runs too.
 //!
 //! Longer runs are explored by random walks: `NOXERVE_MODEL_STATES` states
-//! for each of three (2 million by default; the nightly run takes 60
-//! million).
+//! each (the nightly run takes 60 million). By default it is 2 million for
+//! each of three over a set that stays, and 300,000 for each of those in
+//! which a set grows or has five replicas.
+//!
+//! A key that one replica used alone grows to all three as the other two
+//! join: every order of a write on the one replica against a read or a
+//! compare-and-set over three, with one fault, and longer runs by random
+//! walks.
 //!
 //! Each planted bug ([`RegisterMutant`]) is found in a small run.
 
 use std::sync::Mutex;
 use std::time::Instant;
 
-use noxerve_check::register_model::{Action, RegisterModel, RegisterMutant, Script, World};
-use stateright::{Checker, HasDiscoveries, Model, Path, UniformChooser};
+use noxerve_check::register_model::{
+    Action, LateMessages, RegisterModel, RegisterMutant, Script, World,
+};
+use stateright::{Checker, HasDiscoveries, Model, Path};
 
 /// One exhaustive check at a time: each can take gigabytes.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
@@ -32,11 +40,13 @@ fn faults() -> Option<u8> {
         .map(|v| v.parse().expect("NOXERVE_MODEL_FAULTS is a number"))
 }
 
-fn states() -> usize {
+/// How many states a random walk sees: `usual`, or what the nightly run
+/// sets.
+fn states(usual: usize) -> usize {
     std::env::var("NOXERVE_MODEL_STATES")
         .ok()
         .map(|v| v.parse().expect("NOXERVE_MODEL_STATES is a number"))
-        .unwrap_or(2_000_000)
+        .unwrap_or(usual)
 }
 
 fn threads() -> usize {
@@ -54,10 +64,16 @@ fn trace(m: &RegisterModel, path: Path<World, Action>) -> String {
     out
 }
 
-const SAFETY: [&str; 4] = [
+const SAFETY: [&str; 10] = [
     "the history is linearizable",
-    "no replica's promise goes down",
+    "no replica's promise or tag goes down",
     "a replica without its state answers nothing",
+    "a decided growth is not outbid",
+    "no growth waits for a dead one for ever",
+    "a set moves once, with one value",
+    "only a decided growth moves a replica",
+    "a replica keeps nothing of a set it left",
+    "a recovery of a key with one first set ends once every other replica answered",
     "no yielder waits on a round that ended",
 ];
 
@@ -74,11 +90,13 @@ fn failures(m: &RegisterModel, c: &impl Checker<RegisterModel>) {
 }
 
 /// Checks `m` in full: no safety property fails, and the `sometimes`
-/// properties named are reached.
+/// properties named are reached. Depth first: the states still to visit,
+/// each several kilobytes, stay few, and of those visited only a
+/// fingerprint is kept.
 fn check(what: &str, m: RegisterModel, reached: &[&'static str]) {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let start = Instant::now();
-    let c = m.clone().checker().threads(threads()).spawn_bfs().join();
+    let c = m.clone().checker().threads(threads()).spawn_dfs().join();
     eprintln!(
         "register model, {what}, {} faults: {} states ({} unique), depth {}, {:.1?}",
         m.faults,
@@ -93,17 +111,17 @@ fn check(what: &str, m: RegisterModel, reached: &[&'static str]) {
     }
 }
 
-/// Explores `m` by random walks from a fixed seed, up to `states()`
+/// Explores `m` by random walks from a fixed seed, up to `states(usual)`
 /// states: no safety property fails.
-fn walk(what: &str, m: RegisterModel, seed: u64) {
+fn walk(what: &str, m: RegisterModel, seed: u64, usual: usize) {
     let start = Instant::now();
     let c = m
         .clone()
         .checker()
         .threads(threads())
-        .target_state_count(states())
+        .target_state_count(states(usual))
         .target_max_depth(150)
-        .spawn_simulation(seed, UniformChooser)
+        .spawn_simulation(seed, LateMessages)
         .join();
     eprintln!(
         "register model, random walks, {what}: {} states, {:.1?}",
@@ -216,6 +234,7 @@ fn random_runs_are_linearizable() {
             vec![Script::Cas, Script::Read],
         ]),
         1,
+        2_000_000,
     );
     walk(
         "three clients, compare-and-sets, a write and reads, 3 faults, 2 losses of state",
@@ -232,6 +251,7 @@ fn random_runs_are_linearizable() {
             )
         },
         2,
+        2_000_000,
     );
     walk(
         "a shrunk view, writes, a compare-and-set and reads, 3 faults",
@@ -243,22 +263,407 @@ fn random_runs_are_linearizable() {
             ])
         },
         3,
+        2_000_000,
     );
+}
+
+/// A key that replica 1 used alone, with replicas 2 and 3 joined since
+/// and caught up: a client still on replica 1 alone races one that places
+/// the key over all three, which grows the set first. Every order, with
+/// no fault: a growth adds a freeze, a seal and an install to every
+/// operation, and every order of them with a fault is past any run's
+/// budget. Faults in growth are the random walks' below.
+///
+/// The protocol workflow runs it, in release.
+#[test]
+#[ignore = "millions of states"]
+fn a_key_used_alone_grows_linearizably() {
+    let joined = |scripts, max_number| RegisterModel {
+        old: Some(1),
+        max_number,
+        ..RegisterModel::new(scripts, 0, 0)
+    };
+    check(
+        "a key used alone, a write on it and a read over three",
+        joined([vec![Script::Write], vec![Script::Read]], 1),
+        &["every operation completes"],
+    );
+    if nightly().is_some() {
+        // The compare-and-set bids once on each set.
+        check(
+            "a key used alone, a write on it and a compare-and-set over three",
+            joined([vec![Script::Write], vec![Script::Cas]], 2),
+            &["every operation completes"],
+        );
+    }
+}
+
+/// A key that replicas 1 and 2 used, with replica 3 joined since: its set
+/// grows from two, so a growth's seals reach one replica before the other,
+/// and a rival can freeze between them. Once both sealed under one ballot,
+/// no growth outbids the decision. And a growth whose owner is killed, at
+/// every step it can be at, holds up no other: those, which may wait for
+/// it, all end. Every order of a write beside a read does not end within an
+/// hour; the walks below go through those.
+///
+/// The protocol workflow runs it, in release.
+#[test]
+#[ignore = "millions of states"]
+fn a_key_used_by_two_grows_once_and_outlives_the_owner_of_a_growth() {
+    let pair = |scripts, max_number| RegisterModel {
+        old: Some(2),
+        kills: true,
+        max_number,
+        ..RegisterModel::new(scripts, 0, 0)
+    };
+    check(
+        "a key used by two, two reads, one killed at any step",
+        pair([vec![Script::Read], vec![Script::Read]], 1),
+        &["every operation completes"],
+    );
+    if nightly().is_some() {
+        check(
+            "a key used by two, two reads, one killed at any step, ballots to 2",
+            pair([vec![Script::Read], vec![Script::Read]], 2),
+            &["every operation completes"],
+        );
+    }
+}
+
+/// A wait that every look extends never ends once the owner is dead.
+#[test]
+fn a_wait_must_not_be_extended_for_ever() {
+    finds(
+        SAFETY[4],
+        RegisterModel {
+            old: Some(2),
+            kills: true,
+            mutant: RegisterMutant::RestlessLook,
+            max_number: 6,
+            ..RegisterModel::new([vec![Script::Read], vec![Script::Read]], 0, 0)
+        },
+    );
+}
+
+#[test]
+fn random_runs_of_growth_are_linearizable() {
+    walk(
+        "a key used by two, three clients, writes, compare-and-sets and reads, 3 faults",
+        RegisterModel {
+            old: Some(2),
+            max_number: 8,
+            ..RegisterModel::new(
+                [
+                    vec![Script::Write, Script::Read],
+                    vec![Script::Cas, Script::Read],
+                    vec![Script::Read, Script::Write],
+                ],
+                3,
+                0,
+            )
+        },
+        5,
+        300_000,
+    );
+    walk(
+        "a key used alone, three clients, writes, compare-and-sets and reads, 3 faults",
+        RegisterModel {
+            old: Some(1),
+            max_number: 5,
+            ..RegisterModel::new(
+                [
+                    vec![Script::Write, Script::Read],
+                    vec![Script::Cas, Script::Read],
+                    vec![Script::Read, Script::Write],
+                ],
+                3,
+                0,
+            )
+        },
+        4,
+        300_000,
+    );
+}
+
+/// Three clients over a set of three that grows to five: the first still
+/// runs on the old set, as a worker that missed the install, and any one
+/// may be killed in a growth.
+fn three_to_five(faults: u8, amnesia: u8) -> RegisterModel {
+    RegisterModel {
+        replicas: 5,
+        old: Some(3),
+        kills: true,
+        max_number: 8,
+        ..RegisterModel::new(
+            [
+                vec![Script::Write, Script::Read],
+                vec![Script::Write, Script::Read],
+                vec![Script::Cas, Script::Read],
+            ],
+            faults,
+            amnesia,
+        )
+    }
+}
+
+#[test]
+fn random_runs_of_growth_from_three_to_five_are_linearizable() {
+    walk(
+        "a key used by three grows to five, 1 fault, one client killed",
+        three_to_five(1, 0),
+        8,
+        300_000,
+    );
+    walk(
+        "a key used by three grows to five, 2 faults, 1 loss of state, one client killed",
+        three_to_five(2, 1),
+        9,
+        300_000,
+    );
+}
+
+/// A replica loses its state while a key's set grows from two to three: it
+/// may be one that sealed, whose copy of the record the next growth finds,
+/// or one the install reached, which recovers on the new set. Every order
+/// for one client runs with the nightly protocol checks. With two clients
+/// they are too many, and the walks below go through them.
+#[test]
+fn a_growth_outlives_a_loss_of_state() {
+    if nightly().is_none() {
+        return;
+    }
+    check(
+        "a key used by two, a write and then a read, one loss of state",
+        RegisterModel {
+            old: Some(2),
+            max_number: 2,
+            ..RegisterModel::new([vec![Script::Write, Script::Read]], 1, 1)
+        },
+        &["every operation completes", "a recovery completes"],
+    );
+}
+
+/// Replicas lose their state one after another while the set grows: each
+/// recovers before the next loses its own, with requests of either set still
+/// on their way, also to one whose worker was told only of the old set.
+#[test]
+fn growths_outlive_states_lost_one_after_another() {
+    walk(
+        "a key used by two grows to three, 4 faults, 2 losses of state",
+        two_to_three(4, 2),
+        21,
+        300_000,
+    );
+    walk(
+        "a key used by three grows to five, 4 faults, 3 losses of state, one client killed",
+        three_to_five(4, 3),
+        22,
+        300_000,
+    );
+}
+
+/// Three clients over a set of two that grows to three.
+fn two_to_three(faults: u8, amnesia: u8) -> RegisterModel {
+    RegisterModel {
+        old: Some(2),
+        max_number: 8,
+        ..RegisterModel::new(
+            [
+                vec![Script::Write, Script::Read],
+                vec![Script::Cas, Script::Read],
+                vec![Script::Read, Script::Write],
+            ],
+            faults,
+            amnesia,
+        )
+    }
+}
+
+/// A replica that lost its state asks which sets there were, and of those
+/// that know; it is recorded; and it begins with what they held. Each of
+/// these left out loses a completed write.
+///
+/// The protocol workflow runs it, in release.
+#[test]
+#[ignore = "millions of states"]
+fn a_recovery_needs_each_of_its_steps() {
+    for (mutant, seed) in [
+        (RegisterMutant::UnreadSet, 31),
+        (RegisterMutant::UnreadSeal, 33),
+        (RegisterMutant::UnrecordedRecovery, 34),
+    ] {
+        walks_find_any(
+            &[SAFETY[0], SAFETY[1], SAFETY[5]],
+            RegisterModel {
+                mutant,
+                ..two_to_three(3, 2)
+            },
+            seed,
+        );
+    }
+}
+
+/// A key first used on a set of two, before the third replica joined,
+/// and never written: a member that lost its state, the other answering,
+/// counts the set by the other member alone. Counted only by a quorum
+/// without it, or by placement, which gives all three now, its recovery
+/// waits for ever.
+#[test]
+fn a_recovery_on_a_set_of_two_ends() {
+    walks_find(
+        "a recovery of a key with one first set ends once every other replica answered",
+        RegisterModel {
+            mutant: RegisterMutant::SmallSetWaits,
+            ..two_to_three(3, 2)
+        },
+        35,
+    );
+}
+
+/// Of five replicas two lose their state, also both at once.
+#[test]
+fn five_replicas_outlive_two_losses() {
+    walk(
+        "five replicas, 4 faults, 2 losses of state",
+        RegisterModel {
+            replicas: 5,
+            max_number: 8,
+            ..RegisterModel::new(
+                [
+                    vec![Script::Write, Script::Read],
+                    vec![Script::Read, Script::Write],
+                ],
+                4,
+                2,
+            )
+        },
+        32,
+        300_000,
+    );
+}
+
+/// The old set serves every read and write while a growth waits for enough
+/// of the new set to be ready. One that freezes the old set first holds up
+/// everyone, once a worker of the new set lost its state with it.
+#[test]
+fn a_growth_waits_for_the_new_set_before_it_freezes_the_old_one() {
+    walks_find_any(
+        &[SAFETY[4]],
+        RegisterModel {
+            mutant: RegisterMutant::UnreadyGrowth,
+            kills: true,
+            ..two_to_three(2, 1)
+        },
+        36,
+    );
+}
+
+/// Finds a counterexample to `property` in `m` by random walks.
+fn walks_find(property: &'static str, m: RegisterModel, seed: u64) {
+    walks_find_any(&[property], m, seed);
+}
+
+/// Finds a counterexample to one of `properties` in `m` by random walks.
+fn walks_find_any(properties: &[&'static str], m: RegisterModel, seed: u64) {
+    let start = Instant::now();
+    let c = m
+        .clone()
+        .checker()
+        .threads(threads())
+        .target_state_count(40_000_000)
+        .target_max_depth(150)
+        .finish_when(HasDiscoveries::AnyOf(properties.iter().copied().collect()))
+        .spawn_simulation(seed, LateMessages)
+        .join();
+    let found = |p: &&&'static str| c.discovery(p).is_some();
+    let found = properties.iter().find(found);
+    eprintln!(
+        "{:?}, random walks: {} states, {:.1?}, against {found:?}",
+        m.mutant,
+        c.state_count(),
+        start.elapsed()
+    );
+    assert!(
+        found.is_some(),
+        "the model does not find the planted bug {:?}",
+        m.mutant
+    );
+}
+
+/// A replica that takes a seal for an install: one that moves before the
+/// growth is decided, and one that was installed and takes a late seal over
+/// what it holds. Either loses a completed write some steps later.
+#[test]
+fn a_seal_moves_no_replica() {
+    for (mutant, property) in [
+        (RegisterMutant::SealMoves, SAFETY[6]),
+        (RegisterMutant::LateSeal, SAFETY[1]),
+    ] {
+        walks_find(
+            property,
+            RegisterModel {
+                mutant,
+                ..three_to_five(1, 0)
+            },
+            11,
+        );
+    }
+}
+
+#[test]
+fn a_growth_installs_only_what_a_write_quorum_sealed() {
+    walks_find(
+        SAFETY[6],
+        RegisterModel {
+            mutant: RegisterMutant::EarlyInstall,
+            ..three_to_five(1, 0)
+        },
+        12,
+    );
+}
+
+#[test]
+fn a_recovery_takes_nothing_of_another_set() {
+    walks_find(
+        SAFETY[7],
+        RegisterModel {
+            mutant: RegisterMutant::ForeignFreeze,
+            ..three_to_five(2, 1)
+        },
+        13,
+    );
+}
+
+/// Replicas that join and answer before they learn the key's pin take the
+/// set of all three, and a read completes on the two of them without
+/// replica 1, which holds the write.
+#[test]
+fn a_joiner_must_learn_the_pin_first() {
+    finds_a_bug(RegisterModel {
+        old: Some(1),
+        mutant: RegisterMutant::UnlearnedPin,
+        ..RegisterModel::new([vec![Script::Write], vec![Script::Read]], 0, 0)
+    });
 }
 
 /// Finds a counterexample to linearizability in `m`.
 fn finds_a_bug(m: RegisterModel) {
+    finds(SAFETY[0], m);
+}
+
+/// Finds a counterexample to `property` in `m`.
+fn finds(property: &'static str, m: RegisterModel) {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let start = Instant::now();
     let c = m
         .clone()
         .checker()
         .threads(threads())
-        .finish_when(HasDiscoveries::AnyOf([SAFETY[0]].into()))
+        .finish_when(HasDiscoveries::AnyOf([property].into()))
         .spawn_bfs()
         .join();
     let path = c
-        .discovery(SAFETY[0])
+        .discovery(property)
         .expect("the model finds the planted bug");
     eprintln!(
         "{:?}, {} states, {:.1?}:\n{}",

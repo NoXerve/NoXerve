@@ -259,7 +259,11 @@ async fn a_frame_that_is_no_answer_is_refused() {
     let hold = Frame::Hold(wire::HoldFrame {
         name: "lock".into(),
         key: None,
-        message: wire::HoldMessage::Voters(vec![7]),
+        message: wire::HoldMessage::Voters {
+            set: vec![7],
+            asked: Vec::new(),
+            placed: Vec::new(),
+        },
     });
     let gone = Frame::StartGone(wire::StartGone {
         id: 1,

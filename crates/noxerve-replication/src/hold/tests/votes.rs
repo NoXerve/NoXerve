@@ -25,6 +25,18 @@ fn a_vote_counts_however_late_it_comes() {
     assert_eq!(c.holding(), Some(token(1)));
 }
 
+/// A voter that membership declared gone is out of reach as well: the
+/// attempt ends on that event, though every request to it went out.
+#[test]
+fn an_attempt_ends_once_too_few_voters_are_left() {
+    let mut c = HoldCandidate::new(10, 1, config(), 0);
+    requests(c.resume());
+    c.voters_out_of_reach([3, 9].into());
+    assert!(c.is_attempting(), "two of three can still vote");
+    c.voters_out_of_reach([2, 3, 9].into());
+    assert!(!c.is_attempting());
+}
+
 #[test]
 fn an_attempt_ends_once_too_few_voters_can_be_reached() {
     let mut c = HoldCandidate::new(10, 1, config(), 0);
@@ -185,7 +197,7 @@ fn a_handover_held_back_falls_with_the_voter_that_lied() {
     for lied in [false, true] {
         let (mut voters, mut c, asked) = Liar::asks();
         let votes = [1, 3]
-            .map(|v| SignedVote::sign(&Instance::default(), 0, token(4), lifetime(10), &Key(v)));
+            .map(|v| SignedVote::sign(&Instance::default(), 0, token(4), lifetime(10), 0, &Key(v)));
         let take_over = PeerMessage::TakeOver {
             token: token(4),
             certificate: Some(Certificate::from_votes(token(4), lifetime(10), votes)),

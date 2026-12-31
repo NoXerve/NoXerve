@@ -29,7 +29,6 @@ impl Ranked {
 }
 
 impl HoldRt {
-    /// The members in this hold's scope, ranked.
     /// Whether this worker ranks before `other` in the order of the hold,
     /// counting one out of the order as last.
     pub(super) fn ranks_before(&self, mesh: &Mesh, other: WorkerId) -> bool {
@@ -38,13 +37,21 @@ impl HoldRt {
         place(self.me).is_some_and(|me| place(other).is_none_or(|o| me < o))
     }
 
+    /// The members in this hold's scope, ranked.
     pub(super) fn ranked(&self, mesh: &Mesh) -> Arc<Ranked> {
         let mut kept = self.ranked.lock().expect("ranked lock");
         let changes = mesh.changes();
         if let Some(ranked) = kept.as_ref().filter(|r| r.changes == changes) {
             return ranked.clone();
         }
-        let view = self.in_scope(mesh);
+        let view = mesh.view();
+        let view = match self.options.scope {
+            Scope::Group => view,
+            Scope::Machine => {
+                let (near, all) = (self.in_scope(mesh), view.members().iter().copied());
+                View::new(view.epoch(), all.chain([self.me]).filter(|&w| near(w)))
+            }
+        };
         let order = match kept.as_ref().filter(|r| r.view.members() == view.members()) {
             Some(same) => same.order.clone(),
             None => succession(mesh.salt(), &view, self.name.as_bytes()),
@@ -65,23 +72,17 @@ impl HoldRt {
         self.ranked(mesh).view.clone()
     }
 
-    fn in_scope(&self, mesh: &Mesh) -> View {
-        let view = mesh.view();
-        match self.options.scope {
-            Scope::Group => view,
-            Scope::Machine => {
-                let mine = mesh.announced(wire::META_NODE);
-                let nodes = mesh.peer_meta_of(wire::META_NODE);
-                let members = view
-                    .members()
-                    .iter()
-                    .copied()
-                    .chain([self.me])
-                    .filter(|w| *w == self.me || (mine.is_some() && nodes.get(w) == mine.as_ref()))
-                    .collect::<BTreeSet<_>>();
-                View::new(view.epoch(), members)
-            }
-        }
+    /// Whether a worker is in this hold's scope: any worker, or one seen
+    /// on this worker's node, also if it left the view since
+    /// ([`crate::replicas::Replicas::nearby`]). Those only grow, as the
+    /// universe does: a set that placement over them does not give, it
+    /// never gives later.
+    pub(super) fn in_scope(&self, mesh: &Mesh) -> impl Fn(WorkerId) -> bool + use<> {
+        let near = match self.options.scope {
+            Scope::Group => None,
+            Scope::Machine => Some(mesh.state.nearby(mesh)),
+        };
+        move |w| near.as_ref().is_none_or(|n| n.contains(&w))
     }
 
     /// The next candidate after this worker in the succession order whose
@@ -95,18 +96,5 @@ impl HoldRt {
                 incarnation: *st.lifetimes.get(&w)?,
             })
         })
-    }
-}
-
-impl HoldRt {
-    /// The members the answer that admitted this worker listed.
-    pub(super) fn listed(&self) -> Vec<WorkerId> {
-        self.admitted.lock().expect("admitted lock").clone()
-    }
-
-    /// A worker in limbo was admitted again, by an answer that listed
-    /// `members`.
-    pub(crate) fn relist(&self, members: Vec<WorkerId>) {
-        *self.admitted.lock().expect("admitted lock") = members;
     }
 }

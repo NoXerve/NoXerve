@@ -73,6 +73,11 @@ pub(super) fn id_from_wire(id: RegisterId) -> RequestId {
     }
 }
 
+/// Whether a set is as every frame carries one: each worker once, in order.
+pub(super) fn ascending(set: &[WorkerId]) -> bool {
+    set.is_sorted_by(|a, b| a < b)
+}
+
 pub(super) fn tag_to_wire(t: register::Tag) -> RegisterTag {
     RegisterTag {
         epoch: t.stamp.epoch,
@@ -96,6 +101,7 @@ pub(super) fn tag_from_wire(t: RegisterTag) -> register::Tag {
 }
 
 pub(super) fn request_to_wire(r: Request<Vec<u8>>) -> RegisterRequest {
+    let lineage = |l: Vec<register::Tag>| l.into_iter().map(tag_to_wire).collect();
     match r {
         Request::Query { id, epoch } => RegisterRequest::Query {
             id: id_to_wire(id),
@@ -112,13 +118,58 @@ pub(super) fn request_to_wire(r: Request<Vec<u8>>) -> RegisterRequest {
             epoch,
             tag,
             value,
-            lineage,
+            lineage: l,
         } => RegisterRequest::Store {
             id: id_to_wire(id),
             epoch,
             tag: tag_to_wire(tag),
             value,
-            lineage: lineage.into_iter().map(tag_to_wire).collect(),
+            lineage: lineage(l),
+        },
+        Request::Freeze {
+            id,
+            epoch,
+            ballot,
+            to,
+        } => RegisterRequest::Freeze {
+            id: id_to_wire(id),
+            epoch,
+            ballot: tag_to_wire(ballot),
+            to,
+        },
+        Request::Seal {
+            id,
+            epoch,
+            ballot,
+            to,
+            tag,
+            value,
+            lineage: l,
+        } => RegisterRequest::Seal {
+            id: id_to_wire(id),
+            epoch,
+            ballot: tag_to_wire(ballot),
+            to,
+            tag: tag_to_wire(tag),
+            value,
+            lineage: lineage(l),
+        },
+        Request::Install {
+            id,
+            epoch,
+            tag,
+            value,
+            lineage: l,
+            adopted,
+            from,
+        } => RegisterRequest::Install {
+            id: id_to_wire(id),
+            epoch,
+            tag: tag_to_wire(tag),
+            value,
+            lineage: lineage(l),
+            adopted,
+            from,
         },
         Request::Finished { id, ballot } => RegisterRequest::Finished {
             id: id_to_wire(id),
@@ -128,6 +179,7 @@ pub(super) fn request_to_wire(r: Request<Vec<u8>>) -> RegisterRequest {
 }
 
 pub(super) fn request_from_wire(r: RegisterRequest) -> Request<Vec<u8>> {
+    let lineage = |l: Vec<RegisterTag>| l.into_iter().map(tag_from_wire).collect();
     match r {
         RegisterRequest::Query { id, epoch } => Request::Query {
             id: id_from_wire(id),
@@ -146,13 +198,58 @@ pub(super) fn request_from_wire(r: RegisterRequest) -> Request<Vec<u8>> {
             epoch,
             tag,
             value,
-            lineage,
+            lineage: l,
         } => Request::Store {
             id: id_from_wire(id),
             epoch,
             tag: tag_from_wire(tag),
             value,
-            lineage: lineage.into_iter().map(tag_from_wire).collect(),
+            lineage: lineage(l),
+        },
+        RegisterRequest::Freeze {
+            id,
+            epoch,
+            ballot,
+            to,
+        } => Request::Freeze {
+            id: id_from_wire(id),
+            epoch,
+            ballot: tag_from_wire(ballot),
+            to,
+        },
+        RegisterRequest::Seal {
+            id,
+            epoch,
+            ballot,
+            to,
+            tag,
+            value,
+            lineage: l,
+        } => Request::Seal {
+            id: id_from_wire(id),
+            epoch,
+            ballot: tag_from_wire(ballot),
+            to,
+            tag: tag_from_wire(tag),
+            value,
+            lineage: lineage(l),
+        },
+        RegisterRequest::Install {
+            id,
+            epoch,
+            tag,
+            value,
+            lineage: l,
+            adopted,
+            from,
+        } => Request::Install {
+            id: id_from_wire(id),
+            epoch,
+            tag: tag_from_wire(tag),
+            value,
+            lineage: lineage(l),
+            adopted,
+            from,
         },
         RegisterRequest::Finished { id, ballot } => Request::Finished {
             id: id_from_wire(id),
@@ -177,6 +274,7 @@ pub(super) fn reply_to_wire(r: Reply<Vec<u8>>) -> RegisterReply {
         id: id_to_wire(r.id),
         incarnation: r.incarnation,
         recovered: recovered_to_wire(&r.recovered),
+        from: r.from,
         answer: match r.answer {
             Answer::Query {
                 tag,
@@ -192,6 +290,10 @@ pub(super) fn reply_to_wire(r: Reply<Vec<u8>>) -> RegisterReply {
                 adopted,
                 promised: tag_to_wire(promised),
                 finished: tag_to_wire(finished),
+            },
+            Answer::Record { resolved, state } => RegisterAnswer::Record {
+                unresolved: !resolved,
+                record: Box::new((*state).into()),
             },
             Answer::Promise {
                 tag,
@@ -211,6 +313,25 @@ pub(super) fn reply_to_wire(r: Reply<Vec<u8>>) -> RegisterReply {
             Answer::Fenced { epoch } => RegisterAnswer::Fenced { epoch },
             Answer::Pinned { set } => RegisterAnswer::Pinned { set },
             Answer::Recovering => RegisterAnswer::Recovering {},
+            Answer::Moving { to } => RegisterAnswer::Moving { to },
+            Answer::Sealed {
+                ballot,
+                promised,
+                to,
+                tag,
+                value,
+                lineage: l,
+                adopted,
+            } => RegisterAnswer::Sealed {
+                ballot: tag_to_wire(ballot),
+                promised: tag_to_wire(promised),
+                to,
+                tag: tag_to_wire(tag),
+                value,
+                lineage: lineage(l),
+                adopted,
+            },
+            Answer::Awaiting => RegisterAnswer::Awaiting {},
         },
     }
 }
@@ -225,6 +346,7 @@ pub(super) fn reply_from_wire(r: RegisterReply) -> Reply<Vec<u8>> {
             .iter()
             .map(|r| (r.worker, r.incarnation))
             .collect(),
+        from: r.from,
         answer: match r.answer {
             RegisterAnswer::Query {
                 tag,
@@ -240,6 +362,10 @@ pub(super) fn reply_from_wire(r: RegisterReply) -> Reply<Vec<u8>> {
                 adopted,
                 promised: tag_from_wire(promised),
                 finished: tag_from_wire(finished),
+            },
+            RegisterAnswer::Record { unresolved, record } => Answer::Record {
+                resolved: !unresolved,
+                state: Box::new((*record).into()),
             },
             RegisterAnswer::Promise {
                 tag,
@@ -259,6 +385,25 @@ pub(super) fn reply_from_wire(r: RegisterReply) -> Reply<Vec<u8>> {
             RegisterAnswer::Fenced { epoch } => Answer::Fenced { epoch },
             RegisterAnswer::Pinned { set } => Answer::Pinned { set },
             RegisterAnswer::Recovering {} => Answer::Recovering,
+            RegisterAnswer::Moving { to } => Answer::Moving { to },
+            RegisterAnswer::Sealed {
+                ballot,
+                promised,
+                to,
+                tag,
+                value,
+                lineage: l,
+                adopted,
+            } => Answer::Sealed {
+                ballot: tag_from_wire(ballot),
+                promised: tag_from_wire(promised),
+                to,
+                tag: tag_from_wire(tag),
+                value,
+                lineage: lineage(l),
+                adopted,
+            },
+            RegisterAnswer::Awaiting {} => Answer::Awaiting,
         },
     }
 }
@@ -276,6 +421,11 @@ pub(super) fn durable_of(r: &KeyReplicas) -> DurableRegister {
         set: d.set.clone(),
         recovered: recovered_to_wire(&d.recovered),
         recovering: r.register.is_recovering(),
+        rivals: r.register.rivals().to_vec(),
+        moving: d.moving.clone(),
+        sealed: d.sealed.clone().map(register::Seal::into),
+        awaiting: d.awaiting,
+        from: d.from.clone(),
         counter: DurableCounter {
             epoch: epoch_to_wire(counter.epoch),
             accepted: epoch_to_wire(counter.accepted),

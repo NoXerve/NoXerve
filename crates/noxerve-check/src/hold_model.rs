@@ -55,11 +55,14 @@
 //! - **Changes of wish.** With [`HoldModel::wishes`], a member that does
 //!   not hold may give the hold up before calm, and want it again, that
 //!   many times in all: giving up, it abandons what it asks for
-//!   ([`HoldCandidate::abandon`]), as the runtime does; wanting again, it
-//!   resumes ([`HoldCandidate::resume`]). Otherwise every member wants the
-//!   hold throughout. Once calm, a candidate holds if one that wants the
-//!   hold is not behind the newest state version written: one behind waits
-//!   for its state to catch up, which the hold does not bring.
+//!   ([`HoldCandidate::abandon`]), as the runtime does, and again at each
+//!   of its rounds while it wants the hold no more, as the runtime's
+//!   rounds do; one that starts again takes its program's wish at once;
+//!   wanting again, it resumes ([`HoldCandidate::resume`]). Otherwise
+//!   every member wants the hold throughout. Once calm, a candidate holds
+//!   if one that wants the hold is not behind the newest state version
+//!   written: one behind waits for its state to catch up, which the hold
+//!   does not bring.
 //! - **Allowance.** With [`HoldModel::allowance`], the messages handled
 //!   in each round are counted against the allowance of protocol section
 //!   7.5 (attempts per event): `(1 + e) × c × a` with `e` the events of the
@@ -79,6 +82,16 @@
 //! - **Crashes.** Between rounds, a voter can crash, keeping only its
 //!   [`VoterDurable`], and come back through [`HoldVoter::from_durable`]; a
 //!   candidate can crash and start again at once in a new incarnation.
+//!   With [`HoldModel::amnesia`], a crashed voter may instead come back
+//!   without its state, as a worker whose disk was lost, in a new
+//!   incarnation: it answers no request while it recovers
+//!   ([`VoterRecovery`]), as the runtime's voter does, and decides the
+//!   newest of each candidate once it has, but refuses with `recovering`
+//!   while its recovery waits only for voters that are down, which it
+//!   cannot come to vote past; the other voters record the
+//!   recovery and name it in every reply from then on; each candidate
+//!   takes in the voter's incarnation and those recoveries before the
+//!   reply ([`HoldCandidate::lifetime_of`]).
 //! - **Faults.** Every loss, postponement, duplicate, stall, wrong verdict
 //!   and crash counts against one budget, [`HoldModel::faults`]: the model
 //!   explores every placement of up to that many faults, of any kind, at
@@ -142,8 +155,9 @@ use noxerve_placement::WorkerId;
 use noxerve_replication::Stamp;
 use noxerve_replication::hold::{
     Certificate, Fence, FenceRefusal, HoldCandidate, HoldConfig, HoldEvent, HoldRequest, HoldVoter,
-    Holder, Instance, Output, PeerMessage, Proof, RoundId, SignedReply, SinkFence, StopReason,
-    Verdict, VoteSeal, VoterDurable, VoterSet, Wish, next_token,
+    Holder, Instance, Output, PeerMessage, Proof, RecoveryAnswer, RoundId, SignedReply, SinkFence,
+    StopReason, Verdict, VoteSeal, VoterDurable, VoterRecovery, VoterSet, Wish,
+    answered_once_recovered, next_token, recovering,
 };
 use stateright::{Fairness, Model, Property};
 
@@ -167,11 +181,16 @@ const ACQUIRE: u64 = 10;
 pub enum Msg {
     /// From a candidate to a voter.
     Request(HoldRequest),
-    /// From a voter to a candidate, signed.
-    Reply(SignedReply),
+    /// From a voter to a candidate, signed, with the voter's incarnation
+    /// and the recoveries it recorded.
+    Reply(SignedReply, u64, Vec<(WorkerId, u64)>),
     /// From a candidate to a voter: its pre-votes of this round and older
     /// ones wait no more.
     Withdraw(RoundId),
+    /// From a voter that recovers to another.
+    Recover,
+    /// The answer to it.
+    Recovery(RecoveryAnswer),
     /// Between candidates.
     Peer(PeerMessage),
     /// An effect of the holder that this certificate names, to the sink.
@@ -289,13 +308,16 @@ impl Net {
 enum Voter {
     Up(Box<HoldVoter>),
     Down(VoterDurable),
+    /// Back without its state: it recovers before it votes.
+    Recovering(VoterRecovery),
 }
 
 impl Voter {
     fn durable(&self) -> VoterDurable {
         match self {
             Self::Up(v) => v.durable(),
-            Self::Down(d) => *d,
+            Self::Down(d) => d.clone(),
+            Self::Recovering(_) => VoterDurable::default(),
         }
     }
 }
@@ -342,6 +364,10 @@ pub struct World {
     /// Faults have ended.
     pub calm: bool,
     voters: Vec<Voter>,
+    /// Each voter's incarnation, and the recoveries it recorded, which
+    /// survive its crashes.
+    lives: Vec<u64>,
+    recorded: Vec<BTreeMap<WorkerId, u64>>,
     candidates: Vec<CandidateNode>,
     net: Net,
     sink: Sink,
@@ -392,6 +418,18 @@ pub struct World {
     /// A successor took a handover while behind its former holder's state
     /// version.
     pub blind: bool,
+    /// A voter that lost its state recovered, and voted for an epoch
+    /// since.
+    pub recovered_voted: bool,
+    /// The voters that recovered.
+    recovered: BTreeSet<WorkerId>,
+    /// By voter and candidate: the newest request of the candidate that
+    /// the voter could not vote on yet, as it recovers. It decides it once
+    /// it has recovered; a crash of either, or a close of their link, drops
+    /// it, and the candidate asks again over the next link. With it, whether
+    /// the voter refused it already as `recovering`, as a release it could
+    /// not come to vote on.
+    kept: BTreeMap<(WorkerId, WorkerId), (HoldRequest, bool)>,
     /// The first two candidates' view still ranks them opposite to the
     /// voters'.
     pub split: bool,
@@ -446,6 +484,8 @@ pub enum Action {
     Forge,
     /// A crashed voter starts again.
     Restart(WorkerId),
+    /// A crashed voter starts again without its state.
+    RestartLost(WorkerId),
     /// The holder hands the hold to the other candidate's lifetime.
     HandOver(WorkerId, WorkerId),
     /// The holder writes: its state version rises past the others'.
@@ -481,6 +521,8 @@ pub struct HoldModel {
     pub liar: Option<WorkerId>,
     /// The forger sends the sink one effect under a made-up certificate.
     pub forge: bool,
+    /// A crashed voter may come back without its state.
+    pub amnesia: bool,
     /// Voters forget a withdrawn round once no pre-vote that it concerns
     /// is under way. `false` keeps every one, to check that forgetting
     /// changes no answer.
@@ -512,6 +554,7 @@ impl HoldModel {
             liveness: true,
             liar: None,
             forge: false,
+            amnesia: false,
             prune: true,
             split: false,
             wishes: 0,
@@ -539,7 +582,9 @@ impl HoldModel {
     fn convict_liar(&self, proofs: &[Proof]) -> bool {
         !proofs.is_empty()
             && proofs.iter().all(|p| {
-                p.verify(MODEL) && self.liar.is_some_and(|l| p.liar() == ModelKey(l).public())
+                let certified = |c: &Certificate| c.verify(&self.voter_set(), MODEL).is_ok();
+                p.verify(MODEL, certified)
+                    && self.liar.is_some_and(|l| p.liar() == ModelKey(l).public())
             })
     }
 
@@ -639,6 +684,14 @@ impl HoldModel {
         self.candidates.iter().position(|&c| c == id)
     }
 
+    /// What candidate `c`'s program wants: the hold, unless it gave it up.
+    fn wish(w: &World, c: usize) -> Wish {
+        match w.unwanted & (1 << c) {
+            0 => Wish::Hold,
+            _ => Wish::Nothing,
+        }
+    }
+
     fn new_candidate(&self, i: usize, incarnation: u64) -> CandidateNode {
         CandidateNode {
             incarnation,
@@ -671,10 +724,10 @@ impl HoldModel {
         let mut out = format!("r={}{}", w.round, if w.calm { " calm" } else { "" });
         for (v, id) in w.voters.iter().zip(self.voters()) {
             let d = v.durable();
-            let up = if matches!(v, Voter::Up(_)) {
-                ""
-            } else {
-                " down"
+            let up = match v {
+                Voter::Up(_) => "",
+                Voter::Down(_) => " down",
+                Voter::Recovering(_) => " recovering",
             };
             let holder = d
                 .holder
@@ -798,7 +851,8 @@ impl HoldModel {
                     | HoldEvent::HandedOver { .. }
                     | HoldEvent::NotHandedOver { .. }
                     | HoldEvent::Released { .. }
-                    | HoldEvent::Refused { .. },
+                    | HoldEvent::Refused { .. }
+                    | HoldEvent::Moving,
                 ) => {}
             }
         }
@@ -818,24 +872,65 @@ impl HoldModel {
                     return;
                 };
                 let incarnation = w.candidates[c].incarnation;
-                let Voter::Up(voter) = &mut w.voters[v] else {
+                if matches!(w.voters[v], Voter::Down(_)) {
                     let round = request.round();
                     let out = w.candidates[c].candidate.unreachable(to, round);
                     self.outputs(w, c, out);
                     return;
+                }
+                if let Voter::Recovering(r) = &w.voters[v]
+                    && r.may_end(|x| self.reaches(w, x))
+                {
+                    // It cannot vote yet: it answers nothing now, and
+                    // decides the newest request once it has recovered.
+                    // One whose recovery waits only for voters that are
+                    // down cannot come to vote, and refuses below.
+                    Self::keep(&mut w.kept, (to, from), request, false);
+                    return;
+                }
+                let reply = match &mut w.voters[v] {
+                    Voter::Down(_) => return,
+                    Voter::Recovering(_) => {
+                        // A release it keeps all the same, refused once, and
+                        // decides once it has recovered.
+                        if answered_once_recovered(&request)
+                            && self.mutant != Mutant::ForgetsRefused
+                        {
+                            Self::keep(&mut w.kept, (to, from), request.clone(), true);
+                        }
+                        recovering(&request)
+                    }
+                    Voter::Up(voter) => {
+                        // The link names the sender's lifetime.
+                        voter.lifetime(from, incarnation);
+                        if self.liar == Some(to) {
+                            lie(from, incarnation, &request)
+                        } else {
+                            let (at, faults) = (self.config.instance(), self.config.faults());
+                            let voters = self.config.voters();
+                            let proven = request.proves(from, at, voters, &[], faults, MODEL);
+                            answer(self.mutant, voter, from, 0, &request, proven)
+                        }
+                    }
                 };
-                // The link names the sender's lifetime.
-                voter.lifetime(from, incarnation);
-                let reply = if self.liar == Some(to) {
-                    lie(from, incarnation, &request)
-                } else {
-                    answer(self.mutant, voter, from, 0, &request)
-                };
-                let signed = SignedReply::sign(reply, from, &Instance::default(), 0, &ModelKey(to));
+                if w.recovered.contains(&to)
+                    && matches!(reply, noxerve_replication::hold::HoldReply::Granted { .. })
+                {
+                    w.recovered_voted = true;
+                }
+                let signed = SignedReply::sign(
+                    reply,
+                    from,
+                    &Instance::default(),
+                    0,
+                    w.lives[v],
+                    &ModelKey(to),
+                );
+                let recorded = w.recorded[v].iter().map(|(&w, &i)| (w, i)).collect();
                 w.net.insert(Envelope {
                     from: to,
                     to: from,
-                    msg: Msg::Reply(signed),
+                    msg: Msg::Reply(signed, w.lives[v], recorded),
                 });
                 self.due(w, v);
             }
@@ -847,11 +942,68 @@ impl HoldModel {
                     voter.withdraw(from, round);
                     self.due(w, v);
                 }
+                if w.kept
+                    .get(&(to, from))
+                    .is_some_and(|(k, _)| k.round() <= round)
+                {
+                    w.kept.remove(&(to, from));
+                }
             }
-            Msg::Reply(reply) => {
+            Msg::Recover => {
+                let (Some(v), Some(r)) = (self.voter_index(to), self.voter_index(from)) else {
+                    return;
+                };
+                let Voter::Up(voter) = &w.voters[v] else {
+                    return;
+                };
+                // Recorded, durably, before the answer leaves.
+                let answer = RecoveryAnswer {
+                    resolved: true,
+                    durable: voter.durable(),
+                    moving: voter.moving().clone(),
+                    set: self.voters().to_vec(),
+                    awaits: Vec::new(),
+                    recorded: w.recorded[v].iter().map(|(&w, &i)| (w, i)).collect(),
+                };
+                let known = w.recorded[v].entry(from).or_default();
+                *known = (*known).max(w.lives[r]);
+                w.net.insert(Envelope {
+                    from: to,
+                    to: from,
+                    msg: Msg::Recovery(answer),
+                });
+            }
+            Msg::Recovery(answer) => {
+                let Some(v) = self.voter_index(to) else {
+                    return;
+                };
+                let Voter::Recovering(recovery) = &mut w.voters[v] else {
+                    return;
+                };
+                let _ = recovery.handle(from, self.voters(), answer, &Instance::default(), MODEL);
+                if let Some(done) = recovery.done() {
+                    let voter = HoldVoter::from_durable(done.durable).with_moving(done.moving);
+                    w.voters[v] = Voter::Up(Box::new(voter));
+                    w.recorded[v].extend(done.recorded);
+                    w.recovered.insert(to);
+                    self.answer_kept(w, to, true);
+                } else {
+                    // It may wait only for voters that are down now.
+                    self.refuse_kept(w);
+                }
+            }
+            Msg::Reply(reply, life, recovered) => {
                 let Some(c) = self.candidate_index(to) else {
                     return;
                 };
+                // The planted bug drops the recoveries that the reply
+                // names, not the incarnation it comes from: a vote counts
+                // only in that one.
+                let recovered = match self.mutant {
+                    Mutant::UnfencedRecovery => Vec::new(),
+                    _ => recovered,
+                };
+                (w.candidates[c].candidate).lifetime_of(from, life, &recovered);
                 let out = w.candidates[c].candidate.handle(from, reply);
                 self.outputs(w, c, out);
             }
@@ -929,6 +1081,18 @@ impl HoldModel {
         }
     }
 
+    /// Sends what voter `v`, which recovers, asks for.
+    fn ask(&self, w: &mut World, v: usize, to: Vec<WorkerId>) {
+        let from = self.voters()[v];
+        for to in to {
+            w.net.insert(Envelope {
+                from,
+                to,
+                msg: Msg::Recover,
+            });
+        }
+    }
+
     /// Sends what voter `v` answers waiting pre-votes now.
     fn due(&self, w: &mut World, v: usize) {
         let Voter::Up(voter) = &mut w.voters[v] else {
@@ -936,11 +1100,19 @@ impl HoldModel {
         };
         let id = self.voters()[v];
         while let Some((to, reply)) = voter.due() {
-            let signed = SignedReply::sign(reply, to, &Instance::default(), 0, &ModelKey(id));
+            let signed = SignedReply::sign(
+                reply,
+                to,
+                &Instance::default(),
+                0,
+                w.lives[v],
+                &ModelKey(id),
+            );
+            let recorded = w.recorded[v].iter().map(|(&w, &i)| (w, i)).collect();
             w.net.insert(Envelope {
                 from: id,
                 to,
-                msg: Msg::Reply(signed),
+                msg: Msg::Reply(signed, w.lives[v], recorded),
             });
         }
     }
@@ -951,6 +1123,7 @@ impl HoldModel {
         let (Some(c), Some(v)) = (self.candidate_index(candidate), self.voter_index(voter)) else {
             return;
         };
+        w.kept.remove(&(voter, candidate));
         if let Voter::Up(up) = &mut w.voters[v] {
             up.link_closed(candidate, 0);
             self.due(w, v);
@@ -959,11 +1132,80 @@ impl HoldModel {
         self.outputs(w, c, out);
     }
 
+    /// Whether voter `voter` can answer now: it is not down.
+    fn reaches(&self, w: &World, voter: WorkerId) -> bool {
+        self.voter_index(voter)
+            .is_some_and(|v| !matches!(w.voters[v], Voter::Down(_)))
+    }
+
+    /// Each recovering voter whose recovery waits only for voters that are
+    /// down cannot come to vote: it decides again the requests it kept,
+    /// and refuses them as `recovering`, but a release refused so already,
+    /// as the runtime's voter does on the events that may change that.
+    fn refuse_kept(&self, w: &mut World) {
+        let unable: Vec<WorkerId> = (self.voters().iter().zip(&w.voters))
+            .filter(
+                |(_, v)| matches!(v, Voter::Recovering(r) if !r.may_end(|x| self.reaches(w, x))),
+            )
+            .map(|(&id, _)| id)
+            .collect();
+        for voter in unable {
+            self.answer_kept(w, voter, false);
+        }
+    }
+
+    /// Voter `to` keeps `request` of candidate `from`, unless it keeps a
+    /// later one of it.
+    fn keep(
+        kept: &mut BTreeMap<(WorkerId, WorkerId), (HoldRequest, bool)>,
+        (to, from): (WorkerId, WorkerId),
+        request: HoldRequest,
+        refused: bool,
+    ) {
+        if kept
+            .get(&(to, from))
+            .is_none_or(|(k, _)| k.round() <= request.round())
+        {
+            kept.insert((to, from), (request, refused));
+        }
+    }
+
+    /// Voter `voter` recovered, if `recovered`: it decides each request it
+    /// kept, against what it holds now, as if it came now. Otherwise it
+    /// decides again those it has not refused yet.
+    fn answer_kept(&self, w: &mut World, voter: WorkerId, recovered: bool) {
+        let ours = |&(v, _): &(WorkerId, WorkerId), &(_, refused): &(HoldRequest, bool)| {
+            v == voter && (recovered || !refused)
+        };
+        let mine: Vec<_> = (w.kept.iter())
+            .filter(|(k, kept)| ours(k, kept))
+            .map(|((_, c), (request, _))| (*c, request.clone()))
+            .collect();
+        w.kept.retain(|k, kept| !ours(k, kept));
+        for (from, request) in mine {
+            let msg = Msg::Request(request);
+            self.deliver(
+                w,
+                Envelope {
+                    from,
+                    to: voter,
+                    msg,
+                },
+            );
+        }
+    }
+
     fn new_round(&self, w: &mut World) {
         w.round += 1;
         w.steps = 0;
         w.events = 0;
         w.net.new_round();
+        for v in 0..w.voters.len() {
+            if let Voter::Recovering(r) = &mut w.voters[v] {
+                let ask = r.tick();
+                self.ask(w, v, ask);
+            }
+        }
         for c in &mut w.candidates {
             c.ticked = false;
         }
@@ -993,6 +1235,8 @@ impl Model for HoldModel {
                 .iter()
                 .map(|_| Voter::Up(Box::new(HoldVoter::new())))
                 .collect(),
+            lives: vec![1; self.voters().len()],
+            recorded: vec![BTreeMap::new(); self.voters().len()],
             candidates: (0..self.candidates.len())
                 .map(|i| self.new_candidate(i, 1))
                 .collect(),
@@ -1019,6 +1263,9 @@ impl Model for HoldModel {
             wrote: false,
             version: 0,
             blind: false,
+            recovered_voted: false,
+            recovered: BTreeSet::new(),
+            kept: BTreeMap::new(),
             split: false,
             unwanted: 0,
             wishes: self.wishes,
@@ -1137,8 +1384,13 @@ impl Model for HoldModel {
         for (v, &id) in w.voters.iter().zip(self.voters()) {
             match v {
                 Voter::Up(_) if crash => actions.push(Action::Crash(id)),
-                Voter::Up(_) => {}
-                Voter::Down(_) => actions.push(Action::Restart(id)),
+                Voter::Up(_) | Voter::Recovering(_) => {}
+                Voter::Down(_) => {
+                    actions.push(Action::Restart(id));
+                    if self.amnesia {
+                        actions.push(Action::RestartLost(id));
+                    }
+                }
             }
         }
         if crash {
@@ -1165,12 +1417,13 @@ impl Model for HoldModel {
                 w.calm_from = w.voters.iter().map(|v| v.durable().highest).max();
                 // Membership is right from now on: every voter is up and
                 // knows every candidate alive, in its current lifetime.
-                for voter in &mut w.voters {
+                for (voter, life) in w.voters.iter_mut().zip(&mut w.lives) {
                     if let Voter::Down(d) = voter {
-                        *voter = Voter::Up(Box::new(HoldVoter::from_durable(*d)));
+                        *voter = Voter::Up(Box::new(HoldVoter::from_durable(d.clone())));
+                        *life += 1;
                     }
                     let Voter::Up(voter) = voter else {
-                        unreachable!()
+                        continue;
                     };
                     for (c, &id) in w.candidates.iter().zip(&self.candidates) {
                         voter.verdict(id, Verdict::Alive);
@@ -1207,7 +1460,7 @@ impl Model for HoldModel {
                 w.net.remove(&e);
                 let between = match e.msg {
                     Msg::Request(_) | Msg::Withdraw(_) => Some((e.from, e.to)),
-                    Msg::Reply(_) => Some((e.to, e.from)),
+                    Msg::Reply(..) => Some((e.to, e.from)),
                     _ => None,
                 };
                 if let Some((candidate, voter)) = between {
@@ -1221,13 +1474,19 @@ impl Model for HoldModel {
                 // Every candidate's program wants the hold, also after it
                 // handed it over, as a program says at each step, unless
                 // it gave the hold up.
-                let wish = match w.unwanted & (1 << c) {
-                    0 => Wish::Hold,
-                    _ => Wish::Nothing,
-                };
-                w.candidates[c].candidate.set_wish(wish);
-                let mut out = w.candidates[c].candidate.heartbeat();
-                out.extend(w.candidates[c].candidate.resume());
+                let wish = Self::wish(&w, c);
+                let node = &mut w.candidates[c].candidate;
+                node.set_wish(wish);
+                let mut out = node.heartbeat();
+                // As the runtime's round does (`let_go_unwanted`): a
+                // program that wants the hold no more lets go of what it
+                // holds or asks for, and of the naming that a release with
+                // `waits` left at the voters.
+                out.extend(match wish {
+                    Wish::Hold => node.resume(),
+                    _ if node.holding().is_some() => node.release(),
+                    _ => node.abandon(),
+                });
                 self.outputs(&mut w, c, out);
             }
             Action::Stall(id) => {
@@ -1262,9 +1521,11 @@ impl Model for HoldModel {
                         .map(|&v| VoteSeal {
                             key: ModelKey(v).public(),
                             trust: 0,
+                            incarnation: 0,
                             signature: [7; 64],
                         })
                         .collect(),
+                    moves: Vec::new(),
                 };
                 w.net.insert(Envelope {
                     from: FORGER,
@@ -1307,6 +1568,10 @@ impl Model for HoldModel {
                 if let Some(v) = self.voter_index(id) {
                     let d = w.voters[v].durable();
                     w.voters[v] = Voter::Down(d);
+                    // What it kept to decide later is lost with it.
+                    w.kept.retain(|&(voter, _), _| voter != id);
+                    // A recovery may wait only for voters that are down now.
+                    self.refuse_kept(&mut w);
                     // The candidates' links to it close.
                     for c in 0..w.candidates.len() {
                         let out = w.candidates[c].candidate.link_closed(id);
@@ -1326,12 +1591,17 @@ impl Model for HoldModel {
                         ..self.new_candidate(c, incarnation)
                     };
                     w.candidates[c].candidate.set_version(version);
+                    // It takes its program's wish at once, as the runtime's
+                    // candidate does before each of its steps.
+                    let wish = Self::wish(&w, c);
+                    w.candidates[c].candidate.set_wish(wish);
                     // It starts again with the view it had.
                     if w.split && c < 2 {
                         let out = w.candidates[c].candidate.set_rank(1 - c as u32);
                         assert!(out.is_empty(), "an idle candidate sends nothing");
                     }
                     // The voters' links to it close.
+                    w.kept.retain(|&(_, candidate), _| candidate != id);
                     for v in 0..w.voters.len() {
                         if let Voter::Up(voter) = &mut w.voters[v] {
                             voter.link_closed(id, 0);
@@ -1344,6 +1614,26 @@ impl Model for HoldModel {
                 let v = self.voter_index(id)?;
                 let d = w.voters[v].durable();
                 w.voters[v] = Voter::Up(Box::new(HoldVoter::from_durable(d)));
+                w.lives[v] += 1;
+                // The candidates' links to it open again.
+                for c in 0..w.candidates.len() {
+                    let out = w.candidates[c].candidate.voter_back(id);
+                    self.outputs(&mut w, c, out);
+                }
+            }
+            Action::RestartLost(id) => {
+                let v = self.voter_index(id)?;
+                w.lives[v] += 1;
+                w.recorded[v].clear();
+                if self.mutant == Mutant::AmnesicVoter {
+                    w.voters[v] = Voter::Up(Box::new(HoldVoter::new()));
+                } else {
+                    let set = self.voters();
+                    let faults = self.config.faults();
+                    let (recovery, ask) = VoterRecovery::start(id, set.to_vec(), set, faults, 1);
+                    w.voters[v] = Voter::Recovering(recovery);
+                    self.ask(&mut w, v, ask);
+                }
                 // The candidates' links to it open again.
                 for c in 0..w.candidates.len() {
                     let out = w.candidates[c].candidate.voter_back(id);
@@ -1439,6 +1729,12 @@ impl Model for HoldModel {
             ),
             Property::sometimes("a second tenure", |_, w: &World| w.epochs.len() >= 2),
         ];
+        if self.amnesia {
+            properties.push(Property::sometimes(
+                "a voter that lost its state recovers and votes",
+                |_, w: &World| w.recovered_voted,
+            ));
+        }
         if self.liar.is_none() {
             properties.extend([
                 Property::always("each epoch has one holder", |_, w: &World| !w.shared),

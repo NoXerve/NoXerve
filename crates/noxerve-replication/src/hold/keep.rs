@@ -115,7 +115,12 @@ impl HoldCandidate {
             }
         };
         let mut out = match (again, self.request()) {
-            (true, Some((_, request))) => vec![Output::Request(voter, request)],
+            (true, Some((round, request))) => {
+                vec![Output::Request(
+                    voter,
+                    self.shown_to(voter, round, &request),
+                )]
+            }
             _ => self.ask([voter]),
         };
         out.extend(self.made_way_ends(voter));
@@ -195,7 +200,7 @@ impl HoldCandidate {
         voters
             .into_iter()
             .filter(|v| known(v) && !round.answered(*v))
-            .map(|v| Output::Request(v, request.clone()))
+            .map(|v| Output::Request(v, self.shown_to(v, round, &request)))
             .collect()
     }
 

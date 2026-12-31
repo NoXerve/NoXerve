@@ -83,7 +83,7 @@ process = false                   # planned: spawn processes on the node (privil
 [workers]        # how far the service may grow; NoXerve is to decide how many run (planned)
 min = 1          # default 1
 max = 8          # default unbounded
-replicas = 3     # replicas per replicated record, default 3
+replicas = 3     # replicas per replicated record, 1 to 64, default 3
 placement = "distributed"   # default; or "per-node"
 
 [limits]

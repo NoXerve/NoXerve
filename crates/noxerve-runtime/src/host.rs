@@ -46,7 +46,7 @@ mod call;
 mod calls;
 mod elements;
 mod guest;
-mod holds;
+pub(crate) mod holds;
 pub(crate) mod isolation;
 mod kernel;
 mod node;

@@ -59,8 +59,8 @@ fn an_effect_runs_once_while_its_callers_need_it_and_every_answer_agrees() {
             for (began, answer) in answers {
                 match answer {
                     Ok(o) => assert!(outcomes.contains(o), "seed {seed}: key {key}"),
-                    // Once the faults are over, a call answers with the
-                    // outcome, or with the record of a run that stopped.
+                    // Once the faults are over and every worker runs, a
+                    // call answers with the outcome, or with the record of a run that stopped.
                     Err(f) => assert!(
                         *began < calm || f.message == "uncertain",
                         "seed {seed}: key {key} at {began}: {f:?}"

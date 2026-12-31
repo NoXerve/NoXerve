@@ -4,12 +4,32 @@
 //! time per member: every caller that wants a link to it meanwhile shares
 //! the outcome.
 
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
+use super::race::{Race, Step};
 use super::*;
 
+/// How the open through one relay went, as far as its answer.
+enum Tried {
+    /// No link to the relay.
+    Unlinked(Failure),
+    /// The attempt ended.
+    Ended,
+    /// The relay was given up before it was asked.
+    GivenUp,
+    /// The relay refused it, or a refusal made here; whether the relay
+    /// sent it, and the link to the relay it went on.
+    Refused(Refusal, bool, u64),
+    /// The stream is open from here to the end.
+    Opened(Arc<Link>, Key, usize),
+}
+
+/// The outcome of an open to a member, and why each relay it asked did
+/// not take it.
+type Ended = (Result<Arc<Link>, Failure>, Refused);
+
 /// The outcome of the open under way to a member, once it has one.
-type Outcome = watch::Receiver<Option<Result<Arc<Link>, Failure>>>;
+type Outcome = watch::Receiver<Option<Ended>>;
 
 /// The open under way to a member: its number, and its outcome.
 #[derive(Clone)]
@@ -26,7 +46,7 @@ struct Entry {
     mesh: Arc<Mesh>,
     to: WorkerId,
     number: u64,
-    tell: watch::Sender<Option<Result<Arc<Link>, Failure>>>,
+    tell: watch::Sender<Option<Ended>>,
 }
 
 impl Entry {
@@ -42,10 +62,10 @@ impl Entry {
         }
     }
 
-    /// The open ended with `got`: the entry goes, then its callers hear.
-    fn end(self, got: Result<Arc<Link>, Failure>) {
+    /// The open ended with `ended`. The entry goes, then its callers hear.
+    fn end(self, ended: Ended) {
         self.remove();
-        let _ = self.tell.send(Some(got));
+        let _ = self.tell.send(Some(ended));
     }
 }
 
@@ -67,18 +87,20 @@ impl Mesh {
         to: WorkerId,
         direct: Failure,
     ) -> Result<Arc<Link>, Failure> {
-        self.shared_open(to, direct).await.1
+        self.shared_open(to, direct, &[]).await.1.0
     }
 
-    /// As [`relayed_link`](Self::relayed_link), and the number of the open
-    /// whose outcome it is.
+    /// As [`relayed_link`](Self::relayed_link), past the relays of `skip`
+    /// if the open begins here, and the number of the open whose outcome
+    /// it is, with why each relay it asked did not take it.
     pub(super) async fn shared_open(
         self: &Arc<Self>,
         to: WorkerId,
         direct: Failure,
-    ) -> (u64, Result<Arc<Link>, Failure>) {
+        skip: &[WorkerId],
+    ) -> (u64, Ended) {
         let Some(peer) = self.member_peer(to) else {
-            return (0, Err(direct));
+            return (0, (Err(direct), Refused::new()));
         };
         let Shared {
             number,
@@ -107,37 +129,68 @@ impl Mesh {
             // drops the task as it is given it, and the entry's drop takes
             // the lock.
             if let Some(entry) = entry {
+                let skip = skip.to_vec();
                 self.driver.spawn(async move {
                     let number = entry.number;
-                    let got = entry.mesh.relay_attempt(to, peer, direct, number).await;
+                    let mut refused = Refused::new();
+                    let mesh = &entry.mesh;
+                    let got =
+                        (mesh.relay_attempt(to, peer, direct, (number, &skip), &mut refused)).await;
                     // A caller that comes after this starts the next attempt.
-                    entry.end(got);
+                    entry.end((got, refused));
                 });
             }
             shared
         };
-        let got = match outcome.wait_for(Option::is_some).await {
-            Ok(got) => got.clone().expect("an outcome"),
-            Err(_) => Err(Failure::new(
-                FailureKind::Unavailable,
-                format!("the relayed open to worker {to} ended without an outcome"),
-            )),
+        let ended = match outcome.wait_for(Option::is_some).await {
+            Ok(ended) => ended.clone().expect("an outcome"),
+            Err(_) => {
+                let failure = Failure::new(
+                    FailureKind::Unavailable,
+                    format!("the relayed open to worker {to} ended without an outcome"),
+                );
+                (Err(failure), Refused::new())
+            }
         };
-        (number, got)
+        (number, ended)
     }
 
-    /// The relayed open to worker `to` itself, whose peer ID is `peer`.
+    /// The relayed open to worker `to` itself, whose peer ID is `peer`,
+    /// numbered `number`, past the relays of `skip`. Notes in `refused`
+    /// why each relay it asked did not take it, until when.
     async fn relay_attempt(
         self: &Arc<Self>,
         to: WorkerId,
         peer: PeerId,
         direct: Failure,
-        number: u64,
+        (number, skip): (u64, &[WorkerId]),
+        refused: &mut Refused,
     ) -> Result<Arc<Link>, Failure> {
         #[cfg(test)]
         self.relays.probes.may_panic();
+        #[cfg(test)]
+        if OPENS_NONE
+            .lock()
+            .expect("opens lock")
+            .contains(&self.key.peer_id())
+        {
+            return Err(direct);
+        }
         let _ = number;
-        if let Some(link) = self.pool.lock().expect("pool lock").open(to) {
+        #[cfg(test)]
+        let begun = BEGUN_BEFORE_DIRECT
+            .lock()
+            .expect("begun lock")
+            .contains(&self.key.peer_id());
+        #[cfg(not(test))]
+        let begun = false;
+        if let Some(link) = self
+            .pool
+            .lock()
+            .expect("pool lock")
+            .open(to)
+            .filter(|_| !begun)
+        {
             return Ok(link);
         }
         let session = self.relay_session()?;
@@ -155,51 +208,75 @@ impl Mesh {
         // A relay's answer tells more than a relay that cannot be reached.
         let (mut answered, mut last) = (None, direct);
         let mut budget = Budget::default();
-        for c in self.relay_candidates(to, &[], hops) {
-            // Once the attempt has ended, no candidate is asked any more.
-            if self.ended(&ends) {
-                last = doubted(to);
-                break;
+        let candidates = self.relay_candidates(to, skip, hops);
+        let offered: Vec<WorkerId> = candidates.iter().map(|c| c.worker).collect();
+        let mut candidates = candidates.into_iter();
+        let mut race = Race::new();
+        // Whether the attempt ended as membership doubted `to`.
+        let mut doubts = false;
+        loop {
+            if race.free() {
+                // Once the attempt has ended, no candidate is asked any more.
+                if self.ended(&ends) {
+                    last = doubted(to);
+                    doubts = true;
+                    break;
+                }
+                match candidates.find(|c| budget.admits(c)) {
+                    Some(c) => {
+                        let (held, notice) = oneshot::channel();
+                        let tried =
+                            self.try_relay(c.worker, (&peer, &me), (hops, number), &ends, held);
+                        race.start(c.worker, tried, notice);
+                    }
+                    None if race.is_empty() => break,
+                    // The held opens may still answer.
+                    None => {}
+                }
             }
-            if !budget.admits(&c) {
-                continue;
-            }
-            let relay = c.worker;
-            let first = match self.relay_link(relay, &ends).await {
-                Some(Ok(link)) => link,
-                Some(Err(f)) => {
+            let (relay, held, tried) = match race.next().await {
+                // It opened a stream, which a hop holds. The next candidate
+                // is tried meanwhile.
+                Step::Held => {
+                    budget.opened += 1;
+                    continue;
+                }
+                Step::Done { relay, held, got } => (relay, held, got),
+            };
+            let (first, key, credit) = match tried {
+                Tried::Unlinked(f) => {
+                    refused.insert(relay, Why::Link(None));
                     last = f;
                     continue;
                 }
-                None => {
+                Tried::Ended => {
                     last = doubted(to);
+                    doubts = true;
                     break;
                 }
-            };
-            // A link held already comes at once, even after the end.
-            if self.ended(&ends) {
-                last = doubted(to);
-                break;
-            }
-            let through = ends.and(Some(&first), relay);
-            // Nor is a relay asked that is given up already.
-            if self.ended(&through) {
-                last = doubted(relay);
-                continue;
-            }
-            budget.opened += 1;
-            #[cfg(test)]
-            self.relays.probes.opened_by(number);
-            let (key, credit) = match self.open_stream(&first, &peer, &me, hops, &through).await {
-                Ok(opened) => opened,
-                Err((refusal, sent)) => {
+                Tried::GivenUp => {
+                    refused.insert(relay, Why::Doubted(relay));
+                    last = doubted(relay);
+                    continue;
+                }
+                Tried::Refused(refusal, sent, link) => {
+                    budget.opened += usize::from(!held);
                     if sent {
                         self.no_path_through(relay, to, hops, &refusal);
                     }
+                    refused.insert(
+                        relay,
+                        self.why_refused(to, hops, relay, (&refusal, sent, link)),
+                    );
                     answered = Some(refusal_failure(refusal, relay));
                     continue;
                 }
+                Tried::Opened(first, key, credit) => {
+                    budget.opened += usize::from(!held);
+                    (first, key, credit)
+                }
             };
+            let through = ends.and(Some(&first), relay);
             let carrier = self.stream_end(&first, key, credit);
             let _ = first.post(&Frame::RelayCredit(RelayCredit {
                 stream: key.1,
@@ -209,13 +286,28 @@ impl Mesh {
             let handshake = session.connect(Box::new(carrier), peer);
             match self.shake(handshake, &through).await {
                 Ok(conn) => {
+                    // A direct link that opened meanwhile carries the frame:
+                    // no hello goes on this one.
+                    if let Some(direct) = self.direct_to_yield_to(to) {
+                        conn.abort();
+                        return Ok(direct);
+                    }
                     let hop = Hop {
                         via: relay,
                         opened: true,
                     };
                     // Pooled at the peer's hello, which ends on events too.
                     let link = self.adopt_with(conn, hop.opened, Some(hop));
-                    match self.unless(&through, self.greeted(&link)).await {
+                    let greeted = self.unless(&through, self.greeted(&link)).await;
+                    // One that opened before its hello came carries it too.
+                    if greeted.is_some()
+                        && let Some(direct) = self.direct_to_yield_to(to)
+                    {
+                        link.conn.abort();
+                        return Ok(direct);
+                    }
+                    match greeted {
+                        // The other opens are given up as they drop.
                         Some(Ok(())) => return Ok(link),
                         Some(Err(f)) => answered = Some(f),
                         None => {
@@ -231,8 +323,54 @@ impl Mesh {
                     ));
                 }
             }
+            // The relay passed the stream on, and the end did not take it.
+            refused.insert(relay, Why::Lasting);
+        }
+        // A relay that the doubt of `to` kept from being asked waits for
+        // that doubt to end.
+        if doubts {
+            for relay in offered {
+                refused.entry(relay).or_insert(Why::Doubted(to));
+            }
         }
         Err(answered.unwrap_or(last))
+    }
+
+    /// The open of a stream to `peer` through `relay`, as far as its
+    /// answer. `held` hears that a hop holds it.
+    async fn try_relay(
+        self: &Arc<Self>,
+        relay: WorkerId,
+        (peer, me): (&PeerId, &PeerId),
+        (hops, number): (u8, u64),
+        ends: &Ends<'_>,
+        held: oneshot::Sender<()>,
+    ) -> Tried {
+        let first = match self.relay_link(relay, ends).await {
+            Some(Ok(link)) => link,
+            Some(Err(f)) => return Tried::Unlinked(f),
+            None => return Tried::Ended,
+        };
+        // A link held already comes at once, even after the end.
+        if self.ended(ends) {
+            return Tried::Ended;
+        }
+        let through = ends.and(Some(&first), relay);
+        // Nor is a relay asked that is given up already.
+        if self.ended(&through) {
+            return Tried::GivenUp;
+        }
+        let _ = number;
+        #[cfg(test)]
+        self.relays.probes.opened_by(number);
+        let answer = self
+            .open_stream(&first, (peer, me), hops, &through, held)
+            .await;
+        drop(through);
+        match answer {
+            Ok((key, credit)) => Tried::Opened(first, key, credit),
+            Err((refusal, sent)) => Tried::Refused(refusal, sent, first.id),
+        }
     }
 
     /// Runs a session's handshake until it is over, or one of `ends` comes

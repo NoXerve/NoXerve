@@ -62,16 +62,24 @@ impl HoldCandidate {
     pub(super) fn release_again(&mut self, voter: WorkerId) -> Vec<Output> {
         match self.last_release {
             Some((round, token)) if self.lost_releases.remove(&voter) => {
-                let request = HoldRequest::Release {
-                    round,
-                    token,
-                    successor: None,
-                    version: self.version,
-                    waits: self.waits(None),
-                };
-                vec![Output::Request(voter, request)]
+                vec![Output::Request(voter, self.release_request(round, token))]
             }
             _ => Vec::new(),
+        }
+    }
+
+    /// The request of the last release, `token` in `round`, to send again:
+    /// it says what the member wants now, not when first sent.
+    pub(super) fn release_request(&self, round: RoundId, token: Stamp) -> HoldRequest {
+        let waits = self.waits(None);
+        #[cfg(test)]
+        let waits = waits || self.stale_waits;
+        HoldRequest::Release {
+            round,
+            token,
+            successor: None,
+            version: self.version,
+            waits,
         }
     }
 

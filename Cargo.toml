@@ -46,6 +46,16 @@ debug = false
 [profile.dev.package.noxerve-check]
 opt-level = 3
 
+[profile.dev.package.noxerve-replication]
+opt-level = 3
+
+# The simulations of whole groups decode gossip and check signatures most.
+[profile.dev.package.noxerve-membership]
+opt-level = 3
+
+[profile.dev.package.blake3]
+opt-level = 3
+
 [profile.dev.package.stateright]
 opt-level = 3
 

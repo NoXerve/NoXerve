@@ -6,13 +6,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use noxerve_replication::hold::succession;
 
 use super::*;
-use crate::hold::{Hold, HoldEvent, LostReason};
+use crate::hold::{Hold, HoldError, HoldEvent, LostReason};
 use crate::sim::meter::Of;
 
 impl Group {
-    /// `size` workers that all see each other, and their holds in the order
-    /// in which they succeed each other.
+    /// `size` workers that all see each other and have caught up, and their
+    /// holds in the order in which they succeed each other.
     async fn ranked(&self, size: u64) -> Vec<(u64, Hold)> {
+        let holds = self.ranked_early(size).await;
+        self.caught_up().await;
+        holds
+    }
+
+    /// As [`ranked`](Self::ranked), as soon as they all see each other,
+    /// whether or not they have caught up.
+    async fn ranked_early(&self, size: u64) -> Vec<(u64, Hold)> {
         for machine in 1..=size {
             self.start(machine).await;
         }
@@ -136,6 +144,70 @@ fn a_successors_questions_are_all_answered() {
             over.store(true, Ordering::Relaxed);
         });
     }
+}
+
+/// The holder is cut off from all others before the worker ranked next has
+/// caught up, as when it crashes in its first stable round. As soon as all
+/// see each other, in seed 6 of five workers, the next worker still waits
+/// for the holder's answer; from then on the holder's answers wait, as if
+/// its reads were slow, while its own questions go, so the holder catches
+/// up, gets the hold and is cut off before that answer comes. That catch-up waits for it while it is down, as it may be the
+/// only one that knows the hold's voters (docs/protocol.md, section 9.5,
+/// catching up), so the next worker cannot get the hold and says so,
+/// naming the holder. Once the holder is back, the next worker catches up,
+/// and the holder, ranked first, gets the hold back under a newer epoch.
+#[test]
+fn a_holder_cut_off_before_the_next_caught_up_holds_succession_up_until_it_is_back() {
+    let (seed, size) = (6, 5);
+    let world = World::new(seed);
+    let group = Group::new(seed, &world);
+    world.run(async move {
+        let holds = group.ranked_early(size).await;
+        let (holder, hold) = holds[0].clone();
+        let (next_machine, next) = holds[1].clone();
+        let holder_id = group.worker(holder).unwrap().id();
+        let next_worker = group.worker(next_machine).unwrap();
+        let awaited = next_worker.mesh().pins(|p| p.awaited());
+        assert!(awaited.contains(&holder_id), "seed {seed}: {awaited:?}");
+        let slow = group
+            .worker(holder)
+            .unwrap()
+            .mesh()
+            .state
+            .slow_answers
+            .clone();
+        slow.send_replace(true);
+        let token = hold.acquire().await.unwrap();
+        assert!(next_worker.is_catching_up(), "seed {seed}");
+        for machine in (1..=size).filter(|&m| m != holder) {
+            group.world.cut(holder, machine);
+        }
+        let others: Vec<Worker> = (1..=size)
+            .filter(|&m| m != holder)
+            .map(|m| group.worker(m).unwrap())
+            .collect();
+        let dead = || others.iter().all(|w| !w.view().contains(holder_id));
+        group.until("the holder is out of every view", dead).await;
+        assert!(next_worker.is_catching_up(), "seed {seed}");
+        let tried = next.try_acquire().await;
+        assert!(
+            matches!(tried, Err(HoldError::CatchingUp)),
+            "seed {seed}: {tried:?}"
+        );
+        assert_eq!(next.waits_for(), vec![holder_id], "seed {seed}");
+        slow.send_replace(false);
+        for machine in (1..=size).filter(|&m| m != holder) {
+            group.world.heal(holder, machine);
+        }
+        let caught_up = || !next_worker.is_catching_up();
+        group
+            .until("the next worker has caught up", caught_up)
+            .await;
+        // The first-ranked worker, which still wants the hold, gets it back.
+        let back = || hold.held().is_some_and(|t| t > token);
+        group.until("the holder has it back", back).await;
+        assert_eq!(next.held(), None, "seed {seed}");
+    });
 }
 
 /// A holder that is cut off from all others stops, by what membership says

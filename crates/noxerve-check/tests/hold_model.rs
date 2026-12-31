@@ -28,6 +28,28 @@ fn threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
 }
 
+/// One line on a search of `m` that `c` ran from `start`: its states, its
+/// time and the test process's peak memory so far.
+fn searched<C: Checker<HoldModel>>(name: &str, m: &HoldModel, c: &C, start: Instant) {
+    let peak = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmHWM"))
+                .map(str::to_owned)
+        })
+        .map_or("peak memory unknown".to_owned(), |l| {
+            l.split_whitespace().collect::<Vec<_>>()[1..].join(" ")
+        });
+    eprintln!(
+        "{name}, {} faults: {} states ({} unique), {:.1?}, peak memory {peak}",
+        m.faults,
+        c.state_count(),
+        c.unique_state_count(),
+        start.elapsed()
+    );
+}
+
 /// The steps of a path, one line each, with the state after it.
 fn trace(m: &HoldModel, path: Path<World, noxerve_check::hold_model::Action>) -> String {
     let mut out = String::new();
@@ -47,9 +69,10 @@ fn the_hold_is_safe_and_live() {
     // With voters that keep waiting pre-votes, a search of four faults
     // outgrows a runner's memory (over 15 GB). `HOLD_SEARCH_LIMIT=<minutes>`
     // (the nightly run) searches depth first within that limit, and a
-    // search that stops there says "incomplete"; every other run samples
-    // it by seeded random walks, which find bugs and pass nothing. Fewer
-    // faults are searched in full.
+    // search that stops there says "incomplete". Every other run searches
+    // three faults in full, the most that fits, and samples four by seeded
+    // random walks from seed 11, up to 20 million states, which find bugs
+    // and prove nothing.
     let limit = std::env::var("HOLD_SEARCH_LIMIT")
         .ok()
         .filter(|v| !v.is_empty())
@@ -70,6 +93,15 @@ fn the_hold_is_safe_and_live() {
             safe_and_live(&m, &c, what, start);
         }
         None => {
+            let three = HoldModel::new(CALM_BY, 3);
+            let c = three
+                .clone()
+                .checker()
+                .threads(threads())
+                .spawn_dfs()
+                .join();
+            safe_and_live(&three, &c, "a search", start);
+            let start = Instant::now();
             let c = checker
                 .target_state_count(20_000_000)
                 .spawn_simulation(11, stateright::UniformChooser)
@@ -125,13 +157,22 @@ fn safe_and_live(m: &HoldModel, c: &impl Checker<HoldModel>, what: &str, start: 
 /// both ways, with handovers and with the liar, every property comes out
 /// the same with and without forgetting, and no candidate ever sends a
 /// pre-vote of a round it withdrew at that voter: no pre-vote that a
-/// voter forgot about can come after.
+/// voter forgot about can come after. With handovers, the safety
+/// properties are checked with up to two faults, and the liveness ones
+/// with one. Two faults keep 8 million states without forgetting, which a
+/// search for safety visits in 160 MB, while the liveness search keeps
+/// them all and took 15 GB, all of a runner's memory.
 #[test]
 fn forgetting_withdrawn_rounds_changes_no_answer() {
     let models = [
         HoldModel {
             handovers: true,
+            liveness: false,
             ..HoldModel::new(CALM_BY, faults().min(2))
+        },
+        HoldModel {
+            handovers: true,
+            ..HoldModel::new(CALM_BY, faults().min(1))
         },
         HoldModel {
             liar: Some(3),
@@ -144,11 +185,18 @@ fn forgetting_withdrawn_rounds_changes_no_answer() {
         let found = |prune: bool| {
             let m = HoldModel { prune, ..m.clone() };
             let start = Instant::now();
-            let c = m.clone().checker().threads(threads()).spawn_bfs().join();
+            // Depth first: the same states as breadth first
+            // (`depth_first_visits_what_breadth_first_does`), without a
+            // frontier of whole states, which outgrows a runner's memory
+            // where withdrawn rounds are kept. Both check `always` and
+            // `sometimes` properties on each state they visit, and hand
+            // `eventually` ones to the same liveness search of their own.
+            let c = m.clone().checker().threads(threads()).spawn_dfs().join();
             eprintln!(
-                "liar {:?}, handovers {}, {} faults, forgetting {prune}: {} states ({} unique), {:.1?}",
+                "liar {:?}, handovers {}, liveness {}, {} faults, forgetting {prune}: {} states ({} unique), {:.1?}",
                 m.liar,
                 m.handovers,
+                m.liveness,
                 m.faults,
                 c.state_count(),
                 c.unique_state_count(),
@@ -170,6 +218,34 @@ fn forgetting_withdrawn_rounds_changes_no_answer() {
             "a pre-vote of a withdrawn round went out"
         );
     }
+}
+
+/// The depth-first search of [`forgetting_withdrawn_rounds_changes_no_answer`]
+/// visits the states the breadth-first one does, and finds the same
+/// properties broken, on a model small enough for both.
+#[test]
+fn depth_first_visits_what_breadth_first_does() {
+    let m = HoldModel {
+        handovers: true,
+        prune: false,
+        ..HoldModel::new(CALM_BY, 1)
+    };
+    let names: Vec<&'static str> = m.properties().iter().map(|p| p.name).collect();
+    fn found<C: Checker<HoldModel>>(names: &[&'static str], c: &C) -> Vec<&'static str> {
+        (names.iter())
+            .copied()
+            .filter(|&n| c.discovery(n).is_some())
+            .collect()
+    }
+    let bfs = m.clone().checker().threads(threads()).spawn_bfs().join();
+    let dfs = m.clone().checker().threads(threads()).spawn_dfs().join();
+    eprintln!(
+        "breadth first {} unique states, depth first {}",
+        bfs.unique_state_count(),
+        dfs.unique_state_count()
+    );
+    assert_eq!(bfs.unique_state_count(), dfs.unique_state_count());
+    assert_eq!(found(&names, &bfs), found(&names, &dfs));
 }
 
 /// A planted bug: a voter answers a grant before it stores it, and the
@@ -203,11 +279,14 @@ fn an_answer_before_the_store_is_found() {
 /// after a fault of its own.
 #[test]
 fn the_missed_grant_bug_is_found() {
+    // Two faults: the grant that the voter misses is late or lost, and
+    // the order that brings the confirm first may take a fault of its own.
     let m = HoldModel {
         mutant: Mutant::MissedGrant,
         ..HoldModel::new(CALM_BY, 2)
     };
     let name = "once calm, no holder is superseded unless declared dead";
+    let start = Instant::now();
     let c = m
         .clone()
         .checker()
@@ -215,6 +294,7 @@ fn the_missed_grant_bug_is_found() {
         .finish_when(HasDiscoveries::AnyOf([name].into()))
         .spawn_bfs()
         .join();
+    searched("the missed grant", &m, &c, start);
     let path = c.discovery(name).expect("the planted bug is found");
     let trace = trace(&m, path);
     eprintln!("{name}, with the missed-grant bug:\n{trace}");
@@ -567,6 +647,145 @@ fn a_blind_handover_is_found() {
     );
 }
 
+/// A voter whose disk is lost, during a grant or after it, comes back
+/// without its state in a new incarnation, and recovers from the other two
+/// before it votes again; they record the recovery, and candidates drop
+/// the votes of its lifetime before: no epoch has two holders, the sink
+/// takes one holder per epoch, once calm the hold is held, and the voter
+/// that recovered votes again.
+#[test]
+fn a_voter_that_lost_its_state_keeps_every_epoch_to_one_holder() {
+    // Two faults: a crash that loses the state, and one more after the
+    // recovery, as only something that happens has a candidate ask again,
+    // and asked, the voter votes.
+    let m = HoldModel {
+        amnesia: true,
+        ..HoldModel::new(CALM_BY, 2)
+    };
+    let start = Instant::now();
+    let c = m.clone().checker().threads(threads()).spawn_bfs().join();
+    searched("a voter that lost its state", &m, &c, start);
+    let failed: Vec<_> = [
+        "each epoch has one holder",
+        "epochs grow from tenure to tenure",
+        "the sink never takes an older token",
+        "the sink takes one holder per epoch",
+        "once calm, some candidate holds",
+    ]
+    .into_iter()
+    .filter_map(|name| Some((name, c.discovery(name)?)))
+    .collect();
+    for (name, path) in &failed {
+        eprintln!("{name}: counterexample\n{}", trace(&m, path.clone()));
+    }
+    assert!(
+        failed.is_empty(),
+        "{:?}",
+        failed.iter().map(|(n, _)| n).collect::<Vec<_>>()
+    );
+    assert!(
+        c.discovery("a voter that lost its state recovers and votes")
+            .is_some(),
+        "no voter recovered"
+    );
+}
+
+/// As above, with the four faults that the search for candidates that
+/// ignore recoveries takes (below), for the safety rules alone: the bug
+/// found there counts only if, unplanted, they hold in the same search.
+#[test]
+fn a_voter_that_lost_its_state_keeps_every_epoch_to_one_holder_with_four_faults() {
+    let faults = faults();
+    if faults < 4 {
+        eprintln!("a voter that lost its state, with four faults, not {faults}: left out");
+        return;
+    }
+    let m = HoldModel {
+        amnesia: true,
+        liveness: false,
+        ..HoldModel::new(CALM_BY, 4)
+    };
+    let start = Instant::now();
+    let c = m.clone().checker().threads(threads()).spawn_bfs().join();
+    searched("a voter that lost its state, safety", &m, &c, start);
+    let failed: Vec<_> = [
+        "each epoch has one holder",
+        "epochs grow from tenure to tenure",
+        "the sink never takes an older token",
+        "the sink takes one holder per epoch",
+    ]
+    .into_iter()
+    .filter_map(|name| Some((name, c.discovery(name)?)))
+    .collect();
+    for (name, path) in &failed {
+        eprintln!("{name}: counterexample\n{}", trace(&m, path.clone()));
+    }
+    assert!(
+        failed.is_empty(),
+        "{:?}",
+        failed.iter().map(|(n, _)| n).collect::<Vec<_>>()
+    );
+}
+
+/// A planted bug: candidates that count the votes a voter gave before it
+/// lost its state, after it recovered. The vote of the earlier lifetime
+/// and one of the later complete two quorums for one epoch.
+///
+/// It takes four faults: two postponed pre-votes put one candidate ahead,
+/// a postponed grant keeps it from one voter, and a crash loses the state
+/// of a voter that granted it. A lost message closes its link, and the
+/// candidate asks again at once, so three no longer reach it. The run with
+/// four faults (protocol.yml) searches it, in 21 million states and 7 GB;
+/// with fewer it cannot be there, and the search is left out.
+#[test]
+fn candidates_that_ignore_recoveries_are_found() {
+    let faults = faults();
+    if faults < 4 {
+        eprintln!("candidates that ignore recoveries take four faults, not {faults}: left out");
+        return;
+    }
+    let m = HoldModel {
+        amnesia: true,
+        mutant: Mutant::UnfencedRecovery,
+        liveness: false,
+        ..HoldModel::new(CALM_BY, 4)
+    };
+    let start = Instant::now();
+    let c = m.clone().checker().threads(threads()).spawn_bfs().join();
+    searched("candidates that ignore recoveries", &m, &c, start);
+    let path = c
+        .discovery("each epoch has one holder")
+        .expect("an epoch held twice is found");
+    eprintln!("{}", trace(&m, path));
+}
+
+/// A planted bug: a voter that lost its state votes again, from nothing.
+/// It grants an epoch it granted before to another candidate, which then
+/// holds it too.
+#[test]
+fn a_voter_that_votes_after_losing_its_state_is_found() {
+    let m = HoldModel {
+        amnesia: true,
+        mutant: Mutant::AmnesicVoter,
+        liveness: false,
+        // Three faults: with two, delivered in the order the net keeps,
+        // no run has the amnesic voter grant an epoch a second time.
+        ..HoldModel::new(CALM_BY, 3)
+    };
+    let name = "each epoch has one holder";
+    let start = Instant::now();
+    let c = m
+        .clone()
+        .checker()
+        .threads(threads())
+        .finish_when(HasDiscoveries::AnyOf([name].into()))
+        .spawn_bfs()
+        .join();
+    searched("a voter that votes after losing its state", &m, &c, start);
+    let path = c.discovery(name).expect("one epoch, two holders");
+    eprintln!("{name}, voted after losing its state:\n{}", trace(&m, path));
+}
+
 /// A bug that `plants.py` plants in the candidate, named by
 /// `NOXERVE_PLANTED`, is found: with `asks-past-a-kept-epoch`, a successor
 /// whose take-over was lost does not ask for the epoch the voters keep for
@@ -578,7 +797,7 @@ fn a_blind_handover_is_found() {
 /// handles more messages than its allowance; with
 /// `names-on-a-release-older-than-an-answer`, a voter names a member as of
 /// a release that came after the member's newer pre-vote, and the member
-/// gives the hold up: the voter names it for good, and nobody holds; with
+/// gives the hold up, so the voter names it for good and nobody holds; with
 /// `asks-again-on-no-handover`, a member asks anew each time another tells
 /// it that no handover comes, of the epoch its voters keep for that other,
 /// and a round with four faults never ends.
@@ -645,7 +864,7 @@ fn a_planted_bug_is_found() {
 /// of that very epoch. The new lifetime then asked anew, heard the voters
 /// name the other member again, told it again, and heard the same answer,
 /// for as long as the release was put off. Now the schedule stops one step
-/// sooner: the other member sends no word that no handover comes in answer
+/// sooner. The other member sends no word that no handover comes in answer
 /// to the new lifetime's second `back`, nothing of the round is left in
 /// flight, and the round ends.
 ///

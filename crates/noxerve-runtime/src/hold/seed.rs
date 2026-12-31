@@ -7,24 +7,23 @@ use noxerve_membership::Start;
 use super::*;
 
 impl HoldRt {
-    /// Tells the voter what membership knows of the holder its state
-    /// names: whether its lifetime is over ([`ends`]).
+    /// Tells the voter what membership knows of the lifetimes that its
+    /// state names, its newest vote's and those that may hold besides:
+    /// whether each is over ([`ends`]).
     pub(super) fn seed(&self, mesh: &Arc<Mesh>) {
-        let d = self.desk.durable();
-        let Some(h) = d.holder.filter(|h| h.worker != self.me) else {
-            return;
-        };
-        let (status, start) = mesh
-            .with_membership(|ms| {
-                let start = ms
-                    .member(h.worker)
-                    .and_then(|m| noxerve_membership::start_of(m.meta));
-                (ms.status(h.worker), start)
-            })
-            .unwrap_or_default();
-        if ends(h, status, start, || self.settled(mesh)) {
-            self.desk
-                .verdict(h.worker, Some(h.incarnation), Verdict::Dead);
+        for h in (self.desk.holders().into_iter()).filter(|h| h.worker != self.me) {
+            let (status, start) = mesh
+                .with_membership(|ms| {
+                    let start = ms
+                        .member(h.worker)
+                        .and_then(|m| noxerve_membership::start_of(m.meta));
+                    (ms.status(h.worker), start)
+                })
+                .unwrap_or_default();
+            if ends(h, status, start, || self.settled(mesh)) {
+                self.desk
+                    .verdict(h.worker, Some(h.incarnation), Verdict::Dead);
+            }
         }
     }
 }

@@ -200,6 +200,28 @@ async fn a_register_survives_a_restart_of_every_worker_with_its_data() {
     }
 }
 
+/// A program may keep a handle on a worker after its shutdown. That start
+/// opens no link any more: the group would take the link for one to the
+/// start that follows with the same key, and its old replicas would answer.
+/// It refuses the call itself, as nothing of it ran.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_that_has_left_reaches_nobody() {
+    let (a, b) = pair("org.example.left", |b| b.register("r")).await;
+    let rb = b.register("r").unwrap();
+    rb.put(b"k", &Value::Int(1), vec![]).await.unwrap();
+    let left = b.clone();
+    b.shutdown().await;
+    assert_eq!(left.table_sizes().0, 0, "links after the shutdown");
+    let refused = left
+        .call(a.id(), "f", vec![], vec![])
+        .await
+        .expect_err("it has left");
+    assert_eq!(refused.kind, FailureKind::Refused, "{refused:?}");
+    assert!(rb.get(b"k").await.is_err());
+    assert_eq!(left.table_sizes().0, 0, "links after it was used");
+    a.shutdown().await;
+}
+
 async fn until_three(w: &Worker) {
     for _ in 0..200 {
         if w.peers().len() == 3 {
@@ -208,4 +230,98 @@ async fn until_three(w: &Worker) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("the group did not form");
+}
+
+/// A key that one worker used alone is pinned to that worker. Two workers
+/// that join afterwards learn the pin before they answer, so an operation
+/// that places the key over all three grows the set from the one worker
+/// first, and never completes on the two joiners alone: every read sees
+/// the write that completed before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_used_alone_stays_linearizable_as_workers_join() {
+    let start = |join: Option<String>| {
+        let mut b = Worker::builder("org.example.pin").admit_any().register("r");
+        if let Some(j) = join {
+            b = b.join(j);
+        }
+        b.start()
+    };
+    for round in 0..5 {
+        let a = start(None).await.unwrap();
+        a.view_complete().await;
+        let ra = a.register("r").unwrap();
+        assert!(ra.get(b"k").await.unwrap().is_none());
+        let at = a.addrs()[0].clone();
+        let b = start(Some(at.clone())).await.unwrap();
+        let c = start(Some(at)).await.unwrap();
+        for w in [&a, &b, &c] {
+            w.view_complete().await;
+            until_three(w).await;
+        }
+        let rb = b.register("r").unwrap();
+        assert!(matches!(
+            rb.compare_and_set(b"k", None, Some(&Value::Int(round)), vec![])
+                .await
+                .unwrap(),
+            Swap::Done
+        ));
+        for (w, r) in [("a", &ra), ("c", &c.register("r").unwrap())] {
+            let got = r.get(b"k").await.unwrap().map(|r| r.value);
+            assert_eq!(
+                got,
+                Some(Value::Int(round)),
+                "round {round}: {w} missed the write"
+            );
+        }
+        c.shutdown().await;
+        b.shutdown().await;
+        a.shutdown().await;
+    }
+}
+
+/// A worker that joins without state answers nothing until it has caught
+/// up, and the worker it joined places a key's first set over both of them
+/// meanwhile. Once caught up, the joiner learns that set as the key's
+/// first, which no growth reached: it is pinned to it and answers as a
+/// replica that missed every request, so operations of both workers
+/// complete, instead of waiting for an install that no growth sends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_set_that_names_a_worker_catching_up_completes() {
+    for round in 0..5 {
+        let a = Worker::builder("org.example.first")
+            .admit_any()
+            .register("r")
+            .start()
+            .await
+            .unwrap();
+        a.view_complete().await;
+        let b = Worker::builder("org.example.first")
+            .admit_any()
+            .register("r")
+            .join(a.addrs()[0].clone())
+            .start()
+            .await
+            .unwrap();
+        // The first set of each key is placed with both in view.
+        for _ in 0..200 {
+            if a.peers().len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let (ra, rb) = (a.register("r").unwrap(), b.register("r").unwrap());
+        let value = Value::Int(round);
+        let (put_a, put_b) =
+            tokio::join!(ra.put(b"a", &value, vec![]), rb.put(b"b", &value, vec![]),);
+        put_a.unwrap();
+        put_b.unwrap();
+        for r in [&ra, &rb] {
+            for key in [b"a", b"b"] {
+                let got = r.get(key).await.unwrap().map(|r| r.value);
+                assert_eq!(got, Some(Value::Int(round)), "round {round}");
+            }
+        }
+        b.shutdown().await;
+        a.shutdown().await;
+    }
 }

@@ -36,6 +36,7 @@ async fn operations_of_one_key_share_one_increment() {
     for k in ["a", "b"] {
         let first = replicas.fence_by(key(k), old.clone(), none()).await;
         assert_eq!(first.unwrap(), 0, "the first operation on a key");
+        replicas.completed(&key(k), &old, 0);
     }
     let (made, answered) = (AtomicUsize::new(0), Semaphore::new(0));
     let increment = || async {
@@ -61,6 +62,16 @@ async fn operations_of_one_key_share_one_increment() {
     assert_eq!(later.unwrap(), 7);
 }
 
+/// A set that holds the last one, or lies in it, needs no increment: the
+/// grown set holds the old one, and the value with it.
+#[tokio::test]
+async fn a_set_that_grew_needs_no_increment() {
+    let replicas = replicas();
+    replicas.completed(&key("a"), &[1, 2], 4);
+    let grown = replicas.fence_by(key("a"), vec![1, 2, 3], none()).await;
+    assert_eq!(grown.unwrap(), 4);
+}
+
 /// An increment that fails answers only its own operation: the next in turn
 /// makes one of its own.
 #[tokio::test]
@@ -68,6 +79,7 @@ async fn a_failed_increment_is_made_again() {
     let replicas = replicas();
     let first = replicas.fence_by(key("a"), vec![1, 2, 3], none()).await;
     assert_eq!(first.unwrap(), 0);
+    replicas.completed(&key("a"), &[1, 2, 3], 0);
     let failing = async {
         tokio::task::yield_now().await;
         Err(Failure::new(FailureKind::Timeout, "no majority"))

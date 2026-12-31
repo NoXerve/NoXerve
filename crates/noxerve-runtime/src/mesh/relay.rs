@@ -79,8 +79,8 @@ use self::ends::{Ends, Given, Opening, Pending, doubted, given_up};
 pub(crate) use self::member::Callables;
 use super::*;
 use crate::wire::{
-    META_PEER, META_VIA, META_VIA_DIALLED, RelayClose, RelayCredit, RelayData, RelayOpen,
-    RelayOpened, RelayRefusal, RelayRefused,
+    META_PEER, META_VIA, META_VIA_DIALLED, RelayClose, RelayCredit, RelayData, RelayHeld,
+    RelayOpen, RelayOpened, RelayRefusal, RelayRefused,
 };
 
 /// How many relays a stream may pass through, by default.
@@ -231,6 +231,8 @@ struct Streams {
     /// Streams this worker opened and waits to hear about, and the credit
     /// the answer grants.
     opening: BTreeMap<Key, oneshot::Sender<Result<usize, Refusal>>>,
+    /// Those of them whose opener hears that the next hop holds them.
+    held: BTreeMap<Key, oneshot::Sender<()>>,
     /// Streams that came in and are not passed on yet: a `relay-close`
     /// from their opener ends the attempt.
     pending: BTreeMap<Key, Arc<Given>>,
@@ -251,6 +253,9 @@ struct Streams {
     /// The bytes reserved for the windows of those streams.
     reserved: usize,
     limits: RelayLimits,
+    /// The opens that wait for a place, and the connections whose next hop
+    /// had none for this worker.
+    places: places::Places,
     /// The most bytes one direction of one stream held at once, and the
     /// most this worker reserved (tests only).
     #[cfg(test)]
@@ -263,6 +268,7 @@ impl Streams {
             entries: BTreeMap::new(),
             flows: BTreeMap::new(),
             opening: BTreeMap::new(),
+            held: BTreeMap::new(),
             pending: BTreeMap::new(),
             answered: BTreeMap::new(),
             strays: (BTreeSet::new(), 0),
@@ -270,6 +276,7 @@ impl Streams {
             per_link: BTreeMap::new(),
             reserved: 0,
             limits,
+            places: places::Places::default(),
             #[cfg(test)]
             high: (0, 0),
         }
@@ -280,35 +287,13 @@ impl Streams {
         2 * self.limits.window
     }
 
-    /// Reserves room for a stream that came in on link `incoming`, or
-    /// says why there is none.
-    fn reserve(&mut self, incoming: u64) -> Result<(), String> {
-        let here = self.per_link.get(&incoming).copied().unwrap_or(0);
-        if self.bridges >= MAX_STREAMS || here >= MAX_STREAMS_PER_LINK {
-            return Err("this worker relays as many streams as it allows".into());
-        }
-        if self.reserved + self.reservation() > self.limits.total {
-            return Err("this worker holds as many bytes for relayed streams as it allows".into());
-        }
-        self.bridges += 1;
-        *self.per_link.entry(incoming).or_default() += 1;
-        self.reserved += self.reservation();
-        #[cfg(test)]
-        {
-            self.high.1 = self.high.1.max(self.reserved);
-        }
-        Ok(())
-    }
-
+    /// Gives back the place and the windows of a stream that came in on
+    /// link `incoming`, to the opens that wait for them.
     fn release(&mut self, incoming: u64) {
         self.bridges = self.bridges.saturating_sub(1);
         self.reserved = self.reserved.saturating_sub(self.reservation());
-        if let Some(n) = self.per_link.get_mut(&incoming) {
-            *n -= 1;
-            if *n == 0 {
-                self.per_link.remove(&incoming);
-            }
-        }
+        self.unhold_place(incoming);
+        self.serve();
     }
 
     /// Takes stream `key`, whose next hop answered its open, and tells
@@ -352,10 +337,16 @@ impl Streams {
     /// Removes the stream `key`, and its other half if this worker passes
     /// it on.
     fn remove(&mut self, key: Key) -> Removed {
+        if key.2 && self.entries.contains_key(&key) {
+            self.ended_on(key.0);
+        }
         match self.entries.remove(&key) {
             None => Removed::Nothing,
             Some(Entry::End { end, .. }) => Removed::End(end),
             Some(Entry::Bridge { link, key: other }) => {
+                if other.2 {
+                    self.ended_on(other.0);
+                }
                 self.entries.remove(&other);
                 self.flows.remove(&key);
                 self.flows.remove(&other);
@@ -402,6 +393,16 @@ pub(crate) struct Relays {
     listing: Mutex<Listing>,
     /// The opens that wait for membership's doubt of a worker.
     pub(crate) doubts: ends::Doubts,
+    /// Woken as a place comes free at a next hop that had none for this
+    /// worker.
+    freed: Notify,
+    /// Woken as the ways to other workers may have changed, and how often
+    /// that came ([`Relays::ways_changed`]).
+    ways: Notify,
+    changes: AtomicU64,
+    /// The members to which a link for a frame to every worker is being
+    /// opened, one at a time each.
+    dialling: Mutex<BTreeSet<WorkerId>>,
     session: OnceLock<Arc<RelaySession>>,
     /// Whether this worker changes the bytes it passes on, to test that
     /// the ends notice.
@@ -426,6 +427,10 @@ impl Relays {
             via: Mutex::new((String::new(), false, None)),
             listing: Mutex::new(Listing::default()),
             doubts: ends::Doubts::default(),
+            freed: Notify::new(),
+            ways: Notify::new(),
+            changes: AtomicU64::new(0),
+            dialling: Mutex::new(BTreeSet::new()),
             session: OnceLock::new(),
             #[cfg(test)]
             tamper: AtomicBool::new(false),
@@ -434,6 +439,21 @@ impl Relays {
             #[cfg(test)]
             probes: probes::Probes::default(),
         }
+    }
+
+    /// The ways to other workers may have changed. The pool served a link,
+    /// a relay answered that it has no path, membership told of a member,
+    /// suspected it or saw it go, a round ended, or a place came free at a
+    /// next hop. Each open that waits beside a dial looks again then, and
+    /// at no other time.
+    pub(crate) fn ways_changed(&self) {
+        self.changes.fetch_add(1, Ordering::Relaxed);
+        self.ways.notify_waiters();
+    }
+
+    /// How often the ways to other workers may have changed.
+    pub(crate) fn changes(&self) -> u64 {
+        self.changes.load(Ordering::Relaxed)
     }
 
     /// The `via` list this worker announces, and whether it names all of
@@ -488,6 +508,15 @@ impl Relays {
 #[cfg(test)]
 static FORBIDDEN: Mutex<Vec<(PeerId, PeerId)>> = Mutex::new(Vec::new());
 
+/// Workers that open no relayed stream, from their start, to test who may.
+#[cfg(test)]
+static OPENS_NONE: Mutex<Vec<PeerId>> = Mutex::new(Vec::new());
+
+/// The workers whose relayed opens look for no pooled link as they begin,
+/// as an open that began before a direct link was pooled (tests only).
+#[cfg(test)]
+static BEGUN_BEFORE_DIRECT: Mutex<Vec<PeerId>> = Mutex::new(Vec::new());
+
 /// Makes `a` and `b` refuse direct links with each other (tests only).
 #[cfg(test)]
 pub(crate) fn forbid_direct(a: PeerId, b: PeerId) {
@@ -533,6 +562,36 @@ pub(crate) fn set_hop_limit(peer: PeerId, hops: u8) {
 
 fn not_in_view(id: WorkerId) -> Failure {
     Failure::new(FailureKind::NotFound, format!("no worker {id} in the view"))
+}
+
+/// Why a relay did not take a relayed open to one member, which holds
+/// until its reason ends. Then the relay may take the next open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Why {
+    /// It answered that it has no path to the member, until this worker's
+    /// mark of that ends.
+    NoPath,
+    /// It had no place for the stream on the link of this id, until one
+    /// comes free there or the link closes.
+    Busy(u64),
+    /// No link to it took the open, the link of this id if one did, until
+    /// another link to it is open.
+    Link(Option<u64>),
+    /// Membership doubted this worker, the relay or the member, before the
+    /// relay was asked, until the doubt ends.
+    Doubted(WorkerId),
+    /// A reason that lasts while an open waits. The relay refused it as
+    /// denied, past the hop limit or malformed, or the end did not take
+    /// what the relay passed on.
+    Lasting,
+}
+
+/// Why each relay that an open asked did not take it.
+pub(super) type Refused = BTreeMap<WorkerId, Why>;
+
+/// The opens of a link under way to each member.
+fn opens(mesh: &Mesh) -> &shared::Under<WorkerId, Result<Arc<Link>, Failure>> {
+    &mesh.opens
 }
 
 /// The failure a caller sees when no relay opened a stream.
@@ -602,9 +661,33 @@ impl Mesh {
     }
 
     /// A link to worker `id` of this service: the pooled one, a direct
-    /// one, or one through relays when no direct link can be opened. Fails
-    /// at once for a worker that membership declared dead or gone: nobody
-    /// is asked for a way to it. A dial under way ends once it does.
+    /// one, or one through relays. Fails at once for a worker that
+    /// membership declared dead or gone: nobody is asked for a way to it.
+    ///
+    /// A direct dial, where the links machine allows one, runs as a task of
+    /// its own, to its own end, and reports to the links machine as ever.
+    /// Alongside it a relayed open starts once a relay path to `id` is
+    /// known and the dial is due one: at once for a member out of this
+    /// worker's reach, and for one in reach once a round of membership
+    /// ended since the call, so that a dial that opens within a round,
+    /// as nearly every one does, never races. The first link to open
+    /// carries the frame, and a frame never waits on a dial that does not
+    /// end while a relay can take it. A direct link that opens
+    /// after a relayed one replaces it by the pool's usual rule. Dials to
+    /// one address and relayed opens to one member are each shared by
+    /// every caller meanwhile, so there is at most one of each per member.
+    /// The call fails once membership declares the worker dead or gone. A
+    /// dial lives while someone waits for its outcome, so that verdict
+    /// ends the dial unless a caller with no member, or for another
+    /// member, still waits for it.
+    ///
+    /// The callers for one member share one open, as callers share a dial
+    /// ([`super::shared`]). The first begins it, and each that comes while
+    /// it is under way waits for its outcome alone, woken once as it ends
+    /// and by no other event of this worker. So what an event costs does
+    /// not grow with the callers that wait for one member, while each open
+    /// under way looks again only as the relays it could take may have
+    /// changed.
     pub(crate) async fn member_link(self: &Arc<Self>, id: WorkerId) -> Result<Arc<Link>, Failure> {
         if let Some(link) = self.pool.lock().expect("pool lock").open(id) {
             return Ok(link);
@@ -613,31 +696,261 @@ impl Mesh {
         if status.is_some_and(|s| !s.in_view()) {
             return Err(not_in_view(id));
         }
+        let mesh = self.clone();
+        let mut waiting =
+            self.waiting(opens, id, move || async move { mesh.open_member(id).await });
+        let opened = waiting.outcome().await;
+        drop(waiting);
+        opened.unwrap_or_else(|| {
+            Err(Failure::new(
+                FailureKind::Unavailable,
+                format!("the open of a link to worker {id} stopped"),
+            ))
+        })
+    }
+
+    /// The open of a link to member `id` that the callers of
+    /// [`Mesh::member_link`] share. It ends with the first link that
+    /// serves `id`, whoever opened it, its dial, a relay or `id` itself.
+    /// It fails only if no link serves `id` as it ends, so that no frame
+    /// that waits for it fails while a link could take the frame.
+    async fn open_member(self: &Arc<Self>, id: WorkerId) -> Result<Arc<Link>, Failure> {
+        let got = self.open_member_once(id).await;
+        got.or_else(|failure| (self.pool.lock().expect("pool lock").open(id)).ok_or(failure))
+    }
+
+    /// The link to member `id` once one serves it, whoever opened it. It
+    /// looks as links open, and at no other time.
+    async fn served(&self, id: WorkerId) -> Arc<Link> {
+        loop {
+            let changed = self.relays.ways.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            self.looked(false);
+            if let Some(link) = self.pool.lock().expect("pool lock").open(id) {
+                return link;
+            }
+            changed.await;
+        }
+    }
+
+    /// The open of [`Mesh::open_member`], until it ends or a link serves
+    /// `id`.
+    async fn open_member_once(self: &Arc<Self>, id: WorkerId) -> Result<Arc<Link>, Failure> {
         let tries = matches!(
             self.step_links(links::Input::Direct(id))[..],
             [links::Output::Direct(_, true)]
         );
-        let direct = if !tries {
-            Failure::new(
+        if !tries {
+            let direct = Failure::new(
                 FailureKind::Unavailable,
                 format!("no direct link to worker {id}"),
-            )
-        } else {
-            match self.reach_member(id).await {
-                Ok(link) => {
-                    self.step_links(links::Input::DirectFailed(id, false));
-                    return Ok(link);
-                }
-                Err(u) if u.failure.kind == FailureKind::NotFound => return Err(u.failure),
-                Err(u) => {
-                    if u.unreachable {
-                        self.unlink(id);
+            );
+            return tokio::select! {
+                biased;
+                got = self.relayed_link(id, direct) => got,
+                link = self.served(id) => Ok(link),
+            };
+        }
+        // The dial ends with the open, as any dial ends with its wait,
+        // unless another link carried the frame first. Then it runs to its
+        // own end apart.
+        let mesh = self.clone();
+        let mut dialled = Box::pin(async move { mesh.dial_member(id).await });
+        let called = *self.leaving.rounds.borrow();
+        let mut failed = None;
+        let served = self.served(id);
+        tokio::pin!(served);
+        loop {
+            let relayed = self.relayed_once_known(id, called, failed.take());
+            tokio::pin!(relayed);
+            let other = tokio::select! {
+                // The dial first, when more than one has ended, so a run is
+                // a function of its seed.
+                biased;
+                got = &mut dialled => return match got {
+                    Ok(link) => Ok(link),
+                    Err(failure) if failure.kind == FailureKind::NotFound => Err(failure),
+                    // The relayed open under way, if one is, or a new one.
+                    Err(failure) => self.relayed_link(id, failure).await,
+                },
+                link = &mut served => link,
+                got = &mut relayed => match got {
+                    (Ok(link), ..) => link,
+                    // No relay took it. While the dial goes on, the open
+                    // asks again once a relay may take it, so a caller
+                    // that joins it later waits on no dial that hangs
+                    // while a relay can take its frame. A relayed open
+                    // follows a failed dial as it always has.
+                    (Err(_), refused, began) => {
+                        failed = Some((refused, began));
+                        continue;
                     }
-                    u.failure
+                },
+            };
+            self.driver.spawn(async move {
+                let _ = dialled.await;
+            });
+            return Ok(other);
+        }
+    }
+
+    /// A direct dial to member `id`, reported to the links machine.
+    async fn dial_member(self: &Arc<Self>, id: WorkerId) -> Result<Arc<Link>, Failure> {
+        let reached = self.reach_member(id).await;
+        #[cfg(test)]
+        self.relays.probes.dial_ended(id);
+        match reached {
+            Ok(link) => {
+                self.step_links(links::Input::DirectFailed(id, false));
+                Ok(link)
+            }
+            Err(u) => {
+                if u.unreachable && u.failure.kind != FailureKind::NotFound {
+                    self.unlink(id);
+                }
+                Err(u.failure)
+            }
+        }
+    }
+
+    /// A relayed open to member `id` beside a direct dial under way. It
+    /// starts once a relay path to `id` is known through a link this worker
+    /// holds, so that it dials nobody to begin, and once the dial is due
+    /// one. That is at once if `id` is out of this worker's reach, as it may
+    /// be at the call or come to be during the dial, and else once a round
+    /// of membership ended since round `called`, that of the call. After
+    /// one that failed, `failed`, with why each relay it asked did not take
+    /// it and how many changes of the relays had come as it began, it
+    /// starts only once a relay may take it, one it did not ask or one
+    /// whose reason ended, as any reason may ([`Why`]). It goes past the
+    /// relays whose reasons hold. It looks as the relays may have changed
+    /// ([`Relays::ways_changed`]), once for each open, which every caller
+    /// to `id` shares, and at no other time. It gives the outcome, why
+    /// each relay it asked did not take it, and how many changes had come
+    /// as it began.
+    async fn relayed_once_known(
+        self: &Arc<Self>,
+        id: WorkerId,
+        called: u64,
+        failed: Option<(Refused, u64)>,
+    ) -> (Result<Arc<Link>, Failure>, Refused, u64) {
+        loop {
+            let changed = self.relays.ways.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let began = self.relays.changes();
+            self.looked(false);
+            let now = *self.leaving.rounds.borrow();
+            let out = self.with_membership(|m| m.is_out_of_reach(id));
+            let round_over = now > called;
+            let due = out.unwrap_or(true) || round_over;
+            // After one that failed, only a change since it began ends a
+            // reason.
+            let fresh = (failed.as_ref()).is_none_or(|(_, before)| began > *before);
+            if due && fresh {
+                let hops = self.hop_limit();
+                let holds: Vec<WorkerId> = (failed.iter())
+                    .flat_map(|(refused, _)| refused)
+                    .filter(|&(&relay, &why)| !self.reason_ended(id, hops, relay, why))
+                    .map(|(&relay, _)| relay)
+                    .collect();
+                let candidates = self.relay_candidates(id, &holds, hops);
+                if candidates.iter().any(|c| !c.dial) {
+                    #[cfg(test)]
+                    self.relays.probes.begun_beside(id, called, now);
+                    let dialling = Failure::new(
+                        FailureKind::Unavailable,
+                        format!("a direct link to worker {id} is being dialled"),
+                    );
+                    let (_, (got, refused)) = self.shared_open(id, dialling, &holds).await;
+                    return (got, refused, began);
                 }
             }
-        };
-        self.relayed_link(id, direct).await
+            changed.await;
+        }
+    }
+
+    /// Why relay `relay` did not take an open to member `to` over `hops`
+    /// relays, given its refusal, whether the relay sent it, and the link
+    /// it went on. An answer of no path holds while this worker's mark of
+    /// it does, and lasts if no mark came of it.
+    fn why_refused(
+        &self,
+        to: WorkerId,
+        hops: u8,
+        relay: WorkerId,
+        ((reason, _), sent, link): (&Refusal, bool, u64),
+    ) -> Why {
+        match (reason, sent) {
+            (RelayRefusal::Unreachable, true) if self.no_path(to, hops).contains(&relay) => {
+                Why::NoPath
+            }
+            (RelayRefusal::Busy, true) => Why::Busy(link),
+            (RelayRefusal::Unreachable, false) => Why::Link(Some(link)),
+            _ => Why::Lasting,
+        }
+    }
+
+    /// Whether the reason `why` that relay `relay` did not take an open to
+    /// member `to` over `hops` relays has ended.
+    fn reason_ended(&self, to: WorkerId, hops: u8, relay: WorkerId, why: Why) -> bool {
+        match why {
+            Why::NoPath => !self.no_path(to, hops).contains(&relay),
+            Why::Busy(link) => {
+                let streams = self.relays.streams.lock().expect("streams lock");
+                !streams.awaits_place(link)
+            }
+            Why::Link(failed) => {
+                let pool = self.pool.lock().expect("pool lock");
+                pool.open(relay).is_some_and(|l| Some(l.id) != failed)
+            }
+            Why::Doubted(worker) => !self.doubts(worker),
+            Why::Lasting => false,
+        }
+    }
+
+    /// A link to member `id` as any frame to it takes one, through at most
+    /// one such open at a time. While one is under way, another caller
+    /// opens nothing: it fails at once, and what it sends goes once the
+    /// link opens, an event of its own. A dial that hangs so holds up one
+    /// task, not one per caller, and the next open begins only after it
+    /// ended, on a later event.
+    async fn dial_once(self: &Arc<Self>, id: WorkerId) -> Result<Arc<Link>, Failure> {
+        let dialling = &self.relays.dialling;
+        if !dialling.lock().expect("dialling lock").insert(id) {
+            return Err(Failure::new(
+                FailureKind::Unavailable,
+                format!("a link to worker {id} is being opened"),
+            ));
+        }
+        let _ended = Dialling(dialling, id);
+        self.member_link(id).await
+    }
+
+    /// A link to member `id` for a frame that goes to every worker, as a
+    /// catch-up's questions do (machines/pins.rs). The pooled link, or
+    /// another open one that may serve it, whichever end opened it, else a
+    /// new one as any frame takes ([`Mesh::member_link`]), one open to `id`
+    /// at a time. Each frame is sent by a task of its own, so an open that
+    /// hangs holds up the frames to `id` alone, and one that comes while it
+    /// is under way fails at once.
+    pub(crate) async fn question_link(
+        self: &Arc<Self>,
+        id: WorkerId,
+    ) -> Result<Arc<Link>, Failure> {
+        if let Some(link) = self.pool.lock().expect("pool lock").open(id) {
+            return Ok(link);
+        }
+        // One that `id` opened, through relays or not, carries it too.
+        if let Some(link) = self.serving_link(id) {
+            return Ok(link);
+        }
+        let status = self.with_membership(|m| m.status(id)).flatten();
+        if status.is_some_and(|s| !s.in_view()) {
+            return Err(not_in_view(id));
+        }
+        self.dial_once(id).await
     }
 
     /// The peer ID that membership gives for worker `id`.
@@ -697,8 +1010,12 @@ impl Mesh {
         let via = self.member_via(id);
         self.relays.list(id, via.clone());
         self.step_links(links::Input::Via(id, via));
-        // News of the member: a direct link to it is worth a try again.
+        // News of the member: a direct link to it is worth a try again, and
+        // a catch-up question that no way took is asked again.
         self.step_links(links::Input::News(id));
+        if let Some(mesh) = self.this.upgrade() {
+            mesh.step_pins(crate::machines::pins::Input::News(id));
+        }
     }
 
     /// Whether member `id` says its `via` names all its direct links.
@@ -717,6 +1034,10 @@ impl Mesh {
         relay: WorkerId,
         ends: &Ends<'_>,
     ) -> Option<Result<Arc<Link>, Failure>> {
+        #[cfg(test)]
+        if self.held_link(relay).is_none() {
+            self.relays.probes.relay_dialled(relay);
+        }
         match self
             .unless(&ends.and(None, relay), self.reach_member(relay))
             .await
@@ -808,6 +1129,16 @@ impl Mesh {
         }
         self.step_links(links::Input::Linked(link.worker));
         let opener = |l: &Link| if l.opened { self.key.peer_id() } else { l.peer };
+        // A relayed link this worker opened takes no open direct link's
+        // place: it closes instead.
+        if link.relayed
+            && link.opened
+            && let Some(direct) = self.direct_to_yield_to(link.worker)
+            && direct.incarnation() == link.incarnation()
+        {
+            link.conn.abort();
+            return;
+        }
         let mut pool = self.pool.lock().expect("pool lock");
         let replace = match pool.get(&link.worker) {
             Some(old) if Arc::ptr_eq(old, link) => false,
@@ -844,6 +1175,21 @@ impl Mesh {
                 old.conn.abort();
             }
         }
+        // Linked, once the pool serves the link.
+        self.relays.ways_changed();
+    }
+
+    /// The open direct link to member `to` that serves it, which a relayed
+    /// link this worker opens yields to: such a link carries no frame and
+    /// closes, before its hello if it can, so that its peer never pools it
+    /// either (docs/protocol.md, section 9.8).
+    pub(super) fn direct_to_yield_to(&self, to: WorkerId) -> Option<Arc<Link>> {
+        let open = self.pool.lock().expect("pool lock").open(to);
+        // One to a start that a newer one passes leads nowhere.
+        let current =
+            |d: &Arc<Link>| (d.incarnation()).is_none_or(|i| self.starts.passing(to, i).is_none());
+        open.filter(|d| !d.relayed && !d.drain.closing())
+            .filter(current)
     }
 
     /// Registers this worker as the end of stream `key` on `link`, with
@@ -894,24 +1240,25 @@ impl Mesh {
     /// comes first. A refusal says whether the next hop sent it: one made
     /// here, for a link that closed or an attempt given up, says nothing of
     /// its paths. An open given up, here or by whoever waits for it, sends
-    /// `relay-close`, so that the next hop gives up too.
+    /// `relay-close`, so that the next hop gives up too. `held` hears the
+    /// next hop's `relay-held`.
     async fn open_stream(
         &self,
         link: &Arc<Link>,
-        to: &PeerId,
-        from: &PeerId,
+        (to, from): (&PeerId, &PeerId),
         hops: u8,
         ends: &Ends<'_>,
+        held: oneshot::Sender<()>,
     ) -> Result<(Key, usize), (Refusal, bool)> {
         let stream = self.relays.next_stream.fetch_add(1, Ordering::Relaxed) + 1;
         let key = (link.id, stream, true);
         let (tx, rx) = oneshot::channel();
-        self.relays
-            .streams
-            .lock()
-            .expect("streams lock")
-            .opening
-            .insert(key, tx);
+        {
+            let mut streams = self.relays.streams.lock().expect("streams lock");
+            streams.opening.insert(key, tx);
+            streams.held.insert(key, held);
+            streams.opens(key);
+        }
         let open = Frame::RelayOpen(RelayOpen {
             stream,
             to: to.as_bytes().to_vec(),
@@ -966,13 +1313,17 @@ impl Mesh {
                 let watch = self.relays.doubts.watch(&watched);
                 let mesh = self.clone();
                 let link = link.clone();
-                self.driver.spawn(async move {
+                let task = async move {
                     let _pending = Pending { mesh: &mesh, key };
                     if link.is_closed() {
                         given.up();
                     }
                     mesh.relay_open(link, open, &given, watch).await;
-                });
+                };
+                #[cfg(test)]
+                (self.relays.probes.task_bytes)
+                    .fetch_max(std::mem::size_of_val(&task), Ordering::Relaxed);
+                self.driver.spawn(task);
             }
             Frame::RelayOpened(RelayOpened { stream, credit }) => {
                 let credit = usize::try_from(credit).unwrap_or(usize::MAX);
@@ -1001,6 +1352,12 @@ impl Mesh {
             Frame::RelayClose(RelayClose { stream, opener }) => {
                 self.close_stream((link.id, stream, !opener));
             }
+            Frame::RelayHeld(RelayHeld { stream }) => {
+                let mut streams = self.relays.streams.lock().expect("streams lock");
+                if let Some(held) = streams.held.remove(&(link.id, stream, true)) {
+                    let _ = held.send(());
+                }
+            }
             _ => {}
         }
     }
@@ -1008,14 +1365,46 @@ impl Mesh {
     fn answer_open(&self, key: Key, answer: Result<usize, Refusal>) {
         let mut streams = self.relays.streams.lock().expect("streams lock");
         let waiter = streams.opening.remove(&key);
-        if let Some(waiter) = waiter {
+        streams.held.remove(&key);
+        match &answer {
+            Err((RelayRefusal::Busy, _)) => streams.refused_busy(key),
+            Err(_) => {
+                streams.opened(key);
+                streams.ended_on(key.0);
+            }
+            Ok(_) => {
+                streams.opened(key);
+            }
+        }
+        if waiter.is_some() && answer.is_ok() {
             // Opened, it waits for whoever opened it to take it, and a
             // close that comes first is kept for then.
-            if answer.is_ok() {
-                streams.answered.insert(key, false);
-            }
-            drop(streams);
+            streams.answered.insert(key, false);
+        }
+        drop(streams);
+        if let Some(waiter) = waiter {
             let _ = waiter.send(answer);
+        }
+        self.feed_freed();
+    }
+
+    /// Tells the catch-up, and the relays that wait for one, that a place
+    /// came free at a next hop that had none for this worker: a stream or
+    /// an open of this worker on that connection ended.
+    fn feed_freed(&self) {
+        let freed = self
+            .relays
+            .streams
+            .lock()
+            .expect("streams lock")
+            .take_freed();
+        if freed.is_empty() {
+            return;
+        }
+        self.relays.freed.notify_waiters();
+        self.relays.ways_changed();
+        if let Some(mesh) = self.this.upgrade() {
+            mesh.step_pins(crate::machines::pins::Input::Freed);
         }
     }
 
@@ -1195,6 +1584,7 @@ impl Mesh {
             streams.remove(key)
         };
         finish_removed(removed);
+        self.feed_freed();
         #[cfg(test)]
         self.relays.probes.close_came(key);
     }
@@ -1220,13 +1610,16 @@ impl Mesh {
                 .filter(|key| key.0 == id)
                 .copied()
                 .collect();
-            keys.into_iter()
+            let removed = (keys.into_iter())
                 .map(|key| streams.remove(key))
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            streams.forget_busy(id);
+            removed
         };
         for removed in removed {
             finish_removed(removed);
         }
+        self.feed_freed();
     }
 
     /// Recomputes the `via` list, and announces it when it changed: up to
@@ -1339,6 +1732,15 @@ impl relays::Links for Known<'_> {
 struct Listing {
     lists: BTreeMap<WorkerId, Vec<WorkerId>>,
     by: BTreeMap<WorkerId, BTreeSet<WorkerId>>,
+}
+
+/// Ends an open of [`Mesh::dial_once`] as it is dropped.
+struct Dialling<'a>(&'a Mutex<BTreeSet<WorkerId>>, WorkerId);
+
+impl Drop for Dialling<'_> {
+    fn drop(&mut self) {
+        self.0.lock().expect("dialling lock").remove(&self.1);
+    }
 }
 
 /// Tells whatever `remove` took out that its stream ended.
@@ -1476,12 +1878,12 @@ impl StreamEnd {
         }
         self.end.drained.notify_waiters();
         if let Some(mesh) = self.mesh.upgrade() {
-            mesh.relays
-                .streams
-                .lock()
-                .expect("streams lock")
-                .entries
-                .remove(&self.end.key);
+            let mut streams = mesh.relays.streams.lock().expect("streams lock");
+            if streams.entries.remove(&self.end.key).is_some() && self.end.key.2 {
+                streams.ended_on(self.end.key.0);
+            }
+            drop(streams);
+            mesh.feed_freed();
         }
         let _ = self.end.link.post(&Frame::RelayClose(RelayClose {
             stream: self.end.key.1,
@@ -1539,8 +1941,10 @@ mod ends;
 mod listed;
 mod member;
 mod onward;
+mod places;
 #[cfg(test)]
 pub(super) mod probes;
+mod race;
 
 #[cfg(test)]
 // The tests act as programs do: they start tasks and wait on the clock.
@@ -1553,13 +1957,38 @@ mod tests {
 
     mod admission;
     mod closes;
+    mod waiters;
 
-    /// How many times each worker ran each counted function.
+    /// How many times each worker ran each counted function, and the gate
+    /// that the slow ones wait at.
     #[derive(Default)]
     struct Counts {
         charges: AtomicI64,
         slow: AtomicI64,
         slow_once: AtomicI64,
+        open: std::sync::atomic::AtomicBool,
+        opened: tokio::sync::Notify,
+    }
+
+    impl Counts {
+        /// Waits until the gate is open.
+        async fn gate(&self) {
+            loop {
+                let opened = self.opened.notified();
+                tokio::pin!(opened);
+                opened.as_mut().enable();
+                if self.open.load(Ordering::SeqCst) {
+                    return;
+                }
+                opened.await;
+            }
+        }
+
+        /// Opens the gate, or closes it.
+        fn set_gate(&self, open: bool) {
+            self.open.store(open, Ordering::SeqCst);
+            self.opened.notify_waiters();
+        }
     }
 
     fn functions(counts: Arc<Counts>) -> Functions {
@@ -1582,7 +2011,7 @@ mod tests {
                 let counts = c2.clone();
                 async move {
                     counts.slow.fetch_add(1, Ordering::SeqCst);
-                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    counts.gate().await;
                     Ok(Reply::new(Value::Int(req.worker.id() as i64)))
                 }
             })
@@ -1590,7 +2019,7 @@ mod tests {
                 let counts = c3.clone();
                 async move {
                     counts.slow_once.fetch_add(1, Ordering::SeqCst);
-                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    counts.gate().await;
                     Ok(Reply::new(Value::Int(req.worker.id() as i64)))
                 }
             })
@@ -1761,6 +2190,43 @@ mod tests {
         }
     }
 
+    /// A relayed link a worker opens never takes the place of an open
+    /// direct link to the same start: one whose stream opens while the
+    /// direct link is open closes before its hello, so that neither end
+    /// pools it, and the frame it was opened for goes on the direct link.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relayed_link_takes_no_open_direct_links_place() {
+        let [ka, kb, kc] = keys();
+        let a = start(ka, None).await;
+        let b = start(kb, Some(&a.worker)).await;
+        let c = start(kc, Some(&b.worker)).await;
+        all_see(&[&a, &b, &c]).await;
+        let expected = Value::Int(c.worker.id() as i64);
+        assert_eq!(whoami(&a, &c).await.ok(), Some(expected.clone()));
+        let direct = pooled(&a, &c).expect("a pooled link to c");
+        assert!(!direct.relayed, "the link from a to c is relayed");
+
+        // A relayed open to C that began before the direct link was
+        // pooled, as one beside a dial that won.
+        BEGUN_BEFORE_DIRECT
+            .lock()
+            .unwrap()
+            .push(a.worker.mesh().key.peer_id());
+        let why = Failure::new(FailureKind::Unavailable, "beside a dial");
+        let got = a.worker.mesh().relayed_link(c.worker.id(), why).await;
+        let got = got.expect("a link to c");
+        assert!(Arc::ptr_eq(&got, &direct), "the frame goes on another link");
+        for (from, to) in [(&a, &c), (&c, &a)] {
+            let serving = pooled(from, to).expect("a pooled link");
+            assert!(!serving.relayed, "a relayed link took a direct one's place");
+        }
+        assert_eq!(whoami(&a, &c).await.ok(), Some(expected));
+
+        for m in [c, b, a] {
+            m.worker.shutdown().await;
+        }
+    }
+
     /// C sees a path from A, to which it has no direct link, through B:
     /// the last link is one that C's own `via` list names, and the first
     /// one that A's names. Membership keeps no record of C itself, so a
@@ -1907,7 +2373,8 @@ mod tests {
         let in_use = take(&mut relays);
 
         // A read-only call survives its relay's end: it is sent again
-        // through the next relay.
+        // through the next relay. The call waits at c until the relay is
+        // gone, so its first reply never comes back.
         let call = {
             let worker = a.worker.clone();
             let to = c.worker.id();
@@ -1918,9 +2385,11 @@ mod tests {
         })
         .await;
         in_use.worker.shutdown().await;
+        c.counts.set_gate(true);
         let got = call.await.unwrap();
         assert_eq!(got.unwrap().value, expected);
         assert_eq!(c.counts.slow.load(Ordering::SeqCst), 2);
+        c.counts.set_gate(false);
         assert!(pooled(&a, &c).unwrap().relayed);
 
         // A `once` call is never sent again: it fails with its relay.
@@ -1940,8 +2409,9 @@ mod tests {
             matches!(&got, Err(f) if f.kind == FailureKind::Unavailable),
             "{got:?}"
         );
-        tokio::time::sleep(Duration::from_millis(1600)).await;
+        // It failed, and was not sent again meanwhile.
         assert_eq!(c.counts.slow_once.load(Ordering::SeqCst), 1);
+        c.counts.set_gate(true);
 
         // The last relay carries the next calls.
         until("a reaches c through the last relay", async || {
@@ -2018,6 +2488,9 @@ mod tests {
         let a = start(ka, None).await;
         let b = start(kb, Some(&a.worker)).await;
         let d = start(kd, Some(&b.worker)).await;
+        // C opens none itself: a call uses a link from either end, and C
+        // asks every worker for its pins as it joins.
+        OPENS_NONE.lock().unwrap().push(kc.peer_id());
         let c = start(kc, Some(&d.worker)).await;
         all_see(&[&a, &b, &d, &c]).await;
 
@@ -2133,29 +2606,87 @@ mod tests {
         }
     }
 
+    /// The next hop refuses an open with `busy` while a stream of the
+    /// opener holds the last place there, and that stream ends before the
+    /// refusal comes. The place is free already, so the refusal frees it.
+    #[test]
+    fn a_busy_refusal_that_an_end_overtook_frees_a_place() {
+        let mut streams = Streams::new(RelayLimits::new());
+        let (link, first, second) = (7, (7, 1, true), (7, 2, true));
+        streams.opens(first);
+        streams.refused_busy(first);
+        assert!(streams.take_freed().is_empty());
+        streams.opens(second);
+        streams.ended_on(link);
+        assert_eq!(streams.take_freed(), vec![link]);
+        streams.refused_busy(second);
+        assert_eq!(streams.take_freed(), vec![link]);
+        // One that went after the end waits for the next.
+        streams.opens((link, 3, true));
+        streams.refused_busy((link, 3, true));
+        assert!(streams.take_freed().is_empty());
+    }
+
     #[test]
     fn a_relay_reserves_two_windows_per_stream_within_its_total() {
+        use super::places::Place;
+        let taken = |p: Place| matches!(p, Place::Taken);
         let limits = RelayLimits::new().window(4 << 10).total(20 << 10);
         let mut streams = Streams::new(limits);
-        // 20 KiB holds two streams of two 4 KiB windows, not three.
-        assert!(streams.reserve(1).is_ok());
-        assert!(streams.reserve(2).is_ok());
-        let busy = streams.reserve(3).unwrap_err();
-        assert!(busy.contains("bytes"), "{busy}");
+        // 20 KiB holds two streams of two 4 KiB windows, not three. The
+        // third waits, holding no windows, and takes the first that frees.
+        assert!(taken(streams.place(1)));
+        assert!(taken(streams.place(2)));
+        let Place::Waits(number, mut told) = streams.place(3) else {
+            panic!("the third stream does not wait");
+        };
+        assert_eq!(streams.reserved, 16 << 10);
+        assert!(told.try_recv().is_err());
         streams.release(1);
-        assert!(streams.reserve(3).is_ok());
+        assert!(told.try_recv().is_ok());
+        assert!(streams.settle(3, number));
         assert_eq!(streams.reserved, 16 << 10);
 
-        // The stream count caps as well, per link and in all.
+        // The stream count caps as well, per link for good and in all with
+        // a wait.
         let mut streams = Streams::new(RelayLimits::new().window(1 << 10).total(1 << 30));
         for _ in 0..MAX_STREAMS_PER_LINK {
-            streams.reserve(7).unwrap();
+            assert!(taken(streams.place(7)));
         }
-        assert!(streams.reserve(7).is_err());
+        assert!(matches!(streams.place(7), Place::Busy(_)));
         for link in 0..(MAX_STREAMS - MAX_STREAMS_PER_LINK) as u64 {
-            streams.reserve(100 + link).unwrap();
+            assert!(taken(streams.place(100 + link)));
         }
-        assert!(streams.reserve(8).is_err());
+        let Place::Waits(given_up, _) = streams.place(8) else {
+            panic!("a stream past the total does not wait");
+        };
+        assert!(!streams.settle(8, given_up));
+        assert!(!streams.per_link.contains_key(&8));
+    }
+
+    /// Past its total, a relay serves the opens that wait one connection
+    /// at a time, in turn, and not in the order they came: a connection
+    /// with many waiting does not keep another's waiting.
+    #[test]
+    fn a_relay_serves_the_opens_that_wait_in_turn_across_its_connections() {
+        use super::places::Place;
+        let limits = RelayLimits::new().window(1 << 10).total(4 << 10);
+        let mut streams = Streams::new(limits);
+        assert!(matches!(streams.place(1), Place::Taken));
+        assert!(matches!(streams.place(1), Place::Taken));
+        let mut waits = Vec::new();
+        for link in [5, 5, 5, 6] {
+            let Place::Waits(number, told) = streams.place(link) else {
+                panic!("no wait");
+            };
+            waits.push((link, number, told));
+        }
+        streams.release(1);
+        streams.release(1);
+        let served: Vec<u64> = (waits.iter_mut())
+            .filter_map(|(link, _, told)| told.try_recv().is_ok().then_some(*link))
+            .collect();
+        assert_eq!(served, [5, 6]);
     }
 
     #[tokio::test]

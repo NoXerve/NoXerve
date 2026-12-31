@@ -23,6 +23,13 @@ impl Mesh {
                     };
                     let Some(m) = mesh.upgrade() else { break };
                     match accepted {
+                        // A dial that hangs (tests only) is held open until
+                        // the dialer ends it: ended here first, it could
+                        // fail the dial before it hangs.
+                        Ok(conn) if !m.driver.stopped() && m.hangs_direct(&conn.peer_id()) => {
+                            m.driver
+                                .spawn(async move { while let Ok(Some(_)) = conn.recv().await {} });
+                        }
                         // A worker that leaves takes no new link. The peer
                         // hears at once that it closed, before any hello, so
                         // its dial fails as one not answered now, and the

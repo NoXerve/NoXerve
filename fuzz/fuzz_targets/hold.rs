@@ -48,11 +48,12 @@ fuzz_target!(|data: &[u8]| {
             }
             Err(FenceRefusal::Equivocation(proofs)) => {
                 assert!(checked.is_ok());
-                assert!(
-                    proofs
-                        .iter()
-                        .all(|p| p.verify(noxerve_runtime::replication::hold::Scheme::ED25519))
-                );
+                // A proof that counts on a certificate of an earlier
+                // incarnation holds only with one that checks against the
+                // voters.
+                let scheme = noxerve_runtime::replication::hold::Scheme::ED25519;
+                let certified = |c: &Certificate| c.verify(&voters, scheme).is_ok();
+                assert!(proofs.iter().all(|p| p.verify(scheme, certified)));
             }
             Err(_) => assert_eq!(fence.newest(), newest),
         }

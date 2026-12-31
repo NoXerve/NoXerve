@@ -99,6 +99,7 @@ fn a_voter_that_names_a_member_takes_no_confirm_of_another_as_a_grant() {
         round: r(3),
         token: token(2),
         version: 0,
+        certificate: None,
     };
     let reply = v.handle(20, &confirm);
     assert_eq!(refusal(&reply), Some(Refusal::Named { holder: 10 }));
@@ -523,7 +524,7 @@ fn handed(token: Stamp, voters: &[WorkerId]) -> Certificate {
         token,
         lifetime(20),
         (voters.iter())
-            .map(|&v| SignedVote::sign(&Instance::default(), 0, token, lifetime(20), &Key(v))),
+            .map(|&v| SignedVote::sign(&Instance::default(), 0, token, lifetime(20), 0, &Key(v))),
     )
 }
 
@@ -674,7 +675,7 @@ fn a_holder_that_asks_again_before_its_release_comes_stays_named() {
     v.handle(20, &grant(2, 1));
     assert_eq!(v.holding().map(|h| h.worker), Some(20));
     let again = pre_vote(5);
-    let reply = v.vote(20, &again).reply;
+    let reply = v.vote(20, &again, false).reply;
     v.take_pre_vote(20, 0, &again, &reply);
     assert_eq!(v.named(), Some(20));
     let release = HoldRequest::Release {
@@ -707,7 +708,7 @@ fn a_release_ends_the_naming_of_an_older_pre_vote_of_its_member() {
         );
         while v.due().is_some() {}
         let again = pre_vote(3);
-        let reply = v.vote(30, &again).reply;
+        let reply = v.vote(30, &again, false).reply;
         v.take_pre_vote(30, 0, &again, &reply);
         assert_eq!(v.named(), Some(30));
         let release = HoldRequest::Release {

@@ -8,7 +8,7 @@ Every challenge is one module in [`src/`](src), which states the problem, the pr
 
 | # | Challenge | What the tests show | Built from | Code | Tests |
 |---|---|---|---|---|---|
-| 1 | Leader election | one leader per epoch through a crash, a restart and a partition, and the fenced sink takes effects in epoch order; a group without data directories has no voters | `hold`, `SinkFence` | [`election.rs`](src/election.rs) | [`election.rs`](tests/election.rs) |
+| 1 | Leader election | one leader per epoch through a crash, a restart and a partition, and the fenced sink takes effects in epoch order; a voter that lost its state recovers before it votes; a group without data directories has no voters | `hold`, `SinkFence` | [`election.rs`](src/election.rs) | [`election.rs`](tests/election.rs) |
 | 2 | Replicated key-value store | histories of reads, writes and compare-and-sets are linearizable while a worker crashes and restarts and links drop | `register`, function laws, `call_any` | [`kv.rs`](src/kv.rs) | [`kv.rs`](tests/kv.rs) |
 | 3 | Counters | a merge counter loses no increment and counts on both sides of a partition; a compare-and-set counter counts each increment that succeeded, once | `map` and watch; `register` compare-and-set | [`counter.rs`](src/counter.rs) | [`counter.rs`](tests/counter.rs) |
 | 4 | Unique ids | no id twice across crashes and restarts, with and without data: ids without coordination, and dense ids from blocks | worker id; `register` compare-and-set | [`ids.rs`](src/ids.rs) | [`ids.rs`](tests/ids.rs) |

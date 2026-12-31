@@ -38,6 +38,14 @@
 //!   the content from several sources, while links close, sources crash and
 //!   the joining worker's program writes.
 //!
+//! - [`stem_model`], [`decree_model`] and [`outcome_model`]: Stateright
+//!   models of the stem set. The first covers a change agreed by its
+//!   keepers; the second, the decree of an object across changes, as
+//!   Vertical Paxos under the current rules; the third, the earlier designs
+//!   that reviews found unsound, each with the execution that broke it.
+//!   The stem set is not built yet, so these models state its rules
+//!   themselves.
+//!
 //! - [`joint_model`]: a Stateright model of joint actions across keyed
 //!   objects, over the joint-action machine of each object's holder: legs,
 //!   pledges and refusals by rank, answers saved before they leave, retries
@@ -56,13 +64,17 @@
 
 pub mod bus;
 pub mod calls;
+pub mod decree_model;
 pub mod epoch_model;
 pub mod flight;
 pub mod hold_model;
 pub mod joint_model;
 pub mod linearizable;
+pub mod move_model;
+pub mod outcome_model;
 pub mod reconcile_model;
 pub mod register_model;
+pub mod stem_model;
 pub mod votes_model;
 pub mod waits_model;
 
@@ -119,7 +131,7 @@ pub const MODEL: Scheme = Scheme::new(&MODEL_SCHEME);
 /// The scheme of [`Mutant::TrustingFence`].
 pub const TRUSTING: Scheme = Scheme::new(&TRUSTING_SCHEME);
 
-fn owner(key: &VoterKey) -> WorkerId {
+pub(crate) fn owner(key: &VoterKey) -> WorkerId {
     let mut first = [0u8; 8];
     first.copy_from_slice(&key[..8]);
     u64::from_be_bytes(first)
@@ -218,6 +230,52 @@ pub enum Mutant {
     /// successor takes it, whatever the versions they know. A successor
     /// behind the state is then stopped at its first confirm.
     BlindHandover,
+    /// A voter that lost its state votes again, from nothing: it grants an
+    /// epoch it granted before it lost its state, to another candidate.
+    AmnesicVoter,
+    /// A voter that promised a move of its set still grants and confirms
+    /// on it.
+    FrozenVoter,
+    /// An install that leaves a new voter's epochs where they were,
+    /// instead of raising them to the move's floor.
+    MoveWithoutFloor,
+    /// Candidates that do not drop replies from a voter's lifetime that a
+    /// recovery ended.
+    UnfencedRecovery,
+    /// Voters that sign their votes without their incarnation: every vote
+    /// names the first, so a voter that lost its state and votes again in
+    /// an epoch whose vote it forgot signs what reads as a proof that it
+    /// lied.
+    UnsignedIncarnation,
+    /// A voter that lost its state and has not recovered says that it can
+    /// vote, so a move freezes the old set for a new one that cannot.
+    UnreadyMove,
+    /// A voter that recovers does not see the moves that the voters it
+    /// reads sealed, and takes itself for one that the new set never had.
+    UnreadSeal,
+    /// A voter that catches up takes a set that a move made for a first
+    /// one: it votes there from nothing.
+    NamedAsFirst,
+    /// A voter that recovers keeps only the newest tenure that may be held,
+    /// as a list capped at one for each installed voter it read does when it
+    /// read one: a newer epoch that a quorum never granted ends an older one
+    /// that is held.
+    CappedTenures,
+    /// A voter that could not vote yet drops the requests it kept once it
+    /// can, instead of deciding them: it answers them never.
+    DropsKept,
+    /// A voter that cannot come to vote with the workers in reach refuses
+    /// a release as `recovering` and keeps nothing of it: once it can vote,
+    /// it answers it never.
+    ForgetsRefused,
+    /// A candidate that starts again uses the set that the voters name, and
+    /// knows no moves to it.
+    ForgottenMoves,
+    /// An install keeps a tenure that may be held only if it is the only
+    /// one.
+    OneCarried,
+    /// A voter that recovered takes the epochs it read for released.
+    RecoveredAsFree,
     /// A candidate gives an attempt up after a count of its own rounds,
     /// whether or not the voters are still about to answer.
     Deadline,
@@ -227,17 +285,20 @@ pub enum Mutant {
 }
 
 /// Hands `request` from candidate `from`, which came on its link `link`, to
-/// `voter`, with the planted bug `mutant`, and returns the reply. The voter stores what it decides at
-/// once, as a voter whose storage never fails.
+/// `voter`, with the planted bug `mutant`, and returns the reply. The voter
+/// stores what it decides at once, as a voter whose storage never fails.
+/// `proven` says that the request carries a valid certificate
+/// ([`HoldRequest::proves`]).
 pub fn answer(
     mutant: Mutant,
     voter: &mut HoldVoter,
     from: WorkerId,
     link: u64,
     request: &HoldRequest,
+    proven: bool,
 ) -> HoldReply {
     let handle = |voter: &mut HoldVoter, request: &HoldRequest| {
-        voter.handle_on(from, link, request, |_| true)
+        voter.handle_on(from, link, request, proven, |_| true)
     };
     match (mutant, request) {
         (Mutant::None | Mutant::Deadline | Mutant::DeafToLinks, _) => handle(voter, request),
@@ -261,8 +322,11 @@ pub fn answer(
                 waits,
             },
         ),
-        (Mutant::AnswerBeforeStore, HoldRequest::Grant { .. }) => voter.vote(from, request).reply,
-        (Mutant::MissedGrant, &HoldRequest::Confirm { round, token, .. }) => {
+        (Mutant::AnswerBeforeStore, HoldRequest::Grant { .. }) => {
+            voter.vote(from, request, proven).reply
+        }
+        (Mutant::MissedGrant, HoldRequest::Confirm { round, token, .. }) => {
+            let (round, token) = (*round, *token);
             let durable = voter.durable();
             let of_record =
                 durable.highest == token && durable.holder.is_some_and(|h| h.worker == from);

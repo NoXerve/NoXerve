@@ -21,7 +21,9 @@ use std::time::Duration;
 use noxerve_membership::Message;
 
 use super::{Home, World};
-use crate::wire::{self, BlobMessage, Frame, HoldMessage, HoldPeer, HoldRequest, StateMessage};
+use crate::wire::{
+    self, BlobMessage, Frame, HoldMessage, HoldPeer, HoldRequest, PinsMessage, StateMessage,
+};
 
 /// Frames of one kind, or of all.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -253,6 +255,7 @@ pub(crate) fn kind_of(frame: &Frame) -> String {
             }
         }
         Frame::Hold(h) => ("hold", hold(&h.message)),
+        Frame::Pins(p) => ("pins", pins(p)),
         Frame::Blob(b) => ("blob", blob(&b.message)),
         Frame::LocalHold(_) | Frame::LocalHoldReply(_) | Frame::LocalHoldEvent(_) => {
             ("local hold", "any")
@@ -262,7 +265,8 @@ pub(crate) fn kind_of(frame: &Frame) -> String {
         | Frame::RelayRefused(_)
         | Frame::RelayData(_)
         | Frame::RelayCredit(_)
-        | Frame::RelayClose(_) => ("relay", "any"),
+        | Frame::RelayClose(_)
+        | Frame::RelayHeld(_) => ("relay", "any"),
         Frame::EffectWait(_) => ("effects", "wait"),
         Frame::EffectDone(_) => ("effects", "done"),
         Frame::Echo(_) | Frame::Echoed(_) => ("link", "echo"),
@@ -294,11 +298,10 @@ fn state(message: &StateMessage) -> (&'static str, &'static str) {
         | StateMessage::WatchClose { .. } => ("map", "watch"),
         StateMessage::RegisterRequest { .. } => ("register", "request"),
         StateMessage::RegisterReply { .. } => ("register", "reply"),
+        StateMessage::RegisterRequests(_) => ("register", "requests"),
+        StateMessage::RegisterReplies(_) => ("register", "replies"),
         StateMessage::EpochRequest { .. } => ("register", "epoch request"),
         StateMessage::EpochReply { .. } => ("register", "epoch reply"),
-        StateMessage::RegisterKeys { .. } | StateMessage::RegisterKeysAnswer { .. } => {
-            ("register", "keys")
-        }
     }
 }
 
@@ -311,7 +314,7 @@ fn hold(message: &HoldMessage) -> &'static str {
             HoldRequest::Release { .. } => "release",
         },
         HoldMessage::Reply { .. } => "vote",
-        HoldMessage::Voters(_) => "voters",
+        HoldMessage::Voters { .. } => "voters",
         HoldMessage::Withdraw { .. } => "withdraw",
         HoldMessage::Peer { message, .. } => match message {
             HoldPeer::Back { .. } => "back",
@@ -320,6 +323,16 @@ fn hold(message: &HoldMessage) -> &'static str {
         },
         HoldMessage::Holder { .. } => "holder",
         HoldMessage::Proof(_) => "proof",
+        HoldMessage::Move(_) | HoldMessage::MoveReply { .. } | HoldMessage::Moved(_) => "move",
+        HoldMessage::Recover { .. } | HoldMessage::Recovery(_) => "recovery",
+    }
+}
+
+fn pins(message: &PinsMessage) -> &'static str {
+    match message {
+        PinsMessage::Query { .. } | PinsMessage::ObjectsQuery { .. } => "query",
+        PinsMessage::Answer { .. } => "answer",
+        PinsMessage::WorkersQuery { .. } | PinsMessage::Workers { .. } => "workers",
     }
 }
 

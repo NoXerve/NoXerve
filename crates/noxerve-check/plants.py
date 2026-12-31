@@ -69,17 +69,25 @@ from plants_paths import (
     FAILS_ON_SEED_1,
     CREDENTIAL,
     DATATYPE,
+    BENCH,
     on,
     on_runtime,
 )
+import plants_admission
+import plants_answers
+import plants_costs
 import plants_credential
 import plants_datatype
+import plants_depth
+import plants_drops
 import plants_ends
 import plants_host
 import plants_joint
+import plants_lists
 import plants_reconcile
 import plants_secrets
 import plants_register
+import plants_starts
 import plants_wit
 from plants_links import PLANTS as LINK_PLANTS
 from plants_replication import PLANTS as REPLICATION_PLANTS
@@ -157,6 +165,21 @@ PLANTS |= {
             f" + u64::from({on('longer-window')});",
         )
     ],
+    "waits-for-gone-voters": [
+        (
+            ATTEMPT,
+            "let out = |v: &WorkerId| self.gone.contains(v) || lost.contains(v)",
+            f"let out = |v: &WorkerId| (!{on('waits-for-gone-voters')} && self.gone.contains(v)) || lost.contains(v)",
+        )
+    ],
+    "resolves-nothing": [
+        (
+            RUNTIME + "replicas/resolve.rs",
+            "    pub(crate) fn resolve_all(&self, mesh: &Arc<Mesh>) {\n",
+            "    pub(crate) fn resolve_all(&self, mesh: &Arc<Mesh>) {\n"
+            f"if {on_runtime('resolves-nothing')} {{ return; }}\n",
+        )
+    ],
 }
 
 # The runtime (crates/noxerve-runtime/src/): a worker in limbo, admitted
@@ -168,7 +191,18 @@ PLANTS |= {
 # nothing; a member that keeps serving a worker over its old link when the
 # worker opens another with the same start, instead of the new one from its
 # hello on; and a catch-up that waits no more for a listed worker that
-# membership declared dead, which may come back with a write. And membership
+# membership declared dead, which may come back with a write; and a hold
+# voter that, once it can vote, drops the requests it kept until then
+# instead of deciding them, which the move model's `DropsKept` copies, or
+# that stays silent when it cannot come to vote with the workers in reach;
+# and a hold candidate whose set changes that asks with the new set before
+# it goes on from the old candidate, under a round its voters saw, or
+# that counts a voter out of the set it asks on a late answer to another,
+# or that goes on asking a set its own voter dropped, or one a voter named,
+# beside the one first set in use it knows, or whose voter, its pin dropped,
+# grants a set before it has heard the others again, or tells its program it
+# cannot get the hold before it has.
+# And membership
 # (crates/noxerve-membership/src/): a member not in the group yet that
 # gives its list.
 PLANTS |= {
@@ -188,27 +222,79 @@ PLANTS |= {
             "        let mut out = Vec::new();\n        self.join.step(input, &mut out);",
         )
     ],
-    "drops-the-dead": [
+    "a-probe-takes-a-kept-place": [
         (
-            RUNTIME + "replicas/catch_up.rs",
-            "            while !pending.is_empty() {\n",
-            "            while !pending.is_empty() {\n"
-            f"                if {on_runtime('drops-the-dead')} {{\n"
-            "                    let dead = |w: WorkerId| {\n"
-            "                        let status = mesh.with_membership(|m| m.status(w)).flatten();\n"
-            "                        status.is_some_and(|s| !s.in_view())\n"
-            "                    };\n"
-            "                    pending.retain(|(_, w)| !dead(*w));\n"
-            "                }\n",
+            HOLD,
+            "    kept.round() <= new.round() && (probe(kept) || !probe(new))\n",
+            f"    kept.round() <= new.round() && (probe(kept) || !probe(new) || {on('a-probe-takes-a-kept-place')})\n",
         )
     ],
-    "drops-lost-lists": [
+    "a-new-set-asks-before-it-goes-on": [
         (
-            RUNTIME + "replicas/catch_up.rs",
-            "                            if pending.remove(&(name.clone(), from)) {\n",
-            "                            if pending.remove(&(name.clone(), from))\n"
-            f"                                && (_complete || !{on_runtime('drops-lost-lists')})\n"
-            "                            {\n",
+            RUNTIME + "hold/refusals.rs",
+            "    pub(super) fn go_on(&self, mesh: &Arc<Mesh>, st: &mut RtState) {\n",
+            "    pub(super) fn go_on(&self, mesh: &Arc<Mesh>, st: &mut RtState) {\n"
+            f"        if {on_runtime('a-new-set-asks-before-it-goes-on')}\n"
+            "            && let Some(earlier) = (st.candidate.clone())\n"
+            "                .filter(|c| c.is_idle() || c.is_attempting())\n"
+            "        {\n"
+            "            st.candidate = None;\n"
+            "            st.attempting = false;\n"
+            "            self.refresh(mesh, st);\n"
+            "            if let Some(c) = st.candidate_mut() {\n"
+            "                c.continue_from(&earlier);\n"
+            "                let out = match earlier.is_attempting() {\n"
+            "                    true => c.ask_now(),\n"
+            "                    false => Vec::new(),\n"
+            "                };\n"
+            "                self.run(mesh, st, out);\n"
+            "            }\n"
+            "            return;\n"
+            "        }\n",
+        )
+    ],
+    "abstains-on-an-answer-to-another-set": [
+        (
+            RUNTIME + "hold/refusals.rs",
+            "            && st.cand_voters == asked\n",
+            f"            && (st.cand_voters == asked || {on_runtime('abstains-on-an-answer-to-another-set')})\n",
+        )
+    ],
+    "asks-a-set-its-voter-dropped": [
+        (
+            RUNTIME + "hold/split.rs",
+            "        if st.voters.as_ref() != Some(&one) && st.moves.is_empty() {\n",
+            "        let pin = self.desk.pinned_moves().filter(|(_, moves)| moves.is_empty());\n"
+            "        let on_pin = pin.is_some_and(|(p, _)| st.voters.as_ref() == Some(&p));\n"
+            "        if st.voters.as_ref() != Some(&one)\n"
+            "            && st.moves.is_empty()\n"
+            f"            && (on_pin || !{on_runtime('asks-a-set-its-voter-dropped')})\n"
+            "        {\n",
+        )
+    ],
+    "takes-a-named-set-unchecked": [
+        (
+            RUNTIME + "machines/pins/step.rs",
+            "            Input::Hear(object) => self.hear(&object, out),\n",
+            "            Input::Hear(object) => {\n"
+            f"                if !{on_runtime('takes-a-named-set-unchecked')} {{\n"
+            "                    self.hear(&object, out);\n"
+            "                }\n"
+            "            }\n",
+        )
+    ],
+    "tells-a-dead-set-unheard": [
+        (
+            RUNTIME + "hold/refusals.rs",
+            "        if self.unheard(mesh) {\n",
+            f"        if self.unheard(mesh) && !{on_runtime('tells-a-dead-set-unheard')} {{\n",
+        )
+    ],
+    "a-moved-release-keeps-its-old-id": [
+        (
+            HOLD,
+            "self.last_release.as_mut().filter(|(r, _)| *r == before)",
+            f"self.last_release.as_mut().filter(|(r, _)| *r == before && !{on('a-moved-release-keeps-its-old-id')})",
         )
     ],
     "no-rewatch": [
@@ -284,178 +370,6 @@ PLANTS |= {
             MEMBERSHIP + "lib.rs",
             "if self.left || !self.joined || digest == self.digest {",
             f"if self.left || (!self.joined && !{on('lists-in-limbo')}) || digest == self.digest {{",
-        ),
-    ],
-}
-
-# Admission: the side that accepts a link says hello only once it has
-# admitted the peer's, directly, through a relay and at a joining worker's
-# door; no hello carries a shared secret; a proof of one is good on its own
-# connection and for its own side only; and only an admitted worker can
-# say that a later start passed this one (docs/protocol.md, section 9.7).
-PLANTS |= {
-    "hello-before-admission": [
-        (
-            RUNTIME + "mesh.rs",
-            "if link.opened {\n            self.greet(&link);",
-            f"if link.opened || {on('hello-before-admission')} {{\n            self.greet(&link);",
-        )
-    ],
-    "raw-secret": [
-        (
-            RUNTIME + "secret.rs",
-            "let message = self.bound(conn, side, prover)?;",
-            f"if {on('raw-secret')} {{ return Ok(self.0.to_vec()); }}\n"
-            "let message = self.bound(conn, side, prover)?;",
-        )
-    ],
-    "replayable-proof": [
-        (
-            RUNTIME + "secret.rs",
-            "let exporter = conn.export(PROOF_LABEL)?;",
-            f"let exporter = if {on('replayable-proof')} {{ [0; 32] }} "
-            "else { conn.export(PROOF_LABEL)? };",
-        )
-    ],
-    "hello-before-admission-door": [
-        (
-            RUNTIME + "joining.rs",
-            "        self.read(link);\n    }\n\n    /// Reads the next frame of a link",
-            f"        self.read(link);\n        if {on('hello-before-admission-door')} {{\n"
-            "            self.greet(link);\n        }\n    }\n\n    /// Reads the next frame of a link",
-        )
-    ],
-    "hello-before-admission-relayed": [
-        (
-            RUNTIME + "mesh/relay/onward.rs",
-            "let _ = self.adopt_with(conn, hop.opened, Some(hop));",
-            "let link = self.adopt_with(conn, hop.opened, Some(hop));\n"
-            f"if {on('hello-before-admission-relayed')} {{ self.greet(&link); }}",
-        )
-    ],
-    "superseded-from-anyone": [
-        (
-            RUNTIME + "joining.rs",
-            "RefusedReason::Superseded && from.is_none() =>",
-            f"RefusedReason::Superseded && from.is_none() && !{on('superseded-from-anyone')} =>",
-        )
-    ],
-    "start-gone-from-anyone": [
-        (
-            RUNTIME + "joining.rs",
-            "Frame::StartGone(_) if from.is_none() =>",
-            f"Frame::StartGone(_) if from.is_none() && !{on('start-gone-from-anyone')} =>",
-        )
-    ],
-    "proof-without-side": [
-        (
-            RUNTIME + "secret.rs",
-            "    let side = side.label();",
-            f"    let side: &[u8] = if {on('proof-without-side')} {{ b\"\" }} else {{ side.label() }};",
-        )
-    ],
-    "proof-without-prover": [
-        (
-            RUNTIME + "secret.rs",
-            "    let prover = &prover.0[..];",
-            f"    let prover: &[u8] = if {on('proof-without-prover')} {{ &[] }} else {{ &prover.0[..] }};",
-        )
-    ],
-}
-
-# Depth: a module that only passes a call on to the mesh is a module more
-# on the hot path of a call (docs/foundations.md, "Depth and span"): one
-# that the check does not know yet, and one that it knows, which takes the
-# call over the limit. The call is `peer.broadcast`, the path on which a
-# component's call goes straight to each other worker.
-PASSES_ON = (
-    "\n"
-    "pub(crate) mod passes_on {\n"
-    "    use std::sync::Arc;\n\n"
-    "    pub(crate) async fn broadcast(\n"
-    "        mesh: &Arc<crate::mesh::Mesh>,\n"
-    "        function: &str,\n"
-    "        args: Vec<noxerve_datatype::Value>,\n"
-    "        handles: Vec<crate::callables::Handle>,\n"
-    "        caller: Option<Arc<crate::credentials::Caller>>,\n"
-    "        pedigree: crate::pedigree::Pedigree,\n"
-    "        deadline: crate::driver::Deadline,\n"
-    "    ) -> Vec<(noxerve_placement::WorkerId, crate::mesh::Answer)> {\n"
-    "        mesh.broadcast(function, args, handles, caller, pedigree, deadline).await\n"
-    "    }\n"
-    "}\n"
-)
-
-
-def passed_on(module):
-    return (
-        f"crate::{module}::passes_on::broadcast(\n"
-        "                &self.mesh,\n"
-        "                &function,\n"
-        "                args,\n"
-        "                handles,\n"
-        "                caller,\n"
-        "                pedigree,\n"
-        "                deadline,\n"
-        "            )\n"
-        "            .await\n"
-    )
-
-
-PLANTS |= {
-    "pass-on-module": [
-        (
-            RUNTIME + "callables.rs",
-            "use crate::serve::Job;\n",
-            "use crate::serve::Job;\n" + PASSES_ON,
-        ),
-        (
-            RUNTIME + "host/guest.rs",
-            "        let sent = (self.mesh).broadcast(&function, args, handles, caller, pedigree, deadline);\n",
-            "        let sent = async {\n"
-            f"        if {on('pass-on-module')} {{\n"
-            "            " + passed_on("callables") +
-            f"        }} else if {on('pass-on-declared-module')} {{\n"
-            "            " + passed_on("replicas") +
-            "        } else {\n"
-            "            self.mesh\n"
-            "                .broadcast(&function, args, handles, caller, pedigree, deadline)\n"
-            "                .await\n"
-            "        }\n"
-            "        };\n",
-        ),
-    ],
-    "pass-on-declared-module": [
-        (
-            RUNTIME + "replicas.rs",
-            "use std::time::Duration;\n",
-            "use std::time::Duration;\n" + PASSES_ON,
-        ),
-    ],
-}
-
-# The list of the hot paths over the depth limit only gets shorter, and
-# no hot path stops being measured: a change that lists one more is
-# refused, and so is one that drops the register read from the test and
-# from the list.
-PLANTS |= {
-    "deep-path-added": [
-        (
-            ".github/deep-paths.sh",
-            'cp "$list" "$now"\n',
-            'cp "$list" "$now"\n'
-            'if [ "${NOXERVE_PLANTED:-}" = deep-path-added ]; then echo "call 5" >> "$now"; fi\n',
-        ),
-    ],
-    "path-dropped": [
-        (
-            ".github/deep-paths.sh",
-            'measured < "$test" > "$paths"\n',
-            'measured < "$test" > "$paths"\n'
-            'if [ "${NOXERVE_PLANTED:-}" = path-dropped ]; then\n'
-            '  kept=$(grep -vx register-read "$paths"); echo "$kept" > "$paths"\n'
-            '  kept=$(grep -v "^register-read " "$now"); echo "$kept" > "$now"\n'
-            'fi\n',
         ),
     ],
 }
@@ -548,6 +462,24 @@ PLANTS |= {
             "    };\n",
         )
     ],
+    # A caller that waits for a link to a member looks again on every step
+    # of the worker, not only as its open's outcome comes.
+    "wakes-every-waiter": [
+        (
+            RUNTIME + "mesh/shared.rs",
+            "        let ended = outcome.wait_for(|o| mesh.looked(o.is_some())).await;\n",
+            f"        while {on('wakes-every-waiter')} {{\n"
+            "            let stepped = mesh.stepped.notified();\n"
+            "            tokio::pin!(stepped);\n"
+            "            stepped.as_mut().enable();\n"
+            "            if mesh.looked(outcome.borrow().is_some()) || outcome.has_changed().is_err() {\n"
+            "                break;\n"
+            "            }\n"
+            "            stepped.await;\n"
+            "        }\n"
+            "        let ended = outcome.wait_for(|o| mesh.looked(o.is_some())).await;\n",
+        )
+    ],
 }
 
 # The build of the sim before its run, so that a check whose planted build
@@ -571,12 +503,10 @@ RELAYS = (
     "--nodes 1000 --keys 1000 --only relays --summary planted.md; grep -q '{}.*❌' planted.md"
 )
 
-# The build of the depth check's tests before they run, in the dev profile,
-# for the same reason.
-BUILDS_DEPTH = "cargo test --locked -p noxerve-runtime --lib --no-run || exit 3; "
-
 # By name: a check that ends well only if it finds the bug.
 CHECKS = {
+    "probes-during-a-round": FAILS + "-p noxerve-runtime --lib -- --exact "
+    "sim::tests::grown::a_candidate_asks_for_no_key_while_a_round_is_under_way",
     "refutation-as-news": SIM.format("accusers that keep up and hold the refutation"),
     "every-raise-ahead": SIM.format("dropped by all, slowest"),
     "no-questions": FAILS + "-p noxerve-membership --test laws "
@@ -588,18 +518,21 @@ CHECKS = {
     "waits-in-limbo": FAILS_ON_SEED_1
     + "-p noxerve-runtime --lib -- --exact "
     "sim::tests::starts::a_worker_whose_admitter_crashed_before_it_had_the_list_joins_again",
-    "drops-the-dead": FAILS_ON_SEED_1
-    + "-p noxerve-runtime --lib -- --exact "
-    "sim::tests::catch_up::a_catch_up_waits_for_a_worker_declared_dead_that_comes_back_with_a_write",
-    "drops-lost-lists": FAILS + "-p noxerve-runtime --lib -- --exact "
-    "mesh::leave::tests::a_catch_up_takes_the_keys_of_a_worker_that_lost_its_state_too",
     "no-rewatch": FAILS_ON_SEED_1
     + "-p noxerve-runtime --lib -- --exact "
     "sim::tests::starts::a_worker_in_limbo_whose_watch_ends_without_a_word_asks_again",
+    "wakes-every-waiter": FAILS + "-p noxerve-runtime --lib -- --exact "
+    "mesh::relay::tests::waiters::each_event_costs_as_much_however_many_wait_for_a_link_to_a_member",
     "holds-back-at-hello": FAILS + "-p noxerve-runtime --lib -- --exact "
     "mesh::pool::tests::a_link_opened_again_by_the_same_start_serves_it_at_once",
     "direct-not-asked-back": FAILS + "-p noxerve-runtime --lib -- --exact "
     "mesh::pool::tests::a_direct_link_that_echoes_takes_its_place_back_from_a_relayed_one",
+    "tells-behind-past-an-open-tenure": FAILS
+    + "-p noxerve-replication --lib -- --exact "
+    "hold::tests::waits::a_waiter_that_an_open_tenure_blocks_hears_no_behind && "
+    + FAILS
+    + "-p noxerve-runtime --lib -- --exact "
+    "sim::growths::losses::seed_20813002_ends_with_every_start_joined_within_the_bound",
     "no-successor-answer": FAILS_ON_SEED_1
     + "-p noxerve-runtime --lib -- --exact "
     "sim::tests::starts::members_that_come_back_without_state_through_a_worker_in_limbo_fail",
@@ -655,11 +588,31 @@ CHECKS = {
     "asks-after-the-end": FAILS_ON_SEED_1
     + "-p noxerve-runtime --lib -- --exact "
     "sim::tests::relayed::an_open_that_ended_asks_no_candidate_any_more",
+    "refuses-an-unheard-end": FAILS_ON_SEED_1
+    + "-p noxerve-runtime --lib -- --exact "
+    "sim::tests::relayed::an_end_whose_view_lags_the_opener_holds_the_open_until_it_hears_of_it",
+    "holds-in-silence": FAILS_ON_SEED_1
+    + "-p noxerve-runtime --lib -- --exact "
+    "sim::tests::relayed::an_end_whose_view_lags_the_opener_holds_the_open_until_it_hears_of_it",
+    "busy-without-event": FAILS_ON_SEED_1
+    + "-p noxerve-runtime --lib -- --exact "
+    "sim::tests::relayed::a_question_every_relay_refused_busy_goes_again_once_a_place_frees",
+    "busy-overtaken": FAILS + "-p noxerve-runtime --lib "
+    "mesh::relay::tests::a_busy_refusal_that_an_end_overtook_frees_a_place -- --exact",
+    "leave-without-register-handover": FAILS
+    + "-p noxerve-runtime --lib -- --exact "
+    "sim::tests::leaves::a_worker_whose_register_has_no_majority_without_it_leaves_incomplete",
     "a-turn-each": FAILS_ON_SEED_1
     + "-p noxerve-runtime --lib -- --exact "
     "sim::tests::relayed::callers_to_one_member_share_one_open",
     "open-outlives-panic": FAILS + "-p noxerve-runtime --lib "
     "mesh::relay::tests::an_open_that_panics_leaves_no_open_behind -- --exact",
+    "never-relays-beside-a-dial-in-reach": FAILS + "-p noxerve-runtime --lib -- --exact "
+    "mesh::relay::listed::a_hung_dial_to_a_member_in_reach_gives_way_to_a_relay_a_round_after_the_call",
+    "relays-at-once-beside-a-dial-in-reach": FAILS + "-p noxerve-runtime --lib -- --exact "
+    "mesh::relay::listed::a_hung_dial_to_a_member_in_reach_gives_way_to_a_relay_a_round_after_the_call",
+    "relayed-displaces-direct": FAILS + "-p noxerve-runtime --lib "
+    "mesh::relay::tests::a_relayed_link_takes_no_open_direct_links_place -- --exact",
     "keeps-no-early-close": FAILS + "-p noxerve-runtime --lib -- --exact "
     "mesh::relay::tests::closes::a_close_that_comes_before_the_bridge_ends_the_stream",
     "drops-stray-data": FAILS + "-p noxerve-runtime --lib -- --exact "
@@ -693,16 +646,6 @@ CHECKS = {
     # finds this one: the proof's binding to its prover does.
     "proof-without-prover": FAILS + "-p noxerve-runtime --lib "
     "secret::tests::a_proof_is_bound_to_its_connection_and_its_prover -- --exact",
-    # In the dev profile, whose line tables the depth check reads.
-    "pass-on-module": BUILDS_DEPTH + "cargo test --locked -p noxerve-runtime --lib "
-    "sim::tests::depth::hot_paths_are_shallow -- --exact 2>&1 "
-    "| grep 'call: callables.rs:[0-9]* is on the path and in no module'",
-    "pass-on-declared-module": BUILDS_DEPTH + "cargo test --locked -p noxerve-runtime --lib "
-    "sim::tests::depth::hot_paths_are_shallow -- --exact 2>&1 "
-    "| grep 'call: depth 5 is over the limit of 4: sdk > wit > host > replicas > mesh'",
-    "deep-path-added": "sh .github/deep-paths.sh HEAD 2>&1 | grep 'call: not listed at HEAD'",
-    "path-dropped": "sh .github/deep-paths.sh HEAD 2>&1 "
-    "| grep 'register-read: measured at HEAD and no longer'",
     "heard-before": FAILS + "-p noxerve-runtime --lib machines::calls::"
     "tests::the_last_attempt_waits_for_a_worker_heard_since_the_call_went_into_doubt -- --exact",
     "since-moved-on": FAILS + "-p noxerve-runtime --lib machines::calls::"
@@ -727,6 +670,7 @@ CHECKS = {
 # By name: the test that finds the bug, a library test of
 # noxerve-replication unless IN_RUNTIME names it.
 TESTS = {
+    "proves-by-a-later-counted-vote": "hold::signed::tests::a_vote_signed_again_after_a_recovery_and_counted_proves_nothing",
     "asks-again-on-no-handover": "hold::tests::handover::a_word_that_no_handover_comes_starts_nothing",
     "tells-no-member-its-yes-is-void": "hold::tests::taken_back::a_member_named_hears_that_another_came_to_hold_whatever_its_rank",
     "keeps-a-yes-taken-back": "hold::tests::taken_back::a_yes_that_a_voter_takes_back_counts_no_more",
@@ -749,6 +693,13 @@ TESTS = {
     "ignores-members-apart": "hold::tests::way::a_candidate_makes_way_for_a_holder_out_of_reach_not_for_a_closed_link",
     "counts-an-older-back-as-kept": "hold::tests::handover::a_contender_keeps_its_epoch_for_a_handover_after_a_back_of_an_older_one",
     "keeps-for-a-lost-claim": "hold::tests::way::a_contender_whose_claim_found_no_way_releases_the_epoch_it_kept",
+    "a-probe-takes-a-kept-place": "hold::tests::a_probe_takes_the_place_of_no_kept_release",
+    "a-new-set-asks-before-it-goes-on": "sim::tests::first_sets::a_hold_none_of_whose_sets_has_a_majority_ends_on_one_set",
+    "abstains-on-an-answer-to-another-set": "sim::tests::first_sets::a_hold_none_of_whose_sets_has_a_majority_ends_on_one_set",
+    "asks-a-set-its-voter-dropped": "sim::tests::first_sets::a_worker_whose_voter_dropped_its_pin_asks_the_set_in_use",
+    "takes-a-named-set-unchecked": "sim::tests::first_sets::a_voter_that_dropped_its_pin_makes_no_second_majority",
+    "tells-a-dead-set-unheard": "sim::tests::first_sets::a_voter_that_dropped_its_pin_makes_no_second_majority",
+    "a-moved-release-keeps-its-old-id": "hold::tests::moves::a_release_moved_to_a_new_set_goes_again_to_a_voter_out_of_reach",
     "forgets-a-pre-vote-let-go": "hold::tests::waits::a_late_pre_vote_of_a_member_told_it_holds_waits_nowhere",
     "drops-a-copy-of-a-round-let-go": "hold::tests::waits::a_copy_of_a_pre_vote_let_go_answered_waits_as_it_is_answered",
     "names-past-a-new-grant": "hold::tests::waits::a_voter_names_nobody_once_a_member_that_released_holds_again",
@@ -761,11 +712,11 @@ TESTS = {
     "releases-successors-epoch": "hold::tests::a_former_holder_never_releases_its_successors_epoch",
     "asks-a-refuser-once": "hold::tests::an_unconfirmed_holder_asks_again_also_those_that_refused",
     "heeds-older-refusal": "hold::tests::a_holder_ignores_a_refusal_of_its_own_older_confirm",
-    "keeps-a-let-go-epoch-it-is-told-of": "hold::tests::waits::a_candidate_releases_again_its_own_epoch_a_voter_kept",
-    "keeps-a-let-go-epoch-named-to-a-later-one": "hold::tests::waits::a_waiting_candidate_releases_again_its_epoch_named_to_a_later_one",
+    "keeps-a-let-go-epoch-it-is-told-of": "hold::tests::again::a_candidate_releases_again_its_own_epoch_a_voter_kept",
+    "keeps-a-let-go-epoch-named-to-a-later-one": "hold::tests::again::a_waiting_candidate_releases_again_its_epoch_named_to_a_later_one",
     "tells-a-named-holder-once": "hold::tests::waits::a_holder_named_with_a_newer_epoch_is_told_again",
     "asks-before-making-way": "hold::tests::waits::an_idle_candidate_makes_way_for_a_better_claim_before_it_asks",
-    "waits-for-a-better-claim": "hold::tests::waits::a_waiting_candidate_releases_again_an_epoch_a_voter_missed",
+    "waits-for-a-better-claim": "hold::tests::again::a_waiting_candidate_releases_again_an_epoch_a_voter_missed",
     "keeps-a-behind-waiter-silent": "hold::tests::waits::a_better_waiter_that_is_behind_hears_so_while_the_voter_names_another",
     "drops-a-newer-pre-vote-on-a-grant": "hold::tests::waits::a_late_grant_of_an_older_attempt_leaves_a_newer_pre_vote_waiting",
     "drops-any-pre-vote-on-a-close": "hold::tests::waits::the_close_of_an_older_link_leaves_a_pre_vote_of_a_newer_one_waiting",
@@ -786,6 +737,7 @@ TESTS = {
     "tells-a-holder-once": "hold::tests::told::a_waiter_hears_of_a_holder_again_under_each_epoch",
     "tells-a-holder-to-the-best-alone": "hold::tests::told::each_waiter_that_ranks_before_a_new_holder_hears_of_it",
     "tells-waiters-no-holder": "hold::tests::told::each_waiter_that_ranks_before_a_new_holder_hears_of_it",
+    "tells-no-open-tenure": "hold::tests::moves::a_contender_gets_past_every_open_tenure_that_nobody_holds",
     "names-past-a-better-waiter": "hold::tests::waits::a_free_voter_names_a_waiter_refused_while_the_holder_held_in_its_place",
     "reach-forgets-a-voter-back": "hold::tests::stall::a_voter_back_during_a_release_counts_for_the_next_attempt",
     "late-no-way-counts": "hold::tests::stall::a_voter_that_answered_counts_in_reach_after_the_attempt",
@@ -804,8 +756,10 @@ TESTS = {
     "waits-for-false-claims": "epoch::tests::a_false_claim_is_not_waited_for",
     "ballot-without-operation": "epoch::tests::operations_of_one_worker_never_share_a_ballot",
     "largest-epoch-for-value": "epoch::tests::a_passed_round_does_not_swap",
+    "waits-for-gone-voters": "hold::tests::votes::an_attempt_ends_once_too_few_voters_are_left",
+    "resolves-nothing": "sim::growths::losses::seed_20808010_restores_every_start_within_the_bound",
     "keeps-claims-after-giving-up": "hold::tests::a_member_handed_the_hold_owes_none_a_claim_it_heard_before_it_gave_up",
-    "releases-once-past-its-quorum": "hold::tests::waits::a_release_lost_after_its_quorum_goes_again_when_the_voter_is_back",
+    "releases-once-past-its-quorum": "hold::tests::again::a_release_lost_after_its_quorum_goes_again_when_the_voter_is_back",
     "tells-every-new-rank": "hold::told::tests::a_member_that_took_a_rank_before_it_needs_no_new_one",
     "keeps-what-it-told-across-a-reopen": "hold::told::tests::a_back_lost_on_a_link_that_closed_is_told_again",
     "dials-no-voter": "sim::tests::voters::a_worker_cut_off_and_back_is_handed_the_hold",
@@ -831,6 +785,7 @@ TESTS = {
 # The bugs that `ONCE` in tests/bus.rs has seeds for.
 # The bugs whose test is a library test of noxerve-runtime.
 IN_RUNTIME = {
+    "resolves-nothing",
     "reads-its-own-via-from-membership",
     "tells-every-new-rank",
     "keeps-what-it-told-across-a-reopen",
@@ -839,21 +794,36 @@ IN_RUNTIME = {
     "tombstone-forgets-the-start",
     "seeds-any-start",
     "an-old-start-wins",
+    "a-new-set-asks-before-it-goes-on",
+    "abstains-on-an-answer-to-another-set",
+    "asks-a-set-its-voter-dropped",
+    "takes-a-named-set-unchecked",
+    "tells-a-dead-set-unheard",
 }
 
 PLANTS |= plants_reconcile.PLANTS
 CHECKS |= plants_reconcile.CHECKS
 PLANTS |= plants_register.PLANTS
+PLANTS |= plants_starts.PLANTS
+PLANTS |= plants_admission.PLANTS
 CHECKS |= plants_register.CHECKS
 TESTS |= plants_register.TESTS
 PLANTS |= plants_ends.PLANTS
+PLANTS |= plants_answers.PLANTS
+CHECKS |= plants_answers.CHECKS
 CHECKS |= plants_ends.CHECKS
 PLANTS |= plants_host.PLANTS
 CHECKS |= plants_host.CHECKS
+PLANTS |= plants_lists.PLANTS
+CHECKS |= plants_lists.CHECKS
 PLANTS |= plants_credential.PLANTS
 CHECKS |= plants_credential.CHECKS
 PLANTS |= plants_datatype.PLANTS
 CHECKS |= plants_datatype.CHECKS
+PLANTS |= plants_depth.PLANTS
+CHECKS |= plants_depth.CHECKS
+PLANTS |= plants_costs.PLANTS
+CHECKS |= plants_costs.CHECKS
 PLANTS |= plants_wit.PLANTS
 CHECKS |= plants_wit.CHECKS
 PLANTS |= plants_joint.PLANTS
@@ -861,6 +831,9 @@ CHECKS |= plants_joint.CHECKS
 PLANTS |= plants_secrets.PLANTS
 CHECKS |= plants_secrets.CHECKS
 TESTS |= plants_ends.TESTS
+PLANTS |= plants_drops.PLANTS
+TESTS |= plants_drops.TESTS
+IN_RUNTIME |= plants_drops.IN_RUNTIME
 
 SEEDED = [
     "ignores-claims",
@@ -957,7 +930,7 @@ def main():
             if text.count(old) != 1:
                 sys.exit(f"{name}: {file} has its place {text.count(old)} times: {old!r}")
             texts[file] = text.replace(old, new)
-    roots = (REPLICATION, MEMBERSHIP, RUNTIME, PLACEMENT, CREDENTIAL, NET, DATATYPE, PKG)
+    roots = (REPLICATION, MEMBERSHIP, RUNTIME, PLACEMENT, CREDENTIAL, NET, DATATYPE, PKG, BENCH)
     for root in tuple(crate + "lib.rs" for crate in roots) + (TOOL + "main.rs",):
         texts[root] = (texts.get(root) or (ROOT / root).read_text()) + SWITCH
     for file, text in texts.items():

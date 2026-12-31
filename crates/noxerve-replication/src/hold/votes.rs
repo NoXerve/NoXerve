@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use noxerve_placement::WorkerId;
 
-use super::{Certificate, HoldCandidate, Output, RoundId, State, VoterKey};
+use super::{Certificate, HoldCandidate, Output, RoundId, SignedVote, State, VoterKey};
 
 impl HoldCandidate {
     /// The voters that a proof shows to have lied.
@@ -61,6 +61,13 @@ impl HoldCandidate {
         };
         round.yes.remove(&liar);
         round.votes.retain(|v| v.seal.key != key);
+        let votes = round.votes.clone();
+        if let State::Holding { renewal, .. } = &mut self.state {
+            renewal.retain(|v| v.seal.key != key);
+        }
+        for vote in votes {
+            self.renew(vote);
+        }
         out.extend(self.tally(false));
         out
     }
@@ -79,8 +86,44 @@ impl HoldCandidate {
             ..certificate.clone()
         };
         honest
-            .verify_by_worker(&c.instance, &c.voters, c.faults, c.scheme)
+            .verify_along(&c.instance, &c.voters, &self.moves, c.faults, c.scheme)
             .is_ok()
+    }
+
+    /// Takes a vote for the token held toward a certificate that the voters
+    /// the hold is on now sign, if the one it has is of a set it moved on
+    /// from, since a fence that pinned the new set takes no other, or has a
+    /// vote of a voter that lied. The votes may come in any confirm round.
+    pub(super) fn renew(&mut self, vote: SignedVote) {
+        let quorum = self.config.quorum();
+        let honest = match &self.state {
+            State::Holding { certificate, .. } => !self.has_vote_of_a_liar(certificate),
+            _ => return,
+        };
+        let (voters, scheme) = (&self.config.voters, self.config.scheme);
+        let State::Holding {
+            token,
+            certificate,
+            renewal,
+            ..
+        } = &mut self.state
+        else {
+            return;
+        };
+        let mut signed = certificate.votes.iter().map(|v| scheme.owner(&v.key));
+        let here =
+            honest && certificate.votes.len() >= quorum && signed.all(|w| voters.contains(&w));
+        if here || vote.token != *token || vote.holder != certificate.holder {
+            return;
+        }
+        if renewal.iter().all(|v| v.seal.key != vote.seal.key) {
+            renewal.push(vote);
+        }
+        if renewal.len() >= quorum {
+            let votes = std::mem::take(renewal);
+            *certificate = Certificate::from_votes(*token, vote.holder, votes);
+            certificate.moves.clone_from(&self.moves);
+        }
     }
 
     /// Whether a vote in `certificate` is of a voter that lied.

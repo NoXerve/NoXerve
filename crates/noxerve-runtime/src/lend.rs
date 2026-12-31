@@ -304,6 +304,15 @@ impl Lending {
                         FailureKind::Unavailable,
                         "no majority of the voters answered the attempt",
                     )),
+                    Err(e @ HoldError::FirstSets) => {
+                        let sets = self.hold(mesh).first_sets().unwrap_or_default();
+                        let what = crate::host::holds::first_sets_text(e, &sets);
+                        Err(Failure::new(FailureKind::Unavailable, what))
+                    }
+                    Err(e @ HoldError::CatchingUp) => Err(Failure::new(
+                        FailureKind::Unavailable,
+                        format!("{e}: workers {:?}", mesh.state.catch_up_blocked(mesh)),
+                    )),
                     Err(HoldError::NotHeld | HoldError::Ended(..)) => Ok(LocalHoldAnswer::NotHeld),
                     Err(e @ (HoldError::UnknownSuccessor | HoldError::Assigned)) => {
                         Err(Failure::new(FailureKind::Invalid, e.to_string()))

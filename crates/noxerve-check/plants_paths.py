@@ -11,6 +11,7 @@ ATTEMPT = REPLICATION + "hold/attempt.rs"
 UNRELEASED = REPLICATION + "hold/unreleased.rs"
 WAIT = REPLICATION + "hold/wait.rs"
 VOTER = REPLICATION + "hold/voter.rs"
+SIGNED = REPLICATION + "hold/signed.rs"
 NAMED = REPLICATION + "hold/named.rs"
 VOTES = REPLICATION + "hold/votes.rs"
 REGISTER = REPLICATION + "register.rs"
@@ -25,6 +26,7 @@ TOOL = "crates/cargo-noxerve/src/"
 PKG = "crates/noxerve-pkg/src/"
 CREDENTIAL = "crates/noxerve-credential/src/"
 DATATYPE = "crates/noxerve-datatype/src/"
+BENCH = "crates/noxerve-bench/src/"
 
 # The start of a check that a `cargo test` fails. It runs through fails.sh,
 # which builds the tests first, so that a planted build that does not

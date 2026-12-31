@@ -100,6 +100,60 @@ impl World {
         });
     }
 
+    /// From now on, writes of files whose names `fails` picks fail on that
+    /// machine's disk.
+    pub(crate) fn fail_writes(&self, fails: impl Fn(u64, &Path) -> bool + Send + 'static) {
+        self.lock().fails = Box::new(fails);
+    }
+
+    /// For `wait`, what machine `from` sends to machine `to` waits on its
+    /// way, and then arrives in order. The other way, and between other
+    /// machines, everything passes.
+    pub(crate) fn stall_way(&self, from: u64, to: u64, wait: Duration) {
+        if !self.lock().stalls.insert((from, to)) {
+            return;
+        }
+        let world = self.clone();
+        self.spawn(async move {
+            world.sleep(wait).await;
+            let mut s = world.lock();
+            s.stalls.remove(&(from, to));
+            world.wake(s, |p| p.ends == (from, to));
+        });
+    }
+
+    /// Calls `looks` whenever the clock moves. It draws nothing from the
+    /// seed, so a run goes the same with it and without it.
+    pub(crate) fn look(&self, looks: impl FnMut() + Send + 'static) {
+        self.lock().looks = Some(Box::new(looks));
+    }
+
+    /// Asks `holds` of every frame that is sent, until the next call. If it
+    /// says so, what goes the same way waits from that frame on, until
+    /// [`World::pass`].
+    pub(crate) fn hold(&self, holds: impl FnMut(u64, u64, &wire::Frame) -> bool + Send + 'static) {
+        self.lock().holds = Some(Box::new(holds));
+    }
+
+    /// From now on, what machine `from` sends to machine `to` waits, until
+    /// [`World::pass`].
+    pub(crate) fn stop(&self, from: u64, to: u64) {
+        self.lock().stalls.insert((from, to));
+    }
+
+    /// What waits on its way from machine `from` to machine `to` arrives.
+    pub(crate) fn pass(&self, from: u64, to: u64) {
+        let mut s = self.lock();
+        s.stalls.remove(&(from, to));
+        self.wake(s, |p| p.ends == (from, to));
+    }
+
+    /// The links between machines `a` and `b` break at once, and what is
+    /// under way on them is lost. A new link opens as it did before.
+    pub(crate) fn snap(&self, a: u64, b: u64) {
+        self.break_pipes(|p| p.ends == (a, b) || p.ends == (b, a));
+    }
+
     /// Cuts machines `a` and `b` off from each other, until
     /// [`World::heal`].
     pub(crate) fn cut(&self, a: u64, b: u64) {

@@ -749,7 +749,7 @@ impl Bus {
             self.epoch_wake(id, self.now);
             return;
         }
-        node.voter = Some(HoldVoter::from_durable(node.durable));
+        node.voter = Some(HoldVoter::from_durable(node.durable.clone()));
         // Membership tells the restarted server which clients are dead.
         let down: Vec<_> = self
             .nodes
@@ -771,8 +771,8 @@ impl Bus {
         }
         let node = self.nodes.get_mut(&id).unwrap();
         if node.register_lost {
-            node.replica = RegisterReplica::recovering(boot);
-            let (rec, out) = register::Recovery::start(id, boot, register.clone(), 1);
+            node.replica = RegisterReplica::learned(id, register.replicas(), &[], true, boot);
+            let (rec, out) = register::Recovery::start(id, &node.replica, register.replicas(), 1);
             node.register_recovery = Some(rec);
             self.log(format_args!("{id} recovers its register state"));
             for (to, req) in out {
@@ -988,7 +988,8 @@ impl Bus {
             }
             HoldEvent::NotHandedOver { .. }
             | HoldEvent::Released { .. }
-            | HoldEvent::Refused { .. } => {}
+            | HoldEvent::Refused { .. }
+            | HoldEvent::Moving => {}
         }
     }
 
@@ -1008,7 +1009,12 @@ impl Bus {
     fn convicts_liar(&self, proofs: &[Proof]) -> bool {
         !proofs.is_empty()
             && proofs.iter().all(|p| {
-                p.verify(MODEL) && self.liar.is_some_and(|l| p.liar() == ModelKey(l).public())
+                let (voters, faults) = (self.hold.voters(), self.hold.faults());
+                let at = Instance::default();
+                let certified =
+                    |c: &Certificate| c.verify_by_worker(&at, voters, faults, MODEL).is_ok();
+                p.verify(MODEL, certified)
+                    && self.liar.is_some_and(|l| p.liar() == ModelKey(l).public())
             })
     }
 
@@ -1112,9 +1118,11 @@ impl Bus {
                 .map(|s| VoteSeal {
                     key: ModelKey(s).public(),
                     trust: 0,
+                    incarnation: 0,
                     signature: [7; 64],
                 })
                 .collect(),
+            moves: Vec::new(),
         };
         self.seq += 1;
         let id = (FORGER, self.seq);
@@ -1574,7 +1582,8 @@ impl Bus {
                 return;
             };
             let link = node.voter.as_ref().and_then(|v| v.link(to));
-            let signed = SignedReply::sign(reply, to, &Instance::default(), 0, &ModelKey(server));
+            let signed =
+                SignedReply::sign(reply, to, &Instance::default(), 0, 0, &ModelKey(server));
             self.answer_on(server, to, Msg::HoldReply(signed), link);
         }
     }
@@ -1603,11 +1612,14 @@ impl Bus {
                 let reply = if self.liar == Some(to) {
                     lie(from, lifetime.unwrap_or_default(), &r)
                 } else {
-                    answer(mutant, voter, from, link.unwrap_or_default(), &r)
+                    // No server here keeps an open tenure, for which a
+                    // holder would show its certificate.
+                    answer(mutant, voter, from, link.unwrap_or_default(), &r, false)
                 };
                 // Stored before the reply leaves.
                 node.durable = voter.durable();
-                let signed = SignedReply::sign(reply, from, &Instance::default(), 0, &ModelKey(to));
+                let signed =
+                    SignedReply::sign(reply, from, &Instance::default(), 0, 0, &ModelKey(to));
                 self.answer_on(to, from, Msg::HoldReply(signed), link);
                 self.due(to);
             }
@@ -1626,9 +1638,10 @@ impl Bus {
                     }
                 }
                 let fails = self.rrng.chance(self.p.store_fails);
+                let set = self.servers();
                 let node = self.nodes.get_mut(&to).unwrap();
                 let before = node.replica.clone();
-                let reply = node.replica.handle(from, &[], r);
+                let reply = node.replica.handle(from, &set, r);
                 // The change must be stored before the reply leaves; when
                 // that fails, the replica keeps its state and stays silent.
                 if fails && node.replica.durable() != before.durable() {
@@ -1667,8 +1680,11 @@ impl Bus {
                 let Some(rec) = node.register_recovery.as_mut() else {
                     return;
                 };
-                rec.handle(from, *r);
-                let Some(found) = rec.done().cloned() else {
+                let out = rec.handle(from, *r);
+                let Some(found) = rec.done() else {
+                    for (to2, req) in out {
+                        self.send(to, to2, Msg::Register(req));
+                    }
                     return;
                 };
                 node.replica.recover(&found);

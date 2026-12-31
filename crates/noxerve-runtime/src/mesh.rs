@@ -35,6 +35,7 @@
 
 mod admission;
 mod admitted;
+mod dialing;
 mod direct;
 mod gossip;
 mod greet;
@@ -50,12 +51,13 @@ mod ranking;
 mod reach;
 pub(crate) mod relay;
 mod routing;
+mod shared;
 pub(crate) mod starts;
 mod watch;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -92,7 +94,7 @@ use crate::wire::{
     Frame, Hello, HoldFrame, Invoke, LocalHold, LocalHoldAnswer, LocalHoldReply, MEMBERS, Refused,
     RefusedReason, Release, Reply, Returned, StateFrame, Target,
 };
-use crate::worker::{Admit, Decision, Detail, Event, OnEvent, PeerInfo};
+use crate::worker::{Admit, Decision, Detail, Event, Health, OnEvent, PeerInfo};
 
 /// How long a call waits by default.
 pub const CALL_DEADLINE: Duration = Duration::from_secs(10);
@@ -191,6 +193,8 @@ pub(crate) struct MeshConfig {
 
 /// One worker's networking state. See the module documentation.
 pub(crate) struct Mesh {
+    /// This mesh, for what has only a reference and must step the core.
+    this: Weak<Mesh>,
     me: WorkerId,
     pub(crate) incarnation: Incarnation,
     /// The newest start known of every other worker.
@@ -214,6 +218,12 @@ pub(crate) struct Mesh {
     secret: Option<Secrets>,
     detail: Mutex<Detail>,
     announced: Mutex<BTreeMap<String, String>>,
+    /// How this worker's program says it is doing, and whether this worker
+    /// said last that one of its stores fails.
+    health: Mutex<(Health, bool)>,
+    /// This worker's durable stores that failed, until each is stored
+    /// again.
+    pub(crate) stores: crate::storage::Failing<Mesh>,
     /// The calls and invocations this worker is running.
     pub(crate) in_flight: crate::nodes::InFlight,
     addrs: Mutex<Vec<String>>,
@@ -232,6 +242,10 @@ pub(crate) struct Mesh {
     access: OnceLock<Access>,
     events: Events,
     pub(crate) oversized: Arc<post::Oversized>,
+    /// The frames to every worker that no link took.
+    pub(crate) unsent: post::Unsent,
+    /// The frames that wait for a link to each worker.
+    queued: post::Queues,
     tasks: Mutex<Vec<crate::driver::Task>>,
     /// The tasks that accept on the listeners. Each gives its listener
     /// back once stopped, for the end of this start to release.
@@ -246,9 +260,22 @@ pub(crate) struct Mesh {
     view: RwLock<View>,
     /// What [`Mesh::changes`] counts.
     changes: AtomicU64,
+    /// When the view changed, in the order of the world's events (tests
+    /// only).
+    #[cfg(test)]
+    views_changed: Mutex<Vec<u64>>,
+    /// Each question of the catch-up this worker sent, as it sent it, in
+    /// the same order, with the worker it asks (tests only).
+    #[cfg(test)]
+    pub(crate) pins_asked: Mutex<Vec<(u64, WorkerId)>>,
+    /// Woken as the catch-up sends a question (tests only).
+    #[cfg(test)]
+    pub(crate) pins_asks: Notify,
     rankings: ranking::Rankings,
     /// The core: the state machines built so far.
     core: Mutex<machines::Core>,
+    /// Woken after each step of the core, once its outputs are carried out.
+    stepped: Notify,
     /// Where the calls that this worker routes hear of their next attempts.
     routed: routing::Routed,
     /// Told once the first view is complete.
@@ -265,7 +292,20 @@ pub(crate) struct Mesh {
     /// Set, under the `links` lock, once this worker has left: from then on
     /// it takes no link and acts on no frame.
     over: AtomicBool,
-    dials: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// The dial under way to each address, shared by those that wait for
+    /// its outcome.
+    dials: shared::Under<dialing::DialKey, dialing::Outcome>,
+    /// The open of a link under way to each member, shared by those that
+    /// wait for its outcome ([`Mesh::member_link`]).
+    opens: shared::Under<WorkerId, Result<Arc<Link>, Failure>>,
+    /// How often a caller that waits for shared work, or a relayed open
+    /// that waits beside a dial, looked whether what it waits for came
+    /// (tests only).
+    #[cfg(test)]
+    pub(crate) looks: AtomicU64,
+    /// By address, how many wait for a dial or dial now (tests only).
+    #[cfg(test)]
+    reaching: Arc<Mutex<BTreeMap<String, usize>>>,
     /// A later start of this worker is known, and this one ends.
     passed: AtomicBool,
     /// Held while the data directory is marked with that.
@@ -355,7 +395,11 @@ impl Mesh {
             blobs.insert(name.clone(), rt);
             blob_machines.insert(name, machine);
         }
-        let mesh = Arc::new(Mesh {
+        let calls = calls::Calls::new(draw_key.clone(), config.loads);
+        let pins = machines::pins::Pins::new(me, config.incarnation);
+        let core = machines::Core::new(calls, blob_machines, Some(pins));
+        let mesh = Arc::new_cyclic(|this| Mesh {
+            this: this.clone(),
             me,
             incarnation: config.incarnation,
             starts: config.starts,
@@ -372,6 +416,11 @@ impl Mesh {
             credential: config.credential,
             secret: config.secret,
             detail: Mutex::new(config.detail),
+            health: Mutex::new((
+                Health::of_meta(config.announced.get(wire::META_HEALTH).map(String::as_str)),
+                false,
+            )),
+            stores: crate::storage::Failing::default(),
             announced: Mutex::new(config.announced),
             in_flight: Default::default(),
             addrs: Mutex::new(Vec::new()),
@@ -383,6 +432,8 @@ impl Mesh {
             credentials: config.credentials,
             access: OnceLock::new(),
             oversized: post::Oversized::new(config.events.clone()),
+            unsent: post::Unsent::default(),
+            queued: post::Queues::default(),
             events: config.events,
             tasks: Mutex::new(Vec::new()),
             listening: Mutex::new(Vec::new()),
@@ -392,11 +443,15 @@ impl Mesh {
             listen: OnceLock::new(),
             view: RwLock::new(View::new(0, [me])),
             changes: AtomicU64::new(0),
+            #[cfg(test)]
+            views_changed: Mutex::default(),
+            #[cfg(test)]
+            pins_asked: Mutex::default(),
+            #[cfg(test)]
+            pins_asks: Notify::new(),
+            stepped: Notify::new(),
             rankings: ranking::Rankings::default(),
-            core: Mutex::new(machines::Core::new(
-                calls::Calls::new(draw_key.clone(), config.loads),
-                blob_machines,
-            )),
+            core: Mutex::new(core),
             routed: routing::Routed::default(),
             complete: OnceLock::new(),
             in_group: Notify::new(),
@@ -406,6 +461,11 @@ impl Mesh {
             links: Mutex::new(BTreeMap::new()),
             over: AtomicBool::new(false),
             dials: Mutex::new(BTreeMap::new()),
+            opens: Mutex::new(BTreeMap::new()),
+            #[cfg(test)]
+            looks: AtomicU64::new(0),
+            #[cfg(test)]
+            reaching: Arc::default(),
             passed: AtomicBool::new(false),
             marking: Arc::default(),
 
@@ -463,12 +523,12 @@ impl Mesh {
         &self.salt
     }
 
-    /// How many replicas a piece of state has in the current view.
     /// The number of replicas the service declares for each key.
     pub(crate) fn declared_replicas(&self) -> usize {
         self.replicas.max(1)
     }
 
+    /// How many replicas a piece of state has in the current view.
     pub(crate) fn replica_count(&self) -> usize {
         self.replicas.min(self.view().members().len()).max(1)
     }
@@ -612,6 +672,28 @@ impl Mesh {
         .unwrap_or_default()
     }
 
+    /// Announces how this worker is doing, as its program says, and degraded
+    /// at least while one of its durable stores fails, so that the group's
+    /// placement and routing see it.
+    pub(crate) fn announce_health(self: &Arc<Self>) {
+        let failing = self.stores.any();
+        let health = {
+            let mut health = self.health.lock().expect("health lock");
+            health.1 = failing;
+            match failing {
+                true => health.0.max(Health::Degraded),
+                false => health.0,
+            }
+        };
+        self.announce(wire::META_HEALTH, health.meta());
+    }
+
+    /// The program says how this worker is doing.
+    pub(crate) fn set_health(self: &Arc<Self>, health: Health) {
+        self.health.lock().expect("health lock").0 = health;
+        self.announce_health();
+    }
+
     /// Reports a fault to the program; what a worker that has left could
     /// not do is none.
     pub(crate) fn fault(&self, message: String) {
@@ -619,6 +701,13 @@ impl Mesh {
             return;
         }
         self.events.emit(Event::Fault(message));
+    }
+
+    /// Tells the program that this worker is restored.
+    pub(crate) fn restored(&self) {
+        if !self.is_over() {
+            self.events.emit(Event::Restored);
+        }
     }
 
     /// The addresses this worker advertises: its member address first.
@@ -759,11 +848,19 @@ impl Mesh {
 
     /// Feeds `input` to the `links` state machine and gives its outputs.
     pub(crate) fn step_links(&self, input: links::Input) -> Vec<links::Output> {
+        use links::Input as I;
+        let ways = matches!(
+            input,
+            I::News(_) | I::NoPath { .. } | I::Via(..) | I::Gone(_) | I::Suspected(_)
+        );
         let mut out = Vec::new();
         self.core
             .lock()
             .expect("core lock")
             .step(machines::Input::Links(input), &mut out);
+        if ways {
+            self.relays.ways_changed();
+        }
         out.into_iter()
             .filter_map(|o| match o {
                 machines::Output::Links(o) => Some(o),
@@ -882,25 +979,112 @@ impl Mesh {
             }) {
                 *self.view.write().expect("view lock") = view.clone();
                 self.changes.fetch_add(1, Ordering::Release);
+                #[cfg(test)]
+                (self.views_changed.lock().expect("views lock")).push(crate::sim::order());
             }
         }
         then();
         // What `links` gives answers the input that asked; a tick gives
         // nothing of it.
-        let (mut view, mut leave) = (Vec::new(), Vec::new());
+        let (mut view, mut pins, mut leave) = (Vec::new(), Vec::new(), Vec::new());
         for o in out {
             match o {
                 machines::Output::View(o) => view.push(o),
+                machines::Output::Pins(o) => pins.push(o),
                 machines::Output::Leave(o) => leave.push(o),
                 machines::Output::Calls(o) => self.routed.tell(o),
                 machines::Output::Links(o) => self.dial_wanted(vec![o]),
                 _ => {}
             }
         }
+        let changed = (view.iter()).any(|o| matches!(o, view::Output::ViewChanged(_)));
         self.apply_view(view);
+        for o in pins {
+            self.state.pins_output(self, o);
+        }
+        if changed {
+            self.state.viewed.notify_waiters();
+            self.state.look_again(self);
+        }
         leave::carry(self, leave);
         for blob in blobs {
             blob.carry(self);
+        }
+        self.stepped.notify_waiters();
+    }
+
+    /// Feeds `input` to the `pins` state machine and carries out what it
+    /// gives.
+    pub(crate) fn step_pins(self: &Arc<Self>, input: crate::machines::pins::Input) {
+        self.step_core_then(machines::Input::Pins(input), || {});
+    }
+
+    /// The askers whose catch-up this worker still owes a whole answer,
+    /// once it posted each it can. A question is owed from its arrival
+    /// until its whole answer is posted or its asker's last link closes, so
+    /// this waits for each answer under way: its read, or its next part,
+    /// which the asker's next question asks for. An answer that waits for
+    /// this worker's first view to complete or a newcomer to enter its view
+    /// it does not wait for: it says it cannot answer, which ends the debt.
+    /// A worker whose join has not finished, or whose start a later one
+    /// passed, waits for nothing. Those left are owed, also those of a
+    /// worker that lost its state and has not caught up, which may never.
+    pub(crate) async fn owed_answers(self: &Arc<Self>) -> Vec<WorkerId> {
+        loop {
+            let stepped = self.stepped.notified();
+            tokio::pin!(stepped);
+            stepped.as_mut().enable();
+            let owed = {
+                let core = self.core.lock().expect("core lock");
+                core.pins.as_ref().map(|p| p.owed()).unwrap_or_default()
+            };
+            let joined = self.with_membership(|m| m.is_joined()) == Some(true);
+            if !joined || self.is_passed() {
+                let all = [owed.reading, owed.waits, owed.lost];
+                return all.into_iter().flatten().collect();
+            }
+            if owed.reading.is_empty() && owed.waits.is_empty() {
+                return owed.lost;
+            }
+            for asker in owed.waits {
+                crate::replicas::Replicas::cannot_answer_kept(self, asker);
+            }
+            stepped.await;
+        }
+    }
+
+    /// For a test, holds this worker's first view back from `pins`, as a
+    /// member buried before the join does.
+    #[cfg(test)]
+    pub(crate) fn hold_first_view(&self) {
+        self.core.lock().expect("core lock").holds_first_view = true;
+    }
+
+    /// Reads the `pins` state machine.
+    pub(crate) fn pins<R>(&self, read: impl FnOnce(&crate::machines::pins::Pins) -> R) -> R {
+        let core = self.core.lock().expect("core lock");
+        read(core.pins.as_ref().expect("the pins machine"))
+    }
+
+    /// Takes in the universe and the catch-up mark that a run before
+    /// stored, before the first step.
+    pub(crate) fn restore_pins(&self, r: crate::replicas::Restored) {
+        let declares = self.state.declares_pinned(self);
+        let holds = self.holds.iter();
+        let dropped = holds.filter(|(_, h)| h.dropped()).map(|(name, _)| name);
+        let dropped: Vec<_> = dropped
+            .map(|n| crate::machines::pins::Object::Hold(n.clone()))
+            .collect();
+        let mut core = self.core.lock().expect("core lock");
+        if let Some(pins) = core.pins.as_mut() {
+            pins.restore(r.universe, r.catching_up);
+            pins.restore_unheard(declares, r.unheard);
+            pins.restore_losses(r.losses);
+            // A hold's voter that dropped its pin hears every worker again
+            // for it, at each start, as the drop did (rule 7).
+            for object in dropped {
+                pins.restore_hearing(object);
+            }
         }
     }
 
@@ -1092,6 +1276,19 @@ impl Mesh {
         self.drop_watches(link.id);
         leave::lost(self, link.id);
         self.relay_closed(link.id);
+        let last = !self
+            .links
+            .lock()
+            .expect("links lock")
+            .values()
+            .any(|l| l.worker == link.worker && l.is_member());
+        self.state.kept.closed(link.id);
+        if link.is_member() {
+            self.step_pins(match last {
+                true => crate::machines::pins::Input::Gone(link.worker),
+                false => crate::machines::pins::Input::Closed(link.worker),
+            });
+        }
         // A wait for an effect record sent over the link may be lost: the
         // attempts that wait read their record again, and ask again.
         if link.is_member() {
@@ -1131,6 +1328,17 @@ impl Mesh {
         self.reach(addr, None).await.map_err(|u| u.failure)
     }
 
+    /// How many dials to member `id` are under way (tests only): those
+    /// that come meanwhile share one.
+    #[cfg(test)]
+    pub(crate) fn outstanding_dials(&self, id: WorkerId) -> usize {
+        let addr = self.with_membership(|m| m.member(id).map(|m| m.addr.to_string()));
+        let reaching = self.reaching.lock().expect("reaching lock");
+        addr.flatten()
+            .and_then(|a| reaching.get(&a).copied())
+            .unwrap_or(0)
+    }
+
     /// As [`dial`](Self::dial), to a worker of `service`, another service
     /// than this worker's. This worker proves the secret it was given
     /// toward that service, if any, and admits only an answer that proves
@@ -1142,99 +1350,6 @@ impl Mesh {
     ) -> Result<Arc<Link>, Failure> {
         let reached = self.reach_toward(addr, None, Some(service)).await;
         reached.map_err(|u| u.failure)
-    }
-
-    /// As [`dial`](Self::dial), and says whether a failure means that the
-    /// address cannot be reached. A dial for `member` also ends once
-    /// membership declares it dead or gone, as on its goodbye, since
-    /// nobody may answer at its address any more. The verdict ends only
-    /// the waits of this dial for that member. A dial that others share
-    /// runs to its own end, as one by address alone does.
-    pub(crate) async fn reach(
-        self: &Arc<Self>,
-        addr: &str,
-        member: Option<WorkerId>,
-    ) -> Result<Arc<Link>, Unreached> {
-        self.reach_toward(addr, member, None).await
-    }
-
-    /// [`reach`](Self::reach), toward the other service `toward`, if the
-    /// worker at `addr` runs one.
-    async fn reach_toward(
-        self: &Arc<Self>,
-        addr: &str,
-        member: Option<WorkerId>,
-        toward: Option<&str>,
-    ) -> Result<Arc<Link>, Unreached> {
-        let unavailable = |why: String| Failure::new(FailureKind::Unavailable, why);
-        let not_now = |failure| Unreached {
-            failure,
-            unreachable: false,
-        };
-        let unreachable = |failure| Unreached {
-            failure,
-            unreachable: true,
-        };
-        let gate = self
-            .dials
-            .lock()
-            .expect("dials lock")
-            .entry(addr.to_string())
-            .or_default()
-            .clone();
-        let _turn = self.unless_gone(addr, member, gate.lock()).await?;
-        // It may have left while it waited for its turn.
-        self.may_dial().map_err(not_now)?;
-        if let Some(link) = self.pooled_at(addr, toward) {
-            return Ok(link);
-        }
-        if let [links::Output::Refuse(_)] = self.step_links(links::Input::Dial(addr.into()))[..] {
-            return Err(not_now(unavailable(format!(
-                "{addr} did not answer just now"
-            ))));
-        }
-        let parsed: LinkAddr = addr
-            .parse()
-            .map_err(|e| unreachable(unavailable(format!("{addr}: {e}"))))?;
-        let dialed = self.unless_gone(addr, member, self.driver.dial(&parsed));
-        let conn = match dialed.await? {
-            Ok(conn) if self.hangs_direct(&conn.peer_id()) => {
-                // Hangs until the worker leaves, or whoever waits gives up.
-                conn.abort();
-                while self.ticks(1_000).await {}
-                return Err(not_now(unavailable(format!("{addr}: no answer"))));
-            }
-            Ok(conn) if self.refuses_direct(&conn.peer_id()) => {
-                conn.abort();
-                self.step_links(links::Input::Failed(addr.into()));
-                return Err(unreachable(unavailable(format!("{addr}: no direct link"))));
-            }
-            Ok(conn) => conn,
-            Err(DialError::Link(e)) => {
-                self.step_links(links::Input::Failed(addr.into()));
-                return Err(unreachable(unavailable(format!("{addr}: {e}"))));
-            }
-            Err(DialError::Timeout) => {
-                self.step_links(links::Input::Failed(addr.into()));
-                return Err(unreachable(Failure::new(
-                    FailureKind::Timeout,
-                    format!("{addr} did not answer"),
-                )));
-            }
-        };
-        let link = self.adopt_toward(conn, true, None, toward.map(str::to_string));
-        link.dialed.set(addr.to_string()).ok();
-        // The peer answered: it can be reached, whatever it says.
-        if let Err(f) = self.greeted(&link).await {
-            self.step_links(links::Input::Failed(addr.into()));
-            return Err(not_now(Failure::new(
-                f.kind,
-                format!("{addr}: {}", f.message),
-            )));
-        }
-        self.step_links(links::Input::Opened(addr.into()));
-        self.pool_dialed(&link);
-        Ok(link)
     }
 
     /// Waits until the peer of `link`, which this worker opened, has said hello and is admitted.
@@ -1339,6 +1454,11 @@ impl Mesh {
                 }
                 view::Output::Round => {
                     self.leaving.rounds.send_modify(|n| *n += 1);
+                    self.relays.ways_changed();
+                    self.stores.retry(self);
+                    if self.stores.any() != self.health.lock().expect("health lock").1 {
+                        self.announce_health();
+                    }
                     self.refresh_via();
                     for hold in self.holds.values() {
                         hold.heartbeat(self);
@@ -1351,6 +1471,11 @@ impl Mesh {
                     self.events.emit(Event::ViewComplete(view));
                     if let Some(complete) = self.complete.get() {
                         complete.send_replace(true);
+                    }
+                    // A voter that keeps requests may now know that it
+                    // cannot come to decide them.
+                    for hold in self.holds.values() {
+                        hold.refuse_kept_if_unable(self);
                     }
                 }
             }
@@ -1434,6 +1559,9 @@ impl Mesh {
                     for hold in self.holds.values() {
                         hold.back(self, link.worker);
                     }
+                    // A catch-up asks again a worker that no link took its
+                    // question to.
+                    self.step_pins(crate::machines::pins::Input::Linked(link.worker));
                 }
                 // Decided about again when the trust set changes.
                 if let Some((keys, version)) = keyed {
@@ -1468,6 +1596,10 @@ impl Mesh {
             Frame::Admitted(_) | Frame::Joining(_) | Frame::StartGone(_) => {}
             Frame::Membership(message) => {
                 if !link.is_member() {
+                    return;
+                }
+                #[cfg(test)]
+                if self.relays.probes.deaf_to(link.worker, &message) {
                     return;
                 }
                 self.step_view(view::Input::Receive {
@@ -1586,11 +1718,16 @@ impl Mesh {
                 }
                 // Every declared hold has one instance per scope; a frame
                 // for a per-key instance names none of them.
-                if link.is_member()
-                    && key.is_none()
-                    && let Some(hold) = self.holds.get(&name)
-                {
+                if !link.is_member() || key.is_some() {
+                    return;
+                }
+                if let Some(hold) = self.holds.get(&name) {
                     hold.receive(self, link, message);
+                }
+            }
+            Frame::Pins(message) => {
+                if link.is_member() {
+                    Replicas::receive_pins(self, link, message);
                 }
             }
             Frame::Blob(BlobFrame { name, message }) => {
@@ -1618,7 +1755,8 @@ impl Mesh {
             | Frame::RelayRefused(_)
             | Frame::RelayData(_)
             | Frame::RelayCredit(_)
-            | Frame::RelayClose(_)) => self.relay_frame(link, frame),
+            | Frame::RelayClose(_)
+            | Frame::RelayHeld(_)) => self.relay_frame(link, frame),
         }
     }
 
@@ -2418,6 +2556,7 @@ async fn write_loop(
 }
 
 /// Why a dial opened no link.
+#[derive(Clone)]
 pub(crate) struct Unreached {
     pub(crate) failure: Failure,
     /// Whether it means that the address cannot be reached: no connection
@@ -2426,12 +2565,48 @@ pub(crate) struct Unreached {
     pub(crate) unreachable: bool,
 }
 
+impl Unreached {
+    /// A failure that says nothing of whether the address can be reached.
+    pub(super) fn not_now(failure: Failure) -> Self {
+        Self {
+            failure,
+            unreachable: false,
+        }
+    }
+}
+
 fn remaining_ms(driver: &Driver, deadline: Deadline) -> u64 {
     driver
         .left(deadline)
         .as_millis()
         .try_into()
         .unwrap_or(u64::MAX)
+}
+
+/// Counts a dial to an address while it lasts (tests only).
+#[cfg(test)]
+struct Reaching(Arc<Mutex<BTreeMap<String, usize>>>, String);
+
+#[cfg(test)]
+impl Reaching {
+    fn new(reaching: &Arc<Mutex<BTreeMap<String, usize>>>, addr: &str) -> Self {
+        *reaching
+            .lock()
+            .expect("reaching lock")
+            .entry(addr.into())
+            .or_default() += 1;
+        Self(reaching.clone(), addr.into())
+    }
+}
+
+#[cfg(test)]
+impl Drop for Reaching {
+    fn drop(&mut self) {
+        let mut reaching = self.0.lock().expect("reaching lock");
+        if let Some(n) = reaching.get_mut(&self.1) {
+            *n -= 1;
+        }
+    }
 }
 
 #[cfg(test)]

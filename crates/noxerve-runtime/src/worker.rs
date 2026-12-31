@@ -186,6 +186,10 @@ pub enum Event {
     /// comes once per worker, before or after the [`Event::ViewChanged`]
     /// events of joining. See [`Worker::view_complete`].
     ViewComplete(View),
+    /// This worker is restored: it knows all that it has to know of keyed
+    /// state with `linearizable` consistency and of holds, also after it
+    /// lost its state. It comes once per worker. See [`Worker::restored`].
+    Restored,
     /// The worker could not do something, and goes on: run a call that
     /// trapped, store a value, or send a message too large for a frame.
     Fault(String),
@@ -735,7 +739,9 @@ impl WorkerBuilder {
     }
 
     /// How many workers hold each key of declared state, at most (3 by
-    /// default). A hosted component's manifest sets it.
+    /// default, and no more than [`noxerve_pkg::MAX_REPLICAS`]). A hosted
+    /// component's manifest sets it. With 1, a key is gone if its worker
+    /// loses its data, and can then read as one never written.
     pub fn replicas(mut self, replicas: usize) -> Self {
         self.replicas = replicas;
         self
@@ -1033,6 +1039,13 @@ impl WorkerBuilder {
         if self.service.is_empty() {
             return Err(WorkerError::Invalid("a worker needs a service id".into()));
         }
+        if self.replicas > noxerve_pkg::MAX_REPLICAS as usize {
+            return Err(WorkerError::Invalid(format!(
+                "a service declares at most {} replicas, not {}",
+                noxerve_pkg::MAX_REPLICAS,
+                self.replicas
+            )));
+        }
         self.relay_limits.check().map_err(WorkerError::Invalid)?;
         if self.join.len() > wire::MAX_JOIN_ADDRESSES {
             return Err(WorkerError::Invalid(format!(
@@ -1249,6 +1262,9 @@ impl WorkerBuilder {
             limbo,
         } = door.joined().await?;
         let incarnation = taken.get();
+        // The member that admitted it: if its start goes away before it
+        // sends the list of members, the worker in limbo joins again
+        // through its addresses (`mesh::limbo`).
         let (seeds, admitted) = match through {
             Some((addr, answer)) => (vec![addr], Some(answer)),
             None => (Vec::new(), None),
@@ -1266,13 +1282,7 @@ impl WorkerBuilder {
             .unwrap_or_default();
         let mut holds = BTreeMap::new();
         for (name, options) in std::mem::take(&mut self.holds) {
-            let rt = HoldRt::new(
-                &name,
-                options,
-                (me, incarnation),
-                data_dir.as_ref(),
-                listed.clone(),
-            )?;
+            let rt = HoldRt::new(&name, options, (me, incarnation), data_dir.as_ref())?;
             holds.insert(name, rt);
         }
 
@@ -1330,30 +1340,62 @@ impl WorkerBuilder {
             starts: starts.clone(),
             driver,
         });
-        // A worker that the group knows from before this start, and whose
-        // register state is gone (no data directory, or one that holds
-        // none), has lost its state. It need not be a member still: it may
-        // have left, or have been declared dead.
+        // A worker that the group knows from before this start has lost its
+        // state if its register state is gone (no data directory, or one
+        // that holds none). It need not be a member still: it may have
+        // left, or have been declared dead.
+        //
+        // Every start without state learns the keys' pins before its
+        // register replicas answer: a key used before it joined is pinned
+        // to a set that a placement with it in view may not give.
+        let known = |a: &Admitted| a.earlier.is_some() || a.members.contains(&me);
+        let member = taken.is_passed() || admitted.as_ref().is_some_and(known);
         let fresh = match &data_dir {
-            Some(dir) => mesh.state.open_dir(dir)?,
-            None => true,
+            Some(dir) => mesh.state.open_dir(dir, member)?,
+            None => {
+                if member {
+                    mesh.state.lost_state();
+                }
+                mesh.state.started_empty()?;
+                true
+            }
         };
         let limbo = limbo.map(|l| crate::mesh::limbo::Limbo { fresh, ..l });
-        let known = |a: &Admitted| a.earlier.is_some() || a.members.contains(&me);
-        if taken.is_passed() || (fresh && admitted.as_ref().is_some_and(known)) {
-            mesh.state.lost_state()?;
-        }
         taken.settle()?;
+        // The voters of a worker that lost its state recover before they
+        // vote. A voter that lost its own state alone lost the set it is
+        // pinned to as well: it learns it as a worker without state does.
         if mesh.state.is_amnesic() {
-            // One that joins nobody asks every worker it has heard of.
+            for hold in mesh.holds.values() {
+                hold.lost_state();
+            }
+        }
+        if !fresh && mesh.holds.values().any(|h| h.lost_pin()) {
+            mesh.state.started_empty()?;
+        }
+        let mut restored = mesh.state.take_restored();
+        let catching_up = restored.catching_up;
+        let asking = std::mem::take(&mut restored.asking);
+        mesh.restore_pins(restored);
+        if catching_up {
+            // One that joins nobody asks every worker it has heard of. One
+            // that did not catch up in an earlier start asks whom that
+            // start asked too: one of them may be the only one that knows a
+            // key's set, also if it is down now and its admission lists it
+            // no more. That list is stored before the first question.
             let others = match &admitted {
                 Some(_) => listed,
                 None => starts.workers(),
             };
+            let asks = crate::machines::pins::Pins::catch_up_asks;
+            let others = asks(me, &others, asking.iter().copied());
+            mesh.state.store_asking(&others)?;
             crate::replicas::Replicas::catch_up(&mesh, &others);
+        } else {
+            mesh.state.resolve_all(&mesh);
         }
-        // A start whose recovery a replica here recorded is known, also if
-        // the list of starts missed it.
+        // A start whose loss of state this worker recorded is known, also
+        // if the list of starts missed it.
         mesh.hear_all(mesh.state.recoveries());
         let (stop, stopped) = oneshot::channel();
         let claim = claim.take().expect("claimed by this start");
@@ -1594,31 +1636,81 @@ impl Worker {
         self.mesh().me()
     }
 
-    /// Whether this worker lost its state (it was a member before this
-    /// start, and has no data directory, or one without its state) and
-    /// catches up: until it has, its replicas of keyed state with
-    /// `linearizable` consistency recover before they answer, and a second
-    /// worker of a replica set that loses its state meanwhile exceeds the
-    /// fault bound. False once it caught up, and once this start ended
-    /// before it did; [`caught_up`](Self::caught_up) tells which.
+    /// Whether this worker started without state (it joined the group, or
+    /// it was a member before this start and has no data directory, or one
+    /// without its state) and catches up: until it has, its replicas of
+    /// keyed state with `linearizable` consistency answer nothing. One that
+    /// lost its state then recovers the replicas it held before they
+    /// answer, and a second worker of a replica set that loses its state
+    /// meanwhile exceeds the fault bound. False once it caught up, and once
+    /// this start ended before it did; [`caught_up`](Self::caught_up) tells
+    /// which.
     pub fn is_catching_up(&self) -> bool {
-        self.mesh().state.is_catching_up()
+        let mesh = self.mesh();
+        !mesh.state.catch_up_ended() && mesh.pins(crate::machines::pins::Pins::is_catching_up)
     }
 
     /// Waits until this worker no longer [catches
     /// up](Self::is_catching_up), and says how that ended.
     ///
-    /// `true`: it caught up, or it lost nothing and had nothing to catch up
-    /// on; that comes at once.
+    /// `true`: it caught up, or it started with its state and had nothing
+    /// to catch up on; that comes at once.
     ///
     /// `false`: this start ended before it caught up. Another worker knows
     /// a later start of this worker id ([`Event::Superseded`]), or this
-    /// start left or could not store what it recovered. It takes no more
+    /// start left or could not store what it learned. It takes no more
     /// work and will not catch up. Shut it down and start the worker again
     /// with its data directory: the next start takes a later incarnation
-    /// and catches up as a worker that lost its state.
+    /// and catches up again.
     pub async fn caught_up(&self) -> bool {
         self.mesh().state.caught_up().await
+    }
+
+    /// How many register keys (each with its epoch counter) and holds of
+    /// this worker are **unresolved**: it lost its state, and its replica or
+    /// voter has not read yet, from the others, which set it belongs to and
+    /// what it held. An unresolved one answers nothing, and counts as down.
+    pub fn unresolved(&self) -> usize {
+        self.mesh().state.unresolved(self.mesh())
+    }
+
+    /// The workers that this one knew of and has not heard since it lost its
+    /// state, sorted. Each keeps every key from a first set it may know another
+    /// set beside. Those a hold's voter hears again after it dropped its pin
+    /// keep that hold alone, and are not listed. One of them may be the only
+    /// one that still knows of a key that this worker held, so this worker
+    /// answers nothing for a key that nobody named yet and whose replicas they
+    /// would be. Each is asked when it comes back. One that never will is
+    /// replaced by a worker started with its peer key and an empty data
+    /// directory.
+    pub fn unheard(&self) -> Vec<WorkerId> {
+        self.mesh().pins(crate::machines::pins::Pins::unheard)
+    }
+
+    /// Waits until this worker is **restored**: it has
+    /// [caught up](Self::is_catching_up), its first view is complete,
+    /// nothing is [unresolved](Self::unresolved) and nobody
+    /// [unheard](Self::unheard). Until then another worker that loses its
+    /// state may be one too many. Returns at once after that, and for a
+    /// worker that lost nothing once its first view is complete.
+    /// [`Event::Restored`] reports the same moment.
+    pub async fn restored(&self) {
+        let mut restored = self.mesh().state.restored();
+        let _ = restored.wait_for(|&r| r).await;
+    }
+
+    /// The catch-up questions that no link took: no link to the worker was
+    /// held, and no relay passed it on. How many, in all, and by worker why
+    /// the last one to it did not go, if none went since. Each is asked
+    /// again once a link to it opens or the view changes.
+    pub fn unsent(&self) -> (u64, BTreeMap<WorkerId, String>) {
+        let unsent = &self.mesh().unsent;
+        (unsent.count(), unsent.why())
+    }
+
+    /// Whether this worker is restored; see [`restored`](Self::restored).
+    pub fn is_restored(&self) -> bool {
+        *self.mesh().state.restored().borrow()
     }
 
     /// The service it runs.
@@ -1710,9 +1802,10 @@ impl Worker {
 
     /// Announces how this worker is doing; the group sees it in
     /// [`PeerInfo::health`], and keyed work prefers healthier workers.
+    /// While one of the worker's durable stores fails, the group sees it
+    /// degraded at least.
     pub fn set_health(&self, health: Health) {
-        self.mesh()
-            .announce(crate::wire::META_HEALTH, health.meta());
+        self.mesh().set_health(health);
     }
 
     /// The `k` workers placement ranks first for `key`, as every member

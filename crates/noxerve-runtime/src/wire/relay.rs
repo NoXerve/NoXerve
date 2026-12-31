@@ -37,6 +37,17 @@ pub struct RelayOpened {
     pub credit: u64,
 }
 
+/// A hop that has not heard of an end of the stream yet holds the open
+/// until its view holds it, and tells its sender so, once per stream. The
+/// sender may then try its other candidates meanwhile. A relay that hears
+/// it from its next hop passes it back, once per stream too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct RelayHeld {
+    /// The id its opener chose.
+    pub stream: u64,
+}
+
 /// Why a relayed stream was not opened.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

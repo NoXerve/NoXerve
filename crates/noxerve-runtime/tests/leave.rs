@@ -153,6 +153,161 @@ async fn a_worker_without_the_map_holds_no_leave_up() {
     a.shutdown().await;
 }
 
+/// Register keys that a worker wrote by compare-and-set, and that another
+/// worker read, are read by every worker that stays, as soon as it hears
+/// that the writer left and again once the leave is over, and once another
+/// worker has joined, since at least two of each key's three replicas
+/// stay. Each worker has a data directory, in groups of three and of four.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_register_that_a_worker_that_left_wrote_is_read_by_those_that_stay() {
+    for n in [3, 4] {
+        reads_after_a_leave(n, false).await;
+    }
+}
+
+/// The same, with keys that the writer first read as soon as it joined,
+/// while the group held only the first worker and itself. Once the others
+/// have joined, each key still has three replicas to keep, and two of them
+/// stay when the writer leaves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_register_first_used_by_two_workers_is_read_once_one_of_them_left() {
+    for n in [3, 4] {
+        reads_after_a_leave(n, true).await;
+    }
+}
+
+/// Workers 1 to `n` start; if `early`, worker 2 first reads the keys once
+/// it sees worker 1, before the others start. Worker 2 writes the keys by
+/// compare-and-set and worker 1 reads them. Worker 2 leaves; each worker
+/// that stays reads them as soon as it hears it, and again once the leave
+/// is over. A worker joins, and once each has heard that, each reads them
+/// again.
+async fn reads_after_a_leave(n: usize, early: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let start = |i: usize, join: Option<String>| {
+        let mut b = builder().data_dir(dir.path().join(format!("w{i}")));
+        if let Some(addr) = join {
+            b = b.join(addr);
+        }
+        b.start()
+    };
+    let keys: Vec<String> = (0..8).map(|i| format!("key {i}")).collect();
+    let first = start(1, None).await.unwrap();
+    let at = first.addrs()[0].clone();
+    let mut workers = vec![first];
+    workers.push(start(2, Some(at.clone())).await.unwrap());
+    if early {
+        see_each_other(&workers).await;
+        let marks = workers[1].register("sum").unwrap();
+        for key in &keys {
+            let found = marks.get(key.as_bytes()).await;
+            assert!(matches!(found, Ok(None)), "{n} workers: {found:?}");
+        }
+    }
+    for i in 3..=n {
+        workers.push(start(i, Some(at.clone())).await.unwrap());
+    }
+    see_each_other(&workers).await;
+    let marks = workers[1].register("sum").unwrap();
+    for key in &keys {
+        let value = Value::Text(key.clone());
+        let swap = marks.compare_and_set(key.as_bytes(), None, Some(&value), vec![]);
+        let swap = swap.await;
+        assert!(
+            matches!(swap, Ok(noxerve_runtime::Swap::Done)),
+            "{n} workers: {swap:?}"
+        );
+    }
+    let failed = read_on(&workers[..1], &keys).await;
+    assert!(
+        failed.is_empty(),
+        "{n} workers, before the leave: {failed:#?}"
+    );
+
+    // Each worker that stays reads as soon as it hears of the leave, while
+    // the leave goes on.
+    let gone = workers.remove(1);
+    let gone_id = gone.id();
+    let mut on_leave = Vec::new();
+    for w in &workers {
+        let (mut events, w, keys) = (w.events(), w.clone(), keys.clone());
+        on_leave.push(tokio::spawn(async move {
+            wait_for(&mut events, || !w.peers().contains(&gone_id)).await;
+            read_on(std::slice::from_ref(&w), &keys).await
+        }));
+    }
+    gone.shutdown().await;
+    let mut failed = Vec::new();
+    for reads in on_leave {
+        let reads = reads.await.unwrap();
+        failed.extend(reads.into_iter().map(|f| format!("on the leave: {f}")));
+    }
+    let reads = read_on(&workers, &keys).await;
+    failed.extend(reads.into_iter().map(|f| format!("after the leave: {f}")));
+
+    let mut heard: Vec<_> = workers.iter().map(Worker::events).collect();
+    let joiner = start(n + 1, Some(at.clone())).await.unwrap();
+    for (events, w) in heard.iter_mut().zip(&workers) {
+        wait_for(events, || w.peers().contains(&joiner.id())).await;
+    }
+    workers.push(joiner);
+    see_each_other(&workers).await;
+    let reads = read_on(&workers, &keys).await;
+    failed.extend(reads.into_iter().map(|f| format!("after the join: {f}")));
+    assert!(failed.is_empty(), "{n} workers: reads failed: {failed:#?}");
+    for w in workers {
+        w.shutdown().await;
+    }
+}
+
+/// Waits, by their events, until each of `workers` sees all of them.
+async fn see_each_other(workers: &[Worker]) {
+    let ids: Vec<_> = workers.iter().map(Worker::id).collect();
+    for w in workers {
+        let mut events = w.events();
+        wait_for(&mut events, || ids.iter().all(|id| w.peers().contains(id))).await;
+    }
+}
+
+/// Each of `workers` reads every key of `keys` at once, and finds the key
+/// written there as text. Gives the reads that failed.
+async fn read_on(workers: &[Worker], keys: &[String]) -> Vec<String> {
+    let mut reads = Vec::new();
+    for w in workers {
+        for key in keys {
+            let (w, key) = (w.clone(), key.clone());
+            reads.push(tokio::spawn(async move {
+                let got = w.register("sum").unwrap().get(key.as_bytes()).await;
+                (w.id(), key, got)
+            }));
+        }
+    }
+    let mut failed = Vec::new();
+    for read in reads {
+        let (id, key, got) = read.await.unwrap();
+        match got {
+            Ok(found) => assert_eq!(found.map(|r| r.value), Some(Value::Text(key))),
+            Err(f) => failed.push(format!("{id}, {key}: {f:?}")),
+        }
+    }
+    failed
+}
+
+/// Waits on `events` until `ready` holds. It is checked first, and again
+/// after each event, so a change that came before the wait is not missed.
+async fn wait_for(
+    events: &mut tokio::sync::broadcast::Receiver<noxerve_runtime::Event>,
+    ready: impl Fn() -> bool,
+) {
+    use tokio::sync::broadcast::error::RecvError;
+    while !ready() {
+        match events.recv().await {
+            Ok(_) | Err(RecvError::Lagged(_)) => {}
+            Err(RecvError::Closed) => panic!("the worker stopped while the test waited"),
+        }
+    }
+}
+
 /// The port of the member address of `worker`, which listens on QUIC.
 fn port_of(worker: &Worker) -> u16 {
     let at = worker.addrs()[0].parse::<LinkAddr>();
