@@ -34,6 +34,10 @@ on:
       hold_checks:
         description: The checks of the hold model to run, if not all
         default: ""
+      nightly:
+        description: Search the hold model's largest check in shares, as the nightly run does, in place of random walks
+        type: boolean
+        default: false
       waits_limit:
         description: How long each check of the waits model may take
         default: 30m
@@ -139,7 +143,8 @@ jobs:
     # model's nightly searches take up to 15 minutes each. The planted
     # bugs' jobs get 1.5 times what they took, rounded up to 5 minutes: 31
     # for the unit tests, checks and bus seeds (run 52340206501), at most
-    # 25 for a fourth of the models.
+    # 25 for a fourth of the models. The hold model's nightly form takes
+    # 34 minutes (run 53031971176), in the 60 that every other job gets.
     continue-on-error: ${{ matrix.check == 'decree model deep' }}
     timeout-minutes: ${{ matrix.check == 'decree model deep' && 200 || matrix.check == 'waits model' && 240 || matrix.check == 'planted bugs' && 50 || startsWith(matrix.check, 'planted models') && 38 || 60 }}
     strategy:
@@ -157,16 +162,21 @@ jobs:
         if: ${{ matrix.check == 'model' }}
         env:
           NOXERVE_MODEL_FAULTS: "4"
-          # Each night the largest check is searched depth first for 15
-          # minutes; every run samples it by random walks.
-          HOLD_SEARCH_LIMIT: ${{ github.event_name == 'schedule' && '15' || '' }}
+          # Each night, and on a run that asks for it, the largest check
+          # is searched depth first in shares, each begun within this many
+          # minutes, so that the last, with 1.5 times the longest share's
+          # 3.4 minutes, ends within the check's 40 (run 53028206593).
+          # Every other run samples it by random walks.
+          HOLD_SEARCH_LIMIT: ${{ (github.event_name == 'schedule' || inputs.nightly) && '34' || '' }}
           HOLD_CHECKS: ${{ inputs.hold_checks }}
         # One check at a time, each under a memory and a time limit, as
-        # the waits model's below.
+        # the waits model's below. A check gets 1.5 times what the longest
+        # took, rounded up to 5 minutes: 40 for the shares of the largest,
+        # which took 25 (run 53028206593).
         run: |
           cargo test --release --locked -p noxerve-check --test hold_model --no-run
-          # The largest check, with liveness, takes most of the runner's
-          # 16 GB of memory.
+          # The largest share of the largest check, with liveness, peaks
+          # near half of this limit, below the runner's 16 GB.
           ulimit -v 15000000
           set -o pipefail
           failed=0
@@ -174,7 +184,7 @@ jobs:
             [[ -z ${HOLD_CHECKS:-} || " $HOLD_CHECKS " == *" $check "* ]] || continue
             echo "::group::$check"
             start=$(date +%s)
-            timeout 20m cargo test --release --locked -p noxerve-check --test hold_model -- \
+            timeout 40m cargo test --release --locked -p noxerve-check --test hold_model -- \
               --exact "$check" --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/check" \
               || { echo "$check failed: $?"; failed=1; }
             # A check that takes four faults leaves itself out with fewer.

@@ -67,12 +67,15 @@ fn the_hold_is_safe_and_live() {
     let m = HoldModel::new(CALM_BY, faults());
     let start = Instant::now();
     // With voters that keep waiting pre-votes, a search of four faults
-    // outgrows a runner's memory (over 15 GB). `HOLD_SEARCH_LIMIT=<minutes>`
-    // (the nightly run) searches depth first within that limit, and a
-    // search that stops there says "incomplete". Every other run searches
-    // three faults in full, the most that fits, and samples four by seeded
-    // random walks from seed 11, up to 20 million states, which find bugs
-    // and prove nothing.
+    // outgrows a runner's memory (over 15 GB), its liveness search most,
+    // with 21 million states past 14 GB. `HOLD_SEARCH_LIMIT=<minutes>` (the
+    // nightly run, or one that asks for its form) searches it depth first
+    // in [`SHARES`] shares one after another, each in full, and each begun
+    // within that limit. A share that the limit leaves no time to begin
+    // fails the check, rather than leave part of the search out quietly.
+    // Every other run searches three faults in full, and samples four by
+    // seeded random walks from seed 11, up to 20 million states, which
+    // find bugs and prove nothing.
     let limit = std::env::var("HOLD_SEARCH_LIMIT")
         .ok()
         .filter(|v| !v.is_empty())
@@ -84,13 +87,26 @@ fn the_hold_is_safe_and_live() {
     }
     match limit {
         Some(minutes) => {
-            let limit = std::time::Duration::from_secs_f64(minutes * 60.0);
-            let c = checker.timeout(limit).spawn_dfs().join();
-            let what = match start.elapsed() >= limit {
-                true => "incomplete: a sample, not a search",
-                false => "a search",
-            };
-            safe_and_live(&m, &c, what, start);
+            let end = start + Duration::from_secs_f64(minutes * 60.0);
+            let mut second = false;
+            for i in 0..SHARES {
+                let share = HoldModel {
+                    share: (i, SHARES),
+                    ..m.clone()
+                };
+                assert!(
+                    Instant::now() < end,
+                    "share {i} of {SHARES} left out, \
+                     as the search limit passed before it began"
+                );
+                forget_peak_memory();
+                let c = (share.clone().checker().threads(threads()))
+                    .spawn_dfs()
+                    .report(&mut Progress(Duration::from_secs(30)));
+                let what = format!("share {i} of {SHARES}, a search");
+                second |= verdict(&share, &c, &what, start);
+            }
+            assert!(second, "the model is vacuous");
         }
         None => {
             let three = HoldModel::new(CALM_BY, 3);
@@ -116,15 +132,28 @@ fn the_hold_is_safe_and_live() {
     }
 }
 
+/// The shares of the nightly search of four faults (see the hold model's
+/// shares). Each is a search of its own, which frees its memory before
+/// the next, and prints its own peak. With eight, the largest peaks near
+/// half of the step's memory limit.
+const SHARES: u8 = 8;
+
 /// The verdict of [`the_hold_is_safe_and_live`] on what `c` explored.
 fn safe_and_live(m: &HoldModel, c: &impl Checker<HoldModel>, what: &str, start: Instant) {
+    assert!(verdict(m, c, what, start), "the model is vacuous");
+}
+
+/// Fails on any counterexample that `c` found in `m`, and says whether it
+/// reached a second tenure.
+fn verdict(m: &HoldModel, c: &impl Checker<HoldModel>, what: &str, start: Instant) -> bool {
     eprintln!(
-        "hold model, {} faults, {what}: {} states ({} unique), depth {}, {:.1?}",
+        "hold model, {} faults, {what}: {} states ({} unique), depth {}, {:.1?}, {}",
         m.faults,
         c.state_count(),
         c.unique_state_count(),
         c.max_depth(),
-        start.elapsed()
+        start.elapsed(),
+        peak_memory()
     );
     let failed: Vec<_> = [
         "each epoch has one holder",
@@ -146,10 +175,7 @@ fn safe_and_live(m: &HoldModel, c: &impl Checker<HoldModel>, what: &str, start: 
     }
     let names: Vec<_> = failed.iter().map(|(name, _)| *name).collect();
     assert!(names.is_empty(), "counterexamples: {names:?}");
-    assert!(
-        c.discovery("a second tenure").is_some(),
-        "the model is vacuous"
-    );
+    c.discovery("a second tenure").is_some()
 }
 
 /// The models forget a voter's withdrawn round once no pre-vote it concerns
@@ -354,6 +380,12 @@ fn peak_memory() -> String {
         }
         None => "peak memory unknown".into(),
     }
+}
+
+/// Starts the peak memory that [`peak_memory`] reports afresh, from what
+/// the process holds now, where Linux can (`/proc/self/clear_refs`).
+fn forget_peak_memory() {
+    let _ = std::fs::write("/proc/self/clear_refs", "5");
 }
 
 /// Checks `m` to the end: no safety counterexample, and `sometimes`

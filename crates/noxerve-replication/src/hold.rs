@@ -759,13 +759,16 @@ pub struct HoldCandidate {
     /// a newer one, which the voter may keep, goes to it, and the pre-vote
     /// there ends ([`release_past_stays`](Self::release_past_stays)).
     stays: BTreeMap<WorkerId, Stamp>,
-    /// The newest epoch handed to this member by a take-over with a valid
-    /// certificate, which a quorum voted for, until it
-    /// holds that epoch or a newer one, or a release of it goes out: a
-    /// voter may take that handover at any moment, also one where a
-    /// pre-vote of this member is to stay, and keep it for this member
-    /// above the epoch it is known to keep nothing at or below. A release
-    /// of it therefore goes past no voter.
+    /// The newest epoch handed to this member, until it holds that epoch or
+    /// a newer one. It is handed by a take-over
+    /// with a valid certificate, which a quorum voted for, or by a handover
+    /// whose take-over has not come, which a voter tells by naming this
+    /// member itself as holder. A voter may take that handover at any
+    /// moment, also one where a pre-vote of this member is to stay, and
+    /// keep it for this member above the epoch it is known to keep nothing
+    /// at or below. A release of it therefore goes past no voter, and so
+    /// does each later one, as a voter that took a release before it took
+    /// the handover keeps the epoch all the same.
     given: Option<Stamp>,
     /// The last attempt failed for a reason that no event announces: the
     /// next one waits for the heartbeat, or for a voter to come back.
@@ -2021,6 +2024,20 @@ impl HoldCandidate {
         }
         if pre_vote && (ok || waits) {
             self.open.insert(from);
+        }
+        // A voter names this member itself as holder, and so keeps that
+        // epoch for it, by a handover whose take-over has not come. It may
+        // be one where a pre-vote of this member is to stay, or one that
+        // takes that handover later, so a release of the epoch goes past no
+        // voter, as one handed over by a take-over (`given`).
+        if let HoldReply::PreVote {
+            refusal: Some(Refusal::Held { holder }),
+            highest,
+            ..
+        } = reply
+            && holder == me
+        {
+            self.given = self.given.max(Some(highest));
         }
         // A holder named for the first time, or with a newer epoch, hears
         // at once that this candidate is back: one that no longer holds

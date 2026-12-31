@@ -98,12 +98,14 @@ impl HoldCandidate {
     /// A release of an epoch handed to this member ([`given`]), or a newer
     /// one, goes past no voter: any of them may take that handover at any
     /// moment, whatever it said before, and would keep the epoch for good
-    /// if the release went past it.
+    /// if the release went past it. That holds until the member holds,
+    /// also after a release of the epoch went out, as a voter that took
+    /// that release before it took the handover keeps the epoch again.
     ///
     /// [`stays`]: Self::stays
     /// [`given`]: Self::given
     pub(super) fn release_past_stays(&mut self, token: Stamp, out: &mut Vec<Output>) {
-        let handed = self.given.take_if(|g| *g <= token).is_some();
+        let handed = self.given.is_some_and(|g| g <= token);
         if self.stays.is_empty() {
             return;
         }

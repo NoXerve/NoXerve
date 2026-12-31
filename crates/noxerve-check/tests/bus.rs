@@ -145,6 +145,15 @@ const A_VERDICT_ON_AN_OLDER_LIFETIME: &[u64] = &[20808155509];
 /// that yes taken back, while the voter named it and granted nobody else.
 const A_LATE_HELD: &[u64] = &[20815014540];
 
+/// A seed on which nobody held after a heal. Two voters told a member
+/// they kept an epoch for it, by a handover whose take-over was lost, and
+/// a third refused the member's grant of that epoch naming another. The
+/// member released the epoch past that voter, as one that kept nothing of
+/// it, and then the voter took the handover too and kept the epoch for it
+/// for good. A release of an epoch that a voter says it keeps for the
+/// member now goes past no voter, as one handed over by a take-over.
+const A_HANDOVER_AFTER_A_NAMING: &[u64] = &[20818172706];
+
 #[test]
 fn seeds_pass() {
     let seeds: Vec<u64> = (ONCE.iter())
@@ -153,6 +162,7 @@ fn seeds_pass() {
         .chain(ASKED_AGAIN_AFTER_AN_ANSWER.iter().copied())
         .chain(A_VERDICT_ON_AN_OLDER_LIFETIME.iter().copied())
         .chain(A_LATE_HELD.iter().copied())
+        .chain(A_HANDOVER_AFTER_A_NAMING.iter().copied())
         .chain(bus::seeds(0..64))
         .collect();
     let (mut held, mut settled, mut ops, mut tenures, mut crashes) = (0.0, 0.0, 0, 0, 0);

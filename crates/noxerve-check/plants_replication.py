@@ -47,9 +47,22 @@ PLANTS = {
     "releases-a-handed-epoch-past-stays": [
         (
             NAMED,
-            "let handed = self.given.take_if(|g| *g <= token).is_some();",
-            "let handed = self.given.take_if(|g| *g <= token).is_some()"
+            "let handed = self.given.is_some_and(|g| g <= token);",
+            "let handed = self.given.is_some_and(|g| g <= token)"
             f" && !{on('releases-a-handed-epoch-past-stays')};",
+        )
+    ],
+    # A voter that names the candidate itself as holder tells of a handover
+    # whose take-over has not come. Here the candidate takes nothing of it,
+    # releases that epoch past the voters where its pre-vote is to stay,
+    # and one that takes the handover later keeps the epoch for good.
+    "releases-a-told-handover-past-stays": [
+        (
+            HOLD,
+            "            && holder == me\n        {\n            self.given = self.given.max(Some(highest));\n",
+            "            && holder == me\n"
+            f"            && !{on('releases-a-told-handover-past-stays')}\n"
+            "        {\n            self.given = self.given.max(Some(highest));\n",
         )
     ],
     "keeps-claims-silent": [

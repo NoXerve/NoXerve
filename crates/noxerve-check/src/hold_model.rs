@@ -125,6 +125,14 @@
 //! A holder sends one effect to the sink, between rounds, early in each
 //! tenure.
 //!
+//! # Shares
+//!
+//! A search too large for one runner's memory goes in shares
+//! ([`HoldModel::share`]), each the runs whose second fault is of its
+//! class and every run with fewer than two faults. Together they search
+//! what the whole would, and a share finds nothing the whole would not
+//! (see the module `share`).
+//!
 //! # Properties
 //!
 //! - always, unless a voter lies: each epoch is acquired by one candidate
@@ -148,6 +156,8 @@
 //! Nothing here asks that two candidates never hold at once: a holder that
 //! has not yet learned of a newer epoch still holds in its own eyes, and
 //! the sink's fence is what stops its effects.
+
+mod share;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -534,6 +544,11 @@ pub struct HoldModel {
     pub wishes: u8,
     /// Count each round's messages against the allowance per event.
     pub allowance: bool,
+    /// The share of the runs searched, as `(i, n)`, share `i` of `n`. It
+    /// holds the runs whose second fault is of class `i`, and those with
+    /// fewer than two faults (see the module's shares). `(0, 1)` is every
+    /// run.
+    pub share: (u8, u8),
 }
 
 impl HoldModel {
@@ -559,6 +574,7 @@ impl HoldModel {
             split: false,
             wishes: 0,
             allowance: false,
+            share: (0, 1),
         }
     }
 
@@ -1222,74 +1238,9 @@ impl HoldModel {
     }
 }
 
-impl Model for HoldModel {
-    type State = World;
-    type Action = Action;
-
-    fn init_states(&self) -> Vec<World> {
-        vec![World {
-            round: 0,
-            calm: false,
-            voters: self
-                .voters()
-                .iter()
-                .map(|_| Voter::Up(Box::new(HoldVoter::new())))
-                .collect(),
-            lives: vec![1; self.voters().len()],
-            recorded: vec![BTreeMap::new(); self.voters().len()],
-            candidates: (0..self.candidates.len())
-                .map(|i| self.new_candidate(i, 1))
-                .collect(),
-            net: Net::default(),
-            sink: self.new_sink(),
-            faults: self.faults,
-            crashed: false,
-            epochs: BTreeSet::new(),
-            newest: None,
-            shared: false,
-            regressed: false,
-            sink_regressed: false,
-            certificates: BTreeSet::new(),
-            sink_took: BTreeMap::new(),
-            sink_split: false,
-            sink_forged: false,
-            late_pre_vote: false,
-            wrongly: false,
-            convicted: false,
-            forged: false,
-            lost: false,
-            calm_from: None,
-            handed: false,
-            wrote: false,
-            version: 0,
-            blind: false,
-            recovered_voted: false,
-            recovered: BTreeSet::new(),
-            kept: BTreeMap::new(),
-            split: false,
-            unwanted: 0,
-            wishes: self.wishes,
-            steps: 0,
-            events: 0,
-            spent: 0,
-            flood: false,
-            storm: false,
-        }]
-        .into_iter()
-        .map(|mut w| {
-            if self.split {
-                w.split = true;
-                for (c, node) in w.candidates.iter_mut().enumerate() {
-                    let out = node.candidate.set_rank(1 - c as u32);
-                    assert!(out.is_empty(), "an idle candidate sends nothing");
-                }
-            }
-            w
-        })
-        .collect()
-    }
-
-    fn actions(&self, w: &World, actions: &mut Vec<Action>) {
+impl HoldModel {
+    /// The actions of state `w`, before a share keeps its own.
+    fn offered(&self, w: &World, actions: &mut Vec<Action>) {
         if w.storm || w.flood {
             return;
         }
@@ -1396,6 +1347,79 @@ impl Model for HoldModel {
         if crash {
             actions.extend(self.candidates.iter().map(|&id| Action::Crash(id)));
         }
+    }
+}
+
+impl Model for HoldModel {
+    type State = World;
+    type Action = Action;
+
+    fn init_states(&self) -> Vec<World> {
+        vec![World {
+            round: 0,
+            calm: false,
+            voters: self
+                .voters()
+                .iter()
+                .map(|_| Voter::Up(Box::new(HoldVoter::new())))
+                .collect(),
+            lives: vec![1; self.voters().len()],
+            recorded: vec![BTreeMap::new(); self.voters().len()],
+            candidates: (0..self.candidates.len())
+                .map(|i| self.new_candidate(i, 1))
+                .collect(),
+            net: Net::default(),
+            sink: self.new_sink(),
+            faults: self.faults,
+            crashed: false,
+            epochs: BTreeSet::new(),
+            newest: None,
+            shared: false,
+            regressed: false,
+            sink_regressed: false,
+            certificates: BTreeSet::new(),
+            sink_took: BTreeMap::new(),
+            sink_split: false,
+            sink_forged: false,
+            late_pre_vote: false,
+            wrongly: false,
+            convicted: false,
+            forged: false,
+            lost: false,
+            calm_from: None,
+            handed: false,
+            wrote: false,
+            version: 0,
+            blind: false,
+            recovered_voted: false,
+            recovered: BTreeSet::new(),
+            kept: BTreeMap::new(),
+            split: false,
+            unwanted: 0,
+            wishes: self.wishes,
+            steps: 0,
+            events: 0,
+            spent: 0,
+            flood: false,
+            storm: false,
+        }]
+        .into_iter()
+        .map(|mut w| {
+            if self.split {
+                w.split = true;
+                for (c, node) in w.candidates.iter_mut().enumerate() {
+                    let out = node.candidate.set_rank(1 - c as u32);
+                    assert!(out.is_empty(), "an idle candidate sends nothing");
+                }
+            }
+            w
+        })
+        .collect()
+    }
+
+    fn actions(&self, w: &World, actions: &mut Vec<Action>) {
+        self.offered(w, actions);
+        self.keep_share(w, actions);
     }
 
     fn next_state(&self, w: &World, action: Action) -> Option<World> {
