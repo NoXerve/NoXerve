@@ -505,6 +505,12 @@ RELAYS = (
 
 # By name: a check that ends well only if it finds the bug.
 CHECKS = {
+    # Both the test of the candidate and the bus's stored seed find it.
+    "releases-a-told-handover-past-stays": FAILS + "-p noxerve-replication --lib -- --exact "
+    "hold::tests::told::a_handover_that_voters_tell_is_released_where_the_member_made_way"
+    + " && "
+    + FAILS
+    + "-p noxerve-check --test bus -- --exact seeds_pass",
     "probes-during-a-round": FAILS + "-p noxerve-runtime --lib -- --exact "
     "sim::tests::grown::a_candidate_asks_for_no_key_while_a_round_is_under_way",
     "refutation-as-news": SIM.format("accusers that keep up and hold the refutation"),

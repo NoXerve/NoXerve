@@ -485,6 +485,71 @@ fn a_handover_of_an_epoch_already_let_go_is_released_where_it_made_way() {
     assert_eq!(releases_of(&out, t), [1, 2, 3], "{out:?}");
 }
 
+/// 30 hands epoch 2 to 20 at state version 1, by the votes of voters 1
+/// and 2, and the take-over is lost. 20, behind that version, asks, and
+/// voters 1 and 2 say that 20 itself holds there, so it asks for epoch 2.
+/// They refuse the grant as behind, and voter 3, which took no handover,
+/// refuses it naming 10, which ranks before 20. 20 makes way at voter 3,
+/// and releases epoch 2 there too. Voter 3 may take the handover of that
+/// epoch to 20 at any moment, and a release past it would leave it keeping
+/// the epoch for 20 for good (seed 20818172706 of the bus).
+#[test]
+fn a_handover_that_voters_tell_is_released_where_the_member_made_way() {
+    let mut voters: BTreeMap<WorkerId, HoldVoter> =
+        [1, 2].into_iter().map(|v| (v, HoldVoter::new())).collect();
+    let handover = HoldRequest::Release {
+        round: r(2),
+        token: token(1),
+        successor: Some(lifetime(20)),
+        version: 1,
+        waits: false,
+    };
+    for v in voters.values_mut() {
+        v.handle(30, &pre_vote(1));
+        assert!(matches!(
+            v.handle(30, &grant(1, 1)),
+            HoldReply::Granted { .. }
+        ));
+        assert!(matches!(
+            v.handle(30, &handover),
+            HoldReply::Granted { holder, .. } if holder == lifetime(20)
+        ));
+    }
+    let mut c = HoldCandidate::new(20, 1, config(), 1);
+    let ask = |c: &mut HoldCandidate, voters: &mut BTreeMap<_, HoldVoter>, out: Vec<Output>| {
+        let mut next = Vec::new();
+        for o in out {
+            if let Output::Request(v, request) = o
+                && let Some(voter) = voters.get_mut(&v)
+            {
+                let reply = voter.handle(20, &request);
+                next.extend(c.handle(v, sign(v, 20, reply)));
+            }
+        }
+        next
+    };
+    let pre_votes = c.resume();
+    let out = ask(&mut c, &mut voters, pre_votes);
+    let grant = (out.iter()).find_map(|o| match o {
+        Output::Request(3, HoldRequest::Grant { round, token, .. }) => Some((*round, *token)),
+        _ => None,
+    });
+    let Some((round, t)) = grant else {
+        panic!("{out:?}");
+    };
+    assert_eq!(t, token(2), "it asks for the epoch handed to it");
+    let named = HoldReply::Refused {
+        round,
+        refusal: Refusal::Named { holder: 10 },
+        highest: token(1),
+    };
+    let mut released = c.handle(3, sign(3, 20, named));
+    assert_eq!(c.made_way_at(), &BTreeSet::from([3]));
+    released.extend(ask(&mut c, &mut voters, out));
+    assert_eq!(c.holding(), None, "{released:?}");
+    assert!(releases_of(&released, t).contains(&3), "{released:?}");
+}
+
 /// Starts an attempt of `c`, which voters 1 and 2 pre-vote for: the round
 /// of its grant, and the epoch it asks for.
 fn asks_for_a_grant(c: &mut HoldCandidate) -> (RoundId, Stamp) {
