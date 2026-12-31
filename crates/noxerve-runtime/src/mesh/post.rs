@@ -15,6 +15,7 @@
 
 use noxerve_membership::Message;
 
+use self::queue::Queued;
 use super::*;
 use crate::wire::{BlobFrame, BlobMessage, HoldFrame, HoldMessage, PinsMessage, StateMessage};
 
@@ -312,6 +313,8 @@ impl Mesh {
     }
 }
 
+pub(crate) use self::queue::Queues;
+
 /// What to do about a frame that no link took.
 pub(crate) type Failed = Box<dyn FnOnce() + Send>;
 
@@ -358,10 +361,7 @@ impl Mesh {
 
     /// Sends `frame` to worker `to`, if a link takes it.
     pub(crate) fn send_frame(self: &Arc<Self>, to: WorkerId, frame: Frame) {
-        let mesh = self.clone();
-        self.driver.spawn(async move {
-            let _ = mesh.deliver(to, &frame, None).await;
-        });
+        self.send_from_task(to, frame, None, None, false);
     }
 
     /// Sends `frame`, which goes to every worker, to worker `to` over the
@@ -386,12 +386,7 @@ impl Mesh {
     /// Sends a state frame to worker `to`, and calls `failed` when no link
     /// takes it.
     pub(crate) fn send_state_or(self: &Arc<Self>, to: WorkerId, frame: StateFrame, failed: Failed) {
-        let mesh = self.clone();
-        self.driver.spawn(async move {
-            if mesh.deliver(to, &Frame::State(frame), None).await.is_err() {
-                failed();
-            }
-        });
+        self.send_from_task(to, Frame::State(frame), None, Some(failed), false);
     }
 
     /// Sends a hold frame to worker `to`, as [`send_to`](Self::send_to)
@@ -416,12 +411,17 @@ impl Mesh {
         self.send_to(to, Frame::Blob(frame), failed);
     }
 
-    /// Sends `frame` to worker `to`: at once over the pooled link, or from
-    /// a task. A task calls `failed`, if given, when no link takes the
-    /// frame: never the caller, which may hold a lock that it needs. Tests
-    /// count each frame that no link took.
+    /// Sends `frame` to worker `to`, at once over the pooled link if no
+    /// frame to `to` waits, or else from a task. A task calls `failed`, if
+    /// given, when no link takes the frame, and never the caller, which may
+    /// hold a lock that it needs. Tests count each frame that no link took.
     fn send_to(self: &Arc<Self>, to: WorkerId, frame: Frame, failed: Option<Failed>) {
-        let pooled = self.pool.lock().expect("pool lock").open(to);
+        // Frames that wait for a link to `to` go first ([`queue`]).
+        let pooled = if self.queued.waits(to) {
+            None
+        } else {
+            self.pool.lock().expect("pool lock").open(to)
+        };
         let refused = match pooled.map(|link| (link.post(&frame), link)) {
             Some((Ok(()), _link)) => {
                 #[cfg(test)]
@@ -431,45 +431,31 @@ impl Mesh {
             Some((Err(why), link)) => Some((why, link)),
             None => None,
         };
-        let mesh = self.clone();
-        self.driver.spawn(async move {
-            let undelivered = mesh.deliver(to, &frame, refused).await.is_err();
-            #[cfg(test)]
-            if undelivered {
-                (mesh.undelivered.lock().expect("undelivered lock")).push(frame);
-            }
-            if undelivered && let Some(failed) = failed {
-                failed();
-            }
-        });
+        self.send_from_task(to, frame, refused, failed, true);
     }
 
-    /// Posts `frame` on a link to worker `to`. `refused` is the link that
-    /// did not take it already, and why.
-    async fn deliver(
+    /// Sends `frame` to worker `to` from a task, which calls `failed`, if
+    /// given, when no link takes it ([`queue`]). `refused` is the link
+    /// that did not take it already, and why. Tests keep the frame if
+    /// `kept` and no link takes it.
+    fn send_from_task(
         self: &Arc<Self>,
         to: WorkerId,
-        frame: &Frame,
+        frame: Frame,
         refused: Option<(Failure, Arc<Link>)>,
-    ) -> Result<(), Failure> {
-        let (why, link) = match refused {
-            Some(refused) => refused,
-            None => {
-                let link = self.member_link(to).await?;
-                match link.post(frame) {
-                    Ok(()) => {
-                        #[cfg(test)]
-                        self.sent_hold(frame, &link);
-                        return Ok(());
-                    }
-                    Err(why) => (why, link),
-                }
-            }
+        failed: Option<Failed>,
+        _kept: bool,
+    ) {
+        let queued = Queued {
+            frame,
+            failed,
+            #[cfg(test)]
+            kept: _kept,
         };
-        let _took = follow(frame, why, link, || self.member_link(to)).await?;
-        #[cfg(test)]
-        self.sent_hold(frame, &_took);
-        Ok(())
+        let mesh = self.clone();
+        self.driver.spawn(async move {
+            mesh.send_or_queue(to, queued, refused).await;
+        });
     }
 
     /// Notes that a hold frame went on `link` (tests only).
@@ -734,5 +720,6 @@ impl Drop for Owed {
     }
 }
 
+mod queue;
 #[cfg(test)]
 mod tests;

@@ -206,6 +206,12 @@ impl Streams {
         }
     }
 
+    /// Whether this worker waits for a place on `link`, where the next hop
+    /// refused an open of its own with `busy`.
+    pub(super) fn awaits_place(&self, link: u64) -> bool {
+        self.places.busy.contains(&link)
+    }
+
     /// A stream or an open of this worker on `link` ended: a place there
     /// came free, if the next hop had none.
     pub(super) fn ended_on(&mut self, link: u64) {

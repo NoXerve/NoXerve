@@ -18,14 +18,18 @@ enum Tried {
     /// The relay was given up before it was asked.
     GivenUp,
     /// The relay refused it, or a refusal made here; whether the relay
-    /// sent it.
-    Refused(Refusal, bool),
+    /// sent it, and the link to the relay it went on.
+    Refused(Refusal, bool, u64),
     /// The stream is open from here to the end.
     Opened(Arc<Link>, Key, usize),
 }
 
+/// The outcome of an open to a member, and why each relay it asked did
+/// not take it.
+type Ended = (Result<Arc<Link>, Failure>, Refused);
+
 /// The outcome of the open under way to a member, once it has one.
-type Outcome = watch::Receiver<Option<Result<Arc<Link>, Failure>>>;
+type Outcome = watch::Receiver<Option<Ended>>;
 
 /// The open under way to a member: its number, and its outcome.
 #[derive(Clone)]
@@ -42,7 +46,7 @@ struct Entry {
     mesh: Arc<Mesh>,
     to: WorkerId,
     number: u64,
-    tell: watch::Sender<Option<Result<Arc<Link>, Failure>>>,
+    tell: watch::Sender<Option<Ended>>,
 }
 
 impl Entry {
@@ -58,10 +62,10 @@ impl Entry {
         }
     }
 
-    /// The open ended with `got`: the entry goes, then its callers hear.
-    fn end(self, got: Result<Arc<Link>, Failure>) {
+    /// The open ended with `ended`. The entry goes, then its callers hear.
+    fn end(self, ended: Ended) {
         self.remove();
-        let _ = self.tell.send(Some(got));
+        let _ = self.tell.send(Some(ended));
     }
 }
 
@@ -83,18 +87,20 @@ impl Mesh {
         to: WorkerId,
         direct: Failure,
     ) -> Result<Arc<Link>, Failure> {
-        self.shared_open(to, direct).await.1
+        self.shared_open(to, direct, &[]).await.1.0
     }
 
-    /// As [`relayed_link`](Self::relayed_link), and the number of the open
-    /// whose outcome it is.
+    /// As [`relayed_link`](Self::relayed_link), past the relays of `skip`
+    /// if the open begins here, and the number of the open whose outcome
+    /// it is, with why each relay it asked did not take it.
     pub(super) async fn shared_open(
         self: &Arc<Self>,
         to: WorkerId,
         direct: Failure,
-    ) -> (u64, Result<Arc<Link>, Failure>) {
+        skip: &[WorkerId],
+    ) -> (u64, Ended) {
         let Some(peer) = self.member_peer(to) else {
-            return (0, Err(direct));
+            return (0, (Err(direct), Refused::new()));
         };
         let Shared {
             number,
@@ -123,32 +129,42 @@ impl Mesh {
             // drops the task as it is given it, and the entry's drop takes
             // the lock.
             if let Some(entry) = entry {
+                let skip = skip.to_vec();
                 self.driver.spawn(async move {
                     let number = entry.number;
-                    let got = entry.mesh.relay_attempt(to, peer, direct, number).await;
+                    let mut refused = Refused::new();
+                    let mesh = &entry.mesh;
+                    let got =
+                        (mesh.relay_attempt(to, peer, direct, (number, &skip), &mut refused)).await;
                     // A caller that comes after this starts the next attempt.
-                    entry.end(got);
+                    entry.end((got, refused));
                 });
             }
             shared
         };
-        let got = match outcome.wait_for(Option::is_some).await {
-            Ok(got) => got.clone().expect("an outcome"),
-            Err(_) => Err(Failure::new(
-                FailureKind::Unavailable,
-                format!("the relayed open to worker {to} ended without an outcome"),
-            )),
+        let ended = match outcome.wait_for(Option::is_some).await {
+            Ok(ended) => ended.clone().expect("an outcome"),
+            Err(_) => {
+                let failure = Failure::new(
+                    FailureKind::Unavailable,
+                    format!("the relayed open to worker {to} ended without an outcome"),
+                );
+                (Err(failure), Refused::new())
+            }
         };
-        (number, got)
+        (number, ended)
     }
 
-    /// The relayed open to worker `to` itself, whose peer ID is `peer`.
+    /// The relayed open to worker `to` itself, whose peer ID is `peer`,
+    /// numbered `number`, past the relays of `skip`. Notes in `refused`
+    /// why each relay it asked did not take it, until when.
     async fn relay_attempt(
         self: &Arc<Self>,
         to: WorkerId,
         peer: PeerId,
         direct: Failure,
-        number: u64,
+        (number, skip): (u64, &[WorkerId]),
+        refused: &mut Refused,
     ) -> Result<Arc<Link>, Failure> {
         #[cfg(test)]
         self.relays.probes.may_panic();
@@ -192,13 +208,18 @@ impl Mesh {
         // A relay's answer tells more than a relay that cannot be reached.
         let (mut answered, mut last) = (None, direct);
         let mut budget = Budget::default();
-        let mut candidates = self.relay_candidates(to, &[], hops).into_iter();
+        let candidates = self.relay_candidates(to, skip, hops);
+        let offered: Vec<WorkerId> = candidates.iter().map(|c| c.worker).collect();
+        let mut candidates = candidates.into_iter();
         let mut race = Race::new();
+        // Whether the attempt ended as membership doubted `to`.
+        let mut doubts = false;
         loop {
             if race.free() {
                 // Once the attempt has ended, no candidate is asked any more.
                 if self.ended(&ends) {
                     last = doubted(to);
+                    doubts = true;
                     break;
                 }
                 match candidates.find(|c| budget.admits(c)) {
@@ -224,22 +245,29 @@ impl Mesh {
             };
             let (first, key, credit) = match tried {
                 Tried::Unlinked(f) => {
+                    refused.insert(relay, Why::Link(None));
                     last = f;
                     continue;
                 }
                 Tried::Ended => {
                     last = doubted(to);
+                    doubts = true;
                     break;
                 }
                 Tried::GivenUp => {
+                    refused.insert(relay, Why::Doubted(relay));
                     last = doubted(relay);
                     continue;
                 }
-                Tried::Refused(refusal, sent) => {
+                Tried::Refused(refusal, sent, link) => {
                     budget.opened += usize::from(!held);
                     if sent {
                         self.no_path_through(relay, to, hops, &refusal);
                     }
+                    refused.insert(
+                        relay,
+                        self.why_refused(to, hops, relay, (&refusal, sent, link)),
+                    );
                     answered = Some(refusal_failure(refusal, relay));
                     continue;
                 }
@@ -295,6 +323,15 @@ impl Mesh {
                     ));
                 }
             }
+            // The relay passed the stream on, and the end did not take it.
+            refused.insert(relay, Why::Lasting);
+        }
+        // A relay that the doubt of `to` kept from being asked waits for
+        // that doubt to end.
+        if doubts {
+            for relay in offered {
+                refused.entry(relay).or_insert(Why::Doubted(to));
+            }
         }
         Err(answered.unwrap_or(last))
     }
@@ -332,7 +369,7 @@ impl Mesh {
         drop(through);
         match answer {
             Ok((key, credit)) => Tried::Opened(first, key, credit),
-            Err((refusal, sent)) => Tried::Refused(refusal, sent),
+            Err((refusal, sent)) => Tried::Refused(refusal, sent, first.id),
         }
     }
 

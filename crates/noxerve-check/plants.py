@@ -462,6 +462,24 @@ PLANTS |= {
             "    };\n",
         )
     ],
+    # A caller that waits for a link to a member looks again on every step
+    # of the worker, not only as its open's outcome comes.
+    "wakes-every-waiter": [
+        (
+            RUNTIME + "mesh/shared.rs",
+            "        let ended = outcome.wait_for(|o| mesh.looked(o.is_some())).await;\n",
+            f"        while {on('wakes-every-waiter')} {{\n"
+            "            let stepped = mesh.stepped.notified();\n"
+            "            tokio::pin!(stepped);\n"
+            "            stepped.as_mut().enable();\n"
+            "            if mesh.looked(outcome.borrow().is_some()) || outcome.has_changed().is_err() {\n"
+            "                break;\n"
+            "            }\n"
+            "            stepped.await;\n"
+            "        }\n"
+            "        let ended = outcome.wait_for(|o| mesh.looked(o.is_some())).await;\n",
+        )
+    ],
 }
 
 # The build of the sim before its run, so that a check whose planted build
@@ -488,7 +506,7 @@ RELAYS = (
 # By name: a check that ends well only if it finds the bug.
 CHECKS = {
     "probes-during-a-round": FAILS + "-p noxerve-runtime --lib -- --exact "
-    "sim::tests::grown::a_voter_that_awaits_the_moves_decides_what_it_kept_once_it_has_them",
+    "sim::tests::grown::a_candidate_asks_for_no_key_while_a_round_is_under_way",
     "refutation-as-news": SIM.format("accusers that keep up and hold the refutation"),
     "every-raise-ahead": SIM.format("dropped by all, slowest"),
     "no-questions": FAILS + "-p noxerve-membership --test laws "
@@ -503,6 +521,8 @@ CHECKS = {
     "no-rewatch": FAILS_ON_SEED_1
     + "-p noxerve-runtime --lib -- --exact "
     "sim::tests::starts::a_worker_in_limbo_whose_watch_ends_without_a_word_asks_again",
+    "wakes-every-waiter": FAILS + "-p noxerve-runtime --lib -- --exact "
+    "mesh::relay::tests::waiters::each_event_costs_as_much_however_many_wait_for_a_link_to_a_member",
     "holds-back-at-hello": FAILS + "-p noxerve-runtime --lib -- --exact "
     "mesh::pool::tests::a_link_opened_again_by_the_same_start_serves_it_at_once",
     "direct-not-asked-back": FAILS + "-p noxerve-runtime --lib -- --exact "

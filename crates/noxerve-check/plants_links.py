@@ -221,7 +221,9 @@ PLANTS |= {
             "        let Shared {\n",
             f"        if {on('a-turn-each')} {{\n"
             "            let n = self.relays.next_attempt.fetch_add(1, Ordering::Relaxed) + 1;\n"
-            "            return (n, self.relay_attempt(to, peer, direct, n).await);\n"
+            "            let mut refused = Refused::new();\n"
+            "            let got = self.relay_attempt(to, peer, direct, (n, skip), &mut refused).await;\n"
+            "            return (n, (got, refused));\n"
             "        }\n"
             "        let Shared {\n",
         )

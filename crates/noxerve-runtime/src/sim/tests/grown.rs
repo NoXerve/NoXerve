@@ -405,6 +405,28 @@ fn a_voter_that_awaits_the_moves_decides_what_it_kept_once_it_has_them() {
     }
 }
 
+/// Worker 1 alone holds, and moves the hold to the three as 2 and 3 join;
+/// the installs to 3 are lost, so 3 awaits the moves and 1 does not know
+/// a voter's key yet. Just after the move, in the round before the one in
+/// which 1 asks for the keys it does not know, 1 releases, or confirms,
+/// while what it sends 2 and 3, and what that voter sends it, wait on
+/// their way. A pre-vote that 1 sent then would reach a voter before a
+/// request of the round that goes again, as over a new link, and leave the
+/// request unkept. 1 asks for no key while the round is under way, and the
+/// release or the confirm ends once the ways pass.
+#[test]
+fn a_candidate_asks_for_no_key_while_a_round_is_under_way() {
+    for confirms in [false, true] {
+        let world = World::new(1);
+        let group = Group::new(1, &world);
+        let probed = world.run(group.round_over_a_probe(confirms));
+        assert!(
+            probed.is_empty(),
+            "confirms {confirms}: asked for keys in {probed:?}"
+        );
+    }
+}
+
 /// Workers 1 to 3 pin the hold, and it moves to five as 4 and 5 join; the
 /// installs to 3 are lost, so 3 stays pinned to the three, behind the move.
 /// Then 1 releases, or confirms, while what it sends 2 and 4 waits: 1, 3
@@ -527,6 +549,118 @@ impl Group {
             self.world.pass(1, m);
         }
         sent
+    }
+}
+
+/// Whether the frame asks a voter for its key alone, and in which round.
+fn probes(f: &Frame) -> Option<(u64, u64)> {
+    let Frame::Hold(h) = f else { return None };
+    match &h.message {
+        HoldMessage::Request {
+            request: HoldRequest::PreVote {
+                round, probe: true, ..
+            },
+            ..
+        } => Some((round.incarnation, round.seq)),
+        _ => None,
+    }
+}
+
+/// What a round of worker 1 met, whether it is under way, and the probes 1
+/// sent while it was.
+#[derive(Default)]
+struct OverAProbe {
+    watching: bool,
+    under_way: bool,
+    probed: Vec<(u64, u64)>,
+}
+
+impl Group {
+    /// What [`a_candidate_asks_for_no_key_while_a_round_is_under_way`]
+    /// runs. The rounds of the probes that worker 1 sent while its round
+    /// was under way.
+    async fn round_over_a_probe(self, confirms: bool) -> Vec<(u64, u64)> {
+        self.start(1).await;
+        let hold = self.worker(1).unwrap().hold("lead").unwrap();
+        hold.acquire().await.unwrap();
+        self.until("worker 1's voter is pinned", || self.voters(1) == 1)
+            .await;
+        let met = Arc::new(Mutex::new(OverAProbe::default()));
+        let seen = met.clone();
+        self.world.hold(move |from, to, f| {
+            let mut s = seen.lock().unwrap();
+            if !s.watching {
+                return to == 3 && installs(f);
+            }
+            // The round is under way from its first request on.
+            s.under_way |= from == 1 && asks_to_release_or_confirm(f).is_some();
+            if let Some(round) = probes(f).filter(|_| from == 1 && s.under_way) {
+                s.probed.push(round);
+            }
+            false
+        });
+        for m in [2, 3] {
+            self.start(m).await;
+        }
+        let moved = || [1, 2].iter().all(|&m| self.voters(m) == 3);
+        self.until("the move is installed on 1 and 2", moved).await;
+        for m in [1, 2] {
+            self.world.snap(m, 3);
+        }
+        met.lock().unwrap().watching = true;
+        for m in [1, 2] {
+            self.world.pass(m, 3);
+        }
+        // Just after the move, 1 lacks a voter's key and asks for it in
+        // its next round. What that voter sends it waits, so that the key
+        // comes no other way first, and so does what 1 sends.
+        let lead = self.lead(1);
+        let lacks = lead.lacks_keys();
+        let due = lead.rounds_to_probe() == 0;
+        assert!(
+            due && !lacks.is_empty(),
+            "1 is not about to ask for a key it lacks"
+        );
+        let silent: Vec<u64> = [2, 3]
+            .into_iter()
+            .filter(|&m| lacks.contains(&self.worker(m).unwrap().id()))
+            .collect();
+        for &m in &silent {
+            self.world.stop(m, 1);
+        }
+        let probes = lead.probes();
+        self.world.stop(1, 2);
+        self.world.stop(1, 3);
+        let (ends, mut done) = tokio::sync::oneshot::channel();
+        let (asks, over) = (hold.clone(), met.clone());
+        self.world.spawn(async move {
+            let end = match confirms {
+                true => asks.confirm().await.map(|_| ()),
+                false => asks.release().await,
+            };
+            over.lock().unwrap().under_way = false;
+            let _ = ends.send(end);
+        });
+        // Until the round of the probe, as each frame is seen when it is sent.
+        while lead.probes() == probes {
+            lead.next_round().await;
+        }
+        let early = done.try_recv().ok();
+        assert!(
+            early.is_none(),
+            "the round ended before 1's probe: {early:?}"
+        );
+        self.world.pass(1, 3);
+        self.world.pass(1, 2);
+        for &m in &silent {
+            self.world.pass(m, 1);
+        }
+        let end = tokio::select! {
+            end = done => end.ok(),
+            () = self.world.sleep(millis(60_000)) => None,
+        };
+        assert!(matches!(end, Some(Ok(()))), "confirms {confirms}: {end:?}");
+        std::mem::take(&mut met.lock().unwrap().probed)
     }
 }
 

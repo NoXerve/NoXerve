@@ -75,7 +75,9 @@ fn walks_miss_no_write() {
 }
 
 /// A worker that lost its state completes a set that the others dropped.
+/// Walks of many seeds, which the protocol workflow runs in release.
 #[test]
+#[ignore = "millions of states"]
 fn a_search_that_completes_a_set_is_found() {
     finds(Rules {
         completes: true,
@@ -84,8 +86,9 @@ fn a_search_that_completes_a_set_is_found() {
 }
 
 /// Worker 4 asked worker 2, which forgot that as it lost its state, and
-/// takes a set placed without worker 4.
+/// takes a set placed without worker 4. Walks of many seeds, as above.
 #[test]
+#[ignore = "millions of states"]
 fn an_answer_from_before_a_loss_is_found() {
     finds(Rules {
         keeps_answers: true,

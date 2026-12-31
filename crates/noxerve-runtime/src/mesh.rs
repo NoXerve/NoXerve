@@ -51,6 +51,7 @@ mod ranking;
 mod reach;
 pub(crate) mod relay;
 mod routing;
+mod shared;
 pub(crate) mod starts;
 mod watch;
 
@@ -243,6 +244,8 @@ pub(crate) struct Mesh {
     pub(crate) oversized: Arc<post::Oversized>,
     /// The frames to every worker that no link took.
     pub(crate) unsent: post::Unsent,
+    /// The frames that wait for a link to each worker.
+    queued: post::Queues,
     tasks: Mutex<Vec<crate::driver::Task>>,
     /// The tasks that accept on the listeners. Each gives its listener
     /// back once stopped, for the end of this start to release.
@@ -265,6 +268,9 @@ pub(crate) struct Mesh {
     /// the same order, with the worker it asks (tests only).
     #[cfg(test)]
     pub(crate) pins_asked: Mutex<Vec<(u64, WorkerId)>>,
+    /// Woken as the catch-up sends a question (tests only).
+    #[cfg(test)]
+    pub(crate) pins_asks: Notify,
     rankings: ranking::Rankings,
     /// The core: the state machines built so far.
     core: Mutex<machines::Core>,
@@ -288,7 +294,15 @@ pub(crate) struct Mesh {
     over: AtomicBool,
     /// The dial under way to each address, shared by those that wait for
     /// its outcome.
-    dials: Mutex<BTreeMap<dialing::DialKey, Weak<dialing::Dialing>>>,
+    dials: shared::Under<dialing::DialKey, dialing::Outcome>,
+    /// The open of a link under way to each member, shared by those that
+    /// wait for its outcome ([`Mesh::member_link`]).
+    opens: shared::Under<WorkerId, Result<Arc<Link>, Failure>>,
+    /// How often a caller that waits for shared work, or a relayed open
+    /// that waits beside a dial, looked whether what it waits for came
+    /// (tests only).
+    #[cfg(test)]
+    pub(crate) looks: AtomicU64,
     /// By address, how many wait for a dial or dial now (tests only).
     #[cfg(test)]
     reaching: Arc<Mutex<BTreeMap<String, usize>>>,
@@ -419,6 +433,7 @@ impl Mesh {
             access: OnceLock::new(),
             oversized: post::Oversized::new(config.events.clone()),
             unsent: post::Unsent::default(),
+            queued: post::Queues::default(),
             events: config.events,
             tasks: Mutex::new(Vec::new()),
             listening: Mutex::new(Vec::new()),
@@ -432,6 +447,8 @@ impl Mesh {
             views_changed: Mutex::default(),
             #[cfg(test)]
             pins_asked: Mutex::default(),
+            #[cfg(test)]
+            pins_asks: Notify::new(),
             stepped: Notify::new(),
             rankings: ranking::Rankings::default(),
             core: Mutex::new(core),
@@ -444,6 +461,9 @@ impl Mesh {
             links: Mutex::new(BTreeMap::new()),
             over: AtomicBool::new(false),
             dials: Mutex::new(BTreeMap::new()),
+            opens: Mutex::new(BTreeMap::new()),
+            #[cfg(test)]
+            looks: AtomicU64::new(0),
             #[cfg(test)]
             reaching: Arc::default(),
             passed: AtomicBool::new(false),
@@ -828,11 +848,19 @@ impl Mesh {
 
     /// Feeds `input` to the `links` state machine and gives its outputs.
     pub(crate) fn step_links(&self, input: links::Input) -> Vec<links::Output> {
+        use links::Input as I;
+        let ways = matches!(
+            input,
+            I::News(_) | I::NoPath { .. } | I::Via(..) | I::Gone(_) | I::Suspected(_)
+        );
         let mut out = Vec::new();
         self.core
             .lock()
             .expect("core lock")
             .step(machines::Input::Links(input), &mut out);
+        if ways {
+            self.relays.ways_changed();
+        }
         out.into_iter()
             .filter_map(|o| match o {
                 machines::Output::Links(o) => Some(o),
@@ -1426,6 +1454,7 @@ impl Mesh {
                 }
                 view::Output::Round => {
                     self.leaving.rounds.send_modify(|n| *n += 1);
+                    self.relays.ways_changed();
                     self.stores.retry(self);
                     if self.stores.any() != self.health.lock().expect("health lock").1 {
                         self.announce_health();

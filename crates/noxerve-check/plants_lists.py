@@ -28,6 +28,11 @@ FOUR = (
     "machines::first_set::tests::four_workers_walk_to_one_set"
 )
 
+# The searches of one catch-up whose names hold the words given, with
+# parts that hold every pin and with parts of one pin, which are ignored
+# by default (crates/noxerve-runtime/src/machines/catch_up.rs).
+CATCH_UP = "-p noxerve-runtime --lib -- --include-ignored {}"
+
 PLANTS = {
     # A worker that catches up asks each worker in a view list it fetched
     # (docs/protocol.md, section 9.5). Here it takes them as asked, so the
@@ -292,7 +297,7 @@ CHECKS = {
     "the-door-lets-every-frame-in": FAILS + "-p noxerve-runtime --lib -- --exact "
     "machines::sim::growth::join::a_start_nobody_admitted_takes_no_gossip_in",
     "the-growth-faults-cross-the-bound": FAILS + "-p noxerve-runtime --lib -- --exact "
-    "sim::growths::losses::seed_20817012_keeps_a_member_through_every_fault",
+    "sim::growths::losses::a_fault_that_would_leave_no_member_is_refused",
     "unsent-forgets-the-event-that-overtook-it": FAILS
     + "-p noxerve-runtime --lib -- --exact "
     "machines::pins::tests::unsent::an_event_that_overtook_an_unsent_question_asks_it_again",
@@ -305,12 +310,9 @@ CHECKS = {
     "machines::pins::tests::push::an_answer_past_the_place_this_worker_has_asks_again_from_it"
     + " && "
     + FAILS
-    + "-p noxerve-runtime --lib -- --exact "
-    "machines::catch_up::a_catch_up_ends_once_nothing_is_on_its_way",
-    "a-part-without-room-names-nothing": FAILS + "-p noxerve-runtime --lib -- --exact "
-    "machines::catch_up::a_catch_up_ends_once_nothing_is_on_its_way",
-    "forgets-a-kept-question-on-more": FAILS + "-p noxerve-runtime --lib -- --exact "
-    "machines::catch_up::a_catch_up_ends_with_answers_out_of_order",
+    + CATCH_UP.format("ends_once_nothing_is_on_its_way"),
+    "a-part-without-room-names-nothing": FAILS + CATCH_UP.format("ends_once_nothing_is_on_its_way"),
+    "forgets-a-kept-question-on-more": FAILS + CATCH_UP.format("ends_with_answers_out_of_order"),
     "names-no-unsure-pin": FAILS + "-p noxerve-runtime --lib -- --exact "
     "machines::pins::part::tests::an_unsure_pin_is_named_where_others_name_its_set",
     "asks-a-part-again": FAILS + "-p noxerve-runtime --lib -- --exact "

@@ -156,7 +156,7 @@ const PROMISES: &[Promise] = &[
     ("blob, put of 4 KiB", "frames", CONSTANT, "a blob has three replicas", None),
     ("blob, put of 4 KiB", "frames", AtMost(12), "each of three replicas is pinned, says so, asks once for the item and gets it", Some(ASKS)),
     ("blob, put of 1 MiB", "bytes", bytes(CONSTANT, "frames"), "the same", None),
-    (FORMS, "rumors", CONSTANT, "a worker announces its own record when it joins, and again only when what it says changes", Some(VIA)),
+    (FORMS, "rumors", CONSTANT, "a worker announces its own record when it joins, and again only when what it says changes", None),
     (FORMS, "rounds after whole", LOG, "the last news of a member reaches every worker in about log n rounds", Some(VIA)),
     (FORMS, "catch-up pairs/questions per 100 pairs", CONSTANT, ASKED, None),
     (FORMS, "catch-up pairs/questions per 100 pairs", AtMost(102), ASKED, None),

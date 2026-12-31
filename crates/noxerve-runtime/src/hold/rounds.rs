@@ -85,6 +85,9 @@ impl HoldRt {
             return;
         }
         st.probe_in = PROBE_ROUNDS;
+        #[cfg(test)]
+        self.probes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let out = st.candidate_mut().map(HoldCandidate::probe);
         self.run(mesh, st, out.unwrap_or_default());
     }

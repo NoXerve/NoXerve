@@ -1,6 +1,6 @@
 //! Workers that lose their data directories, as often as the bound allows:
-//! one at a time, and the next only once every worker is restored. One that
-//! starts without state often crashes before it caught up, and starts again
+//! one at a time, and the next only once every worker is restored. Every
+//! second start without state crashes as it catches up, and starts again
 //! with what it stored until then. Meanwhile links break, what goes one way waits, and other workers crash
 //! and come back with their state. No addition told done is missing from a
 //! read, and no epoch of a hold is held twice.
@@ -55,7 +55,9 @@ struct Met {
     /// before all were restored.
     lost: u64,
     crossed: u64,
-    /// Workers that crashed while they caught up.
+    /// Starts without state, and the workers that crashed while they
+    /// caught up.
+    fresh: u64,
     cut: u64,
     /// Faults not taken, as no other worker of the group was out of limbo.
     refused: u64,
@@ -65,6 +67,17 @@ struct Met {
 }
 
 impl Losses {
+    fn new(group: Group) -> Self {
+        Self {
+            group,
+            dirs: Arc::default(),
+            held: Arc::default(),
+            starts: Arc::default(),
+            told: Arc::new(watch::channel(None).0),
+            calm: Arc::new(watch::channel(Duration::ZERO).0),
+        }
+    }
+
     /// Starts a machine with the data directory that it has, or with an
     /// empty one, and runs its programs until the faults end.
     async fn start(&self, machine: u64, empty: bool, time: (Duration, Duration)) {
@@ -263,18 +276,39 @@ impl Losses {
         self.start(machine, false, time).await;
     }
 
-    /// A worker that just started without state crashes, as often as not,
-    /// and comes back with what it stored.
+    /// A worker that just started without state crashes as it catches up,
+    /// every second such start, and comes back with what it stored. The
+    /// crash comes as the catch-up sends a question, the first it sends
+    /// after the start or one of the two after, drawn, so before an answer
+    /// to it can come. One whose catch-up ends first is not cut.
     async fn cut_short(&self, machine: u64, time: (Duration, Duration), met: &mut Met) {
-        let world = &self.group.world;
-        if world.draw(2) == 0 {
+        met.fresh += 1;
+        if met.fresh % 2 == 0 {
             return;
         }
-        world.sleep(millis(world.draw(60))).await;
+        let worker = self.group.one(machine);
+        let mesh = worker.mesh().clone();
+        let asked = || mesh.pins_asked.lock().unwrap().len() as u64;
+        let at = asked() + 1 + self.group.world.draw(3);
+        let caught_up = worker.caught_up();
+        tokio::pin!(caught_up);
+        loop {
+            let sent = mesh.pins_asks.notified();
+            tokio::pin!(sent);
+            sent.as_mut().enable();
+            if asked() >= at {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = &mut caught_up => return,
+                () = sent => {}
+            }
+        }
         if !self.keeps_a_member(machine, met) {
             return;
         }
-        met.cut += u64::from(self.group.one(machine).is_catching_up());
+        met.cut += u64::from(worker.is_catching_up());
         self.bounce(machine, time).await;
     }
 
@@ -375,15 +409,7 @@ fn one_run(seed: u64, replicas: u64, first: u64) -> Met {
     let world = World::new(seed);
     let mut group = Group::new(seed, replicas, &world);
     group.hold = true;
-    let losses = Losses {
-        group,
-        dirs: Arc::default(),
-        held: Arc::default(),
-        starts: Arc::default(),
-        told: Arc::new(watch::channel(None).0),
-        calm: Arc::new(watch::channel(Duration::ZERO).0),
-    };
-    world.run(losses.run(first))
+    world.run(Losses::new(group).run(first))
 }
 
 /// A run takes as long as many of the other tests: without seeds asked for,
@@ -400,6 +426,7 @@ fn lose_one_at_a_time(first: u64, usual: u64) {
             eprintln!("seed {seed}, {replicas} replicas: {met:?}");
             all.lost += met.lost;
             all.crossed += met.crossed;
+            all.fresh += met.fresh;
             all.cut += met.cut;
             all.refused += met.refused;
             all.done += met.done;
@@ -463,6 +490,35 @@ fn seed_20813002_ends_with_every_start_joined_within_the_bound() {
 fn seed_20817012_keeps_a_member_through_every_fault() {
     let met = one_run(20_817_012, FIRST, 1);
     assert!(met.lost > 0, "{met:?}");
+}
+
+/// The environment's rule that keeps the group a member. Machine 1 loses
+/// its state and is admitted by machine 2, the group's only member while
+/// machine 1 has no list yet. A fault of machine 2 then would leave no
+/// member, and is refused; one of machine 1 is taken, as machine 2 stays a
+/// member.
+#[test]
+fn a_fault_that_would_leave_no_member_is_refused() {
+    let world = World::new(1);
+    let group = Group::new(1, FIRST, &world);
+    let losses = Losses::new(group.clone());
+    world.run(async move {
+        group.start(1).await;
+        group.start(2).await;
+        group.whole(2).await;
+        group.crash(1);
+        group.start_from(1, "data-2").await;
+        let mut met = Met::default();
+        assert!(
+            !losses.keeps_a_member(2, &mut met),
+            "a fault of machine 2 taken while machine 1 has no list"
+        );
+        assert!(
+            losses.keeps_a_member(1, &mut met),
+            "a fault of machine 1 refused while machine 2 is a member"
+        );
+        assert_eq!(met.refused, 1, "{met:?}");
+    });
 }
 
 /// Seed 20817012 of five replicas, as workers join while others lose

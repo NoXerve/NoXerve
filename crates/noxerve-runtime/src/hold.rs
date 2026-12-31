@@ -987,6 +987,11 @@ pub(crate) struct HoldRt {
     /// `recovering` is not kept, and never answered once the voter can vote.
     #[cfg(test)]
     pub(crate) forgets_refused: std::sync::atomic::AtomicBool,
+    /// How often the countdown to asking for the voters' keys that the
+    /// candidate does not know ran out, for the tests that open a way at
+    /// such a round.
+    #[cfg(test)]
+    probes: std::sync::atomic::AtomicU64,
 }
 
 /// What a worker asked a voter that could not answer yet, to be answered
@@ -1376,6 +1381,8 @@ impl HoldRt {
             woken_by: Default::default(),
             #[cfg(test)]
             forgets_refused: Default::default(),
+            #[cfg(test)]
+            probes: Default::default(),
             events,
             waiting: Mutex::default(),
             woken: Default::default(),
@@ -1416,6 +1423,32 @@ impl HoldRt {
     /// Waits for this worker's next round.
     pub(crate) async fn next_round(&self) {
         self.ticked.notified().await;
+    }
+
+    /// How often the countdown to asking for the voters' keys that the
+    /// candidate does not know ran out.
+    #[cfg(test)]
+    pub(crate) fn probes(&self) -> u64 {
+        self.probes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The voters whose keys the candidate does not know.
+    #[cfg(test)]
+    pub(crate) fn lacks_keys(&self) -> Vec<WorkerId> {
+        let st = self.lock();
+        let Some(c) = st.candidate.as_ref() else {
+            return Vec::new();
+        };
+        let known = c.voter_keys();
+        let voters = c.config().voters().iter().copied();
+        voters.filter(|v| !known.contains_key(v)).collect()
+    }
+
+    /// The rounds until the candidate asks again for the keys it does not
+    /// know, none if it asks in its next round.
+    #[cfg(test)]
+    pub(crate) fn rounds_to_probe(&self) -> u64 {
+        self.lock().probe_in
     }
 
     /// A stream of the hold's events, as [`Hold::watch`] gives.

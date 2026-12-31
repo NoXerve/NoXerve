@@ -421,8 +421,9 @@ jobs:
             "register growth walks") tests=random_runs_of_growth ;;
             "register loss walks") tests=one_after_another ;;
           esac
+          # The tests ignored by default run here too.
           cargo test --no-fail-fast --release --locked -p noxerve-check --test register_model -- \
-            --nocapture --test-threads 1 $tests
+            --nocapture --include-ignored --test-threads 1 $tests
       - name: First sets, walks of four with cut links or a worker down
         if: ${{ matrix.check == 'first set' }}
         # About 1.5 times the longest run, 19.2 minutes, build included.
@@ -462,6 +463,13 @@ jobs:
         run: |
           cargo test --release --locked -p noxerve-runtime --lib lost_set:: -- --nocapture --ignored --test-threads 2 \
             --skip no_loss_during_a_join --skip no_loss_misses_a_write_while_another_worker_is_down
+      - name: One catch-up in parts of one pin, every order, in order and out of order
+        if: ${{ matrix.check == 'lost set' }}
+        timeout-minutes: 15
+        run: |
+          # One search at a time, as each keeps every world it saw.
+          cargo test --release --locked -p noxerve-runtime --lib machines::catch_up:: -- --nocapture --ignored \
+            --test-threads 1
       - name: Groups that grow, 10,000 seeds of their cores, and 40 of whole workers that lose state
         if: ${{ matrix.check == 'growth' }}
         # Seeds of this night are day number × 10,000, and × 1,000. With the

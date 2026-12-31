@@ -396,6 +396,10 @@ pub(crate) struct Relays {
     /// Woken as a place comes free at a next hop that had none for this
     /// worker.
     freed: Notify,
+    /// Woken as the ways to other workers may have changed, and how often
+    /// that came ([`Relays::ways_changed`]).
+    ways: Notify,
+    changes: AtomicU64,
     /// The members to which a link for a frame to every worker is being
     /// opened, one at a time each.
     dialling: Mutex<BTreeSet<WorkerId>>,
@@ -424,6 +428,8 @@ impl Relays {
             listing: Mutex::new(Listing::default()),
             doubts: ends::Doubts::default(),
             freed: Notify::new(),
+            ways: Notify::new(),
+            changes: AtomicU64::new(0),
             dialling: Mutex::new(BTreeSet::new()),
             session: OnceLock::new(),
             #[cfg(test)]
@@ -433,6 +439,21 @@ impl Relays {
             #[cfg(test)]
             probes: probes::Probes::default(),
         }
+    }
+
+    /// The ways to other workers may have changed. The pool served a link,
+    /// a relay answered that it has no path, membership told of a member,
+    /// suspected it or saw it go, a round ended, or a place came free at a
+    /// next hop. Each open that waits beside a dial looks again then, and
+    /// at no other time.
+    pub(crate) fn ways_changed(&self) {
+        self.changes.fetch_add(1, Ordering::Relaxed);
+        self.ways.notify_waiters();
+    }
+
+    /// How often the ways to other workers may have changed.
+    pub(crate) fn changes(&self) -> u64 {
+        self.changes.load(Ordering::Relaxed)
     }
 
     /// The `via` list this worker announces, and whether it names all of
@@ -543,6 +564,36 @@ fn not_in_view(id: WorkerId) -> Failure {
     Failure::new(FailureKind::NotFound, format!("no worker {id} in the view"))
 }
 
+/// Why a relay did not take a relayed open to one member, which holds
+/// until its reason ends. Then the relay may take the next open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Why {
+    /// It answered that it has no path to the member, until this worker's
+    /// mark of that ends.
+    NoPath,
+    /// It had no place for the stream on the link of this id, until one
+    /// comes free there or the link closes.
+    Busy(u64),
+    /// No link to it took the open, the link of this id if one did, until
+    /// another link to it is open.
+    Link(Option<u64>),
+    /// Membership doubted this worker, the relay or the member, before the
+    /// relay was asked, until the doubt ends.
+    Doubted(WorkerId),
+    /// A reason that lasts while an open waits. The relay refused it as
+    /// denied, past the hop limit or malformed, or the end did not take
+    /// what the relay passed on.
+    Lasting,
+}
+
+/// Why each relay that an open asked did not take it.
+pub(super) type Refused = BTreeMap<WorkerId, Why>;
+
+/// The opens of a link under way to each member.
+fn opens(mesh: &Mesh) -> &shared::Under<WorkerId, Result<Arc<Link>, Failure>> {
+    &mesh.opens
+}
+
 /// The failure a caller sees when no relay opened a stream.
 fn refusal_failure((reason, message): Refusal, relay: WorkerId) -> Failure {
     let kind = match reason {
@@ -629,6 +680,14 @@ impl Mesh {
     /// dial lives while someone waits for its outcome, so that verdict
     /// ends the dial unless a caller with no member, or for another
     /// member, still waits for it.
+    ///
+    /// The callers for one member share one open, as callers share a dial
+    /// ([`super::shared`]). The first begins it, and each that comes while
+    /// it is under way waits for its outcome alone, woken once as it ends
+    /// and by no other event of this worker. So what an event costs does
+    /// not grow with the callers that wait for one member, while each open
+    /// under way looks again only as the relays it could take may have
+    /// changed.
     pub(crate) async fn member_link(self: &Arc<Self>, id: WorkerId) -> Result<Arc<Link>, Failure> {
         if let Some(link) = self.pool.lock().expect("pool lock").open(id) {
             return Ok(link);
@@ -637,6 +696,47 @@ impl Mesh {
         if status.is_some_and(|s| !s.in_view()) {
             return Err(not_in_view(id));
         }
+        let mesh = self.clone();
+        let mut waiting =
+            self.waiting(opens, id, move || async move { mesh.open_member(id).await });
+        let opened = waiting.outcome().await;
+        drop(waiting);
+        opened.unwrap_or_else(|| {
+            Err(Failure::new(
+                FailureKind::Unavailable,
+                format!("the open of a link to worker {id} stopped"),
+            ))
+        })
+    }
+
+    /// The open of a link to member `id` that the callers of
+    /// [`Mesh::member_link`] share. It ends with the first link that
+    /// serves `id`, whoever opened it, its dial, a relay or `id` itself.
+    /// It fails only if no link serves `id` as it ends, so that no frame
+    /// that waits for it fails while a link could take the frame.
+    async fn open_member(self: &Arc<Self>, id: WorkerId) -> Result<Arc<Link>, Failure> {
+        let got = self.open_member_once(id).await;
+        got.or_else(|failure| (self.pool.lock().expect("pool lock").open(id)).ok_or(failure))
+    }
+
+    /// The link to member `id` once one serves it, whoever opened it. It
+    /// looks as links open, and at no other time.
+    async fn served(&self, id: WorkerId) -> Arc<Link> {
+        loop {
+            let changed = self.relays.ways.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            self.looked(false);
+            if let Some(link) = self.pool.lock().expect("pool lock").open(id) {
+                return link;
+            }
+            changed.await;
+        }
+    }
+
+    /// The open of [`Mesh::open_member`], until it ends or a link serves
+    /// `id`.
+    async fn open_member_once(self: &Arc<Self>, id: WorkerId) -> Result<Arc<Link>, Failure> {
         let tries = matches!(
             self.step_links(links::Input::Direct(id))[..],
             [links::Output::Direct(_, true)]
@@ -646,40 +746,52 @@ impl Mesh {
                 FailureKind::Unavailable,
                 format!("no direct link to worker {id}"),
             );
-            return self.relayed_link(id, direct).await;
+            return tokio::select! {
+                biased;
+                got = self.relayed_link(id, direct) => got,
+                link = self.served(id) => Ok(link),
+            };
         }
-        // The dial ends with the caller's wait, as any dial does, unless a
-        // relayed link carried the frame first: then it runs to its own end
-        // apart.
+        // The dial ends with the open, as any dial ends with its wait,
+        // unless another link carried the frame first. Then it runs to its
+        // own end apart.
         let mesh = self.clone();
         let mut dialled = Box::pin(async move { mesh.dial_member(id).await });
-        let relayed = self.relayed_once_known(id);
-        tokio::pin!(relayed);
-        tokio::select! {
-            // The dial first, when both have ended, so a run is a function
-            // of its seed.
-            biased;
-            got = &mut dialled => match got {
-                Ok(link) => Ok(link),
-                Err(failure) if failure.kind == FailureKind::NotFound => Err(failure),
-                // The relayed open under way, if one is, or a new one.
-                Err(failure) => self.relayed_link(id, failure).await,
-            },
-            got = &mut relayed => match got {
-                Ok(link) => {
-                    self.driver.spawn(async move {
-                        let _ = dialled.await;
-                    });
-                    Ok(link)
-                }
-                // No relay took it: the dial decides, and a relayed open
-                // follows a failed dial as it always has.
-                Err(_) => match dialled.await {
+        let called = *self.leaving.rounds.borrow();
+        let mut failed = None;
+        let served = self.served(id);
+        tokio::pin!(served);
+        loop {
+            let relayed = self.relayed_once_known(id, called, failed.take());
+            tokio::pin!(relayed);
+            let other = tokio::select! {
+                // The dial first, when more than one has ended, so a run is
+                // a function of its seed.
+                biased;
+                got = &mut dialled => return match got {
                     Ok(link) => Ok(link),
                     Err(failure) if failure.kind == FailureKind::NotFound => Err(failure),
+                    // The relayed open under way, if one is, or a new one.
                     Err(failure) => self.relayed_link(id, failure).await,
                 },
-            },
+                link = &mut served => link,
+                got = &mut relayed => match got {
+                    (Ok(link), ..) => link,
+                    // No relay took it. While the dial goes on, the open
+                    // asks again once a relay may take it, so a caller
+                    // that joins it later waits on no dial that hangs
+                    // while a relay can take its frame. A relayed open
+                    // follows a failed dial as it always has.
+                    (Err(_), refused, began) => {
+                        failed = Some((refused, began));
+                        continue;
+                    }
+                },
+            };
+            self.driver.spawn(async move {
+                let _ = dialled.await;
+            });
+            return Ok(other);
         }
     }
 
@@ -702,34 +814,99 @@ impl Mesh {
         }
     }
 
-    /// A relayed open to member `id` beside a direct dial under way: it
+    /// A relayed open to member `id` beside a direct dial under way. It
     /// starts once a relay path to `id` is known through a link this worker
     /// holds, so that it dials nobody to begin, and once the dial is due
-    /// one: at once if `id` is out of this worker's reach, as it may be at
-    /// the call or come to be during the dial, and else once a round of
-    /// membership ended since the call. It looks again on each step of
-    /// this worker, as membership's news, its rounds and links come.
-    async fn relayed_once_known(self: &Arc<Self>, id: WorkerId) -> Result<Arc<Link>, Failure> {
-        let called = *self.leaving.rounds.borrow();
+    /// one. That is at once if `id` is out of this worker's reach, as it may
+    /// be at the call or come to be during the dial, and else once a round
+    /// of membership ended since round `called`, that of the call. After
+    /// one that failed, `failed`, with why each relay it asked did not take
+    /// it and how many changes of the relays had come as it began, it
+    /// starts only once a relay may take it, one it did not ask or one
+    /// whose reason ended, as any reason may ([`Why`]). It goes past the
+    /// relays whose reasons hold. It looks as the relays may have changed
+    /// ([`Relays::ways_changed`]), once for each open, which every caller
+    /// to `id` shares, and at no other time. It gives the outcome, why
+    /// each relay it asked did not take it, and how many changes had come
+    /// as it began.
+    async fn relayed_once_known(
+        self: &Arc<Self>,
+        id: WorkerId,
+        called: u64,
+        failed: Option<(Refused, u64)>,
+    ) -> (Result<Arc<Link>, Failure>, Refused, u64) {
         loop {
-            let stepped = self.stepped.notified();
-            tokio::pin!(stepped);
-            stepped.as_mut().enable();
+            let changed = self.relays.ways.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let began = self.relays.changes();
+            self.looked(false);
             let now = *self.leaving.rounds.borrow();
             let out = self.with_membership(|m| m.is_out_of_reach(id));
             let round_over = now > called;
             let due = out.unwrap_or(true) || round_over;
-            let candidates = self.relay_candidates(id, &[], self.hop_limit());
-            if due && candidates.iter().any(|c| !c.dial) {
-                #[cfg(test)]
-                self.relays.probes.begun_beside(id, called, now);
-                let dialling = Failure::new(
-                    FailureKind::Unavailable,
-                    format!("a direct link to worker {id} is being dialled"),
-                );
-                return self.relayed_link(id, dialling).await;
+            // After one that failed, only a change since it began ends a
+            // reason.
+            let fresh = (failed.as_ref()).is_none_or(|(_, before)| began > *before);
+            if due && fresh {
+                let hops = self.hop_limit();
+                let holds: Vec<WorkerId> = (failed.iter())
+                    .flat_map(|(refused, _)| refused)
+                    .filter(|&(&relay, &why)| !self.reason_ended(id, hops, relay, why))
+                    .map(|(&relay, _)| relay)
+                    .collect();
+                let candidates = self.relay_candidates(id, &holds, hops);
+                if candidates.iter().any(|c| !c.dial) {
+                    #[cfg(test)]
+                    self.relays.probes.begun_beside(id, called, now);
+                    let dialling = Failure::new(
+                        FailureKind::Unavailable,
+                        format!("a direct link to worker {id} is being dialled"),
+                    );
+                    let (_, (got, refused)) = self.shared_open(id, dialling, &holds).await;
+                    return (got, refused, began);
+                }
             }
-            stepped.await;
+            changed.await;
+        }
+    }
+
+    /// Why relay `relay` did not take an open to member `to` over `hops`
+    /// relays, given its refusal, whether the relay sent it, and the link
+    /// it went on. An answer of no path holds while this worker's mark of
+    /// it does, and lasts if no mark came of it.
+    fn why_refused(
+        &self,
+        to: WorkerId,
+        hops: u8,
+        relay: WorkerId,
+        ((reason, _), sent, link): (&Refusal, bool, u64),
+    ) -> Why {
+        match (reason, sent) {
+            (RelayRefusal::Unreachable, true) if self.no_path(to, hops).contains(&relay) => {
+                Why::NoPath
+            }
+            (RelayRefusal::Busy, true) => Why::Busy(link),
+            (RelayRefusal::Unreachable, false) => Why::Link(Some(link)),
+            _ => Why::Lasting,
+        }
+    }
+
+    /// Whether the reason `why` that relay `relay` did not take an open to
+    /// member `to` over `hops` relays has ended.
+    fn reason_ended(&self, to: WorkerId, hops: u8, relay: WorkerId, why: Why) -> bool {
+        match why {
+            Why::NoPath => !self.no_path(to, hops).contains(&relay),
+            Why::Busy(link) => {
+                let streams = self.relays.streams.lock().expect("streams lock");
+                !streams.awaits_place(link)
+            }
+            Why::Link(failed) => {
+                let pool = self.pool.lock().expect("pool lock");
+                pool.open(relay).is_some_and(|l| Some(l.id) != failed)
+            }
+            Why::Doubted(worker) => !self.doubts(worker),
+            Why::Lasting => false,
         }
     }
 
@@ -998,6 +1175,8 @@ impl Mesh {
                 old.conn.abort();
             }
         }
+        // Linked, once the pool serves the link.
+        self.relays.ways_changed();
     }
 
     /// The open direct link to member `to` that serves it, which a relayed
@@ -1223,6 +1402,7 @@ impl Mesh {
             return;
         }
         self.relays.freed.notify_waiters();
+        self.relays.ways_changed();
         if let Some(mesh) = self.this.upgrade() {
             mesh.step_pins(crate::machines::pins::Input::Freed);
         }
@@ -1777,6 +1957,7 @@ mod tests {
 
     mod admission;
     mod closes;
+    mod waiters;
 
     /// How many times each worker ran each counted function, and the gate
     /// that the slow ones wait at.

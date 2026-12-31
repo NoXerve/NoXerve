@@ -273,7 +273,10 @@ fn random_runs_are_linearizable() {
 /// no fault: a growth adds a freeze, a seal and an install to every
 /// operation, and every order of them with a fault is past any run's
 /// budget. Faults in growth are the random walks' below.
+///
+/// The protocol workflow runs it, in release.
 #[test]
+#[ignore = "millions of states"]
 fn a_key_used_alone_grows_linearizably() {
     let joined = |scripts, max_number| RegisterModel {
         old: Some(1),
@@ -302,7 +305,10 @@ fn a_key_used_alone_grows_linearizably() {
 /// every step it can be at, holds up no other: those, which may wait for
 /// it, all end. Every order of a write beside a read does not end within an
 /// hour; the walks below go through those.
+///
+/// The protocol workflow runs it, in release.
 #[test]
+#[ignore = "millions of states"]
 fn a_key_used_by_two_grows_once_and_outlives_the_owner_of_a_growth() {
     let pair = |scripts, max_number| RegisterModel {
         old: Some(2),
@@ -476,7 +482,10 @@ fn two_to_three(faults: u8, amnesia: u8) -> RegisterModel {
 /// A replica that lost its state asks which sets there were, and of those
 /// that know; it is recorded; and it begins with what they held. Each of
 /// these left out loses a completed write.
+///
+/// The protocol workflow runs it, in release.
 #[test]
+#[ignore = "millions of states"]
 fn a_recovery_needs_each_of_its_steps() {
     for (mutant, seed) in [
         (RegisterMutant::UnreadSet, 31),

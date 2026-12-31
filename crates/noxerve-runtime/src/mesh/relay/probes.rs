@@ -360,7 +360,8 @@ impl Mesh {
         to: WorkerId,
     ) -> (u64, Result<Arc<Link>, Failure>) {
         let direct = Failure::new(FailureKind::Unavailable, "no direct link");
-        self.shared_open(to, direct).await
+        let (number, (got, _)) = self.shared_open(to, direct, &[]).await;
+        (number, got)
     }
 
     /// The open link pooled for worker `id` (tests only).

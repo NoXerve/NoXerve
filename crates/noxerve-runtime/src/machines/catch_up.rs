@@ -24,7 +24,8 @@
 //! another link of 1 to 2 at most twice, and 1 asks again for what that
 //! link carried; nothing went over it, so each time two copies of a
 //! question are on their way at once. Each search runs with parts that hold
-//! every pin, and with parts that hold one, which say `more`.
+//! every pin, and with parts that hold one, which say `more`. Those are
+//! the larger searches, which the protocol workflow runs in release.
 //!
 //! The model checks that the catch-up ends, and not what it learns. Worker
 //! 3 holds no pin of its own set, so the pin that 2 leaves out once 3 is in
@@ -442,52 +443,64 @@ fn visit(w: World, seen: &mut BTreeSet<u64>, path: &mut Vec<Step>, found: &mut F
     }
 }
 
-/// Both sizes of parts, and frames on the way back that keep their order
-/// or not.
-fn rules(reorder: bool) -> [Rules; 2] {
-    [EVERY_PIN, ONE_PIN].map(|budget| Rules { budget, reorder })
+/// Searches every world with parts of `budget` bytes, and frames on the
+/// way back that keep their order or not, and checks that the catch-up
+/// ends in each that ends.
+fn ends(budget: usize, reorder: bool) {
+    let rules = Rules { budget, reorder };
+    let found = search(rules);
+    eprintln!("{rules:?}: {} worlds, {} ended", found.states, found.ended);
+    assert!(found.ended > 0, "{rules:?}: {found:?}");
+    assert!(found.stuck.is_none(), "{rules:?}: {found:?}");
 }
 
 /// With every order of tasks and frames, and two links that close, the
-/// asker catches up once nothing is on its way. It finds the asker that
-/// ignores an answer after a place past the last it has, and asks nothing
-/// (the plant `ignores-an-answer-past-its-place`). Then two copies of the
-/// first question are on their way, the answer to the first names three
-/// pins, and a link that closes asks for what follows the third. The
-/// answer to the second copy, after the third worker entered the view,
-/// names two, so the answer to the third question and its push follow a
-/// place past the last the asker has, and nothing else is on its way. With
-/// parts of one pin, it finds a part that names nothing as it has no room,
-/// and says `more` (the plant `a-part-without-room-names-nothing`). The
-/// asker takes the next such part for a late copy, and asks nothing more.
+/// asker catches up once nothing is on its way, with parts that hold every
+/// pin. It finds the asker that ignores an answer after a place past the
+/// last it has, and asks nothing (the plant
+/// `ignores-an-answer-past-its-place`). Then two copies of the first
+/// question are on their way, the answer to the first names three pins,
+/// and a link that closes asks for what follows the third. The answer to
+/// the second copy, after the third worker entered the view, names two, so
+/// the answer to the third question and its push follow a place past the
+/// last the asker has, and nothing else is on its way.
 #[test]
 fn a_catch_up_ends_once_nothing_is_on_its_way() {
-    for rules in rules(false) {
-        let found = search(rules);
-        eprintln!("{rules:?}: {} worlds, {} ended", found.states, found.ended);
-        assert!(found.ended > 0, "{rules:?}: {found:?}");
-        assert!(found.stuck.is_none(), "{rules:?}: {found:?}");
-    }
+    ends(EVERY_PIN, false);
 }
 
-/// The same, while the answers of a link overtake each other. A catch-up
-/// does not rely on the order of a link (docs/protocol.md, section 9.5,
-/// parts). It finds the rule by which a part that says `more` forgot the
-/// question kept for a push (the plant
-/// `forgets-a-kept-question-on-more`). With parts of one pin, two links
-/// that close leave copies of the question for the second part on their
-/// way, and the asker asks for the third part once one copy is answered.
-/// The holder answers that question, not complete as its first view is
-/// not, and keeps it to push. Then it answers a later copy, whose part says
-/// `more`, and so forgot the question kept. That part overtakes the one
-/// before it, the asker takes it for a late copy, and the part not complete
-/// as the end of the answer, and waits for a push that is no longer kept.
+/// The same with parts of one pin, which say `more`, a larger search
+/// that the protocol workflow runs in release. It finds a part
+/// that names nothing as it has no room, and says `more` (the plant
+/// `a-part-without-room-names-nothing`). The asker takes the next such
+/// part for a late copy, and asks nothing more.
+#[test]
+#[ignore = "millions of states"]
+fn a_catch_up_in_parts_of_one_pin_ends_once_nothing_is_on_its_way() {
+    ends(ONE_PIN, false);
+}
+
+/// The same, while the answers of a link overtake each other, with parts
+/// that hold every pin. A catch-up does not rely on the order of a link
+/// (docs/protocol.md, section 9.5, parts).
 #[test]
 fn a_catch_up_ends_with_answers_out_of_order() {
-    for rules in rules(true) {
-        let found = search(rules);
-        eprintln!("{rules:?}: {} worlds, {} ended", found.states, found.ended);
-        assert!(found.ended > 0, "{rules:?}: {found:?}");
-        assert!(found.stuck.is_none(), "{rules:?}: {found:?}");
-    }
+    ends(EVERY_PIN, true);
+}
+
+/// The same with parts of one pin, as the protocol workflow runs it. It
+/// finds the rule by which a part that says `more` forgot the question
+/// kept for a push (the plant `forgets-a-kept-question-on-more`). Two
+/// links that close leave copies of the question for the second part on
+/// their way, and the asker asks for the third part once one copy is
+/// answered. The holder answers that question, not complete as its first
+/// view is not, and keeps it to push. Then it answers a later copy, whose
+/// part says `more`, and so forgot the question kept. That part overtakes
+/// the one before it, the asker takes it for a late copy, and the part not
+/// complete as the end of the answer, and waits for a push that is no
+/// longer kept.
+#[test]
+#[ignore = "millions of states"]
+fn a_catch_up_in_parts_of_one_pin_ends_with_answers_out_of_order() {
+    ends(ONE_PIN, true);
 }
