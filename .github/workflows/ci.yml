@@ -5,7 +5,8 @@
 # example's component is the same on every OS, so it is built once, on
 # Linux. The workspace is also built and tested with the oldest Rust
 # release it supports, the rust-version of Cargo.toml, and on pushes to
-# master its tests run under cargo-llvm-cov for the coverage badge. The
+# master its tests run under cargo-llvm-cov for the coverage badge, in
+# shares that run side by side and one report that merges them. The
 # nightly protocol checks have a workflow of their own, protocol.yml.
 #
 # Caching: Swatinem/rust-cache keeps ~/.cargo and the compiled dependencies
@@ -17,9 +18,10 @@
 # small and fast to restore.
 #
 # On demand, a run can hold one part: `only` names the jobs to run (fmt,
-# check, msrv, example, scale, scale-nightly, bench), `os` the systems of the
-# check job, and `packages` the crates that the check and msrv jobs lint,
-# build and test, without the end-to-end tests. Such a run has no coverage.
+# check, msrv, example, scale, scale-nightly, bench, coverage), `os` the
+# systems of the check job, and `packages` the crates that the check and
+# msrv jobs lint, build and test, without the end-to-end tests. Such a run
+# has coverage only if `only` names it.
 # Pushes, pull requests and the nightly run always run everything.
 name: CI
 
@@ -54,7 +56,7 @@ on:
         type: boolean
         default: false
       only:
-        description: "Only these jobs, separated by commas, such as: check, scale. Of fmt, check, msrv, example, scale, scale-nightly, bench"
+        description: "Only these jobs, separated by commas, such as: check, scale. Of fmt, check, msrv, example, scale, scale-nightly, bench, coverage"
         default: ""
       os:
         description: "Only these systems for the check job, separated by commas, such as: ubuntu-latest. Of ubuntu-latest, macos-latest, macos-15-intel, windows-latest"
@@ -76,6 +78,11 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_NET_RETRY: "10"
   RUST_BACKTRACE: short
+  # What the coverage jobs build and test, the tests of the check job. The
+  # programs that the end-to-end tests start are not counted.
+  COVERED: >-
+    --workspace --locked --exclude noxerve-example-pair
+    --exclude noxerve-example-hold --exclude noxerve-example-host-wasm
 
 jobs:
   # The part of an on-demand run that its inputs name. It runs only then: on
@@ -98,7 +105,7 @@ jobs:
         run: |
           set -f
           list() { jq -cn --arg s "$1" '$s | split(",") | map(gsub("^ +| +$"; "")) | map(select(. != ""))'; }
-          jobs='["fmt", "check", "msrv", "example", "scale", "scale-nightly", "bench"]'
+          jobs='["fmt", "check", "msrv", "example", "scale", "scale-nightly", "bench", "coverage"]'
           systems='["ubuntu-latest", "macos-latest", "macos-15-intel", "windows-latest"]'
           only=$(list "$ONLY"); os=$(list "$OS")
           [ "$only" != "[]" ] || only=$jobs
@@ -367,13 +374,27 @@ jobs:
           ${{ needs.pick.outputs.packages || '--workspace --exclude noxerve-example-pair --exclude noxerve-example-hold --exclude noxerve-example-host-wasm' }}
 
   # Line coverage of the workspace's tests, on pushes to master and on
-  # demand when the run holds every job: the report as an artifact, and the
-  # total for the badge.
-  coverage:
-    name: Coverage
-    if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/master') || (github.event_name == 'workflow_dispatch' && !inputs.only && !inputs.os && !inputs.packages) }}
+  # demand when the run holds every job or `only` names coverage. One run
+  # of every test under coverage takes longer than a job may, so the tests
+  # run in shares side by side. Each share builds the same test programs
+  # and runs every third of their tests, in the order that the programs
+  # list them one after the other. The test harnesses of
+  # crates/noxerve-check and crates/noxerve-sim are not counted.
+  coverage-shares:
+    name: Coverage, share ${{ matrix.share }} of 3
+    needs: pick
+    if: >-
+      ${{ !cancelled() && needs.pick.result != 'failure' && (
+      (github.event_name == 'push' && github.ref == 'refs/heads/master') ||
+      (github.event_name == 'workflow_dispatch' && !inputs.os && !inputs.packages &&
+      (!inputs.only || contains(fromJSON(needs.pick.outputs.jobs), 'coverage')))) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # About twice what a share took.
+    timeout-minutes: 36
+    strategy:
+      fail-fast: false
+      matrix:
+        share: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -385,19 +406,99 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: coverage
-          save-if: ${{ github.ref == 'refs/heads/master' }}
-      # The tests of the check job. The programs that the end-to-end tests
-      # start and the test harnesses of crates/noxerve-check and
-      # crates/noxerve-sim are not counted.
+          save-if: ${{ github.ref == 'refs/heads/master' && matrix.share == 1 }}
       # The components the tests run, built from source (.github/testdata.sh).
       - name: Test components
         shell: bash
         run: .github/testdata.sh
-      - name: Tests under coverage
-        run: >
-          cargo llvm-cov --no-report --no-fail-fast --workspace --locked
-          --exclude noxerve-example-pair --exclude noxerve-example-hold
-          --exclude noxerve-example-host-wasm
+      # The tests' names, as the test programs list them one after the
+      # other; then the tests of this share, by their exact names, which
+      # every program takes as filters. A name that two programs list runs
+      # in both, which counts no line twice. What the tests ran is kept,
+      # each file named after its share, as two shares may write the same
+      # name, with the number of tests listed and the tools that built
+      # them, which the report checks.
+      - name: Tests under coverage, this share
+        shell: bash
+        env:
+          SHARE: ${{ matrix.share }}
+          SHARES: 3
+        run: |
+          # shellcheck disable=SC2086
+          cargo llvm-cov --no-report $COVERED -- --list --format terse > listed.txt
+          mapfile -t tests < <(sed -n 's/: test$//p' listed.txt \
+            | awk -v share="$SHARE" -v shares="$SHARES" '(NR - 1) % shares == share - 1')
+          mkdir ran
+          grep -c ': test$' listed.txt > "ran/share-$SHARE.listed"
+          { rustc -vV; cargo llvm-cov --version; } > "ran/share-$SHARE.tools"
+          echo "${#tests[@]} of $(cat "ran/share-$SHARE.listed") tests"
+          # shellcheck disable=SC2086
+          cargo llvm-cov --no-report --no-fail-fast $COVERED -- --exact "${tests[@]}"
+      - name: What this share ran
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          mkdir -p ran
+          for f in target/llvm-cov-target/*.profraw; do mv "$f" "ran/share-${{ matrix.share }}-${f##*/}"; done
+          du -sh ran
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: coverage-share-${{ matrix.share }}-${{ github.run_number }}
+          path: ran
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  # One report of what every share ran, as one run of every test would
+  # give it, from the same test programs built again and the shares'
+  # counts together. The report as an artifact, and the total for the badge.
+  coverage:
+    name: Coverage
+    needs: coverage-shares
+    if: ${{ !cancelled() && needs.coverage-shares.result == 'success' }}
+    runs-on: ubuntu-latest
+    # About twice what it took.
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: coverage
+          save-if: false
+      - name: Test components
+        shell: bash
+        run: .github/testdata.sh
+      # The test programs, built and started with a name that no test has,
+      # so that they run nothing; then the shares' counts in their place.
+      - name: The test programs
+        run: |
+          # shellcheck disable=SC2086
+          cargo llvm-cov --no-report $COVERED -- --exact "no test has this name"
+          rm -f target/llvm-cov-target/*.profraw
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: coverage-share-*-${{ github.run_number }}
+          path: target/llvm-cov-target
+          merge-multiple: true
+      # Counts read with other tools than wrote them, or of shares that
+      # listed other tests, would make a report of nothing.
+      - name: The shares match
+        shell: bash
+        run: |
+          cd target/llvm-cov-target
+          { rustc -vV; cargo llvm-cov --version; } > report.tools
+          for f in share-*.tools; do
+            cmp -s "$f" report.tools || { echo "::error::$f differs from the report's tools"; diff "$f" report.tools; exit 1; }
+          done
+          [ "$(ls share-*.listed | wc -l)" = 3 ] || { echo "::error::not every share listed its tests"; exit 1; }
+          [ "$(sort -u share-*.listed | wc -l)" = 1 ] || { echo "::error::the shares listed different tests"; head share-*.listed; exit 1; }
       - name: Report
         env:
           IGNORE: "(examples|crates/noxerve-check|crates/noxerve-sim)/"
@@ -413,6 +514,7 @@ jobs:
                     elif $p >= 60 then "yellowgreen" elif $p >= 50 then "yellow" else "orange" end)
           }' > coverage.json
           cat coverage.json
+          jq -c '.data[0].totals.lines' summary.json
           printf '### Coverage\n\n%.1f%% of lines, without examples, noxerve-check and noxerve-sim\n' "$percent" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
